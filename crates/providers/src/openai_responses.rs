@@ -349,12 +349,61 @@ impl OpenAIResponsesProvider {
         let raw_body = String::from_utf8_lossy(&raw_bytes).into_owned();
 
         debug!(body_len = raw_body.len(), "Responses raw response received");
-        serde_json::from_str::<Value>(&raw_body).map_err(|e| {
-            Error::Provider(format!(
+        Self::parse_response_body(&raw_body)
+    }
+
+    fn parse_response_body(raw_body: &str) -> Result<Value> {
+        serde_json::from_str::<Value>(raw_body).or_else(|error| {
+            let mut event_data = String::new();
+            for line in raw_body.lines().chain(std::iter::once("")) {
+                if let Some(data) = line.strip_prefix("data:") {
+                    event_data.push_str(data.strip_prefix(' ').unwrap_or(data));
+                    event_data.push('\n');
+                } else if line.is_empty() && !event_data.is_empty() {
+                    let event = serde_json::from_str::<Value>(&event_data);
+                    event_data.clear();
+                    let Ok(mut event) = event else { continue };
+                    match event.get("type").and_then(Value::as_str) {
+                        Some("response.failed" | "error") => {
+                            return Err(Error::Provider(
+                                "Responses API returned an SSE error event".into(),
+                            ));
+                        }
+                        Some("response.completed" | "response.incomplete") => {
+                            let response = event["response"].take();
+                            if !response.is_object() {
+                                break;
+                            }
+                            let empty_output =
+                                response["output"].as_array().is_none_or(Vec::is_empty);
+                            let has_usage = ["input_tokens", "output_tokens"].iter().any(|key| {
+                                response["usage"][*key]
+                                    .as_u64()
+                                    .is_some_and(|tokens| tokens > 0)
+                            });
+                            if empty_output && !has_usage {
+                                return Err(Error::ProviderFailure(
+                                    blockcell_core::ProviderFailure {
+                                        kind: blockcell_core::FailureKind::ProviderUnavailable,
+                                        status: Some(200),
+                                        code: Some("empty_sse_response".into()),
+                                        retry_after_ms: None,
+                                        message: "Responses API returned an empty SSE response"
+                                            .into(),
+                                    },
+                                ));
+                            }
+                            return Ok(response);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Err(Error::Provider(format!(
                 "Failed to parse Responses API response: {} (body_len={})",
-                e,
+                error,
                 raw_body.len()
-            ))
+            )))
         })
     }
 
@@ -513,6 +562,29 @@ impl Provider for OpenAIResponsesProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovers_sse_terminal_response_with_text() {
+        let body = concat!(
+            "event: response.completed\r\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\r\n",
+            "data: \"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"你好\"}]}]}}\r\n\r\n",
+        );
+        let response = OpenAIResponsesProvider::parse_response_body(body).unwrap();
+        let result = OpenAIResponsesProvider::parse_response(response).unwrap();
+        assert_eq!(result.content.as_deref(), Some("你好"));
+    }
+
+    #[test]
+    fn empty_sse_completion_is_retryable() {
+        let body = "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}}\n\n";
+        assert!(matches!(
+            OpenAIResponsesProvider::parse_response_body(body),
+            Err(Error::ProviderFailure(failure))
+                if failure.kind == blockcell_core::FailureKind::ProviderUnavailable
+                    && failure.code.as_deref() == Some("empty_sse_response")
+        ));
+    }
 
     #[test]
     fn test_build_tools() {
