@@ -1094,6 +1094,26 @@ async fn static_scope_mcp_search_does_not_return_denied_schema() {
 }
 
 #[tokio::test]
+async fn invalid_task_contract_is_rejected_by_both_message_and_skill_loops() {
+    for contract in [
+        serde_json::json!({"verification": "invalid"}),
+        serde_json::json!({"deliverables": [{"path": "../outside"}]}),
+    ] {
+        let mut runtime = test_runtime_with_default_tools();
+        let mut msg = test_main_session_inbound("cli", "invalid-contract");
+        msg.metadata["task_contract"] = contract;
+
+        let message_error = runtime.process_message(msg.clone()).await.err().unwrap();
+        let skill_error = runtime
+            .run_prompt_skill_loop(&msg, Vec::new(), Vec::new(), &[], None)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(message_error.to_string(), skill_error.to_string());
+    }
+}
+
+#[tokio::test]
 async fn missing_deliverable_triggers_one_followup_then_finishes() {
     // 提示要求 result.json，模型只回文本、什么都没写：收尾前追问一次，且只追问一次。
     let provider = Arc::new(ScopeSchemaProvider::default());

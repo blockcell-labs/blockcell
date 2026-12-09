@@ -183,6 +183,17 @@ impl Default for TaskProgress {
 }
 
 impl TaskProgress {
+    pub fn register_contract_value(
+        &mut self,
+        value: &Value,
+        workspace: &std::path::Path,
+    ) -> blockcell_core::Result<()> {
+        let contract: TaskContract = serde_json::from_value(value.clone())?;
+        contract.validate()?;
+        self.register_contract(&contract, workspace);
+        Ok(())
+    }
+
     pub fn register_contract(&mut self, contract: &TaskContract, workspace: &std::path::Path) {
         // An omitted/default field must not silently erase requirements
         // already recorded earlier in this turn.

@@ -1,12 +1,92 @@
-//! `process_message_inner` 的早返回阶段处理：从主流程中抽离两个相互独立、
-//! 命中即直接返回的分支——Cron 提醒快路径与手动 `/compact` 压缩请求。
-//!
-//! 抽离目的是缩小 `process_message_inner` 巨型方法体积、隔离这两个清晰职责，
-//! 行为与原内联实现完全一致（纯搬运，不改语义）。
+//! 回合开始阶段与早返回处理：准备共享状态，然后处理 Cron 提醒和手动压缩。
 
 use super::*;
 
 impl AgentRuntime {
+    /// Apply turn-start side effects before handling any early-return message.
+    pub(super) async fn prepare_turn_start(
+        &mut self,
+        msg: &InboundMessage,
+        persist_session_key: &str,
+    ) {
+        self.update_main_session_target(msg).await;
+        if self.background_tasks_enabled {
+            if let Some(manager) = self.ghost_memory_lifecycle.as_ref() {
+                // cron 投递场景下使用 persist_session_key（目标会话），
+                // 确保学习/召回归属到目标会话而非源会话
+                let turn_number = self
+                    .session_store
+                    .load(persist_session_key)
+                    .map(|history| {
+                        history
+                            .iter()
+                            .filter(|message| message.role == "user")
+                            .count() as u32
+                            + 1
+                    })
+                    .unwrap_or(1);
+                manager.on_turn_start(turn_number, &msg.content, persist_session_key);
+            }
+        }
+
+        // Learning Coordinator: record user turn (replaces skill_nudge_engine.record_user_turn)
+        // Only real user messages increment counters (not cron/system/heartbeat)
+        if msg.channel != "system" && msg.channel != "cron" {
+            self.learning_coordinator.on_turn_start(true);
+        }
+
+        // ── Refresh memory injector cache if Layer 5 extraction completed ──
+        if let Err(e) = self.reload_memory_injector_if_needed().await {
+            warn!(error = %e, "[Layer 5] Failed to reload memory injector cache");
+        }
+
+        // ── Record sender as a known channel contact (for cross-channel lookup) ──
+        if msg.channel != "ws" && msg.channel != "cli" && msg.channel != "system" {
+            let sender_name = msg
+                .metadata
+                .get("sender_nick")
+                .and_then(|v| v.as_str())
+                .or_else(|| msg.metadata.get("username").and_then(|v| v.as_str()))
+                .unwrap_or("")
+                .to_string();
+            let chat_type = match msg
+                .metadata
+                .get("conversation_type")
+                .and_then(|v| v.as_str())
+            {
+                Some("1") => "private",
+                Some("2") => "group",
+                _ => {
+                    if msg
+                        .metadata
+                        .get("is_group")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                    {
+                        "group"
+                    } else if msg.sender_id == msg.chat_id {
+                        "private"
+                    } else {
+                        "group"
+                    }
+                }
+            };
+            if let Err(error) = self
+                .channel_contacts
+                .upsert(blockcell_storage::ChannelContact {
+                    channel: msg.channel.clone(),
+                    chat_id: msg.chat_id.clone(),
+                    sender_id: msg.sender_id.clone(),
+                    name: sender_name,
+                    chat_type: chat_type.to_string(),
+                    last_active: chrono::Utc::now().to_rfc3339(),
+                })
+            {
+                tracing::warn!(error = %error, "Failed to persist channel contact");
+            }
+        }
+    }
+
     /// Cron 提醒快路径：当消息带 `reminder` 元数据时直接投递提醒，不经过 LLM。
     ///
     /// 命中并处理后返回 `Some(final_response)`，未命中返回 `None`，由主流程继续。

@@ -378,10 +378,7 @@ impl AgentRuntime {
     ) -> Result<PromptSkillLoopOutput> {
         let mut task_progress = super::task_progress::TaskProgress::default();
         if let Some(value) = msg.metadata.get("task_contract") {
-            let contract: blockcell_core::task_contract::TaskContract =
-                serde_json::from_value(value.clone())?;
-            contract.validate()?;
-            task_progress.register_contract(&contract, &self.paths.workspace());
+            task_progress.register_contract_value(value, &self.paths.workspace())?;
         }
         let session_id = persist_session_key_for(msg);
         let allowed_tool_names = tool_names.iter().cloned().collect::<HashSet<_>>();
@@ -975,14 +972,8 @@ impl AgentRuntime {
                         }
                         let _ = event_tx.send(event.to_string());
                     }
-                    if let Some(tx) = &self.outbound_tx {
-                        let mut outbound = OutboundMessage::new(&channel, &to, &final_response);
-                        outbound.account_id = msg.account_id.clone();
-                        outbound.reasoning_content = reasoning_content.clone();
-                        outbound.media = collected_media.clone();
-                        let _ = tx.send(outbound).await;
-                    }
-                } else if let Some(tx) = &self.outbound_tx {
+                }
+                if let Some(tx) = &self.outbound_tx {
                     let mut outbound = OutboundMessage::new(&channel, &to, &final_response);
                     outbound.account_id = msg.account_id.clone();
                     outbound.reasoning_content = reasoning_content.clone();

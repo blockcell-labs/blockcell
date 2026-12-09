@@ -294,82 +294,7 @@ impl AgentRuntime {
             blockcell_tools::exec_jobs::JobTurnGuard::new(&session_key, &persist_session_key);
         info!(session_key = %session_key, channel = %msg.channel, "Processing message");
         info!(target: "chat::user", content = %msg.content, "User input");
-        self.update_main_session_target(&msg).await;
-        if self.background_tasks_enabled {
-            if let Some(manager) = self.ghost_memory_lifecycle.as_ref() {
-                // cron 投递场景下使用 persist_session_key（目标会话），
-                // 确保学习/召回归属到目标会话而非源会话
-                let turn_number = self
-                    .session_store
-                    .load(&persist_session_key)
-                    .map(|history| {
-                        history
-                            .iter()
-                            .filter(|message| message.role == "user")
-                            .count() as u32
-                            + 1
-                    })
-                    .unwrap_or(1);
-                manager.on_turn_start(turn_number, &msg.content, &persist_session_key);
-            }
-        }
-
-        // Learning Coordinator: record user turn (replaces skill_nudge_engine.record_user_turn)
-        // Only real user messages increment counters (not cron/system/heartbeat)
-        if msg.channel != "system" && msg.channel != "cron" {
-            self.learning_coordinator.on_turn_start(true);
-        }
-
-        // ── Refresh memory injector cache if Layer 5 extraction completed ──
-        if let Err(e) = self.reload_memory_injector_if_needed().await {
-            warn!(error = %e, "[Layer 5] Failed to reload memory injector cache");
-        }
-
-        // ── Record sender as a known channel contact (for cross-channel lookup) ──
-        if msg.channel != "ws" && msg.channel != "cli" && msg.channel != "system" {
-            let sender_name = msg
-                .metadata
-                .get("sender_nick")
-                .and_then(|v| v.as_str())
-                .or_else(|| msg.metadata.get("username").and_then(|v| v.as_str()))
-                .unwrap_or("")
-                .to_string();
-            let chat_type = match msg
-                .metadata
-                .get("conversation_type")
-                .and_then(|v| v.as_str())
-            {
-                Some("1") => "private",
-                Some("2") => "group",
-                _ => {
-                    if msg
-                        .metadata
-                        .get("is_group")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false)
-                    {
-                        "group"
-                    } else if msg.sender_id == msg.chat_id {
-                        "private"
-                    } else {
-                        "group"
-                    }
-                }
-            };
-            if let Err(error) = self
-                .channel_contacts
-                .upsert(blockcell_storage::ChannelContact {
-                    channel: msg.channel.clone(),
-                    chat_id: msg.chat_id.clone(),
-                    sender_id: msg.sender_id.clone(),
-                    name: sender_name,
-                    chat_type: chat_type.to_string(),
-                    last_active: chrono::Utc::now().to_rfc3339(),
-                })
-            {
-                tracing::warn!(error = %error, "Failed to persist channel contact");
-            }
-        }
+        self.prepare_turn_start(&msg, &persist_session_key).await;
 
         // ── Cron reminder fast path: deliver directly without LLM ──
         if let Some(final_response) = self.try_cron_reminder_fast_path(&msg).await {
@@ -964,10 +889,7 @@ impl AgentRuntime {
                 .then(|| session_metadata.get("runtime_task_contract"))
                 .flatten()
         }) {
-            let contract: blockcell_core::task_contract::TaskContract =
-                serde_json::from_value(contract.clone())?;
-            contract.validate()?;
-            task_progress.register_contract(&contract, &self.paths.workspace());
+            task_progress.register_contract_value(contract, &self.paths.workspace())?;
         }
         let mut verification_gate_fired = false;
         let mut answer_before_verification: Option<(String, usize)> = None;
@@ -1474,10 +1396,7 @@ impl AgentRuntime {
                         }
                     };
                     if let Some(value) = updated_metadata.get("runtime_task_contract") {
-                        let contract: blockcell_core::task_contract::TaskContract =
-                            serde_json::from_value(value.clone())?;
-                        contract.validate()?;
-                        task_progress.register_contract(&contract, &self.paths.workspace());
+                        task_progress.register_contract_value(value, &self.paths.workspace())?;
                     }
                     session_metadata = updated_metadata;
                     task_context =
