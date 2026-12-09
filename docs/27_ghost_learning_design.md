@@ -250,7 +250,7 @@ Episode 表示一次可复盘的学习边界。
 
 - `id`：episode id。
 - `boundary`：`turn_end`、`pre_compress`、`session_rotate`、`session_end`、`delegation_end` 等。
-- `status`：`pending_review`、`reviewed`、`failed` 等。
+- `status`：`pending_review` 待领取，`reviewing` 已领取，`reviewed` 完成。临时失败进入 `review_failed`，第一次和第二次失败后分别至少等待 60 秒和 300 秒，才可在下次扫描时重试；第三次失败进入 `dead_letter`。无法解码的快照直接进入死信，不调用模型。
 - `metadata`：序列化后的 `GhostEpisodeSnapshot`。
 
 ### 4.2 Review Run
@@ -656,7 +656,7 @@ git diff --check
 
 排查顺序：
 
-1. 检查 `config.agents.ghost.learning.captureEnabled`（旧配置回退到 `enabled`）。
+1. 检查 `memory.learningSystem.enabled` 和 `agents.ghost.learning.captureEnabled`（旧配置回退到 `learning.enabled`）。关闭捕获不会关闭已保存知识的召回。
 2. 检查 `writeEnabled` 和 `recallEnabled`；旧配置中的 `shadowMode` 已弃用，仅保留兼容语义。
 3. 检查 `USER.md` 和 `memory/MEMORY.md` 是否有写入。
 4. 检查 `GhostLedger` 是否有 episode。

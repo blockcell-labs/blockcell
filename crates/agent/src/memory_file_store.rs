@@ -67,7 +67,7 @@ pub struct MemoryFileStore {
 
 #[derive(Debug, Clone)]
 pub struct MemoryFileStoreRouter {
-    session: MemoryFileStore,
+    session: Option<MemoryFileStore>,
     durable: MemoryFileStore,
 }
 
@@ -85,24 +85,32 @@ impl MemoryFileStoreRouter {
             index.rebuild_from_files(paths)?;
             durable.set_knowledge_index(index, "USER.md", "memory/MEMORY.md");
         }
-        let session = match (write_enabled, session_key) {
-            (true, Some(session_key)) => MemoryFileStore::open_for_session(paths, session_key)?,
-            (false, Some(session_key)) => {
-                MemoryFileStore::open_shadow_for_session(paths, session_key)?
-            }
-            (_, None) => durable.clone(),
-        };
+        let session = session_key
+            .filter(|key| !key.trim().is_empty())
+            .map(|key| {
+                if write_enabled {
+                    MemoryFileStore::open_for_session(paths, key)
+                } else {
+                    MemoryFileStore::open_shadow_for_session(paths, key)
+                }
+            })
+            .transpose()?;
         Ok(Self { session, durable })
     }
 
     pub fn set_write_guard(&mut self, write_guard: Arc<WriteGuard>) {
-        self.session.set_write_guard(Arc::clone(&write_guard));
+        if let Some(session) = self.session.as_mut() {
+            session.set_write_guard(Arc::clone(&write_guard));
+        }
         self.durable.set_write_guard(write_guard);
     }
 
     fn store_for_scope(&self, scope: &str) -> Result<&MemoryFileStore> {
         match scope {
-            "session" => Ok(&self.session),
+            "session" => self
+                .session
+                .as_ref()
+                .ok_or_else(|| Error::Validation("session scope requires a session key".into())),
             "workspace" | "user" => Ok(&self.durable),
             _ => Err(Error::Validation(format!(
                 "unsupported memory scope: {scope}"
@@ -489,7 +497,7 @@ impl MemoryFileStoreOps for MemoryFileStore {
 
 impl MemoryFileStoreOps for MemoryFileStoreRouter {
     fn add_file_memory_json(&self, target: &str, content: &str) -> Result<Value> {
-        self.session.add_file_memory_json(target, content)
+        self.add_scoped_file_memory_json("session", target, content)
     }
 
     fn replace_file_memory_json(
@@ -498,16 +506,15 @@ impl MemoryFileStoreOps for MemoryFileStoreRouter {
         old_text: &str,
         content: &str,
     ) -> Result<Value> {
-        self.session
-            .replace_file_memory_json(target, old_text, content)
+        self.replace_scoped_file_memory_json("session", target, old_text, content)
     }
 
     fn remove_file_memory_json(&self, target: &str, old_text: &str) -> Result<Value> {
-        self.session.remove_file_memory_json(target, old_text)
+        self.remove_scoped_file_memory_json("session", target, old_text)
     }
 
     fn restore_latest_file_memory_json(&self, target: &str) -> Result<Value> {
-        self.session.restore_latest_file_memory_json(target)
+        self.restore_latest_scoped_file_memory_json("session", target)
     }
 
     fn add_scoped_file_memory_json(
@@ -651,6 +658,32 @@ fn ensure_char_budget(target: MemoryFileTarget, entries: &[String]) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ghost_sessionless_review_requires_explicit_durable_scope() {
+        for write_enabled in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let paths = Paths::with_base(dir.path().to_path_buf());
+            let router = MemoryFileStoreRouter::open(&paths, None, write_enabled).unwrap();
+            assert!(router
+                .add_scoped_file_memory_json("session", "memory", "private note")
+                .is_err());
+            assert!(router
+                .add_file_memory_json("memory", "implicit session")
+                .is_err());
+            router
+                .add_scoped_file_memory_json("workspace", "memory", "workspace note")
+                .unwrap();
+            let path = if write_enabled {
+                paths.memory_md()
+            } else {
+                paths.memory_dir().join("shadow/MEMORY.md")
+            };
+            let content = std::fs::read_to_string(path).unwrap();
+            assert!(content.contains("workspace note"));
+            assert!(!content.contains("private note") && !content.contains("implicit session"));
+        }
+    }
 
     fn test_paths(name: &str) -> Paths {
         Paths::with_base(std::env::temp_dir().join(format!(

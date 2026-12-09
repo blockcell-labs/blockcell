@@ -386,8 +386,7 @@ impl ContextBuilder {
             paths,
             skill_manager: Some(skill_manager),
             shared_skill_manager,
-            ghost_learning_enabled: config.memory.learning_system.enabled()
-                && config.agents.ghost.learning.capture_enabled(),
+            ghost_learning_enabled: crate::ghost_learning::ghost_capture_enabled(&config),
             shell_execution_unavailable: false,
             memory_recall_enabled: config.agents.ghost.learning.recall_enabled(),
             memory_recall_policy: config.memory.effective_memory_recall(),

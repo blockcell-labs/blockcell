@@ -8,6 +8,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
+const REVIEW_RETRY_DELAYS_SECS: [i64; 2] = [60, 300];
+
+pub struct RecordedGhostReview {
+    pub run_id: String,
+    pub dead_lettered: bool,
+}
+
+pub enum ReviewFailureKind {
+    Retryable,
+    Permanent,
+}
+
 #[derive(Clone)]
 pub struct GhostLedger {
     pub(crate) inner: Arc<Mutex<Connection>>,
@@ -157,6 +169,18 @@ impl GhostLedger {
     }
 
     pub fn get_episode(&self, episode_id: &str) -> Result<Option<GhostEpisodeRecord>> {
+        self.read_episode(episode_id, decode_json)
+    }
+
+    pub fn get_episode_for_review(&self, episode_id: &str) -> Result<Option<GhostEpisodeRecord>> {
+        self.read_episode(episode_id, |raw| Ok(review_metadata(episode_id, raw)))
+    }
+
+    fn read_episode(
+        &self,
+        episode_id: &str,
+        decode: impl FnOnce(&str) -> Result<Value>,
+    ) -> Result<Option<GhostEpisodeRecord>> {
         let conn = self.lock_conn()?;
         let row = conn
             .query_row(
@@ -199,7 +223,7 @@ impl GhostLedger {
                     subject_key,
                     status,
                     summary,
-                    metadata: decode_json(&metadata_json)?,
+                    metadata: decode(&metadata_json)?,
                     created_at,
                     updated_at,
                 })
@@ -467,7 +491,8 @@ impl GhostLedger {
                     "
                     SELECT id, boundary_kind, subject_key, status, summary, metadata_json, created_at, updated_at
                     FROM episodes
-                    WHERE status IN ('pending_review', 'review_failed')
+                    WHERE status = 'pending_review'
+                       OR (status = 'review_failed' AND (review_retry_at IS NULL OR review_retry_at <= ?3))
                        OR (status = 'reviewing' AND (review_lease_until IS NULL OR review_lease_until < ?2))
                     ORDER BY created_at ASC, id ASC
                     LIMIT ?1
@@ -475,7 +500,7 @@ impl GhostLedger {
                 )
                 .map_err(map_sqlite_error)?;
             let rows = stmt
-                .query_map(params![limit as i64, now], |row| {
+                .query_map(params![limit as i64, now, Utc::now().timestamp()], |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
@@ -509,7 +534,7 @@ impl GhostLedger {
                 "
                 UPDATE episodes
                 SET status = 'reviewing', updated_at = ?3,
-                    review_owner = ?4, review_lease_until = ?5
+                    review_owner = ?4, review_lease_until = ?5, review_retry_at = NULL
                 WHERE id = ?1 AND (
                     status IN ('pending_review', 'review_failed')
                     OR (status = 'reviewing' AND (review_lease_until IS NULL OR review_lease_until < ?2))
@@ -519,13 +544,14 @@ impl GhostLedger {
             ).map_err(map_sqlite_error)?;
             // 只有真正赢得 UPDATE 竞争的才放入返回列表
             if affected == 1 {
+                let metadata = review_metadata(&id, &metadata_json);
                 claimed.push(GhostEpisodeRecord {
                     id,
                     boundary_kind,
                     subject_key,
                     status: "reviewing".to_string(),
                     summary,
-                    metadata: decode_json(&metadata_json)?,
+                    metadata,
                     created_at,
                     updated_at: now.clone(),
                 });
@@ -640,86 +666,93 @@ impl GhostLedger {
         review_worker_id: Option<&str>,
         episode_status: &str,
     ) -> Result<Option<String>> {
+        Ok(self
+            .finish_review_if_owned(run, review_worker_id, episode_status)?
+            .map(|record| record.run_id))
+    }
+
+    pub fn record_failed_review_if_owned(
+        &self,
+        run: NewGhostReviewRun,
+        owner: Option<&str>,
+        kind: ReviewFailureKind,
+    ) -> Result<Option<RecordedGhostReview>> {
+        self.finish_review_if_owned(
+            run,
+            owner,
+            match kind {
+                ReviewFailureKind::Retryable => "review_failed",
+                ReviewFailureKind::Permanent => "dead_letter",
+            },
+        )
+    }
+
+    fn finish_review_if_owned(
+        &self,
+        run: NewGhostReviewRun,
+        owner: Option<&str>,
+        episode_status: &str,
+    ) -> Result<Option<RecordedGhostReview>> {
         let run_id = Uuid::new_v4().to_string();
-        let now = now_rfc3339();
+        let now = Utc::now();
+        let timestamp = now.to_rfc3339();
         let result_json = encode_json(&run.result)?;
         let mut conn = self.lock_conn()?;
-
-        // If no worker_id, skip owner check — unconditional insert + update.
-        if review_worker_id.is_none() {
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(map_sqlite_error)?;
-
-            tx.execute(
-                "
-                INSERT INTO review_runs (
-                    id, episode_id, reviewer, status, result_json, created_at, updated_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                ",
-                params![
-                    run_id,
-                    run.episode_id,
-                    run.reviewer,
-                    run.status,
-                    result_json,
-                    now,
-                    now,
-                ],
-            )
-            .map_err(map_sqlite_error)?;
-
-            tx.execute(
-                "UPDATE episodes SET status = ?2, updated_at = ?3 WHERE id = ?1",
-                params![run.episode_id, episode_status, now],
-            )
-            .map_err(map_sqlite_error)?;
-
-            tx.commit().map_err(map_sqlite_error)?;
-            return Ok(Some(run_id));
-        }
-
-        let wid = review_worker_id.unwrap();
-
-        // UPDATE-first pattern: lock the row and verify ownership atomically.
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sqlite_error)?;
-
+        let mut status = episode_status;
+        let mut retry_at = None;
+        if status == "review_failed" {
+            let previous: usize = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM review_runs WHERE episode_id = ?1 AND status = 'failed'",
+                    [&run.episode_id],
+                    |row| row.get(0),
+                )
+                .map_err(map_sqlite_error)?;
+            if let Some(delay) = REVIEW_RETRY_DELAYS_SECS.get(previous) {
+                retry_at = Some(now.timestamp() + delay);
+            } else {
+                status = "dead_letter";
+            }
+        }
         let affected = tx
             .execute(
-                "UPDATE episodes SET status = ?2, updated_at = ?3 WHERE id = ?1 AND review_owner = ?4",
-                params![run.episode_id, episode_status, now, wid],
+                "UPDATE episodes SET status = ?2, updated_at = ?3, review_retry_at = ?4,
+             review_owner = NULL, review_lease_until = NULL
+             WHERE id = ?1 AND (?5 IS NULL OR review_owner = ?5)",
+                params![run.episode_id, status, timestamp, retry_at, owner],
             )
             .map_err(map_sqlite_error)?;
-
         if affected == 0 {
-            // Lease lost — commit empty transaction and bail.
-            tx.commit().map_err(map_sqlite_error)?;
+            if owner.is_none() {
+                return Err(Error::NotFound(format!(
+                    "Ghost episode not found: {}",
+                    run.episode_id
+                )));
+            }
             return Ok(None);
         }
-
-        // Owner confirmed: insert review_run.
         tx.execute(
-            "
-            INSERT INTO review_runs (
-                id, episode_id, reviewer, status, result_json, created_at, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-            ",
-            params![
-                run_id,
-                run.episode_id,
-                run.reviewer,
-                run.status,
-                result_json,
-                now,
-                now,
-            ],
-        )
-        .map_err(map_sqlite_error)?;
-
+            "INSERT INTO review_runs (id, episode_id, reviewer, status, result_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+            params![run_id, run.episode_id, run.reviewer, run.status, result_json, timestamp],
+        ).map_err(map_sqlite_error)?;
+        let dead_lettered = status == "dead_letter";
+        if dead_lettered {
+            tx.execute(
+                "INSERT INTO dead_letters (id, stage, ref_id, error_message, payload_json, created_at)
+                 VALUES (?1, 'background_review', ?2, ?3, ?4, ?5)",
+                params![Uuid::new_v4().to_string(), run.episode_id,
+                    run.result["error"].as_str().unwrap_or("Ghost review failed"), result_json, timestamp],
+            ).map_err(map_sqlite_error)?;
+        }
         tx.commit().map_err(map_sqlite_error)?;
-        Ok(Some(run_id))
+        Ok(Some(RecordedGhostReview {
+            run_id,
+            dead_lettered,
+        }))
     }
 
     pub fn get_review_run(&self, run_id: &str) -> Result<Option<GhostReviewRunRecord>> {
@@ -923,7 +956,8 @@ impl GhostLedger {
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
                 review_owner TEXT,
-                review_lease_until TEXT
+                review_lease_until TEXT,
+                review_retry_at INTEGER
             );
 
             CREATE INDEX IF NOT EXISTS idx_ghost_episodes_status ON episodes(status);
@@ -997,6 +1031,10 @@ impl GhostLedger {
             .map_err(map_sqlite_error)?;
         for (column, col_sql) in [
             (
+                "review_retry_at",
+                "ALTER TABLE episodes ADD COLUMN review_retry_at INTEGER",
+            ),
+            (
                 "review_owner",
                 "ALTER TABLE episodes ADD COLUMN review_owner TEXT",
             ),
@@ -1008,7 +1046,15 @@ impl GhostLedger {
             if existing.contains(column) {
                 continue;
             }
-            conn.execute_batch(col_sql).map_err(map_sqlite_error)?;
+            if let Err(error) = conn.execute_batch(col_sql) {
+                let already_added: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('episodes') WHERE name = ?1)",
+                    [column], |row| row.get(0),
+                ).map_err(map_sqlite_error)?;
+                if !already_added {
+                    return Err(map_sqlite_error(error));
+                }
+            }
         }
         Ok(())
     }
@@ -1063,6 +1109,13 @@ fn decode_json(value: &str) -> Result<Value> {
         .map_err(|e| Error::Storage(format!("Ghost ledger json decode error: {}", e)))
 }
 
+fn review_metadata(episode_id: &str, raw: &str) -> Value {
+    decode_json(raw).unwrap_or_else(|error| {
+        tracing::warn!(episode_id, %error, "Invalid episode JSON; passing an invalid snapshot to the reviewer for quarantine");
+        Value::Null
+    })
+}
+
 fn map_sqlite_error(error: rusqlite::Error) -> Error {
     Error::Storage(format!("Ghost ledger sqlite error: {}", error))
 }
@@ -1078,6 +1131,113 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("ghost_ledger.sqlite");
         (dir, db)
+    }
+
+    #[test]
+    fn ghost_review_backoff_survives_reopen_and_allows_next_episode() {
+        let (_dir, db) = test_db();
+        let ledger = GhostLedger::open(&db).unwrap();
+        let id = ledger.insert_episode(sample_episode()).unwrap();
+        ledger.claim_reviewable_episodes(1, "worker", 600).unwrap();
+        let failure = NewGhostReviewRun {
+            episode_id: id.clone(),
+            reviewer: "test".into(),
+            status: "failed".into(),
+            result: json!({"error":"temporary"}),
+        };
+        ledger
+            .insert_review_run_if_review_owned(failure, Some("worker"), "review_failed")
+            .unwrap()
+            .unwrap();
+        let next = ledger.insert_episode(sample_episode()).unwrap();
+        drop(ledger);
+        let ledger = GhostLedger::open(&db).unwrap();
+        let ready = ledger.claim_reviewable_episodes(8, "other", 600).unwrap();
+        assert_eq!(
+            ready.iter().map(|episode| &episode.id).collect::<Vec<_>>(),
+            vec![&next]
+        );
+    }
+
+    #[test]
+    fn ghost_unreadable_metadata_does_not_block_claiming_healthy_rows() {
+        let (_dir, db) = test_db();
+        let ledger = GhostLedger::open(&db).unwrap();
+        let broken = ledger.insert_episode(sample_episode()).unwrap();
+        let healthy = ledger.insert_episode(sample_episode()).unwrap();
+        ledger
+            .lock_conn()
+            .unwrap()
+            .execute(
+                "UPDATE episodes SET metadata_json = '{' WHERE id = ?1",
+                [&broken],
+            )
+            .unwrap();
+        let claimed = ledger.claim_reviewable_episodes(2, "worker", 600).unwrap();
+        assert!(claimed
+            .iter()
+            .any(|episode| episode.id == broken && episode.metadata.is_null()));
+        assert!(claimed
+            .iter()
+            .any(|episode| episode.id == healthy && episode.metadata.is_object()));
+    }
+
+    #[test]
+    fn ghost_retry_limit_and_dead_letter_respect_lease_owner() {
+        let (_dir, db) = test_db();
+        let ledger = GhostLedger::open(&db).unwrap();
+        let id = ledger.insert_episode(sample_episode()).unwrap();
+        let failure = NewGhostReviewRun {
+            episode_id: id.clone(),
+            reviewer: "test".into(),
+            status: "failed".into(),
+            result: json!({"error":"temporary"}),
+        };
+        for attempt in 1..=3 {
+            assert_eq!(
+                ledger
+                    .claim_reviewable_episodes(1, "worker", 600)
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert!(ledger
+                .record_failed_review_if_owned(
+                    failure.clone(),
+                    Some("stale"),
+                    ReviewFailureKind::Permanent
+                )
+                .unwrap()
+                .is_none());
+            assert_eq!(ledger.dead_letter_count().unwrap(), 0);
+            let record = ledger
+                .record_failed_review_if_owned(
+                    failure.clone(),
+                    Some("worker"),
+                    ReviewFailureKind::Retryable,
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(record.dead_lettered, attempt == 3);
+            assert!(ledger
+                .claim_reviewable_episodes(1, "early", 600)
+                .unwrap()
+                .is_empty());
+            ledger
+                .lock_conn()
+                .unwrap()
+                .execute(
+                    "UPDATE episodes SET review_retry_at = 0 WHERE id = ?1",
+                    [&id],
+                )
+                .unwrap();
+        }
+        assert_eq!(ledger.review_run_count().unwrap(), 3);
+        assert_eq!(ledger.dead_letter_count().unwrap(), 1);
+        assert!(ledger
+            .claim_reviewable_episodes(1, "later", 600)
+            .unwrap()
+            .is_empty());
     }
 
     fn sample_episode() -> NewGhostEpisode {

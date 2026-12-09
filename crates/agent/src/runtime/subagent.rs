@@ -220,7 +220,7 @@ pub(crate) async fn run_subagent_task(
             if let Err(err) = capture_delegation_end_learning_boundary_with_config(
                 &learning_config,
                 &learning_paths,
-                &origin_channel,
+                &origin_session_key,
                 &origin_chat_id,
                 Some(&task_id),
                 &task_str,
@@ -262,7 +262,7 @@ pub(crate) async fn run_subagent_task(
             if let Err(ghost_err) = capture_delegation_end_learning_boundary_with_config(
                 &learning_config,
                 &learning_paths,
-                &origin_channel,
+                &origin_session_key,
                 &origin_chat_id,
                 Some(&task_id),
                 &task_str,

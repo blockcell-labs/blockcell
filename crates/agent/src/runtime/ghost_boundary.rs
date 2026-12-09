@@ -6,10 +6,6 @@ pub(crate) fn persist_ghost_learning_boundary_with_config(
     boundary: GhostLearningBoundary,
     sources: Vec<GhostEpisodeSource>,
 ) -> Result<Option<String>> {
-    if !config.agents.ghost.learning.capture_enabled() {
-        return Ok(None);
-    }
-
     let decision =
         GhostLearningPolicy::from_config(&config.agents.ghost.learning).decide(&boundary);
     persist_ghost_learning_boundary_with_decision(config, paths, boundary, sources, decision)
@@ -22,7 +18,7 @@ pub(crate) fn persist_ghost_learning_boundary_with_decision(
     sources: Vec<GhostEpisodeSource>,
     decision: LearningDecision,
 ) -> Result<Option<String>> {
-    if !config.agents.ghost.learning.capture_enabled() {
+    if !crate::ghost_learning::ghost_capture_enabled(config) {
         return Ok(None);
     }
 
@@ -50,7 +46,7 @@ pub(crate) fn persist_ghost_learning_boundary_with_decision(
 pub(crate) fn capture_delegation_end_learning_boundary_with_config(
     config: &Config,
     paths: &Paths,
-    origin_channel: &str,
+    origin_session_key: &str,
     origin_chat_id: &str,
     task_id: Option<&str>,
     task_goal: &str,
@@ -63,11 +59,10 @@ pub(crate) fn capture_delegation_end_learning_boundary_with_config(
         return Ok(None);
     }
 
-    let session_key = blockcell_core::build_session_key(origin_channel, origin_chat_id);
     let mut sources = vec![
         GhostEpisodeSource {
             source_type: "session".to_string(),
-            source_key: session_key.clone(),
+            source_key: origin_session_key.to_string(),
             role: "primary".to_string(),
         },
         GhostEpisodeSource {
@@ -86,7 +81,7 @@ pub(crate) fn capture_delegation_end_learning_boundary_with_config(
 
     let boundary = GhostLearningBoundary {
         kind: GhostLearningBoundaryKind::DelegationEnd,
-        session_key: Some(session_key),
+        session_key: Some(origin_session_key.to_string()),
         subject_key: Some(format!("chat:{}", origin_chat_id)),
         user_intent_summary: task_goal.to_string(),
         assistant_outcome_summary: child_summary.to_string(),
@@ -101,4 +96,52 @@ pub(crate) fn capture_delegation_end_learning_boundary_with_config(
     };
 
     persist_ghost_learning_boundary_with_config(config, paths, boundary, sources)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ghost_delegation_keeps_parent_key_and_honors_master_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_base(dir.path().to_path_buf());
+        let mut config = Config::default();
+        let capture = |config: &Config, msg: &InboundMessage| {
+            capture_delegation_end_learning_boundary_with_config(
+                config,
+                &paths,
+                &msg.session_key(),
+                &msg.chat_id,
+                None,
+                "task",
+                "done",
+                true,
+            )
+            .unwrap()
+        };
+        config.memory.learning_system.enabled = Some(false);
+        let mut msg = InboundMessage::cli("delegate");
+        assert!(capture(&config, &msg).is_none());
+        if let Some(callback) = create_evolution_deploy_callback(&config, &paths) {
+            callback("test-skill");
+        }
+        assert!(!paths.ghost_ledger_db().exists());
+        config.memory.learning_system.enabled = Some(true);
+        let ledger = GhostLedger::open(&paths.ghost_ledger_db()).unwrap();
+        for account in ["account-a", "account-b"] {
+            msg.account_id = Some(account.into());
+            let key = msg.session_key();
+            let id = capture(&config, &msg).unwrap();
+            assert_eq!(
+                ledger.get_episode(&id).unwrap().unwrap().metadata["sessionKey"],
+                key
+            );
+            assert!(ledger
+                .list_episode_sources(&id)
+                .unwrap()
+                .iter()
+                .any(|source| source.source_type == "session" && source.source_key == key));
+        }
+    }
 }

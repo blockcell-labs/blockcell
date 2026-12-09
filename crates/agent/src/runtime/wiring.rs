@@ -7,6 +7,7 @@ impl AgentRuntime {
     pub fn wire_evolution_deploy_callback(&mut self) {
         let learning_coordinator = self.learning_coordinator.clone();
         let config = self.config.clone();
+        let capture_enabled = self.ghost_learning_enabled();
         let paths = self.paths.clone();
         let event_bus = self.event_bus.clone();
         let event_ctx = AgentEventContext {
@@ -38,7 +39,7 @@ impl AgentRuntime {
                 });
             }
 
-            if !config.agents.ghost.learning.capture_enabled() {
+            if !capture_enabled {
                 return;
             }
             let boundary = GhostLearningBoundary {

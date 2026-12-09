@@ -3,7 +3,7 @@ use std::sync::Arc;
 use blockcell_core::types::{ChatMessage, PermissionSet, ToolCallRequest};
 use blockcell_core::{AbortToken, Config, Error, Paths, Result};
 use blockcell_providers::{CallResult, ProviderPool};
-use blockcell_storage::ghost_ledger::NewGhostReviewRun;
+use blockcell_storage::ghost_ledger::{NewGhostReviewRun, ReviewFailureKind};
 use blockcell_storage::GhostLedger;
 use serde::Serialize;
 use tokio::sync::oneshot;
@@ -105,7 +105,7 @@ async fn run_background_review_for_episode_with_lease_abort(
     review_worker_id: Option<&str>,
     lease_abort: Option<AbortToken>,
 ) -> Result<GhostBackgroundReviewOutcome> {
-    let Some(episode) = ledger.get_episode(episode_id)? else {
+    let Some(episode) = ledger.get_episode_for_review(episode_id)? else {
         return Err(Error::NotFound(format!(
             "Ghost episode not found for background review: {}",
             episode_id
@@ -113,6 +113,25 @@ async fn run_background_review_for_episode_with_lease_abort(
     };
     let metrics = crate::ghost_metrics::get_ghost_metrics(paths);
     metrics.record_review_started();
+    let fail = |kind, error: &str, details| {
+        metrics.record_review_failed();
+        let run = NewGhostReviewRun {
+            episode_id: episode_id.to_owned(),
+            reviewer: GHOST_BACKGROUND_REVIEWER.into(),
+            status: "failed".into(),
+            result: serde_json::json!({"error": error, "raw": null, "details": details}),
+        };
+        let record = ledger
+            .record_failed_review_if_owned(run, review_worker_id, kind)?
+            .ok_or_else(|| Error::Storage("Lost review lease".into()))?;
+        if record.dead_lettered {
+            metrics.record_dead_letter();
+        }
+        Ok(GhostBackgroundReviewOutcome {
+            run_id: record.run_id,
+            status: "failed".into(),
+        })
+    };
     let requested_outputs = episode
         .metadata
         .get("requestedOutputs")
@@ -126,27 +145,19 @@ async fn run_background_review_for_episode_with_lease_abort(
                 error = %err,
                 "Failed to deserialize episode metadata for background review"
             );
-            metrics.record_review_failed();
-            return record_failed_review_run(
-                ledger,
-                episode_id,
+            return fail(
+                ReviewFailureKind::Permanent,
                 &format!("Metadata deserialization error: {}", err),
                 None,
-                None,
-                review_worker_id,
             );
         }
     };
 
     let Some((provider_idx, provider)) = provider_pool.acquire() else {
-        metrics.record_review_failed();
-        return record_failed_review_run(
-            ledger,
-            episode_id,
+        return fail(
+            ReviewFailureKind::Retryable,
             "No provider available for ghost background review",
             None,
-            None,
-            review_worker_id,
         );
     };
 
@@ -211,17 +222,14 @@ async fn run_background_review_for_episode_with_lease_abort(
         }
         Ok(loop_outcome) => {
             provider_pool.report(provider_idx, CallResult::Success);
-            metrics.record_review_failed();
             let error = if loop_outcome.stopped {
                 "Restricted ghost review tool loop had failed tool actions"
             } else {
                 "Restricted ghost review tool loop exceeded max rounds"
             };
-            record_failed_review_run(
-                ledger,
-                episode_id,
+            fail(
+                ReviewFailureKind::Retryable,
                 error,
-                None,
                 Some(serde_json::json!({
                     "mode": "restricted_tool_loop",
                     "maxRounds": REVIEW_TOOL_LOOP_MAX_ROUNDS,
@@ -237,7 +245,6 @@ async fn run_background_review_for_episode_with_lease_abort(
                     "failures": dispatch_failures(&loop_outcome.actions),
                     "actions": loop_outcome.actions,
                 })),
-                review_worker_id,
             )
         }
         Err(err) => {
@@ -247,15 +254,7 @@ async fn run_background_review_for_episode_with_lease_abort(
                 "Restricted ghost review tool loop failed"
             );
             provider_pool.report(provider_idx, ProviderPool::classify_failure(&err));
-            metrics.record_review_failed();
-            record_failed_review_run(
-                ledger,
-                episode_id,
-                &err.to_string(),
-                None,
-                None,
-                review_worker_id,
-            )
+            fail(ReviewFailureKind::Retryable, &err.to_string(), None)
         }
     };
 
@@ -407,36 +406,9 @@ pub async fn run_pending_background_reviews(
         heartbeat_handle.abort();
 
         match review_result {
-            Ok(outcome) => {
-                let _ = ledger.release_review_lease(&episode.id, &worker_id);
-                outcomes.push(outcome)
-            }
-            Err(err) => {
-                warn!(
-                    episode_id = %episode.id,
-                    error = %err,
-                    "Background review failed for episode, marking as review_failed and continuing"
-                );
-                // Use owner-aware status update to avoid overwriting another worker's episode
-                match ledger.update_episode_status_if_review_owned(
-                    &episode.id,
-                    &worker_id,
-                    "review_failed",
-                ) {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        warn!(episode_id = %episode.id, "Lost review lease before marking as review_failed, skipping");
-                    }
-                    Err(e) => {
-                        warn!(
-                            episode_id = %episode.id,
-                            error = %e,
-                            "Failed to mark episode as review_failed after review error"
-                        );
-                    }
-                }
-                let _ = ledger.release_review_lease(&episode.id, &worker_id);
-            }
+            Ok(outcome) => outcomes.push(outcome),
+            Err(err) => warn!(episode_id = %episode.id, error = %err,
+                "Review result was not committed; any remaining lease will expire"),
         }
     }
     Ok(outcomes)
@@ -846,40 +818,6 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     }
 }
 
-fn record_failed_review_run(
-    ledger: &GhostLedger,
-    episode_id: &str,
-    error_message: &str,
-    raw: Option<&str>,
-    details: Option<serde_json::Value>,
-    review_worker_id: Option<&str>,
-) -> Result<GhostBackgroundReviewOutcome> {
-    let run_id = ledger.insert_review_run_if_review_owned(
-        NewGhostReviewRun {
-            episode_id: episode_id.to_string(),
-            reviewer: GHOST_BACKGROUND_REVIEWER.to_string(),
-            status: "failed".to_string(),
-            result: serde_json::json!({
-                "error": error_message,
-                "raw": raw,
-                "details": details,
-            }),
-        },
-        review_worker_id,
-        "review_failed",
-    )?;
-    match run_id {
-        Some(id) => Ok(GhostBackgroundReviewOutcome {
-            run_id: id,
-            status: "failed".to_string(),
-        }),
-        None => {
-            warn!(episode_id = %episode_id, "Lost review lease before inserting failed review_run");
-            Err(Error::Storage("Lost review lease".into()))
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1266,6 +1204,32 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         panic!("timed out waiting for ghost review runs");
+    }
+
+    #[tokio::test]
+    async fn ghost_invalid_snapshot_is_dead_lettered_without_provider_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_base(dir.path().to_path_buf());
+        let id = insert_sample_episode(&paths);
+        let ledger = GhostLedger::open(&paths.ghost_ledger_db()).unwrap();
+        ledger
+            .merge_episode_metadata(&id, &serde_json::json!({"boundaryKind": "invalid"}))
+            .unwrap();
+        let provider = Arc::new(ToolLoopReviewProvider::new(ToolLoopMode::Noop));
+        let pool = ProviderPool::from_single_provider("test/mock", "test", provider.clone());
+        run_pending_background_reviews(&paths, pool, 1, &Config::default())
+            .await
+            .unwrap();
+        assert_eq!(ledger.dead_letter_count().unwrap(), 1);
+        assert_eq!(
+            ledger.get_episode(&id).unwrap().unwrap().status,
+            "dead_letter"
+        );
+        assert!(ledger
+            .claim_reviewable_episodes(1, "next", 600)
+            .unwrap()
+            .is_empty());
+        assert_eq!(provider.review_calls.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

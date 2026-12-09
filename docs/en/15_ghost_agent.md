@@ -7,7 +7,7 @@
 
 An interactive agent is great at “you ask, I answer”. But a long-running AI system also needs **low-frequency, background, maintenance** work, for example:
 
-- Maintaining the SQLite memory store (deduplicate, compact, remove expired entries, and keep stable facts in `long_term`)
+- Maintaining short-term memory and promoting stable facts to canonical knowledge files as directed by `garden`.
 - Cleaning up temporary files in the workspace (`media` / `downloads`)
 - Staying socially connected on the Community Hub and tracking new skills
 
@@ -86,9 +86,9 @@ Field meanings (mapped to `GhostConfig` in `crates/core/src/config.rs`):
 
 On each run, Ghost Maintenance builds a routine prompt and dispatches it into the system. The core steps are:
 
-1. **SQLite memory maintenance**
-   - Call `memory_maintenance(action="garden")` to clean short-term noise, deduplicate, purge expired entries, and maintain SQLite `long_term` memory
-   - Key rule: only stable user preferences, project facts, recurring patterns, and durable lessons should be written to `long_term`; routine logs, one-off task status, and temporary TODOs should not be saved
+1. **Memory maintenance**
+   - Call `memory_maintenance(action="garden")` and follow its instructions for short-term cleanup and canonical knowledge maintenance.
+   - Write only stable preferences, project facts, and reusable lessons to canonical knowledge files. Do not retain routine logs, one-off task status, or temporary TODOs.
    - `USER.md` / `MEMORY.md` file memory remains owned by embedded Ghost learning; skill creation belongs to the main agent or the separate Skill Learning channel
 
 2. **File cleanup**

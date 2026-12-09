@@ -2383,6 +2383,7 @@ impl AgentRuntime {
                         }
                         self.spawn_review(
                             mode,
+                            &persist_session_key,
                             review_snapshot,
                             tools.clone(),
                             last_served_model.clone(),

@@ -27,6 +27,7 @@ impl super::AgentRuntime {
     pub(super) fn spawn_review(
         &self,
         mode: ReviewMode,
+        session_key: &str,
         messages: Vec<ChatMessage>,
         parent_tool_schemas: Vec<serde_json::Value>,
         parent_served_model: Option<String>,
@@ -73,7 +74,7 @@ impl super::AgentRuntime {
         // user memory commands, which always target canonical storage.
         let memory_file_store = match crate::memory_file_store::MemoryFileStoreRouter::open(
             &self.paths,
-            None,
+            Some(session_key),
             self.config.agents.ghost.learning.write_enabled(),
         ) {
             Ok(mut store) => {
@@ -583,9 +584,7 @@ impl super::AgentRuntime {
     pub async fn mount_mcp_servers(&mut self) {}
 
     pub(super) fn ghost_learning_enabled(&self) -> bool {
-        self.background_tasks_enabled
-            && self.config.memory.learning_system.enabled()
-            && self.config.agents.ghost.learning.capture_enabled()
+        self.background_tasks_enabled && crate::ghost_learning::ghost_capture_enabled(&self.config)
     }
 
     pub(super) fn spawn_pending_ghost_background_reviews(&mut self) {

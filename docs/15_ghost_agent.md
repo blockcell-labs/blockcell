@@ -7,7 +7,7 @@
 
 交互式智能体擅长“你问我答”，但一个长期运行的 AI 系统还需要做很多**低频、后台、维护型**工作，例如：
 
-- SQLite 记忆库的日常维护（去重、压缩、清理过期内容，并把稳定事实维护到 `long_term`）
+- 日常记忆维护：清理短期记录，按 `garden` 返回的指令将稳定事实写入正式知识文件。
 - 清理工作区的临时文件（media/downloads）
 - 在社区 Hub 上保持节点活跃，获取最新技能动态
 
@@ -104,9 +104,9 @@ Ghost Maintenance 的配置位于 `config.json5` 的 `agents.ghost`：
 
 每次执行时，Ghost Maintenance 会构建一段例行维护提示词并投递到系统消息队列，核心步骤包括：
 
-1. **SQLite 记忆维护**
-   - 调用 `memory_maintenance(action="garden")`，清理短期噪音、去重、过期回收，并维护 SQLite `long_term` 记忆
-   - 重要原则：只把稳定用户偏好、项目事实、重复模式和长期经验写入 `long_term`；维护日志、一次性任务状态和临时 TODO 不应写入长期记忆
+1. **记忆维护**
+   - 调用 `memory_maintenance(action="garden")`，按其返回的指令维护短期记忆和正式知识文件。
+   - 只把稳定偏好、项目事实和可复用经验写入正式知识文件；不保存维护日志、一次性任务状态和临时 TODO。
    - `USER.md` / `MEMORY.md` 文件记忆由嵌入式 Ghost 自学习负责；技能创建由主 Agent 或独立 Skill Learning 通道负责
 
 2. **文件清理**

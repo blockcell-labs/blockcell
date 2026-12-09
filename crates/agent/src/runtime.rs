@@ -3083,9 +3083,7 @@ impl AgentRuntime {
     pub fn set_background_tasks_enabled(&mut self, enabled: bool) {
         self.background_tasks_enabled = enabled;
         self.context_builder.set_ghost_learning_enabled(
-            enabled
-                && self.config.memory.learning_system.enabled()
-                && self.config.agents.ghost.learning.capture_enabled(),
+            enabled && crate::ghost_learning::ghost_capture_enabled(&self.config),
         );
     }
 
@@ -3190,7 +3188,7 @@ impl AgentRuntime {
             crate::response_cache::ResponseCacheConfig::from(&config.memory.memory_system.layer1);
 
         // Extract config values before config is moved into Self
-        let ghost_learning_enabled = config.agents.ghost.learning.capture_enabled();
+        let ghost_learning_enabled = crate::ghost_learning::ghost_capture_enabled(&config);
         let self_improve_review_enabled = config.self_improve.review.enabled;
         let ghost_learning_config = config.agents.ghost.learning.clone();
 
@@ -3516,7 +3514,7 @@ impl AgentRuntime {
         capture_delegation_end_learning_boundary_with_config(
             &self.config,
             &self.paths,
-            "cli",
+            &blockcell_core::build_session_key("cli", "ghost-delegation"),
             "ghost-delegation",
             None,
             task_goal,

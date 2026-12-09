@@ -1200,9 +1200,13 @@ impl AgentRuntime {
         ));
 
         // Build spawn handle for tools
+        let mut child_config = self.config.clone();
+        if !self.background_tasks_enabled {
+            child_config.agents.ghost.learning.capture_enabled = Some(false);
+        }
         let spawn_handle = Arc::new(RuntimeSpawnHandle {
             memory_file_store: self.memory_file_store.clone(),
-            config: self.config.clone(),
+            config: child_config,
             paths: self.paths.clone(),
             task_manager: self.task_manager.clone(),
             outbound_tx: self.outbound_tx.clone(),

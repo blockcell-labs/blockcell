@@ -3,16 +3,6 @@ use chrono::Utc;
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 
-/// Ghost maintenance system prompt — a background maintenance persona.
-/// Optimized for minimal token usage (P2-2).
-#[allow(dead_code)]
-const GHOST_SYSTEM_PROMPT: &str = r#"You are Ghost, Blockcell's background maintenance agent.
-Constraints: background-only, restricted permissions, minimize tokens.
-Tools: memory_maintenance, community_hub, list_dir, file_ops, notification (critical only).
-Rules: NEVER save routine logs to memory. Maintain SQLite long-term memory only for genuine durable facts. Do not create skills.
-Output: respond with a brief JSON summary at the end (see routine prompt for format).
-"#;
-
 /// Configuration for the scheduled Ghost maintenance service, read from config.json5 agents.ghost.
 ///
 /// This is intentionally separate from embedded Ghost learning. Embedded learning
@@ -149,7 +139,7 @@ impl GhostMaintenanceService {
     /// Optimized for minimal token usage (P2-2): concise instructions + JSON output format.
     pub fn build_routine_prompt(config: &GhostMaintenanceServiceConfig) -> String {
         let mut steps = vec![
-            "1. memory_maintenance(action=\"garden\") → follow returned instructions. Promote only stable facts to SQLite long_term memory; delete trivial entries. Do not create skills.".to_string(),
+            "1. memory_maintenance(action=\"garden\") → follow the returned instructions for memory maintenance.".to_string(),
             "2. list_dir media + downloads → file_ops delete files >7 days old. Paths are relative to workspace; do not prefix workspace/. Skip if age unknown.".to_string(),
         ];
 
@@ -162,7 +152,7 @@ impl GhostMaintenanceService {
         let steps_str = steps.join("\n");
         format!(
             "Ghost routine. Execute steps in order:\n{}\n\n\
-             Rules: NEVER memory_upsert routine logs. Only maintain genuine durable facts/preferences/projects/tasks in SQLite long_term memory. Do not create skills.\n\n\
+             Rules: Never store routine logs in memory. Do not create skills.\n\n\
              After all steps, output ONLY this JSON (no other text):\n\
              {{\"memory\":{{\"gardened\":N,\"promoted\":N,\"deleted\":N}},\
              \"cleanup\":{{\"files_deleted\":N}},\
@@ -423,7 +413,7 @@ mod tests {
     }
 
     #[test]
-    fn test_routine_prompt_allows_sqlite_long_term_maintenance() {
+    fn ghost_routine_delegates_storage_policy_to_garden() {
         let config = GhostMaintenanceServiceConfig {
             enabled: true,
             model: None,
@@ -434,8 +424,8 @@ mod tests {
         let prompt = GhostMaintenanceService::build_routine_prompt(&config);
 
         assert!(prompt.contains("memory_maintenance"));
-        assert!(prompt.contains("SQLite long_term memory"));
-        assert!(prompt.contains(&format!("memory_{}", "upsert")));
+        assert!(prompt.contains("garden"));
+        assert!(!prompt.contains("SQLite"));
         assert!(prompt.contains("Do not create skills"));
     }
 

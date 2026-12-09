@@ -2,6 +2,10 @@ use blockcell_core::config::GhostLearningConfig;
 use blockcell_storage::TurnFacts;
 use serde::{Deserialize, Serialize};
 
+pub(crate) fn ghost_capture_enabled(config: &blockcell_core::Config) -> bool {
+    config.memory.learning_system.enabled() && config.agents.ghost.learning.capture_enabled()
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum GhostLearningBoundaryKind {
