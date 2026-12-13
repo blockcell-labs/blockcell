@@ -1,0 +1,2294 @@
+import { useSyncExternalStore } from 'react';
+import { MockGateway } from './mock-gateway';
+import { mergeTool } from './tool-events';
+import { desktopSession, historyMessages, readAgents, sessionKey, taskBelongsTo } from './history';
+import { isTauri } from './tauri';
+import { checkAttachments, uploadWorkspaceFile, validPath } from './attachments';
+import { WsGateway, hasGatewayTarget, probeGateway, resolveGatewayTarget } from './ws-gateway';
+import type { GatewayHealth } from './ws-gateway';
+import { API, ApiError, apiReady, configureApi, resetApi } from './api';
+import type {
+  ConfigDocument,
+  EvolutionSummary,
+  MemoryStats,
+  SessionEntry,
+  StatsResponse,
+  TaskInfo,
+  ToolEvolutionRecord,
+} from './api';
+import {
+  toCronRow,
+  toDashboard,
+  toFileRow,
+  toMemoryGroups,
+  toProposal,
+  toSkillCard,
+  toTaskCard,
+} from './adapt';
+import type { DashboardModel } from './adapt';
+import { relativeTime } from './format';
+import { configString, maskProviderKeys } from './config';
+import {
+  CRON,
+  DASHBOARD_CHART,
+  DASHBOARD_STATS,
+  FILES,
+  MEMORY,
+  PROPOSALS,
+  RECENT_RUNS,
+  SKILLS,
+  TASKS,
+} from './fixtures';
+import type { CronRow, FileRow, MemoryGroup, Proposal, SkillCard, TaskCard } from './fixtures';
+import type {
+  ApprovalResolution,
+  ChatMessage,
+  ConnState,
+  ContextRef,
+  Density,
+  Gateway,
+  GatewayEvent,
+  SessionSummary,
+  ThemeMode,
+  ViewId,
+} from './types';
+
+let seq = 0;
+const uid = (prefix: string) => `${prefix}-${++seq}`;
+/**
+ * 本地会话 id 会被当成 chat_id 发给网关并**永久留在服务端**。
+ * 只用自增序号的话，每次启动都从 s-13 开始，撞上上一次留下的会话就会渲染出重复 key
+ * （左侧列表同一行画两遍、点哪行都错）。加随机后缀保证跨启动唯一。
+ */
+const newChatId = () => `s-${++seq}-${Math.random().toString(36).slice(2, 7)}`;
+const clock = () => new Date().toTimeString().slice(0, 5);
+
+export interface ToastState {
+  id: number;
+  msg: string;
+  action?: { label: string; run: () => void };
+}
+
+/** 每个数据源的加载状态。视图靠它决定显示骨架屏、错误条还是内容。 */
+export interface LoadState {
+  loading: boolean;
+  error: string | null;
+  at: number | null;
+}
+
+export type LoadKey =
+  | 'sessions'
+  | 'tasks'
+  | 'skills'
+  | 'memory'
+  | 'files'
+  | 'cron'
+  | 'stats'
+  | 'evolution'
+  | 'config';
+
+const idleLoad = (): LoadState => ({ loading: false, error: null, at: null });
+const allIdle = (): Record<LoadKey, LoadState> => ({
+  sessions: idleLoad(),
+  tasks: idleLoad(),
+  skills: idleLoad(),
+  memory: idleLoad(),
+  files: idleLoad(),
+  cron: idleLoad(),
+  stats: idleLoad(),
+  evolution: idleLoad(),
+  config: idleLoad(),
+});
+
+/** 危险动作前的确认框。由 `<ConfirmHost/>` 渲染，`resolve` 把结果交回调用方。 */
+export interface ConfirmState {
+  title: string;
+  body: string;
+  confirmLabel: string;
+  danger: boolean;
+  resolve: (ok: boolean) => void;
+}
+
+export interface AppState {
+  view: ViewId;
+  backViews: ViewId[];
+  forwardViews: ViewId[];
+  theme: ThemeMode;
+  density: Density;
+  chatSize: 'standard' | 'large';
+  enterSends: boolean;
+  inspector: boolean;
+  inspTab: 'run' | 'ctx' | 'out';
+  palette: boolean;
+  tray: boolean;
+  conn: ConnState;
+  gatewayKind: 'ws' | 'mock';
+  /** 桌面壳把网关拉起来就失败了（不是"没配网关"）：非空时顶部显示错误条，绝不展示演示数据 */
+  bootError: string;
+  connectionError: string;
+  threadError: string;
+  /** 真实网关的 /v1/health 内容（演示模式为 null） */
+  health: GatewayHealth | null;
+  apiBase: string;
+  agentId: string;
+  sessions: SessionSummary[];
+  activeId: string;
+  messages: Record<string, ChatMessage[]>;
+  running: boolean;
+  queued: number;
+  approvals: number;
+  /** 是否连着真实网关（false = 演示数据） */
+  live: boolean;
+  loads: Record<LoadKey, LoadState>;
+  /** 动作级 pending，key 形如 `task:cancel:<id>`，按钮据此禁用并转圈 */
+  pending: Record<string, boolean>;
+  /** 每个页面左侧列表选中的行，视图用它做筛选 */
+  filters: Record<string, string>;
+  pageQuery: string;
+  newSessionSeq: number;
+  /**
+   * 左列表点击计数。同一个 id 连点两次时 filters 不变、effect 不会重跑，
+   * 设置页那种「点一行滚到对应分组」就会失效，所以这里另给一个会变的信号。
+   */
+  filterSeq: number;
+
+  tasks: TaskCard[];
+  skills: SkillCard[];
+  memory: MemoryGroup[];
+  memoryStats: MemoryStats | null;
+  /** 记忆检索关键词，空串表示浏览全部 */
+  memoryQuery: string;
+  files: FileRow[];
+  /** 文件页当前目录（工作区相对路径） */
+  filePath: string;
+  cron: CronRow[];
+  stats: StatsResponse | null;
+  dashboard: DashboardModel;
+  proposals: Proposal[];
+  /** 工具进化记录（改的是工具实现，和技能进化分两套） */
+  toolEvolutions: ToolEvolutionRecord[];
+  evolutionSummary: EvolutionSummary | null;
+  config: ConfigDocument | null;
+  configDraft: ConfigDocument | null;
+  savedRevision?: string;
+  /** 当前打开的文本文件预览 */
+  filePreview: { path: string; name: string; text?: string; image?: string } | null;
+  confirm: ConfirmState | null;
+  /** 本轮生成开始的时间戳，用来算「已运行 N 秒」 */
+  runSince: number | null;
+  toast: ToastState | null;
+}
+
+/* ---------------- 种子数据（演示模式） ---------------- */
+
+function seedSessions(): SessionSummary[] {
+  return [
+    {
+      id: 's1',
+      title: '合并三份订单 CSV 并发送摘要',
+      preview: '等你确认 send_mail',
+      time: '刚刚',
+      state: 'wait',
+    },
+    { id: 's2', title: '监控特斯拉股价并提醒', preview: '已挂上定时任务', time: '09:31', state: 'run' },
+    { id: 's3', title: '竞品定价对比报告', preview: '产出 1 份 xlsx', time: '昨天', state: 'done' },
+    { id: 's4', title: '审查 flaky 测试并出补丁', preview: '最小补丁已生成', time: '昨天', state: 'done' },
+    { id: 's5', title: '整理 Q4 财务报表', preview: '生成对比 PDF', time: '昨天', state: 'done' },
+    { id: 's6', title: '每日盘前摘要（定时）', preview: '今天 08:45 成功', time: '08:45', state: 'done' },
+    { id: 's7', title: '邮件发送失败排查', preview: 'SMTP 授权码失效', time: '周一', state: 'done' },
+  ];
+}
+
+function simpleThread(prompt: string, reply: string): ChatMessage[] {
+  return [
+    { id: uid('m'), role: 'user', text: prompt, time: clock() },
+    { id: uid('m'), role: 'assistant', text: reply, time: clock(), meta: '已完成' },
+  ];
+}
+
+function seedMessages(): Record<string, ChatMessage[]> {
+  return {
+    s1: [
+      {
+        id: 'm-s1-1',
+        role: 'user',
+        text: '合并 ~/work/blockcell/orders 下三份 CSV，按 order_id 去重，出一份 Q4 汇总，然后发邮件给团队。',
+        time: '09:24',
+      },
+      {
+        id: 'm-s1-2',
+        role: 'assistant',
+        time: '09:24',
+        meta: '已完成 2 个工具',
+        text: '计划分三步：只读检查 → 去重合并 → 落盘并发送。落盘和发信都会单独向你确认。',
+        plan: [
+          { n: '1', title: '只读检查', desc: '读 3 个 CSV，统计行数与重复 order_id' },
+          { n: '2', title: '落盘写入', desc: '写入前单独确认，可撤销' },
+          { n: '3', title: '发送摘要', desc: '走本地 SMTP，不发正文到第三方' },
+        ],
+        tools: [
+          {
+            id: 't1',
+            name: 'file_ops',
+            args: 'read=orders_*.csv',
+            summary: '3 个文件 · 12,480 行',
+            status: 'ok',
+            duration: '0.8s',
+            body:
+              '{\n  "op": "read",\n  "paths": ["orders_2026-09.csv", "orders_2026-10.csv", "orders_2026-11.csv"],\n  "rows": 12480,\n  "duplicated_order_id": 214\n}',
+          },
+          {
+            id: 't2',
+            name: 'shell_run',
+            args: 'merge_orders.py --dedupe',
+            summary: '去重 214 行 · 3.1 MB',
+            status: 'ok',
+            duration: '2.4s',
+            body:
+              '{\n  "cmd": "python3 scripts/merge_orders.py --dedupe --out outputs/订单合并-2026Q4.xlsx",\n  "exit_code": 0,\n  "rows_out": 12266\n}',
+          },
+        ],
+        artifact: {
+          name: '订单合并-2026Q4.xlsx',
+          meta: '3.1 MB · outputs/ · 12,266 行',
+          path: 'outputs/订单合并-2026Q4.xlsx',
+        },
+      },
+      {
+        id: 'm-s1-3',
+        role: 'assistant',
+        time: '09:26',
+        meta: '失败 · 1 个工具未完成',
+        failed: true,
+        text: '汇总表已生成。发信这一步卡在凭据上：钥匙串里没有可用的 SMTP 授权码，先请你确认一次再重试。',
+        approval: {
+          requestId: 'req-seed',
+          tool: 'send_mail',
+          why: '需要读取本地钥匙串中的 SMTP 授权码，并向 smtp.example.com 发起外发连接。',
+          command: 'send_mail --to team@example.com --subject "盘前摘要 2026-12-11"',
+          scope: ['网络出站 smtp', '读取钥匙串', '发送到 team@example.com'],
+          hint: '允许一次只对本次发送生效',
+        },
+        tools: [
+          {
+            id: 't3',
+            name: 'send_mail',
+            args: 'to=team@example.com',
+            summary: '授权码错误 · 未发送',
+            status: 'fail',
+            duration: '0.6s',
+            body:
+              'SMTPAuthenticationError: 535 5.7.8 用户名或授权码错误\n  at channels/src/mail.rs:212\n\n提示：邮件技能尚未配置授权码（设置 → 通道与通知 → 邮件）。',
+          },
+        ],
+      },
+    ],
+    s2: simpleThread(
+      '监控特斯拉股价，跌破 200 提醒我，工作日盘中每 5 分钟看一次。',
+      '监控已挂上：tsla-price-watch，工作日 09:00–16:00 每 5 分钟检查一次，跌破 200 推送系统通知。当前价 214.32，距阈值还有 7.2%。',
+    ),
+    s3: simpleThread(
+      '把这三家竞品的定价页抓下来，做一份对比表。',
+      '已抓取 3 个站点共 42 个 SKU，按价格带分组，产出 outputs/竞品定价对比.xlsx。注意其中一家把年付价写成了月付，已按注释修正。',
+    ),
+    s4: simpleThread(
+      'test_scheduler 里的用例偶发失败，帮我定位并给最小补丁。',
+      '根因是 tick 测试依赖真实时钟，在 CI 上跨秒边界时抖动。补丁改成注入 fake clock，diff 已放在 outputs/flaky-test-补丁.diff。',
+    ),
+    s5: simpleThread(
+      '整理 Q4 财务报表，出一份对比 PDF。',
+      '已合并 3 张表、校对 12 处口径差异，产出 xlsx 与 PDF 各一份，PDF 里的差异项标了出处页码。',
+    ),
+    s6: simpleThread(
+      '每天 8:45 生成盘前摘要。',
+      '今天 08:45 已生成并写入 outputs/每日盘前摘要-12-11.md，持仓 5 只、隔夜要闻 3 条。',
+    ),
+    s7: simpleThread(
+      '为什么邮件发不出去？',
+      'SMTP 返回 535，是授权码失效（不是网络问题）。重新生成授权码后填到设置 → 通道与通知 → 邮件即可。',
+    ),
+  };
+}
+
+function seedDashboard(): DashboardModel {
+  return {
+    cards: DASHBOARD_STATS,
+    chart: DASHBOARD_CHART,
+    recent: RECENT_RUNS.map((run) => ({ ...run, agent: 'default' })) as DashboardModel['recent'],
+  };
+}
+
+/* ---------------- 工具 ---------------- */
+
+function messageOf(error: unknown): string {
+  if (error instanceof ApiError) {
+    return error.status ? `${error.message}（${error.status}）` : error.message;
+  }
+  return error instanceof Error ? error.message : String(error);
+}
+
+function toSessionSummary(entry: SessionEntry): SessionSummary {
+  return {
+    id: sessionKey(entry.channel, entry.account_id, entry.chat_id),
+    accountId: entry.account_id ?? undefined,
+    serverId: entry.id,
+    chatId: entry.chat_id,
+    title: entry.name?.trim() || '未命名会话',
+    preview: `${entry.message_count} 条消息`,
+    time: relativeTime(entry.updated_at),
+    state: 'done',
+    agent: entry.agent_id || 'default',
+    channel: entry.channel,
+    count: entry.message_count,
+    demo: false,
+  };
+}
+
+/** 页面 → 进页时要保证已加载的数据源 */
+const VIEW_LOAD: Record<ViewId, LoadKey[]> = {
+  chat: ['sessions', 'tasks'],
+  tasks: ['tasks'],
+  dashboard: ['stats'],
+  evolution: ['evolution'],
+  skills: ['skills'],
+  memory: ['memory'],
+  files: ['files'],
+  cron: ['cron'],
+  about: ['stats'],
+  settings: ['config'],
+};
+
+/** 进页时数据超过这个时间就顺手刷一下，避免看到几十分钟前的列表 */
+const STALE_MS = 20_000;
+
+/* ---------------- Store ---------------- */
+
+function appearance(key: 'theme' | 'density' | 'chatSize' | 'enterSends' | 'inspector', value?: string): string | null {
+  try {
+    const name = `blockcell.desktop.${key}`;
+    if (value !== undefined) window.localStorage.setItem(name, value);
+    return window.localStorage.getItem(name);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 深链：?view=tasks&theme=light&palette=1&tray=1&empty=1
+ * 方便演示时直接跳页，也方便无头截图逐屏验收。
+ */
+function readDeepLink(): Partial<AppState> {
+  const params = new URLSearchParams(location.search);
+  const patch: Partial<AppState> = {};
+  const view = params.get('view');
+  const views: ViewId[] = [
+    'chat',
+    'tasks',
+    'dashboard',
+    'evolution',
+    'skills',
+    'memory',
+    'files',
+    'cron',
+    'about',
+    'settings',
+  ];
+  if (view && (views as string[]).includes(view)) {
+    patch.view = view as ViewId;
+    patch.inspector = view === 'chat';
+  }
+  const theme = params.get('theme');
+  const density = params.get('density');
+  if (theme === 'light' || theme === 'dark') patch.theme = theme;
+  if (density === 'compact' || density === 'cozy') patch.density = density;
+  if (params.get('palette') === '1') patch.palette = true;
+  if (params.get('tray') === '1') patch.tray = true;
+  if (params.get('empty') === '1') {
+    patch.activeId = 'new';
+    patch.view = 'chat';
+    patch.inspector = false;
+  }
+  return patch;
+}
+
+type AgentChat = Pick<AppState, 'sessions' | 'messages' | 'activeId' | 'approvals'>;
+type Turn = { content: string; refs: ContextRef[] };
+type Run = {
+  agentId: string; id: string; chatId: string; started: number; queue: Turn[];
+  delta?: string; frame?: number;
+};
+const runKey = (agentId: string, id: string) => JSON.stringify([agentId, id]);
+const scopedLoads: LoadKey[] = ['sessions', 'tasks', 'memory', 'files', 'stats', 'cron'];
+
+class Store {
+  readonly drafts = new Map<string, { value: string; chips: ContextRef[]; planOnly: boolean }>();
+  private state: AppState;
+  private readonly listeners = new Set<() => void>();
+  private gateway: Gateway;
+  private offEvent: (() => void) | null = null;
+  private offState: (() => void) | null = null;
+  private readonly grants = new Set<string>();
+  private readonly draftChats = new Map<string, string>();
+  private permissionChange?: { agent: string; chat: string; change: string; full: boolean; timer: number };
+  private permissionEpoch = 0;
+  private readonly chats = new Map<string, AgentChat>();
+  private readonly runs = new Map<string, Run>();
+  private readonly requests = new Map<LoadKey, symbol>();
+  private readonly taskUpdates = new Map<string, Partial<TaskCard>>();
+  private previewRequest = 0;
+  private scope = 0;
+  private restoring = true;
+  private resumeTarget?: { agent: string; session: string };
+  private readonly historyCache = new WeakSet<ChatMessage[]>();
+  private toastTimer: number | null = null;
+  private memoryTimer: number | null = null;
+
+  private connection = new AbortController();
+  private starting: Promise<void> | null = null;
+  private disposed = false;
+  private sessionTimer: number | null = null;
+  private readonly narrow = window.matchMedia?.('(max-width: 1240px)');
+  private wideInspector = appearance('inspector');
+
+  private showInspector(activeId: string): boolean {
+    return !this.narrowWindow && (this.wideInspector === 'open' ||
+      (this.wideInspector !== 'closed' && activeId !== 'new'));
+  }
+
+  private readonly onResize = () => {
+    this.set({ inspector: this.state.view === 'chat' && this.showInspector(this.state.activeId) });
+  };
+
+  get narrowWindow(): boolean {
+    return this.narrow?.matches ?? false;
+  }
+
+  constructor() {
+    const mock = new MockGateway();
+    this.gateway = mock;
+    this.state = {
+      view: 'chat',
+      backViews: [],
+      forwardViews: [],
+      theme: appearance('theme') === 'light' ? 'light' : 'dark',
+      density: appearance('density') === 'compact' ? 'compact' : 'cozy',
+      chatSize: appearance('chatSize') === 'large' ? 'large' : 'standard',
+      enterSends: appearance('enterSends') === 'true',
+      inspector: true,
+      inspTab: 'run',
+      palette: false,
+      tray: false,
+      conn: mock.state,
+      gatewayKind: mock.kind,
+      bootError: '',
+      connectionError: '',
+      threadError: '',
+      health: null,
+      apiBase: 'http://127.0.0.1:8787',
+      agentId: 'default',
+      sessions: seedSessions(),
+      activeId: 's1',
+      messages: seedMessages(),
+      running: false,
+      queued: 0,
+      approvals: 1,
+      live: false,
+      loads: allIdle(),
+      pending: {},
+      filters: {},
+      pageQuery: '',
+      newSessionSeq: 0,
+      filterSeq: 0,
+      tasks: TASKS,
+      skills: SKILLS,
+      memory: MEMORY,
+      memoryStats: null,
+      memoryQuery: '',
+      files: FILES,
+      filePath: '.',
+      cron: CRON,
+      stats: null,
+      dashboard: seedDashboard(),
+      proposals: PROPOSALS,
+      toolEvolutions: [],
+      evolutionSummary: null,
+      config: null,
+      configDraft: null,
+      filePreview: null,
+      confirm: null,
+      runSince: null,
+      toast: null,
+      ...readDeepLink(),
+    };
+    this.onResize();
+    this.narrow?.addEventListener?.('change', this.onResize);
+
+    if (hasGatewayTarget()) {
+      this.clearDemoData();
+      this.set({ gatewayKind: 'ws', conn: 'connecting', apiBase: '' });
+      return;
+    }
+    this.wire(mock);
+    mock.connect();
+  }
+
+  private wire(gw: Gateway): void {
+    let connectedBefore = false;
+    this.offEvent?.();
+    this.offState?.();
+    this.offState = gw.onState((conn) => {
+      if (conn !== 'ready') {
+        this.cancelSessionRefresh();
+        this.resetPermissions();
+      }
+      this.set({ conn, connectionError: gw instanceof WsGateway ? gw.lastError : '' });
+      if (conn === 'ready') {
+        if (connectedBefore) this.toast('已重新连接到网关');
+        connectedBefore = true;
+        void this.load('sessions');
+        void this.load('config');
+        void this.ensureLoaded(this.state.view);
+      }
+      if (conn === 'error') {
+        for (const run of this.runs.values()) this.failRun(run, '连接已断开，请重连后重试');
+      }
+    });
+    this.offEvent = gw.onEvent((event) => this.handleEvent(event));
+  }
+
+  bootstrap(): Promise<void> {
+    return this.state.gatewayKind === 'ws' ? this.retryGateway() : Promise.resolve();
+  }
+
+  retryGateway(): Promise<void> {
+    if (this.starting) return this.starting;
+    if (this.disposed || this.state.conn === 'ready' || this.state.gatewayKind !== 'ws') return Promise.resolve();
+    this.starting = this.startGateway().finally(() => { this.starting = null; });
+    return this.starting;
+  }
+
+  private async startGateway(): Promise<void> {
+    this.connection.abort();
+    this.connection = new AbortController();
+    const { signal } = this.connection;
+    this.resetPermissions();
+    this.gateway.disconnect();
+    this.set({ conn: 'connecting', bootError: '', connectionError: '' });
+    const refresh = async () => {
+      const target = await resolveGatewayTarget();
+      if (signal.aborted) throw new Error('连接已取消');
+      const probe = await probeGateway(target.url, signal);
+      if (signal.aborted) throw new Error('连接已取消');
+      if (!probe.ok) throw new Error('网关健康检查未通过，请确认服务已就绪。');
+      const origin = new URL(target.url).origin.replace(/^ws/, 'http');
+      configureApi(origin, target.token);
+      this.set({ health: probe.health, apiBase: origin, live: true });
+      if (this.restoring) this.readResumeTarget();
+      return target;
+    };
+    try {
+      const target = await refresh();
+      if (signal.aborted) return;
+      const ws = new WsGateway(target, refresh);
+      this.gateway = ws;
+      this.wire(ws);
+      ws.connect();
+    } catch (error) {
+      if (signal.aborted) return;
+      const message = error instanceof Error ? error.message : String(error);
+      this.set({ conn: 'error', connectionError: message, bootError: this.state.live ? '' : message });
+    }
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.listeners.clear();
+    this.narrow?.removeEventListener?.('change', this.onResize);
+    this.connection.abort();
+    this.offState?.();
+    this.offEvent?.();
+    this.resetPermissions();
+    this.gateway.disconnect();
+    this.scope++;
+    for (const run of this.runs.values()) {
+      if (run.frame !== undefined) window.cancelAnimationFrame(run.frame);
+    }
+    this.runs.clear();
+    this.requests.clear();
+    this.previewRequest++;
+    resetApi();
+    this.cancelSessionRefresh();
+    this.drafts.clear();
+    this.chats.clear();
+    this.taskUpdates.clear();
+    if (this.toastTimer !== null) window.clearTimeout(this.toastTimer);
+    if (this.memoryTimer !== null) window.clearTimeout(this.memoryTimer);
+  }
+
+  private clearDemoData(): void {
+    this.runs.clear();
+    this.chats.clear();
+    this.set({
+      sessions: [],
+      activeId: 'new',
+      inspector: this.state.view === 'chat' && this.showInspector('new'),
+      messages: {},
+      running: false,
+      queued: 0,
+      approvals: 0,
+      tasks: [],
+      skills: [],
+      memory: [],
+      memoryStats: null,
+      memoryQuery: '',
+      files: [],
+      filePath: '.',
+      cron: [],
+      stats: null,
+      dashboard: { cards: [], chart: [], recent: [] },
+      proposals: [],
+      toolEvolutions: [],
+      evolutionSummary: null,
+      config: null,
+      configDraft: null,
+      pageQuery: '',
+      filePreview: null,
+      loads: allIdle(),
+      pending: {},
+      filters: {},
+      filterSeq: 0,
+      runSince: null,
+    });
+  }
+
+  /* ------- 订阅 ------- */
+
+  subscribe = (cb: () => void): (() => void) => {
+    this.listeners.add(cb);
+    return () => this.listeners.delete(cb);
+  };
+
+  getSnapshot = (): AppState => this.state;
+
+  /**
+   * 状态栏 / 标题栏 / 输入框共用的一套标签。
+   * 连上真实网关后必须显示真实值或 `—`，绝不能再摆演示用的模型名 ——
+   * 那会让人以为自己的任务跑在 claude-sonnet-4.5 上。
+   */
+  get modelLabel(): string {
+    if (this.state.conn === 'ready') return this.state.health?.model ?? '—';
+    return this.state.conn === 'demo' ? 'claude-sonnet-4.5' : '—';
+  }
+
+  private resetPermissions(): void {
+    this.permissionEpoch++;
+    if (this.permissionChange) window.clearTimeout(this.permissionChange.timer);
+    this.permissionChange = undefined;
+    this.grants.clear();
+    this.draftChats.clear();
+  }
+
+  get historyOnly(): boolean {
+    const { activeId, sessions } = this.state;
+    return activeId !== 'new' && !sessions.some(item => item.id === activeId && desktopSession(item));
+  }
+
+  private get permissionChat(): string | undefined {
+    const { agentId, activeId, sessions } = this.state;
+    if (activeId === 'new') return this.draftChats.get(agentId);
+    const session = sessions.find(item => item.id === activeId);
+    return session && desktopSession(session) ? session.chatId ?? activeId : undefined;
+  }
+
+  get fullAccess(): boolean {
+    const chat = this.permissionChat;
+    return !!chat && this.grants.has(runKey(this.state.agentId, chat));
+  }
+
+  get permissionBusy(): boolean { return !!this.permissionChange; }
+
+  get permissionLabel(): string {
+    if (this.historyOnly) return '仅查看历史';
+    if (this.state.conn !== 'ready') return '未连接';
+    if (this.permissionChange?.agent === this.state.agentId && this.permissionChange.chat === this.permissionChat) return '权限更新中';
+    return this.fullAccess ? '完全访问' : '默认权限';
+  }
+
+  async setFullAccess(full: boolean, requestId?: string): Promise<void> {
+    if (this.historyOnly) return;
+    const gateway = this.gateway;
+    if (!(gateway instanceof WsGateway) || !gateway.canSend || this.permissionBusy || this.fullAccess === full) return;
+    const { agentId, activeId } = this.state;
+    const epoch = this.permissionEpoch;
+    const target = this.permissionChat;
+    if (full) {
+      const ok = await this.confirmDialog({ title: '开启完全访问？', danger: true, confirmLabel: '开启完全访问',
+        body: `智能体 ${agentId} 在当前会话中可自动执行命令、修改或删除文件、调用外部工具，无需逐项确认。仅在信任当前任务时开启。断开连接后恢复默认权限。` });
+      if (!ok || epoch !== this.permissionEpoch || !gateway.canSend || this.permissionBusy ||
+          this.state.agentId !== agentId || this.state.activeId !== activeId || this.permissionChat !== target) return;
+    }
+    const chat = target ?? newChatId();
+    if (!target) this.draftChats.set(agentId, chat);
+    this.sendPermission(gateway, agentId, chat, full, requestId);
+  }
+
+  private sendPermission(gateway: WsGateway, agentId: string, chat: string, full: boolean, requestId?: string): void {
+    const change = uid('permission');
+    const timer = window.setTimeout(() => {
+      if (this.permissionChange?.change !== change) return;
+      this.toast('权限更新未确认，正在断开连接以清除授权');
+      gateway.resetConnection();
+    }, 8000);
+    this.permissionChange = { agent: agentId, chat, change, full, timer };
+    this.set({});
+    gateway.setPermission(agentId, chat, change, full, requestId);
+  }
+
+  private permissionReceipt(event: Extract<GatewayEvent, { type: 'permission_state' }>): void {
+    const pending = this.permissionChange;
+    if (!pending || event.agentId !== pending.agent || event.chatId !== pending.chat || event.changeId !== pending.change) return;
+    if (!event.error && event.mode !== (pending.full ? 'full_access' : 'default')) return;
+    window.clearTimeout(pending.timer);
+    this.permissionChange = undefined;
+    if (event.error) return this.toast(`权限未更改：${event.error}`);
+    const key = runKey(pending.agent, pending.chat);
+    if (pending.full) this.grants.add(key);
+    else this.grants.delete(key);
+    const chat = this.chat(pending.agent);
+    const session = chat.sessions.find(item => desktopSession(item) && (item.chatId ?? item.id) === pending.chat);
+    if (session && event.approved.length) {
+      const list = chat.messages[session.id] ?? [];
+      let count = 0;
+      const updated = list.map(msg => {
+        if (!msg.approval || msg.approval.resolution || !event.approved.includes(msg.approval.requestId)) return msg;
+        count++;
+        return { ...msg, approval: { ...msg.approval, resolution: 'full_access' as const } };
+      });
+      this.updateChat(pending.agent, { messages: { ...chat.messages, [session.id]: updated }, approvals: Math.max(0, chat.approvals - count) });
+    }
+    this.set({});
+    if (this.state.agentId === pending.agent && this.permissionChat === pending.chat) {
+      this.toast(pending.full ? '已开启当前会话的完全访问' : '已恢复默认权限，已启动的操作不会自动停止');
+    }
+  }
+
+  /**
+   * 工作区路径。config 里写的是 `~/.blockcell/workspace` 这种形式，
+   * 界面直接照抄 —— 之前标题栏硬编码 `~/work/blockcell`，跟真实路径对不上。
+   */
+  get workspaceLabel(): string {
+    return configString(this.state.config, ['agents', 'defaults', 'workspace'], '') || '—';
+  }
+
+  get isLive(): boolean {
+    return this.state.live;
+  }
+
+  private set(patch: Partial<AppState>): void {
+    if (this.disposed) return;
+    if (patch.agentId !== undefined && patch.agentId !== this.state.agentId) {
+      patch.backViews = [];
+      patch.forwardViews = [];
+    } else if (patch.view && patch.view !== this.state.view && !patch.backViews) {
+      patch.backViews = [...this.state.backViews, this.state.view].slice(-30);
+      patch.forwardViews = [];
+    }
+    if ((patch.view !== undefined && patch.view !== this.state.view) ||
+        (patch.agentId !== undefined && patch.agentId !== this.state.agentId) ||
+        (patch.filePath !== undefined && patch.filePath !== this.state.filePath && this.state.view === 'files')) {
+      patch.pageQuery = '';
+    }
+    this.state = { ...this.state, ...patch };
+    if (patch.activeId !== undefined || patch.sessions || patch.agentId !== undefined) {
+      if (this.state.live && !this.restoring) this.rememberSession();
+      const run = this.runs.get(runKey(this.state.agentId, this.state.activeId));
+      this.state.running = !!run;
+      this.state.queued = run?.queue.length ?? 0;
+      this.state.runSince = run?.started ?? null;
+    }
+    this.listeners.forEach((cb) => cb());
+  }
+
+  private chat(agentId: string): AgentChat {
+    if (agentId === this.state.agentId) return this.state;
+    return this.chats.get(agentId) ?? { sessions: [], messages: {}, activeId: 'new', approvals: 0 };
+  }
+
+  private updateChat(agentId: string, patch: Partial<AgentChat>): void {
+    if (agentId === this.state.agentId) this.set(patch);
+    else {
+      this.chats.set(agentId, { ...this.chat(agentId), ...patch });
+      if (patch.approvals !== undefined || patch.sessions) this.set({});
+    }
+  }
+
+  get backgroundApprovals() {
+    return [...this.chats].flatMap(([agent, chat]) => chat.approvals ? [{ agent, count: chat.approvals }] : []);
+  }
+
+  get totalApprovals(): number {
+    let total = this.state.approvals;
+    for (const chat of this.chats.values()) total += chat.approvals;
+    return total;
+  }
+
+  get desktopActivity() {
+    const tasks = this.state.tasks.filter(task => task.state === 'run' || task.state === 'wait').length;
+    return { connected: this.state.conn === 'ready', approvals: this.totalApprovals,
+      generating: this.runs.size, tasks, canStop: this.state.running || tasks > 0 };
+  }
+
+  private setLoad(key: LoadKey, patch: Partial<LoadState>): void {
+    this.set({ loads: { ...this.state.loads, [key]: { ...this.state.loads[key], ...patch } } });
+  }
+
+  private setPending(key: string, on: boolean): void {
+    const next = { ...this.state.pending };
+    if (on) next[key] = true;
+    else delete next[key];
+    this.set({ pending: next });
+  }
+
+  /* ------- 数据层 ------- */
+
+  /** 统一入口：置 loading、跑 fetcher、落 at/error。视图只看 loads[key]。 */
+  async load(key: LoadKey): Promise<void> {
+    if (!apiReady()) return;
+    if (this.state.loads[key].loading && !scopedLoads.includes(key)) return;
+    const request = Symbol(key);
+    this.requests.set(key, request);
+    const current = () => this.requests.get(key) === request;
+    this.setLoad(key, { loading: true, error: null });
+    try {
+      await this.fetch(key, current);
+      if (!current()) return;
+      this.setLoad(key, { loading: false, error: null, at: Date.now() });
+      if (key === 'config' || key === 'sessions') this.restoreSession();
+    } catch (error) {
+      if (current()) this.setLoad(key, { loading: false, error: messageOf(error) });
+    }
+  }
+
+  /** 进页时按需加载：没加载过、或数据已过期才拉 */
+  ensureLoaded(view: ViewId): void {
+    if (!apiReady()) return;
+    const stale = Date.now() - STALE_MS;
+    for (const key of VIEW_LOAD[view] ?? []) {
+      const state = this.state.loads[key];
+      if (state.loading) continue;
+      if (state.at === null || state.at < stale) void this.load(key);
+    }
+  }
+
+  /** 视图里「重试」按钮用：无视过期时间强制重拉 */
+  refresh(key: LoadKey): void {
+    void this.load(key);
+  }
+
+  private taskCards(rows: TaskInfo[], agent: string): TaskCard[] {
+    const previous = new Map(this.state.tasks.map(task => [task.id, task]));
+    return rows.filter(row => (row.agent_id ?? 'default') === agent).map(row => {
+      const task = toTaskCard(row);
+      const prior = this.taskUpdates.get(runKey(task.sessionId ?? '', task.id)) ?? previous.get(task.id);
+      if (!prior || prior.agent !== agent || prior.sessionId !== task.sessionId) return task;
+      return { ...task, totalTokens: prior.totalTokens, totalTools: prior.totalTools,
+        stage: task.terminal ? undefined : prior.stage,
+        progress: task.terminal ? task.progress : prior.stage ? prior.progress ?? task.progress : task.progress ?? prior.progress ?? null };
+    });
+  }
+
+  private async fetch(key: LoadKey, current: () => boolean): Promise<void> {
+    const agent = this.state.agentId;
+    switch (key) {
+      case 'sessions': {
+        const res = await API.sessions(100, agent);
+        if (current()) this.mergeSessions(res.sessions.filter(entry => (entry.agent_id || 'default') === agent));
+        return;
+      }
+      case 'tasks': {
+        const res = await API.tasks(agent);
+        if (current()) this.set({ tasks: this.taskCards(res.tasks, agent) });
+        return;
+      }
+      case 'skills': {
+        // enabled 以 toggles 为准：/v1/skills 的 enabled 是"有实现"，不是"用户开着"
+        const [res, toggles] = await Promise.all([API.skills(), API.toggles()]);
+        this.set({
+          skills: res.skills.map((skill) =>
+            toSkillCard(skill, toggles.skills?.[skill.name] ?? skill.enabled),
+          ),
+        });
+        return;
+      }
+      case 'memory': {
+        const query = this.state.memoryQuery;
+        const [entries, stats] = await Promise.all([
+          API.memory({ q: query, limit: 60, agent }),
+          API.memoryStats(agent),
+        ]);
+        if (current() && query === this.state.memoryQuery) this.set({ memory: toMemoryGroups(entries), memoryStats: stats });
+        return;
+      }
+      case 'files': {
+        const res = await API.files(this.state.filePath, agent);
+        if (res.error) throw new Error(res.error);
+        if (res.path && res.path !== '.' && !validPath(res.path)) throw new Error('工作区路径不合法');
+        if (current()) this.set({ files: res.entries.map(toFileRow), filePath: res.path || this.state.filePath });
+        return;
+      }
+      case 'cron': {
+        const res = await API.cron(agent);
+        if (current()) this.set({ cron: res.jobs.map(toCronRow) });
+        return;
+      }
+      case 'stats': {
+        const taskRequest = this.requests.get('tasks');
+        const [global, tasks, sessions, summary, memory] = await Promise.all([
+          API.stats(),
+          API.tasks(agent),
+          API.sessions(100, agent),
+          API.evolutionSummary().catch(() => null),
+          API.memoryStats(agent),
+        ]);
+        if (!current()) return;
+        const { queued, running, completed, failed } = tasks;
+        const stats = { ...global, active_tasks: running, memory_items: memory.total_active,
+          tasks: { queued, running, completed, failed } };
+        this.set({
+          stats,
+          ...(taskRequest === this.requests.get('tasks') && { tasks: this.taskCards(tasks.tasks, agent) }),
+          dashboard: toDashboard(stats, tasks.tasks, sessions.sessions, summary),
+        });
+        return;
+      }
+      case 'evolution': {
+        // 三个接口一起拿：统计卡说「工具进化 1 条」时，下面必须真能列出那一条，
+        // 否则用户看到的是「有记录」+「还没有记录」两个互相打脸的结论。
+        const [res, summary, tools] = await Promise.all([
+          API.evolution(),
+          API.evolutionSummary(),
+          API.toolEvolutions().catch(() => ({ count: 0, records: [] })),
+        ]);
+        this.set({
+          proposals: res.records.map(toProposal),
+          toolEvolutions: tools.records ?? [],
+          evolutionSummary: summary,
+        });
+        return;
+      }
+      case 'config': {
+        const previous = this.state.config;
+        const doc = await API.config();
+        if (this.state.config === previous) this.set({ config: doc });
+        return;
+      }
+    }
+  }
+
+  /**
+   * 服务端会话与本地会话合并。
+   * 本地刚发出第一条消息、服务端还没落库时不能把它挤掉，否则对话窗口会突然清空。
+   */
+  private mergeSessions(entries: SessionEntry[]): void {
+    const mapped = entries.map(toSessionSummary);
+    const byChat = new Map(mapped.map(item => [item.id, item]));
+    const merged: SessionSummary[] = [];
+
+    for (const local of this.state.sessions) {
+      if (local.demo) continue;
+      const key = sessionKey(local.channel ?? 'ws', local.accountId, local.chatId ?? local.id);
+      const hit = byChat.get(key);
+      if (hit) {
+        // 保留本地 id：消息表按它做键，换了键对话窗口会突然清空
+        merged.push({ ...hit, id: local.id, state: local.state });
+        byChat.delete(key);
+      } else if (!local.serverId || local.state !== 'done') {
+        // 本地新建、还没落库的会话：留在列表顶部
+        merged.push(local);
+      }
+    }
+    for (const rest of byChat.values()) merged.push(rest);
+
+    // 兜底去重：会话 id 是列表的 React key，重复会让同一行被画两遍。
+    // 正常情况下 newChatId() 已经保证唯一，这里防的是历史遗留的 chat_id 撞车。
+    const seen = new Set<string>();
+    const unique = merged.filter((s) => (seen.has(s.id) ? false : (seen.add(s.id), true)));
+
+    const keepActive =
+      this.state.activeId === 'new' || unique.some((s) => s.id === this.state.activeId);
+    this.set({
+      sessions: unique,
+      activeId: keepActive ? this.state.activeId : 'new',
+    });
+  }
+
+  /* ------- 导航与外观 ------- */
+
+  setPageQuery(pageQuery: string): void {
+    this.set({ pageQuery });
+  }
+
+  matchesPageQuery(...fields: (string | undefined)[]): boolean {
+    const term = this.state.pageQuery.trim().toLowerCase();
+    return !term || fields.some(field => field?.toLowerCase().includes(term));
+  }
+
+  setView(view: ViewId): void {
+    this.navigate(view);
+  }
+
+  movePage(direction: 'back' | 'forward'): void {
+    const { view, backViews, forwardViews } = this.state;
+    const back = direction === 'back';
+    const target = (back ? backViews : forwardViews).at(-1);
+    if (!target) return;
+    this.navigate(target, {
+      backViews: back ? backViews.slice(0, -1) : [...backViews, view],
+      forwardViews: back ? [...forwardViews, view] : forwardViews.slice(0, -1),
+    });
+  }
+
+  private navigate(view: ViewId, history?: Pick<AppState, 'backViews' | 'forwardViews'>): void {
+    const isChat = view === 'chat';
+    this.set({
+      ...history,
+      view,
+      tray: false,
+      // 检查器按需出现：会话页保持，其它页收起
+      inspector: isChat && (this.state.view === 'chat' ? this.state.inspector : this.showInspector(this.state.activeId)),
+    });
+    this.ensureLoaded(view);
+  }
+
+  /** 左侧列表点击：写进 filters，页面自己按它筛选 */
+  setFilter(view: ViewId, id: string): void {
+    this.set({ filters: { ...this.state.filters, [view]: id }, filterSeq: this.state.filterSeq + 1 });
+  }
+
+  setTheme(theme: ThemeMode): void {
+    appearance('theme', theme);
+    this.set({ theme });
+  }
+
+  toggleTheme(): void {
+    this.setTheme(this.state.theme === 'dark' ? 'light' : 'dark');
+  }
+
+  setDensity(density: Density): void {
+    appearance('density', density);
+    this.set({ density });
+  }
+
+  setChatSize(chatSize: AppState['chatSize']): void {
+    appearance('chatSize', chatSize);
+    this.set({ chatSize });
+  }
+
+  setEnterSends(enterSends: boolean): void {
+    appearance('enterSends', String(enterSends));
+    this.set({ enterSends });
+  }
+
+  setInspector(open: boolean): void {
+    if (!this.narrowWindow && this.state.view === 'chat') {
+      this.wideInspector = open ? 'open' : 'closed';
+      appearance('inspector', this.wideInspector);
+    }
+    this.set({ inspector: open });
+  }
+
+  toggleInspector(): void {
+    this.setInspector(!this.state.inspector);
+  }
+
+  setInspTab(tab: 'run' | 'ctx' | 'out'): void {
+    this.set({ inspTab: tab });
+  }
+
+  setPalette(open: boolean): void {
+    this.set({ palette: open, tray: false });
+  }
+
+  setTray(open: boolean): void {
+    this.set({ tray: open });
+  }
+
+  toggleTray(): void {
+    this.set({ tray: !this.state.tray });
+  }
+
+  /* ------- 确认框 ------- */
+
+  confirmDialog(opts: Omit<ConfirmState, 'resolve'>): Promise<boolean> {
+    // 同一时刻只允许一个确认框：旧的按取消处理，否则它的 Promise 永远悬着
+    this.state.confirm?.resolve(false);
+    return new Promise<boolean>((resolve) => {
+      this.set({ confirm: { ...opts, resolve } });
+    });
+  }
+
+  resolveConfirm(ok: boolean): void {
+    const pending = this.state.confirm;
+    this.set({ confirm: null });
+    pending?.resolve(ok);
+  }
+
+  /* ------- 会话 ------- */
+
+  private get resumeKey(): string {
+    return `blockcell.desktop.resume.${isTauri() ? 'native' : this.state.apiBase}`;
+  }
+
+  private readResumeTarget(): void {
+    try {
+      const saved = JSON.parse(window.localStorage.getItem(this.resumeKey) ?? 'null');
+      if (typeof saved?.agent === 'string' && typeof saved.session === 'string' && saved.agent && saved.session) {
+        this.resumeTarget = saved;
+        return;
+      }
+    } catch { this.resumeTarget = undefined; }
+    this.restoring = false;
+  }
+
+  private rememberSession(): void {
+    const { activeId, agentId, sessions } = this.state;
+    const current = sessions.find(item => item.id === activeId);
+    try {
+      if (current?.serverId && desktopSession(current) && current.agent === agentId) {
+        window.localStorage.setItem(this.resumeKey, JSON.stringify({ agent: agentId, session: current.serverId }));
+      } else window.localStorage.removeItem(this.resumeKey);
+    } catch { return; }
+  }
+
+  private restoreSession(): void {
+    const target = this.resumeTarget;
+    if (!this.restoring || !target || !this.state.config || this.disposed) return;
+    if (this.drafts.has(runKey(this.state.agentId, this.state.activeId)) || this.permissionChat ||
+        !readAgents(this.state.config).some(agent => agent.id === target.agent)) {
+      this.restoring = false;
+      this.rememberSession();
+      return;
+    }
+    if (this.state.agentId !== target.agent) return this.switchAgent(target.agent);
+    if (!this.state.loads.sessions.at || this.state.loads.sessions.loading) return;
+    this.restoring = false;
+    const match = this.state.sessions.find(item => desktopSession(item) && item.serverId === target.session);
+    if (!match) return this.rememberSession();
+    this.set({ activeId: match.id, threadError: '', inspector: this.state.view === 'chat' && this.showInspector(match.id) });
+    void this.loadThread(match.id);
+  }
+
+  newSession(): void {
+    const draft = this.draftChats.get(this.state.agentId);
+    if (draft && this.permissionBusy) return this.toast('请等待权限更新完成');
+    if (draft) {
+      if (this.grants.has(runKey(this.state.agentId, draft)) && this.gateway instanceof WsGateway) {
+        this.sendPermission(this.gateway, this.state.agentId, draft, false);
+      }
+      this.draftChats.delete(this.state.agentId);
+    }
+    this.restoring = false;
+    this.set({ view: 'chat', activeId: 'new', inspector: this.showInspector('new'), tray: false, newSessionSeq: this.state.newSessionSeq + 1 });
+  }
+
+  selectSession(id: string): void {
+    const session = this.state.sessions.find((s) => s.id === id);
+    if (!session) return;
+    this.restoring = false;
+    this.set({
+      view: 'chat',
+      activeId: id,
+      threadError: '',
+      inspector: this.showInspector(id),
+      tray: false,
+    });
+    if (this.state.live && !this.state.messages[id]) void this.loadThread(id);
+  }
+
+  /** 打开真实会话：从 /v1/sessions/:id 拉历史消息 */
+  private async loadThread(id: string): Promise<void> {
+    const session = this.state.sessions.find((s) => s.id === id);
+    if (!session?.serverId) return;
+    const scope = this.scope;
+    const key = `thread:${id}`;
+    if (this.state.pending[key]) return;
+    this.setPending(key, true);
+    try {
+      const detail = await API.session(session.serverId, this.state.agentId);
+      if (scope !== this.scope || this.state.messages[id] ||
+          !this.state.sessions.some(item => item.serverId === session.serverId)) return;
+      if (detail.agent_id !== this.state.agentId || detail.chat_id !== session.chatId ||
+          detail.channel !== session.channel || (detail.account_id ?? undefined) !== session.accountId ||
+          detail.session_id !== session.serverId) {
+        throw new Error('返回的会话与当前选择不一致');
+      }
+      const messages = historyMessages(id, detail.messages);
+      const cache = { ...this.state.messages, [id]: messages };
+      this.historyCache.add(messages);
+      const inactive = Object.keys(cache).filter(key => key !== this.state.activeId && this.historyCache.has(cache[key]));
+      for (const key of inactive.slice(0, -7)) delete cache[key];
+      this.set({ messages: cache });
+    } catch (error) {
+      if (scope === this.scope && id === this.state.activeId) {
+        this.set({ threadError: `读取会话失败：${messageOf(error)}` });
+      }
+    } finally {
+      if (scope === this.scope) this.setPending(key, false);
+    }
+  }
+
+  async renameSession(id: string, name: string): Promise<void> {
+    const session = this.state.sessions.find((s) => s.id === id);
+    const trimmed = name.trim();
+    if (!session || !trimmed || trimmed === session.title) return;
+    const agent = this.state.agentId;
+    try {
+      if (session.serverId) await API.renameSession(session.serverId, trimmed, agent);
+      this.updateChat(agent, { sessions: this.chat(agent).sessions.map(item =>
+        item.id === id ? { ...item, title: trimmed } : item) });
+      if (agent === this.state.agentId) this.toast('会话已改名');
+    } catch (error) {
+      if (agent === this.state.agentId) this.toast(`改名失败：${messageOf(error)}`);
+    }
+  }
+
+  async deleteSession(id: string): Promise<void> {
+    const agent = this.state.agentId;
+    const session = this.state.sessions.find((s) => s.id === id);
+    if (!session) return;
+    if (this.runs.has(runKey(agent, id))) return this.toast('请先停止生成再删除会话');
+    const ok = await this.confirmDialog({
+      title: '删除会话',
+      body: `「${session.title}」的对话记录会被删除，工作区里的文件不受影响。`,
+      confirmLabel: '删除',
+      danger: true,
+    });
+    if (!ok || agent !== this.state.agentId || this.runs.has(runKey(agent, id))) return;
+    if (this.permissionBusy) return this.toast('请等待权限更新完成');
+    const chatId = session.chatId ?? id;
+    if (desktopSession(session) && this.grants.has(runKey(agent, chatId)) && this.gateway instanceof WsGateway) {
+      this.sendPermission(this.gateway, agent, chatId, false);
+    }
+    try {
+      if (session.serverId) await API.deleteSession(session.serverId, agent);
+      this.drafts.delete(runKey(agent, id));
+      const chat = this.chat(agent);
+      const messages = { ...chat.messages };
+      delete messages[id];
+      this.updateChat(agent, { sessions: chat.sessions.filter(item => item.id !== id), messages,
+        activeId: chat.activeId === id ? 'new' : chat.activeId });
+      if (agent === this.state.agentId) this.toast('会话已删除');
+    } catch (error) {
+      if (agent === this.state.agentId) this.toast(`删除失败：${messageOf(error)}`);
+    }
+  }
+
+  /* ------- 发送 / 停止 ------- */
+
+  send(text: string, refs: ContextRef[] = []): boolean {
+    if (this.historyOnly) return false;
+    if (this.permissionChange?.agent === this.state.agentId && this.permissionChange.chat === this.permissionChat) {
+      this.toast('请等待权限更新完成');
+      return false;
+    }
+    const content = text.trim();
+    if (!content) return false;
+    if (this.state.gatewayKind === 'ws') {
+      try {
+        checkAttachments(refs);
+        if (refs.some(ref => ref.localFile)) throw new Error('附件尚未上传');
+      } catch (error) {
+        this.toast(messageOf(error));
+        return false;
+      }
+    }
+    if (this.state.bootError || (this.state.gatewayKind === 'ws' && !this.state.live) ||
+        (this.gateway instanceof WsGateway && !this.gateway.canSend)) {
+      this.toast('网关未连接，消息未发送，请在重连后再试');
+      return false;
+    }
+
+    const { agentId, activeId, sessions, messages } = this.state;
+    const existing = this.runs.get(runKey(agentId, activeId));
+    if (existing) {
+      existing.queue.push({ content, refs });
+      this.set({ queued: existing.queue.length });
+      this.toast('已排队，当前任务结束后自动发送');
+      return true;
+    }
+    let id = activeId;
+    if (id === 'new') {
+      this.restoring = false;
+      id = this.draftChats.get(agentId) ?? newChatId();
+      this.draftChats.delete(agentId);
+      const title = content.length > 22 ? `${content.slice(0, 22)}…` : content;
+      this.set({ activeId: id, sessions: [
+        { id, chatId: id, agent: agentId, title, preview: content.slice(0, 40), time: '刚刚', state: 'run' },
+        ...sessions.filter(session => !session.demo),
+      ] });
+    } else if (!messages[id]) {
+      this.toast('会话历史尚未加载，请稍后再发送');
+      return false;
+    }
+    this.set({ view: 'chat', inspector: this.showInspector(id) || this.state.inspector, inspTab: 'run' });
+    const chatId = this.state.sessions.find(item => item.id === id)?.chatId ?? id;
+    this.startTurn({ agentId, id, chatId, started: Date.now(), queue: [] }, { content, refs });
+    return true;
+  }
+
+  private startTurn(run: Run, turn: Turn): void {
+    const { agentId, id } = run;
+    const { sessions, messages } = this.chat(agentId);
+    run.started = Date.now();
+    this.runs.set(runKey(agentId, id), run);
+    const user: ChatMessage = { id: uid('m'), role: 'user', text: turn.content, refs: turn.refs, time: clock() };
+    const reply: ChatMessage = {
+      id: uid('m'), role: 'assistant', text: '', time: clock(), meta: '正在规划…',
+      streaming: true, plan: [], tools: [],
+    };
+    this.updateChat(agentId, {
+      sessions: sessions.map(item => item.id === id ? { ...item, state: 'run', preview: '正在执行…' } : item),
+      messages: { ...messages, [id]: [...(messages[id] ?? []), user, reply] },
+    });
+    this.gateway.chat({ chatId: run.chatId, agentId, ...turn });
+  }
+
+  stop(): void {
+    const { agentId, activeId, sessions } = this.state;
+    const run = this.runs.get(runKey(agentId, activeId));
+    if (!run) return;
+    this.runs.delete(runKey(agentId, activeId));
+    this.gateway.cancel(run.chatId, agentId);
+    this.patchStreaming(run, msg => ({
+      ...msg, streaming: false, stopped: true, meta: '已停止', text: msg.text || '已停止，没有产生结论。',
+    }));
+    this.retainQueue(run);
+    this.set({ sessions: sessions.map(item => item.id === activeId
+      ? { ...item, state: 'done', preview: '已停止', time: '刚刚' } : item) });
+    this.toast(run.queue.length ? '已停止本次生成，排队的消息未发送' : '已停止本次生成');
+  }
+
+  resume(): void {
+    this.send('继续');
+  }
+
+  private cancelSessionRefresh(): void {
+    if (this.sessionTimer !== null) window.clearTimeout(this.sessionTimer);
+    this.sessionTimer = null;
+  }
+
+  /* ------- 审批 ------- */
+
+  resolveApproval(requestId: string, kind: ApprovalResolution): void {
+    if (!this.activeMessages().some(msg => msg.approval?.requestId === requestId && !msg.approval.resolution)) return;
+    if (this.gateway instanceof WsGateway && !this.gateway.canSend) return this.toast('网关未连接，审批未发送');
+    if (kind === 'full_access') return void this.setFullAccess(true, requestId);
+    this.gateway.confirm(requestId, kind !== 'deny');
+    // 审批卡不一定在最后一条消息上（用户可能已经继续发了别的消息），按 requestId 定位
+    this.patchByApproval(requestId, (msg) =>
+      msg.approval ? { ...msg, approval: { ...msg.approval, resolution: kind } } : msg,
+    );
+    const approvals = Math.max(0, this.state.approvals - 1);
+    this.set({ approvals });
+
+    if (kind === 'deny') {
+      this.toast('已拒绝，脚本没有执行');
+      return;
+    }
+    this.toast('已授权一次，正在继续');
+  }
+
+  /* ------- 失败恢复 ------- */
+
+  /**
+   * 重试：网关没有「单步重试某个工具」的接口，所以能做的只有把这一轮的用户指令
+   * 再发一次。之前这里是 setTimeout + 手写假 JSON 伪造「重试成功」，等于骗人 ——
+   * 现在老老实实走 send()，让模型真的重跑一遍。
+   */
+  retryMessage(messageId: string): boolean {
+    const list = this.activeMessages();
+    const at = list.findIndex((m) => m.id === messageId);
+    if (at < 0 || list[at].role !== 'assistant' || !list[at].failed || this.state.running) {
+      this.toast('当前无法重试这条消息');
+      return false;
+    }
+    const before = list.slice(0, at);
+    const lastUser = [...before].reverse().find((m) => m.role === 'user' && m.text.trim());
+    if (!lastUser) {
+      this.toast('找不到这一轮的用户指令，直接在输入框里再发一次');
+      return false;
+    }
+    return this.send(lastUser.text, lastUser.refs);
+  }
+
+  /**
+   * 「忽略这次失败」只是界面状态：把失败标记收起来，不再当成待处理。
+   * 它不改工具结果本身（那是已经发生的事实），所以文案只说「已忽略」。
+   */
+  dismissToolFailure(messageId: string, toolId: string): void {
+    this.patchMessage(messageId, (msg) => ({
+      ...msg,
+      failed: false,
+      tools: (msg.tools ?? []).map((t) =>
+        t.id === toolId && !t.summary.includes('已忽略')
+          ? { ...t, summary: `${t.summary}（已忽略这次失败）` }
+          : t,
+      ),
+    }));
+    this.toast('已忽略这次失败');
+  }
+
+  /* ------- 任务 ------- */
+
+  async cancelTask(id: string, batch = false): Promise<boolean> {
+    const scope = this.scope;
+    const key = `task:cancel:${id}`;
+    if (this.state.pending[key]) return false;
+    this.setPending(key, true);
+    try {
+      const receipt = await API.cancelTask(id, this.state.agentId);
+      if (receipt.status !== 'ok' || receipt.task_id !== id) throw new Error(receipt.error || '网关未确认停止该任务');
+      if (!batch && scope === this.scope) {
+        this.toast('已请求停止，任务会尽快收尾');
+        await this.load('tasks');
+      }
+      return true;
+    } catch (error) {
+      if (!batch && scope === this.scope) this.toast(`取消失败：${messageOf(error)}`);
+      return false;
+    } finally {
+      if (scope === this.scope) this.setPending(key, false);
+    }
+  }
+
+  async stopLoadedTasks(): Promise<void> {
+    const scope = this.scope;
+    const { agentId, activeId, tasks } = this.state;
+    const run = this.runs.get(runKey(agentId, activeId));
+    const targets = new Set(tasks.filter(task => task.state === 'run' || task.state === 'wait').map(task => task.id));
+    if (!run && !targets.size) return this.toast('没有正在跑的任务');
+    const confirmed = await this.confirmDialog({
+      title: '确认停止运行？', danger: true, confirmLabel: '确认停止',
+      body: [run && '停止当前会话的生成', targets.size > 0 && `取消列表中的 ${targets.size} 个任务`]
+        .filter(Boolean).join('，') + '。已经完成的操作不会撤销。',
+    });
+    if (!confirmed || scope !== this.scope || this.state.activeId !== activeId) return;
+    if (run && this.runs.get(runKey(agentId, activeId)) === run) this.stop();
+    const running = this.state.tasks.filter(task => targets.has(task.id) && (task.state === 'run' || task.state === 'wait'));
+    if (!running.length) return;
+    const results = await Promise.all(running.map(task => this.cancelTask(task.id, true)));
+    if (scope !== this.scope) return;
+    const sent = results.filter(Boolean).length;
+    this.toast(`已发送 ${sent} 个停止请求，${results.length - sent} 个未成功`);
+    await this.load('tasks');
+  }
+
+  async deleteTask(id: string): Promise<void> {
+    const scope = this.scope;
+    const task = this.state.tasks.find(item => item.id === id);
+    if (!task) return;
+    const ok = await this.confirmDialog({
+      title: '删除任务记录',
+      body: `「${task.title}」的运行记录会被删除，已产出的文件保留在工作区。`,
+      confirmLabel: '删除',
+      danger: true,
+    });
+    if (!ok || scope !== this.scope) return;
+    const key = `task:delete:${id}`;
+    this.setPending(key, true);
+    try {
+      const receipt = await API.deleteTask(id, this.state.agentId);
+      if (receipt.status !== 'ok' || receipt.task_id !== id) throw new Error(receipt.error || '网关未确认删除该任务');
+      if (scope !== this.scope) return;
+      this.set({ tasks: this.state.tasks.filter(item => item.id !== id) });
+      this.toast('任务记录已删除');
+    } catch (error) {
+      if (scope === this.scope) this.toast(`删除失败：${messageOf(error)}`);
+    } finally {
+      if (scope === this.scope) this.setPending(key, false);
+    }
+  }
+
+  /** 从任务卡跳到它所属的会话；会话已不在列表里就只提示 */
+  openTaskSession(task: TaskCard): boolean {
+    const chatId = task.sessionId;
+    if (!chatId) {
+      this.toast('这条任务没有关联会话');
+      return false;
+    }
+    const hit = this.state.sessions.find(session => taskBelongsTo(task, session));
+    if (!hit) {
+      this.toast('关联会话已不在列表里');
+      return false;
+    }
+    this.selectSession(hit.id);
+    return true;
+  }
+
+  /* ------- 技能 ------- */
+
+  async toggleSkill(name: string, enabled: boolean): Promise<void> {
+    const key = `skill:toggle:${name}`;
+    if (this.state.pending[key]) return;
+    const before = this.state.skills;
+    this.setPending(key, true);
+    this.set({
+      skills: before.map((s) =>
+        s.rawName === name
+          ? { ...s, status: enabled ? 'on' : s.requires?.length ? 'config' : 'off' }
+          : s,
+      ),
+    });
+    try {
+      await API.setToggle('skills', name, enabled);
+      this.toast(`${name} ${enabled ? '已启用' : '已停用'}`);
+    } catch (error) {
+      this.set({ skills: before });
+      this.toast(`切换失败：${messageOf(error)}`);
+    } finally {
+      this.setPending(key, false);
+    }
+  }
+
+  async deleteSkill(name: string): Promise<void> {
+    const ok = await this.confirmDialog({
+      title: '删除技能',
+      body: `会从用户技能目录移除「${name}」，内置技能需要先停用。`,
+      confirmLabel: '删除',
+      danger: true,
+    });
+    if (!ok) return;
+    const key = `skill:delete:${name}`;
+    this.setPending(key, true);
+    try {
+      await API.deleteSkill(name);
+      this.toast(`已删除 ${name}`);
+      await this.load('skills');
+    } catch (error) {
+      this.toast(`删除失败：${messageOf(error)}`);
+    } finally {
+      this.setPending(key, false);
+    }
+  }
+
+  async installSkill(name: string): Promise<void> {
+    const key = `skill:install:${name}`;
+    if (this.state.pending[key]) return;
+    this.setPending(key, true);
+    try {
+      const res = await API.installHubSkill(name);
+      const failed = 'error' in res && typeof res.error === 'string';
+      this.toast(failed ? `安装失败：${(res as { error: string }).error}` : `${name} 已安装`);
+      if (!failed) await this.load('skills');
+    } catch (error) {
+      this.toast(`安装失败：${messageOf(error)}`);
+    } finally {
+      this.setPending(key, false);
+    }
+  }
+
+  /* ------- 记忆 ------- */
+
+  /** 检索是打网络的，敲一个字就发一次会被网关限流，所以防抖 */
+  setMemoryQuery(query: string): void {
+    this.set({ memoryQuery: query });
+    if (this.memoryTimer !== null) window.clearTimeout(this.memoryTimer);
+    this.memoryTimer = window.setTimeout(() => {
+      this.memoryTimer = null;
+      void this.load('memory');
+    }, 260);
+  }
+
+  async deleteMemory(id: string): Promise<void> {
+    const scope = this.scope;
+    const entry = this.state.memory.flatMap(group => group.rows).find(row => row.id === id);
+    if (!entry) return;
+    const ok = await this.confirmDialog({
+      title: '删除记忆', body: `「${entry.title}」会进回收站，30 天内可以恢复。`,
+      confirmLabel: '删除', danger: true,
+    });
+    const key = `memory:delete:${id}`;
+    if (!ok || scope !== this.scope || this.state.pending[key]) return;
+    this.setPending(key, true);
+    try {
+      const result = await API.deleteMemory(id, this.state.agentId);
+      if (scope !== this.scope) return;
+      if (result.error || result.status !== 'deleted') throw new Error(result.error || '网关未确认删除');
+      this.toast(`已删除「${entry.title}」，可在 30 天内恢复`);
+      await this.load('memory');
+    } catch (error) {
+      if (scope === this.scope) this.toast(`删除失败：${messageOf(error)}`);
+    } finally {
+      if (scope === this.scope) this.setPending(key, false);
+    }
+  }
+
+  /* ------- 文件 ------- */
+
+  async openDir(path: string): Promise<void> {
+    if (path && path !== '.' && !validPath(path)) return this.toast('工作区路径不合法');
+    this.previewRequest++;
+    this.set({ files: [], filePath: path || '.', filePreview: null });
+    await this.load('files');
+  }
+
+  /** 面包屑：'a/b/c' → [{name:'a',path:'a'}, ...] */
+  static crumbs(path: string): { name: string; path: string }[] {
+    const parts = path.split('/').filter((p) => p && p !== '.');
+    const out: { name: string; path: string }[] = [];
+    let acc = '';
+    for (const part of parts) {
+      acc = acc ? `${acc}/${part}` : part;
+      out.push({ name: part, path: acc });
+    }
+    return out;
+  }
+
+  async openFile(path: string): Promise<void> {
+    if (!validPath(path)) return this.toast('工作区路径不合法');
+    const scope = this.scope;
+    const key = `file:open:${path}`;
+    if (this.state.pending[key]) return;
+    this.setPending(key, true);
+    const request = ++this.previewRequest;
+    try {
+      const result = await API.fileContent(path, this.state.agentId);
+      if (request !== this.previewRequest) return;
+      const name = path.split('/').pop() ?? path;
+      if (result.path !== path || typeof result.content !== 'string') throw new Error('文件响应与请求不匹配');
+      if (result.encoding === 'utf-8') {
+        this.set({ filePreview: { path, name, text: result.content } });
+      } else if (result.encoding === 'base64' && /^image\/(png|jpeg|gif|webp|bmp)$/.test(result.mime_type)) {
+        this.set({ filePreview: { path, name, image: `data:${result.mime_type};base64,${result.content}` } });
+      } else throw new Error('此格式请下载后查看');
+    } catch (error) {
+      if (request === this.previewRequest) this.toast(`打开失败：${messageOf(error)}`);
+    } finally {
+      if (scope === this.scope) this.setPending(key, false);
+    }
+  }
+
+  closePreview(): void {
+    this.previewRequest++;
+    this.set({ filePreview: null });
+  }
+
+  async downloadFile(path: string): Promise<void> {
+    if (!validPath(path)) return this.toast('工作区路径不合法');
+    const scope = this.scope;
+    const key = `file:download:${path}`;
+    if (this.state.pending[key]) return;
+    this.setPending(key, true);
+    try {
+      const blob = await API.fileBlob(path, this.state.agentId);
+      if (scope !== this.scope) return;
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = path.split('/').pop() ?? 'download';
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+      this.toast('已开始下载');
+    } catch (error) {
+      if (scope === this.scope) this.toast(`下载失败：${messageOf(error)}`);
+    } finally {
+      if (scope === this.scope) this.setPending(key, false);
+    }
+  }
+
+  async uploadFile(file: File): Promise<void> {
+    if (!this.state.live) return this.toast('请先连接网关');
+    const scope = this.scope;
+    const key = 'file:upload';
+    if (this.state.pending[key]) return;
+    this.setPending(key, true);
+    try {
+      const dir = this.state.filePath;
+      await uploadWorkspaceFile(file, dir, this.state.agentId);
+      if (scope !== this.scope) return;
+      this.toast(`已上传 ${file.name}`);
+      if (dir === this.state.filePath) await this.load('files');
+    } catch (error) {
+      if (scope === this.scope) this.toast(`上传失败：${messageOf(error)}`);
+    } finally {
+      if (scope === this.scope) this.setPending(key, false);
+    }
+  }
+
+  /* ------- 定时任务 ------- */
+
+  private async changeCron(key: string, request: (agent: string) => ReturnType<typeof API.createCron>,
+    expected: string, success: string, id?: string, enabled?: boolean): Promise<boolean> {
+    if (this.state.pending[key]) return false;
+    const scope = this.scope;
+    this.setPending(key, true);
+    try {
+      const receipt = await request(this.state.agentId);
+      if (scope !== this.scope) return false;
+      if (receipt.error || receipt.status !== expected || !receipt.job_id ||
+          (id !== undefined && receipt.job_id !== id) || (enabled !== undefined && receipt.enabled !== enabled)) {
+        throw new Error(receipt.error || (receipt.status === 'not_found' ? '任务不存在，请刷新列表' : '服务未确认操作'));
+      }
+      this.toast(success);
+      await this.load('cron');
+      return scope === this.scope;
+    } catch (error) {
+      if (scope === this.scope) this.toast(`定时任务操作失败：${messageOf(error)}`);
+      return false;
+    } finally {
+      if (scope === this.scope) this.setPending(key, false);
+    }
+  }
+
+  toggleCron(id: string, enabled: boolean) {
+    return this.changeCron(`cron:toggle:${id}`, agent => API.setCronEnabled(id, enabled, agent),
+      'ok', enabled ? '已启用定时任务' : '已暂停定时任务', id, enabled);
+  }
+
+  runCron(id: string) {
+    return this.changeCron(`cron:run:${id}`, agent => API.runCron(id, agent), 'triggered', '已提交一次触发请求', id);
+  }
+
+  async deleteCron(id: string): Promise<boolean> {
+    const scope = this.scope;
+    const job = this.state.cron.find(item => item.id === id);
+    if (!job) return false;
+    const ok = await this.confirmDialog({
+      title: '删除定时任务', body: `删除后，「${job.name}」将不再触发。`, confirmLabel: '删除', danger: true,
+    });
+    if (!ok || scope !== this.scope) return false;
+    return this.changeCron(`cron:delete:${id}`, agent => API.deleteCron(id, agent), 'deleted', '定时任务已删除', id);
+  }
+
+  createCron(input: { name: string; message: string; cronExpr?: string; everySeconds?: number }) {
+    return this.changeCron('cron:create', agent => API.createCron({
+      name: input.name, message: input.message, cron_expr: input.cronExpr, every_seconds: input.everySeconds,
+    }, agent), 'created', '定时提醒已创建');
+  }
+
+  /* ------- 进化 ------- */
+
+  /**
+   * 手动触发一次技能进化。
+   * 网关的 /v1/evolution/trigger 要求 skill_name + description 都非空（缺一个直接 422），
+   * 所以这里不接受「什么都不传」——UI 必须先选技能、写清原因。
+   */
+  async triggerEvolution(skillName: string, description: string): Promise<boolean> {
+    const key = 'evo:trigger';
+    if (this.state.pending[key]) return false;
+    const skill = skillName.trim();
+    const desc = description.trim();
+    if (!skill || !desc) {
+      this.toast('需要先选一个技能，并写清要它改进什么');
+      return false;
+    }
+    this.setPending(key, true);
+    try {
+      const res = await API.triggerEvolution({ skill_name: skill, description: desc });
+      if (res.error) throw new Error(res.error);
+      this.toast(`已为 ${skill} 触发一次进化，进度在列表里看`);
+      await this.load('evolution');
+      return true;
+    } catch (error) {
+      this.toast(`触发失败：${messageOf(error)}`);
+      return false;
+    } finally {
+      this.setPending(key, false);
+    }
+  }
+
+  async stopEvolution(id: string): Promise<void> {
+    const key = `evo:stop:${id}`;
+    this.setPending(key, true);
+    try {
+      await API.stopEvolution(id);
+      this.toast('已停止该条进化');
+      await this.load('evolution');
+    } catch (error) {
+      this.toast(`停止失败：${messageOf(error)}`);
+    } finally {
+      this.setPending(key, false);
+    }
+  }
+
+  async resumeEvolution(id: string): Promise<void> {
+    const key = `evo:resume:${id}`;
+    this.setPending(key, true);
+    try {
+      await API.resumeEvolution(id);
+      this.toast('已恢复该条进化');
+      await this.load('evolution');
+    } catch (error) {
+      this.toast(`恢复失败：${messageOf(error)}`);
+    } finally {
+      this.setPending(key, false);
+    }
+  }
+
+  async deleteEvolution(id: string): Promise<void> {
+    const ok = await this.confirmDialog({
+      title: '删除进化记录',
+      body: '记录删除后无法回溯这次补丁的生成过程。',
+      confirmLabel: '删除',
+      danger: true,
+    });
+    if (!ok) return;
+    const key = `evo:delete:${id}`;
+    const before = this.state.proposals;
+    this.setPending(key, true);
+    this.set({ proposals: before.filter((p) => p.id !== id) });
+    try {
+      await API.deleteEvolution(id);
+      this.toast('进化记录已删除');
+    } catch (error) {
+      this.set({ proposals: before });
+      this.toast(`删除失败：${messageOf(error)}`);
+    } finally {
+      this.setPending(key, false);
+    }
+  }
+
+  /* ------- 配置 ------- */
+
+  setConfigDraft(next: ConfigDocument | null): void {
+    this.set({ configDraft: JSON.stringify(next) === JSON.stringify(this.state.config) ? null : next });
+  }
+
+  async saveConfig(next: ConfigDocument): Promise<boolean> {
+    const key = 'config:save';
+    if (this.state.pending[key] || this.state.pending['config:raw:save']) return false;
+    if (!this.state.live || next._revision !== this.state.config?._revision) {
+      this.toast('配置版本已变化，草稿已保留。请先备份修改，再重新读取并还原');
+      return false;
+    }
+    this.setPending(key, true);
+    try {
+      const res = await API.saveConfig(next);
+      this.set({ savedRevision: res.revision, config: { ...maskProviderKeys(next), _revision: res.revision },
+        configDraft: this.state.configDraft === next ? null : this.state.configDraft });
+      this.toast('已保存到 config.json5，重启网关后生效');
+      return true;
+    } catch (error) {
+      this.toast(`保存失败：${messageOf(error)}`);
+      return false;
+    } finally {
+      this.setPending(key, false);
+    }
+  }
+
+  async reloadConfig(): Promise<void> {
+    const key = 'config:reload';
+    this.setPending(key, true);
+    try {
+      await API.reloadConfig();
+      await this.load('config');
+      this.toast('已重新读取配置文件');
+    } catch (error) {
+      this.toast(`重载失败：${messageOf(error)}`);
+    } finally {
+      this.setPending(key, false);
+    }
+  }
+
+  /* ------- 写入类动作：原始配置 / 通道 / 人格 / 记忆 / 外部技能 ------- */
+
+  /**
+   * 原始 config.json5 文本保存。
+   * 服务端会先校验再落盘，失败同样是 HTTP 200，所以必须读 status 而不是看是否抛错。
+   * 返回 `message` 让调用方把原因显示在编辑器里（只弹 toast 的话，用户会以为按钮没反应）。
+   */
+  async saveRawConfig(content: string, revision: string): Promise<{ ok: boolean; message: string | null }> {
+    const key = 'config:raw:save';
+    if (!this.state.live) return { ok: false, message: '未连接网关' };
+    if (this.state.pending[key] || this.state.pending['config:save']) {
+      return { ok: false, message: '正在保存' };
+    }
+    this.setPending(key, true);
+    try {
+      const res = await API.saveConfigRaw(content, revision);
+      this.set({ savedRevision: res.revision });
+      // 文件已改，内存里的 config 快照过期了：顺手重读一遍，设置页才不会显示旧值
+      await this.load('config');
+      this.toast('原始配置已写入，重启网关后生效');
+      return { ok: true, message: res.message };
+    } catch (error) {
+      const message = messageOf(error);
+      this.toast(`保存失败：${message}`);
+      return { ok: false, message };
+    } finally {
+      this.setPending(key, false);
+    }
+  }
+
+  /** 通道字段 / 启停。失败返回 false，调用方回滚本地草稿。 */
+  async updateChannel(
+    id: string,
+    body: { fields: Record<string, string>; enabled?: boolean },
+  ): Promise<boolean> {
+    const key = `channel:save:${id}`;
+    if (this.state.pending[key]) return false;
+    this.setPending(key, true);
+    try {
+      const res = await API.channelUpdate(id, body);
+      if (res.status === 'error') throw new Error(res.message ?? '保存失败');
+      await this.load('config');
+      this.toast(`${id} 已保存，重启网关后生效`);
+      return true;
+    } catch (error) {
+      this.toast(`保存失败：${messageOf(error)}`);
+      return false;
+    } finally {
+      this.setPending(key, false);
+    }
+  }
+
+  /** 人格文件（AGENTS.md / SOUL.md / USER.md）落盘 */
+  async savePersona(name: string, content: string): Promise<boolean> {
+    const key = `persona:save:${name}`;
+    if (this.state.pending[key]) return false;
+    this.setPending(key, true);
+    try {
+      const res = await API.savePersona(name, content);
+      if (res.status === 'error') throw new Error(res.message ?? '保存失败');
+      this.toast(`${name} 已保存`);
+      return true;
+    } catch (error) {
+      this.toast(`保存失败：${messageOf(error)}`);
+      return false;
+    } finally {
+      this.setPending(key, false);
+    }
+  }
+
+  /** 手动记一条短期记忆。成功后重拉列表，让新条目立刻出现在对应分组里。 */
+  async createMemory(input: {
+    content: string;
+    type?: string;
+    title?: string;
+    tags?: string[];
+    importance?: number;
+  }): Promise<boolean> {
+    const scope = this.scope;
+    const key = 'memory:create';
+    if (this.state.pending[key]) return false;
+    this.setPending(key, true);
+    try {
+      const res = await API.createMemory({ ...input, scope: 'short_term' }, this.state.agentId);
+      if (scope !== this.scope) return false;
+      if (res.error) throw new Error(String(res.error));
+      if (res.status === 'error') throw new Error(res.message ?? '写入失败');
+      await this.load('memory');
+      if (scope !== this.scope) return false;
+      this.toast('已记下一条短期记忆');
+      return true;
+    } catch (error) {
+      if (scope === this.scope) this.toast(`记忆没写进去：${messageOf(error)}`);
+      return false;
+    } finally {
+      if (scope === this.scope) this.setPending(key, false);
+    }
+  }
+
+  /** 从 URL 安装外部技能；网关返回体里的 message 是唯一可读的失败原因 */
+  async installSkillExternal(url: string): Promise<boolean> {
+    const key = 'skill:install-external';
+    if (this.state.pending[key]) return false;
+    this.setPending(key, true);
+    try {
+      const res = await API.installSkillExternal(url);
+      if (res.status === 'error' || res.error) {
+        throw new Error(res.message ?? res.error ?? '安装失败');
+      }
+      await this.load('skills');
+      this.toast('外部技能已安装');
+      return true;
+    } catch (error) {
+      this.toast(`安装失败：${messageOf(error)}`);
+      return false;
+    } finally {
+      this.setPending(key, false);
+    }
+  }
+
+  setAgent(id: string): void {
+    this.restoring = false;
+    this.switchAgent(id);
+  }
+
+  private switchAgent(id: string): void {
+    if (id === this.state.agentId) return;
+    this.cancelSessionRefresh();
+    this.taskUpdates.clear();
+    const { agentId, sessions, messages, activeId, approvals, loads } = this.state;
+    this.chats.set(agentId, { sessions, messages, activeId, approvals });
+    const next = this.chat(id);
+    this.chats.delete(id);
+    this.scope++;
+    this.previewRequest++;
+    if (this.memoryTimer !== null) window.clearTimeout(this.memoryTimer);
+    const reset = { ...loads };
+    for (const key of scopedLoads) {
+      this.requests.delete(key);
+      reset[key] = idleLoad();
+    }
+    const pending = Object.fromEntries(Object.entries(this.state.pending).filter(([key]) =>
+      !/^(thread|task|memory|file|cron):/.test(key)));
+    this.set({ ...next, agentId: id, inspector: this.state.view === 'chat' && this.showInspector(next.activeId),
+      threadError: '', loads: reset, pending, tasks: [], memory: [], memoryStats: null,
+      memoryQuery: '', files: [], filePath: '.', filePreview: null, stats: null, cron: [],
+      dashboard: { cards: [], chart: [], recent: [] }, filters: {}, tray: false, palette: false,
+    });
+    this.toast(`已切到智能体 ${id}`);
+    void this.load('sessions');
+    if (next.activeId !== 'new' && !next.messages[next.activeId]) void this.loadThread(next.activeId);
+    this.ensureLoaded(this.state.view);
+  }
+
+  /* ------- Toast ------- */
+
+  toast(msg: string, action?: ToastState['action']): void {
+    if (this.disposed) return;
+    if (this.toastTimer !== null) window.clearTimeout(this.toastTimer);
+    const id = Date.now();
+    this.set({ toast: { id, msg, action } });
+    this.toastTimer = window.setTimeout(
+      () => {
+        this.toastTimer = null;
+        this.set({ toast: null });
+      },
+      action ? 5200 : 2400,
+    );
+  }
+
+  clearToast(): void {
+    if (this.toastTimer !== null) window.clearTimeout(this.toastTimer);
+    this.toastTimer = null;
+    this.set({ toast: null });
+  }
+
+  /* ------- 事件归约 ------- */
+
+  private activeMessages(): ChatMessage[] {
+    return this.state.messages[this.state.activeId] ?? [];
+  }
+
+  private patchMessage(messageId: string, fn: (msg: ChatMessage) => ChatMessage): void {
+    const sessionId = this.state.activeId;
+    const list = this.state.messages[sessionId];
+    if (!list) return;
+    this.set({
+      messages: {
+        ...this.state.messages,
+        [sessionId]: list.map((m) => (m.id === messageId ? fn(m) : m)),
+      },
+    });
+  }
+
+  /** 按 requestId 跨消息定位审批卡，避免「批准了错误的卡片」。 */
+  private patchByApproval(requestId: string, fn: (msg: ChatMessage) => ChatMessage): void {
+    const sessionId = this.state.activeId;
+    const list = this.state.messages[sessionId];
+    if (!list) return;
+    this.set({
+      messages: {
+        ...this.state.messages,
+        [sessionId]: list.map((m) => (m.approval?.requestId === requestId ? fn(m) : m)),
+      },
+    });
+  }
+
+  private patchStreaming(run: Run, fn: (msg: ChatMessage) => ChatMessage): void {
+    if (run.frame !== undefined) {
+      window.cancelAnimationFrame(run.frame);
+      run.frame = undefined;
+    }
+    const delta = run.delta;
+    run.delta = '';
+    const { messages } = this.chat(run.agentId);
+    const list = messages[run.id] ?? [];
+    const target = list[list.length - 1];
+    if (!target?.streaming || target.role !== 'assistant') return;
+    const updated = fn(delta ? {
+      ...target, text: target.text + delta, meta: target.meta === '正在规划…' ? '正在输出' : target.meta,
+    } : target);
+    const expired = !updated.streaming && updated.approval && !updated.approval.resolution;
+    if (!updated.streaming && updated.tools?.some(tool => tool.status === 'run')) {
+      updated.tools = updated.tools.map(tool => tool.status === 'run'
+        ? { ...tool, status: 'unknown', summary: '未收到执行结果，请核实后再重试' } : tool);
+    }
+    if (expired) updated.approval = undefined;
+    this.updateChat(run.agentId, {
+      ...(expired && { approvals: Math.max(0, this.chat(run.agentId).approvals - 1) }),
+      messages: { ...messages, [run.id]: [...list.slice(0, -1), updated] },
+    });
+  }
+
+  private retainQueue(run: Run): void {
+    if (!run.queue.length) return;
+    const { messages } = this.chat(run.agentId);
+    const list = [...messages[run.id]];
+    for (const turn of run.queue) {
+      list.push({ id: uid('m'), role: 'user', text: turn.content, refs: turn.refs, time: clock() },
+        { id: uid('m'), role: 'assistant', text: '排队消息未发送，请重试', time: clock(), failed: true });
+    }
+    this.updateChat(run.agentId, { messages: { ...messages, [run.id]: list } });
+  }
+
+  private failRun(run: Run, message: string): void {
+    this.runs.delete(runKey(run.agentId, run.id));
+    this.patchStreaming(run, msg => ({
+      ...msg, streaming: false, failed: true, text: msg.text || `网关返回错误：${message}`, meta: '出错',
+    }));
+    this.retainQueue(run);
+    const { sessions } = this.chat(run.agentId);
+    this.updateChat(run.agentId, {
+      sessions: sessions.map(item => item.id === run.id ? { ...item, state: 'done', preview: '发送失败' } : item),
+    });
+    if (this.state.agentId === run.agentId) this.toast(`网关错误：${message}`);
+  }
+
+  private handleEvent(event: GatewayEvent): void {
+    if (event.type === 'agent_progress' || (event.type === 'agent_stage' && event.taskId)) {
+      if (event.agentId !== this.state.agentId || !event.taskId) return;
+      const task = this.state.tasks.find(item => item.id === event.taskId);
+      if (task && (task.terminal || task.sessionId !== event.chatId || task.agent !== event.agentId)) return;
+      const key = runKey(event.chatId, event.taskId);
+      const patch = event.type === 'agent_stage' ? { stage: event.stage, progress: event.percent }
+        : { totalTokens: event.totalTokens, totalTools: event.totalTools };
+      const existing = this.taskUpdates.get(key);
+      if (!existing && this.taskUpdates.size >= 256) this.taskUpdates.delete(this.taskUpdates.keys().next().value!);
+      this.taskUpdates.set(key, { ...existing, agent: event.agentId, sessionId: event.chatId, ...patch });
+      if (!task) {
+        if (!existing && !this.state.loads.tasks.loading) void this.load('tasks');
+        return;
+      }
+      this.set({ tasks: this.state.tasks.map(item => item === task ? { ...task, ...patch } : item) });
+      return;
+    }
+    if (event.type === 'permission_state') return this.permissionReceipt(event);
+    if (event.type === 'skills_updated') {
+      if (this.state.live) void this.load('skills');
+      return;
+    }
+    const chatId = event.type === 'session_bound' ? event.clientChatId : event.chatId;
+    const matches = [...this.runs.values()].filter(run =>
+      (!event.agentId || event.agentId === run.agentId) && run.chatId === chatId);
+    if (matches.length !== 1) return;
+    const run = matches[0];
+    const { agentId, id } = run;
+    const chat = this.chat(agentId);
+    switch (event.type) {
+      case 'token': {
+        run.delta = (run.delta ?? '') + event.delta;
+        if (run.frame !== undefined) break;
+        const flush = () => {
+          run.frame = undefined;
+          this.patchStreaming(run, msg => msg);
+        };
+        if (window.requestAnimationFrame) run.frame = window.requestAnimationFrame(flush);
+        else flush();
+        break;
+      }
+
+      case 'plan':
+        this.patchStreaming(run, (msg) => ({ ...msg, plan: event.steps }));
+        break;
+
+      case 'tool_update':
+      case 'tool_call_started':
+        this.patchStreaming(run, (msg) => ({
+          ...msg,
+          tools: mergeTool(msg.tools ?? [], event.tool),
+        }));
+        break;
+
+      case 'tool_call_finished':
+        this.patchStreaming(run, (msg) => ({
+          ...msg,
+          tools: (msg.tools ?? []).map((t) =>
+            t.id === event.id
+              ? {
+                  ...t,
+                  status: event.status,
+                  duration: event.duration ?? t.duration,
+                  summary: event.summary ?? t.summary,
+                  body: event.body ?? t.body,
+                }
+              : t,
+          ),
+        }));
+        break;
+
+      case 'confirm_request':
+        if (!event.requestId || chat.messages[id].some(msg => msg.approval?.requestId === event.requestId)) return;
+        this.patchStreaming(run, (msg) => ({
+          ...msg,
+          approval: {
+            requestId: event.requestId,
+            tool: event.tool,
+            why: event.why,
+            command: event.command,
+            paths: event.paths,
+            scope: event.scope,
+            hint: event.hint,
+          },
+        }));
+        this.updateChat(agentId, { approvals: chat.approvals + 1 });
+        if (agentId === this.state.agentId) {
+          if (id === chat.activeId && this.state.view === 'chat') this.set({ inspector: this.showInspector(id) || this.state.inspector, inspTab: 'run' });
+          this.toast(`${event.tool} 需要授权`);
+        }
+        break;
+
+      case 'message_done': {
+        this.patchStreaming(run, (msg) => ({
+          ...msg,
+          // 斜杠命令与不流式的回复只有 content，没有 token 流；此时用它兜底
+          text: msg.text || event.content || msg.text,
+          streaming: false,
+          meta: event.meta ?? '已完成',
+        }));
+        const next = run.queue.shift();
+        if (next) {
+          this.startTurn(run, next);
+          break;
+        }
+        this.runs.delete(runKey(agentId, id));
+        const pending = this.chat(agentId).messages[id].some(msg => msg.approval && !msg.approval.resolution);
+        this.updateChat(agentId, {
+          sessions: chat.sessions.map(item => item.id === id ? {
+            ...item, state: pending ? 'wait' : 'done', preview: pending ? '等你处理审批' : '已完成', time: '刚刚',
+          } : item),
+        });
+        if (this.state.live && agentId === this.state.agentId && this.sessionTimer === null) {
+          this.sessionTimer = window.setTimeout(() => {
+            this.sessionTimer = null;
+            if (!this.disposed && this.state.conn === 'ready' && this.state.agentId === agentId) void this.load('sessions');
+          }, 600);
+        }
+        break;
+      }
+      case 'error':
+        this.failRun(run, event.message);
+        break;
+      case 'session_bound':
+        run.chatId = event.chatId;
+        this.updateChat(agentId, {
+          sessions: chat.sessions.map(item => item.id === id ? { ...item, chatId: event.chatId } : item),
+        });
+        break;
+      case 'agent_stage':
+        this.patchStreaming(run, msg => ({ ...msg, meta: `${event.stage} · ${event.percent}%` }));
+        break;
+    }
+  }
+}
+
+export const store = new Store();
+
+export function useApp(): AppState {
+  return useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
+}

@@ -1,0 +1,8 @@
+node_modules/
+dist/
+.vite/
+src-tauri/target/
+src-tauri/gen/
+# sidecar 由 scripts/prepare-sidecar.sh 从主仓 target/ 复制，不入库
+src-tauri/binaries/
+*.log

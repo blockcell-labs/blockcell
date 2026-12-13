@@ -1,0 +1,314 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { useMenuFocus } from '../components/focus';
+import { Icon } from '../components/icons';
+import { store, useApp } from '../lib/store';
+import { listModel } from '../lib/view-meta';
+import { desktopSession, readAgents, matchesHistory } from '../lib/history';
+import type { ViewId } from '../lib/types';
+
+const PLACEHOLDER: Record<ViewId, string> = {
+  chat: '搜索会话或已加载内容',
+  tasks: '搜索任务',
+  dashboard: '搜索智能体',
+  evolution: '搜索提案',
+  skills: '搜索技能',
+  memory: '搜索记忆',
+  files: '搜索当前目录',
+  cron: '搜索任务',
+  about: '搜索章节',
+  settings: '搜索设置分组',
+};
+
+export function ContextList() {
+  const app = useApp();
+  const query = app.pageQuery;
+  const [menu, setMenu] = useState<{ id: string; x: number; y: number } | null>(null);
+  const [editing, setEditing] = useState<{ id: string; value: string } | null>(null);
+  const [agentMenu, setAgentMenu] = useState(false);
+  const editRef = useRef<HTMLInputElement>(null);
+  const agents = useMemo(() => readAgents(app.config), [app.config]);
+  const agent = agents.find((a) => a.id === app.agentId) ?? agents[0];
+
+  const isChat = app.view === 'chat';
+  const model = isChat ? null : listModel(app.view, app);
+  const mainSearch = app.view === 'skills' || app.view === 'memory';
+  const filterGroups = ['dashboard', 'settings', 'about', 'files'].includes(app.view);
+  const rows = (model?.rows ?? []).filter(row => !filterGroups || store.matchesPageQuery(row.name, row.meta));
+  const sessions = useMemo(() => {
+    const term = query.trim().toLowerCase();
+    return !term || !isChat ? app.sessions : app.sessions.filter(session =>
+      session.title.toLowerCase().includes(term) || matchesHistory(app.messages[session.id], term));
+  }, [app.sessions, app.messages, query, isChat]);
+  const sessionsLoad = app.loads.sessions;
+
+  useEffect(() => {
+    if (editing) editRef.current?.select();
+  }, [editing]);
+
+  const sessionMenuRef = useMenuFocus(!!menu, () => setMenu(null));
+  const agentMenuRef = useMenuFocus(agentMenu, () => setAgentMenu(false));
+
+  function commitRename(): void {
+    if (!editing) return;
+    const value = editing.value.trim();
+    const id = editing.id;
+    setEditing(null);
+    if (value) void store.renameSession(id, value);
+  }
+
+  return (
+    <aside className="list" aria-label="上下文列表">
+      <div className="list-head">
+        <button
+          className={`agent-switch${agentMenu ? ' open' : ''}`}
+          aria-haspopup="listbox"
+          aria-expanded={agentMenu}
+          onClick={(e) => {
+            e.stopPropagation();
+            e.currentTarget.focus();
+            setAgentMenu((v) => !v);
+          }}
+          title={agents.length > 1 ? '切换智能体' : '只有一个智能体；在设置里加 agents.list 后这里可选'}
+        >
+          <span className="cell">
+            <Icon name="i-cell" />
+          </span>
+          <span className="txt">
+            <b>{agent?.name ?? app.agentId}</b>
+            <span>{app.gatewayKind === 'mock' ? '演示数据' : app.conn === 'ready' ? '已连接网关' : '网关未连接'}</span>
+          </span>
+          <Icon name="i-chev-d" className="ico chev" />
+        </button>
+
+        {agentMenu && (
+          <div
+            className="ctx-menu agent-menu"
+            role="listbox"
+            aria-label="选择智能体"
+            tabIndex={-1}
+            ref={agentMenuRef}
+            onClick={(e) => e.stopPropagation()}
+            onMouseDown={(e) => e.stopPropagation()}
+          >
+            {agents.map((item) => (
+              <button
+                key={item.id}
+                role="option"
+                aria-selected={item.id === app.agentId}
+                className={item.id === app.agentId ? 'on' : ''}
+                onClick={() => {
+                  setAgentMenu(false);
+                  store.setAgent(item.id);
+                }}
+              >
+                <Icon name={item.id === app.agentId ? 'i-check' : 'i-cell'} />
+                <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                  {item.name}
+                </span>
+                {item.model && (
+                  <span style={{ color: 'var(--fg-3)', fontSize: 9.5, fontFamily: 'var(--mono)' }}>
+                    {item.model}
+                  </span>
+                )}
+              </button>
+            ))}
+            {app.gatewayKind === 'mock' && (
+              <div className="agent-menu-hint">演示模式只有 default；连上网关后按 agents.list 列出</div>
+            )}
+          </div>
+        )}
+
+        {!mainSearch && <label className="search">
+          <Icon name="i-search" />
+          <input
+            id="listSearch"
+            type="search"
+            value={query}
+            placeholder={PLACEHOLDER[app.view]}
+            onChange={(e) => store.setPageQuery(e.target.value)}
+          />
+          <span className="kbd">⌘F</span>
+        </label>}
+
+        {isChat && (
+          <button className="new-session" onClick={() => store.newSession()}>
+            <Icon name="i-plus" />
+            新建会话
+            <span className="kbd" style={{ background: 'transparent', border: 0, color: '#fff9' }}>
+              ⌘N
+            </span>
+          </button>
+        )}
+      </div>
+
+      <div className="list-label">
+        <span id="listLabel">{isChat ? '最近会话' : (model?.label ?? '')}</span>
+        <span style={{ fontFamily: 'var(--mono)', fontSize: 9.5 }}>
+          {isChat ? sessions.length : rows.length}
+        </span>
+      </div>
+
+      <div className="list-scroll" id="ctxList">
+        {isChat && app.live && sessionsLoad.loading && app.sessions.length === 0 && (
+          <div style={{ padding: '8px 9px', display: 'flex', flexDirection: 'column', gap: 7 }}>
+            {[0, 1, 2, 3, 4].map((i) => (
+              <div className="sk" key={i} style={{ height: 34 }} />
+            ))}
+          </div>
+        )}
+
+        {isChat &&
+          sessions.map((s) => {
+            const renaming = editing?.id === s.id;
+            return (
+              <button
+                key={s.id}
+                className={`sess${app.activeId === s.id ? ' active' : ''}`}
+                onClick={() => !renaming && store.selectSession(s.id)}
+                onDoubleClick={() => setEditing({ id: s.id, value: s.title })}
+                onKeyDown={(e) => {
+                  if (renaming || (e.key !== 'ContextMenu' && !(e.shiftKey && e.key === 'F10'))) return;
+                  e.preventDefault();
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  setMenu({ id: s.id, x: rect.left + 20, y: rect.bottom });
+                }}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  // 必须拦住冒泡：window 上的「点别处关菜单」监听是在本次渲染后才挂上的，
+                  // 不拦的话同一个 contextmenu 事件会立刻把刚开的菜单关掉。
+                  e.stopPropagation();
+                  e.currentTarget.focus();
+                  setMenu({ id: s.id, x: e.clientX, y: e.clientY });
+                }}
+                title="双击改名，右键更多操作"
+              >
+                <span className={`st ${s.state}`} />
+                <span className="s-txt">
+                  {renaming ? (
+                    <input
+                      ref={editRef}
+                      className="rename-input"
+                      value={editing.value}
+                      onClick={(e) => e.stopPropagation()}
+                      onChange={(e) => setEditing({ id: s.id, value: e.target.value })}
+                      onBlur={commitRename}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          commitRename();
+                        }
+                        if (e.key === 'Escape') {
+                          e.preventDefault();
+                          setEditing(null);
+                        }
+                      }}
+                    />
+                  ) : (
+                    <b>{s.title}</b>
+                  )}
+                  <span>
+                    {s.state === 'wait' ? '等我处理 · ' : s.state === 'run' ? '运行中 · ' : ''}
+                    {!desktopSession(s) && `${s.channel}${s.accountId ? ` / ${s.accountId}` : ''} · `}{s.preview}
+                  </span>
+                </span>
+                <span className="time">{s.time}</span>
+              </button>
+            );
+          })}
+
+        {!isChat &&
+          rows.map((row, i) => {
+            const active = (model?.active ?? 'all') === row.id;
+            return (
+              <button
+                key={row.id}
+                className={`sess${active ? ' active' : ''}`}
+                onClick={() => {
+                  // 文件页的列表是目录索引，点了直接进目录；其它页写回筛选条件
+                  if (app.view === 'files') {
+                    const target = row.id === 'root' ? '.' : row.id.replace(/^dir-/, '');
+                    void store.openDir(target);
+                    return;
+                  }
+                  if (model?.filters) store.setFilter(app.view, row.id);
+                  else store.toast(`${row.name}：见页面内对应分组`);
+                }}
+              >
+                <span className="ci">
+                  <Icon name={row.icon} />
+                </span>
+                <span className="s-txt">
+                  <b>{row.name}</b>
+                  <span>{row.meta}</span>
+                </span>
+                {row.count !== undefined && i > 0 && <span className="time">{row.count}</span>}
+              </button>
+            );
+          })}
+
+
+        {isChat && sessions.length === 0 && !sessionsLoad.loading && (
+          <div className="p-empty">
+            {query ? '没有匹配的会话' : app.live ? '还没有会话，发一条消息就会新建' : '没有会话'}
+          </div>
+        )}
+
+        {!isChat && rows.length === 0 && (
+          <div className="p-empty">{query ? '没有匹配项' : '这一页还没有可列出的条目'}</div>
+        )}
+      </div>
+
+      {menu && (
+        <div
+          className="ctx-menu"
+          role="menu"
+          aria-label="会话菜单"
+          tabIndex={-1}
+          ref={sessionMenuRef}
+          style={{ left: Math.min(menu.x, window.innerWidth - 160), top: Math.min(menu.y, window.innerHeight - 100) }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            role="menuitem"
+            onClick={() => {
+              const target = app.sessions.find((s) => s.id === menu.id);
+              setMenu(null);
+              if (target) setEditing({ id: target.id, value: target.title });
+            }}
+          >
+            <Icon name="i-doc" /> 重命名
+          </button>
+          <button
+            role="menuitem"
+            className="danger"
+            onClick={() => {
+              const id = menu.id;
+              setMenu(null);
+              void store.deleteSession(id);
+            }}
+          >
+            <Icon name="i-x" /> 删除会话
+          </button>
+        </div>
+      )}
+
+      {/*
+        用量统计网关没有接口，真实模式下整块不显示 —— 留一个恒为 — 的进度条
+        只会让人以为坏了。演示模式才摆示例值。
+      */}
+      {!store.isLive && (
+        <div className="list-foot">
+          <div className="usage">
+            <div className="u-row">
+              <span>本周 token</span>
+              <b>412K / 2M</b>
+            </div>
+            <div className="bar">
+              <i style={{ width: '21%' }} />
+            </div>
+          </div>
+        </div>
+      )}
+    </aside>
+  );
+}

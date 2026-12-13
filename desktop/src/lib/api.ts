@@ -1,0 +1,651 @@
+/**
+ * 网关 HTTP 客户端。
+ *
+ * 只有三件事要小心：
+ *  1. 地址与 token 来自原生网关管理器或浏览器联调参数；
+ *     绝不按页面 host 猜。
+ *  2. 鉴权走 `Authorization: Bearer`。WS 走子协议，HTTP 走头 —— 两条路不能混。
+ *  3. 网关的错误响应是 `{error: "..."}` 或 `{status:"error",message:"..."}`，
+ *     统一拍平成 `ApiError.message`，视图层只认这一个字段。
+ */
+
+export class ApiError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
+let endpoint: { base: string; token: string } | null = null;
+const pending = new Set<AbortController>();
+
+export function resetApi(): void {
+  endpoint = null;
+  for (const controller of pending) controller.abort();
+  pending.clear();
+}
+
+export function configureApi(base: string, token: string): void {
+  if (endpoint?.base !== base || endpoint.token !== token) resetApi();
+  endpoint = { base: base.replace(/\/$/, ''), token };
+}
+
+export function apiReady(): boolean {
+  return endpoint !== null;
+}
+
+export interface RequestOptions {
+  method?: 'GET' | 'POST' | 'PUT' | 'DELETE';
+  body?: unknown;
+  /** 默认 8s；文件读写这类给长一点 */
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+async function request<T>(path: string, options: RequestOptions, consume: (response: Response) => Promise<T>): Promise<T> {
+  if (!endpoint) throw new ApiError(0, '未连接网关');
+  const controller = new AbortController();
+  pending.add(controller);
+  const abort = () => controller.abort();
+  let timedOut = false;
+  const timeout = window.setTimeout(() => { timedOut = true; abort(); }, options.timeoutMs ?? 8000);
+  if (options.signal?.aborted) abort();
+  else options.signal?.addEventListener('abort', abort, { once: true });
+  try {
+    const response = await fetch(`${endpoint.base}${path}`, {
+      method: options.method ?? 'GET',
+      headers: {
+        Authorization: `Bearer ${endpoint.token}`,
+        ...(options.body === undefined ? {} : { 'Content-Type': 'application/json' }),
+      },
+      body: options.body === undefined ? undefined : JSON.stringify(options.body),
+      signal: controller.signal,
+    });
+    controller.signal.throwIfAborted();
+    if (!response.ok) throw await toError(response);
+    const result = await consume(response);
+    controller.signal.throwIfAborted();
+    return result;
+  } catch (error) {
+    if (controller.signal.aborted) throw new ApiError(0, timedOut ? '网关响应超时' : '请求已取消');
+    if (error instanceof ApiError) throw error;
+    throw new ApiError(0, error instanceof Error ? error.message : '网络错误');
+  } finally {
+    pending.delete(controller);
+    options.signal?.removeEventListener('abort', abort);
+    window.clearTimeout(timeout);
+  }
+}
+
+async function toError(res: Response): Promise<ApiError> {
+  let message = `${res.status} ${res.statusText}`;
+  try {
+    const text = await res.text();
+    if (text) {
+      try {
+        const body = JSON.parse(text) as { error?: unknown; message?: unknown };
+        const detail = body.error ?? body.message;
+        if (typeof detail === 'string' && detail.trim()) message = detail;
+      } catch {
+        message = text.slice(0, 200);
+      }
+    }
+  } catch {
+    /* 读不出 body 就用状态码 */
+  }
+  return new ApiError(res.status, message);
+}
+
+export async function api<T>(path: string, options: RequestOptions = {}): Promise<T> {
+  return request(path, options, async response => {
+    if (response.status === 204) return undefined as T;
+    const text = await response.text();
+    if (!text) return undefined as T;
+    try {
+      return JSON.parse(text) as T;
+    } catch {
+      throw new ApiError(response.status, '网关返回了非 JSON 响应');
+    }
+  });
+}
+
+/**
+ * 二进制下载。下载地址本身要带 `Authorization` 头，`<a download>` 设不了头，
+ * 所以先 fetch 成 Blob 再由前端触发保存。
+ */
+export async function apiBlob(path: string, options: RequestOptions = {}): Promise<Blob> {
+  return request(path, { timeoutMs: 60000, ...options }, response => response.blob());
+}
+
+/* ------------------------------------------------------------------ */
+/* 类型：只声明桌面端实际用到的字段，其余忽略                            */
+/* ------------------------------------------------------------------ */
+
+export interface HealthResponse {
+  status: string;
+  model: string;
+  uptime_secs: number;
+  version: string;
+}
+
+export interface TaskInfo {
+  id: string;
+  label: string;
+  task_description: string;
+  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+  created_at: string;
+  started_at: string | null;
+  completed_at: string | null;
+  progress: string | null;
+  result: string | null;
+  error: string | null;
+  origin_channel: string;
+  origin_account_id?: string | null;
+  origin_chat_id: string;
+  agent_id: string | null;
+  agent_type: string | null;
+  one_shot: boolean;
+}
+
+export interface TasksResponse {
+  queued: number;
+  running: number;
+  completed: number;
+  failed: number;
+  tasks: TaskInfo[];
+}
+
+export interface SessionEntry {
+  id: string;
+  account_id?: string | null;
+  legacy_id?: string;
+  name: string;
+  agent_id: string;
+  channel: string;
+  chat_id: string;
+  message_count: number;
+  updated_at: string;
+}
+
+export interface SessionsResponse {
+  sessions: SessionEntry[];
+  total: number;
+  next_cursor: string | null;
+}
+
+export interface ProviderPreset { name: string; apiType: string; apiBase: string }
+export interface ProviderProbe {
+  provider: string; model: string; api_type: string; api_base?: string; api_key: string; proxy?: string;
+}
+
+export interface SessionMessage {
+  role: string;
+  content: unknown;
+  media?: unknown;
+  outcome?: string | null;
+  tool_calls?: unknown;
+  tool_call_id?: string | null;
+  reasoning_content?: string | null;
+}
+
+export interface SessionDetail {
+  session_id: string;
+  account_id?: string | null;
+  channel: string;
+  chat_id: string;
+  agent_id: string;
+  messages: SessionMessage[];
+}
+
+export interface SkillEntry {
+  name: string;
+  description: string;
+  category: string;
+  enabled: boolean;
+  source: string;
+  has_md: boolean;
+  has_py: boolean;
+  has_rhai: boolean;
+  meta?: { triggers?: string[]; requires?: { bins?: string[]; env?: string[] } };
+}
+
+export interface SkillsResponse {
+  count: number;
+  skills: SkillEntry[];
+}
+
+export interface TogglesResponse {
+  skills: Record<string, boolean>;
+  tools: Record<string, boolean>;
+}
+
+export interface MemoryItem {
+  id: string;
+  scope: string;
+  type: string;
+  title: string | null;
+  summary: string | null;
+  content: string;
+  importance: number;
+  tags: string[];
+  source: string | null;
+  channel: string | null;
+  created_at: string;
+  access_count: number;
+}
+
+export interface MemoryEntry {
+  item: MemoryItem;
+  score: number;
+}
+
+export interface MemoryStats {
+  total_active: number;
+  short_term: number;
+  long_term: number;
+  deleted_in_recycle_bin: number;
+  vector: {
+    backend: string | null;
+    enabled: boolean;
+    healthy: boolean | null;
+    pending_upserts: number;
+    pending_deletes: number;
+    pending_operations: number;
+  };
+}
+
+export interface FileEntry {
+  name: string;
+  path: string;
+  is_dir: boolean;
+  size: number;
+  type: string;
+  modified: string;
+}
+
+export interface FilesResponse {
+  error?: string;
+  path: string;
+  count: number;
+  entries: FileEntry[];
+}
+
+export interface CronJob {
+  id: string;
+  name: string;
+  enabled: boolean;
+  schedule: {
+    kind: 'cron' | 'every' | 'at';
+    expr?: string;
+    everyMs?: number;
+    atMs?: number;
+    tz?: string;
+    runImmediately?: boolean;
+  };
+  payload: {
+    kind: string;
+    message?: string;
+    deliver?: boolean;
+    channel?: string | null;
+    to?: string | null;
+    skillName?: string | null;
+  };
+  state: { nextRunAtMs?: number | null; lastRunAtMs?: number | null; lastStatus?: string | null };
+  createdAtMs: number;
+  updatedAtMs: number;
+  deleteAfterRun?: boolean;
+}
+
+export interface CronResponse {
+  count: number;
+  jobs: CronJob[];
+}
+
+export interface EvolutionRecord {
+  id: string;
+  skill_name: string;
+  status: string;
+  attempt: number;
+  created_at: number;
+  updated_at: number;
+  /**
+   * 网关把触发原因存成枚举对象，形如 `{ ManualRequest: { description: "…" } }`。
+   * 声明成 unknown 由 adapt.ts 归一成一句话，别当字符串直接用（会渲染成 [object Object]）。
+   */
+  context?: { trigger?: unknown; reason?: string; session_id?: string };
+  patch?: { summary?: string; diff?: string } | null;
+  audit?: { passed?: boolean; summary?: string } | null;
+}
+
+export interface EvolutionResponse {
+  count: number;
+  records: EvolutionRecord[];
+}
+
+/**
+ * 工具进化记录（`/v1/evolution/tool-evolutions`）。
+ * 和技能进化是两套东西：这里改的是「工具实现」（生成的 shell/python 脚本），
+ * 主键是 `capability_id`，状态枚举也不同（`CoreEvolutionStatus`）。
+ */
+export interface ToolEvolutionRecord {
+  id: string;
+  capability_id: string;
+  status: string;
+  attempt: number;
+  max_attempts: number;
+  created_at: number;
+  updated_at: number;
+  description: string;
+  artifact_path?: string | null;
+  compile_output?: string | null;
+  source_code?: string | null;
+  validation?: { passed?: boolean; checks?: unknown } | null;
+  feedback_history?: { attempt: number; stage?: string; feedback: string }[];
+}
+
+export interface ToolEvolutionResponse {
+  count: number;
+  records: ToolEvolutionRecord[];
+}
+
+export interface EvolutionSummary {
+  inventory: { builtin_skills: number; user_skills: number; registered_tools: number };
+  skill_evolution: { total: number; active: number; completed: number; failed: number };
+  tool_evolution: { total: number; active: number; completed: number; failed: number };
+}
+
+export interface StatsResponse {
+  active_tasks: number;
+  memory_items: number;
+  tools_count: number;
+  model: string;
+  uptime_secs: number;
+  tasks: { queued: number; running: number; completed: number; failed: number };
+  ghost: Record<string, number | Record<string, number>>;
+}
+
+/** 网关 config 是全量对象，桌面端只读写下面这些路径，其余原样回传 */
+export type ConfigDocument = Record<string, unknown> & { readonly _revision: string };
+
+export interface ChannelStatus {
+  name: string;
+  active: boolean;
+  detail: string;
+}
+
+/** 通道的一个可编辑字段。secret 的值读回来是 `********`，原样回传表示「不改」 */
+export interface ChannelField {
+  key: string;
+  label: string;
+  secret: boolean;
+  value: string;
+}
+
+/** GET /v1/channels —— 比 /v1/channels/status 多出可编辑字段与启停开关 */
+export interface ChannelInfo {
+  id: string;
+  name: string;
+  icon?: string;
+  configured: boolean;
+  enabled: boolean;
+  ownerAgent?: string;
+  defaultAccountId?: string;
+  accounts?: string[];
+  listeners?: string[];
+  listenerCount?: number;
+  fields: ChannelField[];
+}
+
+/** 已注册工具的展示信息，`visibility` 决定它是否出现在模型的可选集里 */
+export interface ToolEntry {
+  name: string;
+  description?: string;
+  visibility?: string;
+  group?: string;
+  order?: number;
+}
+
+/** 人格文件（工作区根目录下的 AGENTS.md / SOUL.md / USER.md） */
+export interface PersonaFile {
+  name: string;
+  exists: boolean;
+  content: string;
+  size: number;
+}
+
+export interface RawConfigResponse {
+  status: string;
+  path: string;
+  content: string;
+  revision: string;
+  message?: string;
+}
+
+export interface ConfigSaveResult {
+  status: 'ok';
+  message: string;
+  revision: string;
+}
+
+function requireRevision(value: unknown): asserts value is string {
+  if (typeof value !== 'string' || !value.trim()) {
+    throw new Error('缺少有效的配置版本，请重新读取配置');
+  }
+}
+
+async function writeConfig(
+  path: string,
+  body: ConfigDocument | { content: string; revision: string },
+  timeoutMs?: number,
+): Promise<ConfigSaveResult> {
+  const result = await api<WriteResult>(path, { method: 'PUT', body, timeoutMs });
+  if (result?.status !== 'ok') {
+    throw new Error(result?.message || result?.error || '配置保存失败');
+  }
+  requireRevision(result.revision);
+  return { status: 'ok', message: result.message ?? '', revision: result.revision };
+}
+
+/** 网关的写接口普遍是「HTTP 200 + status:error」，调用方必须看 status */
+export interface WriteResult {
+  status?: string;
+  message?: string;
+  error?: string;
+  [key: string]: unknown;
+}
+
+/* ------------------------------------------------------------------ */
+/* 端点                                                                */
+/* ------------------------------------------------------------------ */
+
+function scoped(path: string, agent: string): string {
+  return `${path}${path.includes('?') ? '&' : '?'}agent=${encodeURIComponent(agent)}`;
+}
+
+interface CronReceipt { status?: string; job_id?: string; error?: string; enabled?: boolean }
+
+export const API = {
+  health: () => api<HealthResponse>('/v1/health', { timeoutMs: 3000 }),
+  stats: () => api<StatsResponse>('/v1/stats'),
+
+  tasks: (agent = 'default') => api<TasksResponse>(scoped('/v1/tasks', agent)),
+  task: (id: string, agent = 'default') => api<{ task: TaskInfo }>(scoped(`/v1/tasks/${encodeURIComponent(id)}`, agent)),
+  cancelTask: (id: string, agent = 'default') =>
+    api<{ status: string; task_id: string; error?: string }>(scoped(`/v1/tasks/${encodeURIComponent(id)}/cancel`, agent), { method: 'POST' }),
+  deleteTask: (id: string, agent = 'default') =>
+    api<{ status: string; task_id: string; error?: string }>(scoped(`/v1/tasks/${encodeURIComponent(id)}`, agent), { method: 'DELETE' }),
+
+  sessions: (limit = 100, agent = 'default') => api<SessionsResponse>(scoped(`/v1/sessions?limit=${limit}`, agent)),
+  session: (id: string, agent = 'default') => api<SessionDetail>(scoped(`/v1/sessions/${encodeURIComponent(id)}`, agent), { timeoutMs: 15000 }),
+  renameSession: (id: string, name: string, agent = 'default') =>
+    api<{ status: string }>(scoped(`/v1/sessions/${encodeURIComponent(id)}/rename`, agent), {
+      method: 'PUT',
+      body: { name },
+    }),
+  deleteSession: (id: string, agent = 'default') =>
+    api<{ status: string }>(scoped(`/v1/sessions/${encodeURIComponent(id)}`, agent), { method: 'DELETE' }),
+
+  skills: () => api<SkillsResponse>('/v1/skills'),
+  deleteSkill: (name: string) =>
+    api<{ status: string }>(`/v1/skills/${encodeURIComponent(name)}`, { method: 'DELETE' }),
+  hubSkills: (q = '') => api<{ skills: unknown[] }>(`/v1/hub/skills?q=${encodeURIComponent(q)}`),
+  installHubSkill: (name: string) =>
+    api<{ status: string }>(`/v1/hub/skills/${encodeURIComponent(name)}/install`, { method: 'POST' }),
+
+  toggles: () => api<TogglesResponse>('/v1/toggles'),
+  setToggle: (category: 'skills' | 'tools', name: string, enabled: boolean) =>
+    api<{ status: string }>('/v1/toggles', {
+      method: 'PUT',
+      body: { category, name, enabled },
+    }),
+
+  memory: (params: { q?: string; scope?: string; limit?: number; agent?: string } = {}) => {
+    const search = new URLSearchParams();
+    if (params.q) search.set('q', params.q);
+    if (params.scope) search.set('scope', params.scope);
+    // 不传 agent 时网关用隐式 default，传了才走 agent 独立记忆库
+    if (params.agent) search.set('agent', params.agent);
+    search.set('limit', String(params.limit ?? 50));
+    return api<MemoryEntry[]>(`/v1/memory?${search.toString()}`);
+  },
+  memoryStats: (agent?: string) =>
+    api<MemoryStats>(`/v1/memory/stats${agent ? `?agent=${encodeURIComponent(agent)}` : ''}`),
+  deleteMemory: (id: string, agent = 'default') =>
+    api<WriteResult>(scoped(`/v1/memory/${encodeURIComponent(id)}`, agent), { method: 'DELETE' }),
+
+  files: (path = '.', agent = 'default') => api<FilesResponse>(scoped(`/v1/files?path=${encodeURIComponent(path)}`, agent)),
+  fileContent: (path: string, agent = 'default') =>
+    api<{ path: string; encoding: string; content: string; mime_type: string }>(
+      scoped(`/v1/files/content?path=${encodeURIComponent(path)}`, agent), { timeoutMs: 15000 }),
+  uploadFile: (path: string, content: string, agent: string, signal?: AbortSignal) =>
+    api<{ status: string; path: string; error?: string }>(scoped('/v1/files/upload', agent), {
+      method: 'POST',
+      body: { path, content, encoding: 'base64', create_only: true },
+      signal,
+      timeoutMs: 30000,
+    }),
+  fileBlob: (path: string, agent = 'default') =>
+    apiBlob(scoped(`/v1/files/download?path=${encodeURIComponent(path)}`, agent)),
+
+  cron: (agent: string) => api<CronResponse>(scoped('/v1/cron', agent)),
+  createCron: (body: {
+    name: string;
+    message: string;
+    cron_expr?: string;
+    every_seconds?: number;
+    at_ms?: number;
+    deliver?: boolean;
+  }, agent: string) => api<CronReceipt>(scoped('/v1/cron', agent), { method: 'POST', body }),
+  setCronEnabled: (id: string, enabled: boolean, agent: string) =>
+    api<CronReceipt>(scoped(`/v1/cron/${encodeURIComponent(id)}`, agent), {
+      method: 'PUT',
+      body: { enabled },
+    }),
+  deleteCron: (id: string, agent: string) =>
+    api<CronReceipt>(scoped(`/v1/cron/${encodeURIComponent(id)}`, agent), { method: 'DELETE' }),
+  runCron: (id: string, agent: string) =>
+    api<CronReceipt>(scoped(`/v1/cron/${encodeURIComponent(id)}/run`, agent), { method: 'POST' }),
+
+  evolution: () => api<EvolutionResponse>('/v1/evolution'),
+  toolEvolutions: () => api<ToolEvolutionResponse>('/v1/evolution/tool-evolutions'),
+  evolutionSummary: () => api<EvolutionSummary>('/v1/evolution/summary'),
+  // 网关这两个字段都是必填（缺一个就是 422），别传空 body
+  triggerEvolution: (body: { skill_name: string; description: string }) =>
+    api<{ status?: string; error?: string }>('/v1/evolution/trigger', { method: 'POST', body }),
+  stopEvolution: (id: string) =>
+    api<{ status: string }>(`/v1/evolution/${encodeURIComponent(id)}/stop`, { method: 'POST' }),
+  resumeEvolution: (id: string) =>
+    api<{ status: string }>(`/v1/evolution/${encodeURIComponent(id)}/resume`, { method: 'POST' }),
+  deleteEvolution: (id: string) =>
+    api<{ status: string }>(`/v1/evolution/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  config: async () => {
+    const doc = await api<ConfigDocument>('/v1/config');
+    requireRevision(doc?._revision);
+    return doc;
+  },
+  saveConfig: async (config: ConfigDocument) => {
+    requireRevision(config._revision);
+    return writeConfig('/v1/config', config);
+  },
+  reloadConfig: () => api<{ status: string }>('/v1/config/reload', { method: 'POST' }),
+  providerPresets: () => api<ProviderPreset[]>('/v1/config/provider-presets'),
+  testProvider: (body: ProviderProbe) =>
+    api<{ ok?: boolean; status?: string; message?: string; error?: string }>(
+      '/v1/config/test-provider',
+      { method: 'POST', body, timeoutMs: 30000 },
+    ),
+
+  channelsStatus: () => api<{ channels: ChannelStatus[] }>('/v1/channels/status'),
+  /** 带可编辑字段的通道清单；secret 字段读回来是掩码 */
+  channels: () => api<{ channels: ChannelInfo[] }>('/v1/channels'),
+  /**
+   * 改通道字段或启停。`fields` 只传要改的键；值为 `********` 时网关跳过（保留原密钥）。
+   * 网关写的是 config.json5，通道要重启网关才真正重新连接。
+   */
+  channelUpdate: (id: string, body: { fields: Record<string, string>; enabled?: boolean }) =>
+    api<WriteResult>(`/v1/channels/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body,
+      timeoutMs: 15000,
+    }),
+
+  tools: () => api<{ tools: ToolEntry[]; count: number }>('/v1/tools'),
+
+  /**
+   * 从任意 URL 装一个外部技能（zip 包或 SKILL.md 链接）。
+   * 网关会做 SSRF 校验，失败也返回 200 + `{status:"error"}`。
+   */
+  installSkillExternal: (url: string) =>
+    api<WriteResult>('/v1/skills/install-external', {
+      method: 'POST',
+      body: { url },
+      timeoutMs: 120000,
+    }),
+
+  /**
+   * 新建记忆走 `memory_upsert` 工具，只有 `content` 必填。
+   * `scope` 只支持 `short_term`（长期记忆由抽取流程写，不给人手填）。
+   */
+  createMemory: (body: {
+    content: string;
+    type?: string;
+    title?: string;
+    summary?: string;
+    tags?: string[];
+    importance?: number;
+    dedup_key?: string;
+    expires_in_days?: number;
+    scope?: 'short_term';
+  }, agent = 'default') => api<WriteResult>(scoped('/v1/memory', agent), { method: 'POST', body, timeoutMs: 15000 }),
+
+  personaFiles: () => api<{ files: PersonaFile[] }>('/v1/persona/files'),
+  savePersona: (name: string, content: string) =>
+    api<WriteResult>('/v1/persona/file', {
+      method: 'PUT',
+      body: { name, content },
+      timeoutMs: 15000,
+    }),
+
+  /**
+   * 原始 config.json5 文本。`PUT` 只收整篇文本，服务端会先跑
+   * `validate_config_for_startup`，校验不过不会落盘。
+   */
+  configRaw: async () => {
+    const snapshot = await api<RawConfigResponse>('/v1/config/raw', { timeoutMs: 15000 });
+    if (snapshot?.status !== 'ok' || typeof snapshot.content !== 'string') {
+      throw new Error(snapshot?.message || '无法读取原始配置');
+    }
+    requireRevision(snapshot.revision);
+    return snapshot;
+  },
+  saveConfigRaw: async (content: string, revision: string) => {
+    requireRevision(revision);
+    return writeConfig('/v1/config/raw', { content, revision }, 20000);
+  },
+
+  alerts: () => api<{ rules: unknown[]; count: number }>('/v1/alerts'),
+};

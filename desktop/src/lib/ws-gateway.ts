@@ -1,0 +1,336 @@
+import type { ChatRequest, ConnState, Gateway, GatewayEvent } from './types';
+
+import { isTauri } from './tauri';
+import { decodeTool } from './tool-events';
+
+export function hasGatewayTarget(): boolean {
+  return isTauri() || window.__BLOCKCELL__ !== undefined || new URLSearchParams(location.search).has('gw');
+}
+
+type Target = { url: string; token: string };
+
+export async function resolveGatewayTarget(): Promise<Target> {
+  const native = isTauri();
+  const config = native
+    ? await (await import('@tauri-apps/api/core')).invoke<NonNullable<Window['__BLOCKCELL__']>>('ensure_gateway')
+    : window.__BLOCKCELL__;
+  if (native || config !== undefined) {
+    if (config?.error) throw new Error(config.error);
+    if (!config?.wsUrl || !/^wss?:\/\//i.test(config.wsUrl)) throw new Error('网关地址不合法');
+    return { url: new URL(config.wsUrl).href, token: config.token ?? '' };
+  }
+  const params = new URLSearchParams(location.search);
+  const port = params.get('gw') ?? '';
+  const token = params.get('token') ?? '';
+  if (port === 'same' && ['http:', 'https:'].includes(location.protocol)) {
+    const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    return { url: `${protocol}//${location.host}/v1/ws`, token };
+  }
+  if (!/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65535) throw new Error('网关端口不合法');
+  return { url: `ws://127.0.0.1:${Number(port)}/v1/ws`, token };
+}
+
+/**
+ * 网关只认两种鉴权：`Authorization: Bearer <token>`（浏览器里设不了）和
+ * WebSocket 子协议 `blockcell-auth.<hex(token)>`。见
+ * bin/blockcell/src/commands/gateway/websocket.rs::token_from_websocket_protocol。
+ * 用 query 传 token 网关是不看的，所以这里必须走子协议。
+ */
+function authProtocol(token: string): string {
+  if (!token) return '';
+  const bytes = new TextEncoder().encode(token);
+  let hex = '';
+  for (const byte of bytes) hex += byte.toString(16).padStart(2, '0');
+  return `blockcell-auth.${hex}`;
+}
+
+/** 探活：ws://h:p/v1/ws → http://h:p/v1/health，顺带把 health 的 JSON 带回来 */
+export async function probeGateway(
+  wsUrl: string,
+  signal: AbortSignal,
+  timeoutMs = 3000,
+): Promise<{ ok: boolean; health: GatewayHealth | null }> {
+  let health: string;
+  try {
+    const url = new URL(wsUrl);
+    url.protocol = url.protocol === 'wss:' ? 'https:' : 'http:';
+    url.pathname = '/v1/health';
+    url.search = '';
+    health = url.toString();
+  } catch {
+    return { ok: false, health: null };
+  }
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  signal.addEventListener('abort', abort, { once: true });
+  const timer = window.setTimeout(abort, timeoutMs);
+  try {
+    const res = await fetch(health, { signal: controller.signal });
+    if (!res.ok) return { ok: false, health: null };
+    const body = (await res.json().catch(() => null)) as GatewayHealth | null;
+    return { ok: body?.status === 'ok', health: body };
+  } catch {
+    return { ok: false, health: null };
+  } finally {
+    signal.removeEventListener('abort', abort);
+    window.clearTimeout(timer);
+  }
+}
+
+/** GET /v1/health 的字段（bin/blockcell/src/commands/gateway.rs::handle_health） */
+export interface GatewayHealth {
+  status?: string;
+  model?: string;
+  uptime_secs?: number;
+  version?: string;
+}
+
+type Listener<T> = (value: T) => void;
+
+export class WsGateway implements Gateway {
+  readonly kind = 'ws' as const;
+  state: ConnState = 'connecting';
+
+  private socket: WebSocket | null = null;
+  private handshake: number | null = null;
+  private readonly eventListeners = new Set<Listener<GatewayEvent>>();
+  private readonly stateListeners = new Set<Listener<ConnState>>();
+  private closedByUser = false;
+  private attempt = 0;
+  private retryTimer: number | null = null;
+  /** 最近一次失败的可读原因，store 用它给出可操作提示 */
+  lastError = '';
+
+  constructor(private target: Target, private readonly refresh: () => Promise<Target>) {}
+
+  connect(): void {
+    if (this.socket || this.retryTimer !== null || this.closedByUser) return;
+    this.open();
+  }
+
+  private clearHandshake(): void {
+    if (this.handshake !== null) window.clearTimeout(this.handshake);
+    this.handshake = null;
+  }
+
+  private open(): void {
+    let socket: WebSocket;
+    try {
+      const auth = authProtocol(this.target.token);
+      socket = new WebSocket(this.target.url, auth ? [auth] : []);
+    } catch {
+      this.scheduleRetry();
+      return;
+    }
+    this.socket = socket;
+    let openedAt: number | undefined;
+    this.handshake = window.setTimeout(() => {
+      if (socket !== this.socket) return;
+      this.socket = null;
+      this.clearHandshake();
+      socket.close();
+      this.scheduleRetry('连接超时');
+    }, 10000);
+
+    socket.addEventListener('open', () => {
+      if (socket !== this.socket) return;
+      this.clearHandshake();
+      this.lastError = '';
+      openedAt = Date.now();
+      this.setState('ready');
+    });
+    socket.addEventListener('message', (ev) => {
+      if (socket !== this.socket || typeof ev.data !== 'string') return;
+      const parsed = parseEvent(ev.data);
+      if (parsed) this.eventListeners.forEach((cb) => cb(parsed));
+    });
+    socket.addEventListener('close', (ev) => {
+      if (socket !== this.socket) return;
+      this.clearHandshake();
+      this.socket = null;
+      if (this.closedByUser) return;
+      if (openedAt !== undefined && Date.now() - openedAt >= 10000) this.attempt = 0;
+      // 4401 = token 不对。重连没有意义，直接停在错误态让人看到。
+      if (ev.code === 4401) {
+        this.lastError = '鉴权失败（4401）：请检查网关令牌';
+        this.setState('error');
+        return;
+      }
+      this.scheduleRetry();
+    });
+  }
+
+  private scheduleRetry(reason = '连接已断开'): void {
+    if (this.closedByUser) return;
+    const delays = [1600, 3200, 6400, 8000];
+    const delay = delays[this.attempt++];
+    this.lastError = delay ? `${reason}，将自动重连` : `${reason}，请手动重试`;
+    this.setState('error');
+    if (!delay) return;
+    this.retryTimer = window.setTimeout(async () => {
+      if (this.retryTimer !== null) window.clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+      if (this.closedByUser) return;
+      try {
+        this.target = await this.refresh();
+        if (!this.closedByUser) this.open();
+      } catch {
+        this.scheduleRetry('网关暂不可用');
+      }
+    }, delay);
+  }
+
+  disconnect(): void {
+    this.closedByUser = true;
+    this.clearHandshake();
+    if (this.retryTimer !== null) window.clearTimeout(this.retryTimer);
+    this.retryTimer = null;
+    this.eventListeners.clear();
+    this.stateListeners.clear();
+    const socket = this.socket;
+    this.socket = null;
+    socket?.close();
+  }
+
+  get canSend(): boolean {
+    return this.state === 'ready' && this.socket?.readyState === WebSocket.OPEN;
+  }
+
+  private send(payload: unknown): void {
+    if (this.socket?.readyState !== WebSocket.OPEN) return;
+    this.socket.send(JSON.stringify(payload));
+  }
+
+  chat(req: ChatRequest): void {
+    const media = req.refs?.flatMap(ref => ref.kind === 'file' && ref.path ? [ref.path] : []);
+    this.send({
+      type: 'chat',
+      chat_id: req.chatId,
+      agent_id: req.agentId,
+      content: composeContent(req),
+      ...(media?.length ? { media } : {}),
+    });
+  }
+
+  cancel(chatId: string, agentId: string): void {
+    this.send({ type: 'cancel', chat_id: chatId, agent_id: agentId });
+  }
+
+  setPermission(agentId: string, chatId: string, changeId: string, full: boolean, requestId?: string): void {
+    this.send({ type: 'set_permission', agent_id: agentId, chat_id: chatId, change_id: changeId,
+      mode: full ? 'full_access' : 'default', request_id: requestId });
+  }
+
+  resetConnection(): void {
+    this.socket?.close();
+  }
+
+  confirm(requestId: string, approved: boolean): void {
+    this.send({
+      type: 'confirm_response',
+      request_id: requestId,
+      approved,
+      scope: 'once',
+    });
+  }
+
+  onEvent(cb: Listener<GatewayEvent>): () => void {
+    this.eventListeners.add(cb);
+    return () => this.eventListeners.delete(cb);
+  }
+
+  onState(cb: Listener<ConnState>): () => void {
+    this.stateListeners.add(cb);
+    return () => this.stateListeners.delete(cb);
+  }
+
+  private setState(next: ConnState): void {
+    if (this.state === next && next !== 'error') return;
+    this.state = next;
+    this.stateListeners.forEach((cb) => cb(next));
+  }
+}
+
+/** 把上下文引用拼进消息正文：网关侧只看到文本，引用不产生额外协议。 */
+function composeContent(req: ChatRequest): string {
+  if (!req.refs?.length) return req.content;
+  const refs = req.refs.filter(ref => ref.kind !== 'file').map(ref => `@${ref.kind}:${ref.name}`).join(' ');
+  return refs ? `${req.content}\n\n[引用] ${refs}` : req.content;
+}
+
+/** 宽容解析：字段名在网关演进中变过，读多个候选而不是直接丢弃。 */
+function parseEvent(raw: string): GatewayEvent | null {
+  let data: Record<string, unknown>;
+  try {
+    data = JSON.parse(raw) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+  if (!data || typeof data !== 'object') return null;
+  const event = decodeEvent(data);
+  return event && { ...event, agentId: str(data.agent_id) };
+}
+
+function decodeEvent(data: Record<string, unknown>): GatewayEvent | null {
+  const type = data.type;
+  if (type === 'skills_updated') return { type };
+  const chatId = str(data.chat_id) ?? str(data.client_chat_id);
+  if (!chatId) return null;
+
+  switch (type) {
+    case 'permission_state':
+      return { type, chatId, changeId: str(data.change_id) ?? '', mode: str(data.mode), error: str(data.error),
+        approved: Array.isArray(data.approved) ? data.approved.filter(item => typeof item === 'string') : [] };
+    case 'token':
+      return { type: 'token', chatId, delta: str(data.delta) ?? str(data.content) ?? str(data.text) ?? '' };
+    case 'message_done':
+      return { type: 'message_done', chatId, meta: str(data.meta), content: str(data.content) };
+    case 'error':
+      return { type: 'error', chatId, message: str(data.message) ?? '未知错误' };
+    case 'confirm_request':
+      return {
+        type: 'confirm_request',
+        chatId,
+        requestId: str(data.request_id) ?? '',
+        tool: str(data.tool) ?? str(data.tool_name) ?? 'shell_run',
+        why: str(data.why) ?? str(data.reason) ?? '该操作需要你的确认',
+        command: str(data.command) ?? str(data.preview) ?? '',
+        paths: Array.isArray(data.paths) ? data.paths.map(String) : [],
+        scope: Array.isArray(data.scope) ? data.scope.map(String) : [],
+        hint: str(data.hint) ?? '允许一次只对本次调用生效',
+      };
+    case 'session_bound':
+      return {
+        type: 'session_bound',
+        clientChatId: str(data.client_chat_id) ?? chatId,
+        chatId: str(data.chat_id) ?? chatId,
+      };
+    case 'tool_call_start':
+    case 'tool_call_result': {
+      const tool = decodeTool(data);
+      return tool ? { type: 'tool_update', chatId, tool } : null;
+    }
+    case 'agent_progress': {
+      const taskId = str(data.task_id);
+      const { total_tokens: totalTokens, total_tools: totalTools } = data;
+      if (!taskId || typeof totalTokens !== 'number' || typeof totalTools !== 'number' ||
+          !Number.isSafeInteger(totalTokens) || !Number.isSafeInteger(totalTools) || totalTokens < 0 || totalTools < 0) return null;
+      return { type, chatId, taskId, totalTokens, totalTools };
+    }
+    case 'agent_stage':
+      if (typeof data.percent !== 'number' || data.percent < 0 || data.percent > 100) return null;
+      return {
+        type: 'agent_stage',
+        chatId,
+        taskId: str(data.task_id),
+        stage: str(data.stage)?.slice(0, 160) ?? '',
+        percent: data.percent,
+      };
+    default:
+      return null;
+  }
+}
+
+function str(v: unknown): string | undefined {
+  return typeof v === 'string' && v.length > 0 ? v : undefined;
+}

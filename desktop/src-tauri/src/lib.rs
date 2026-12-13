@@ -1,0 +1,197 @@
+mod gateway;
+mod native;
+
+use std::sync::Mutex;
+
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{Emitter, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri_plugin_global_shortcut::ShortcutState;
+
+struct DesktopState {
+    gateway: Mutex<gateway::GatewayManager>,
+}
+
+#[tauri::command]
+async fn ensure_gateway(window: tauri::WebviewWindow) -> Result<serde_json::Value, String> {
+    if window.label() != "main" {
+        return Err("仅主窗口可以连接本地网关".into());
+    }
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<DesktopState>();
+        let mut manager = state.gateway.lock().map_err(|_| "网关管理器不可用")?;
+        manager.ensure()
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+fn show_main(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+fn build_tray(app: &mut tauri::App) -> tauri::Result<()> {
+    let status = MenuItem::with_id(app, "activity", "正在连接网关…", false, None::<&str>)?;
+    let open = MenuItem::with_id(app, "open", "打开主窗口", true, None::<&str>)?;
+    let stop = MenuItem::with_id(
+        app,
+        "stop-tasks",
+        "停止当前会话生成并取消列表中的任务",
+        false,
+        None::<&str>,
+    )?;
+    let quit = MenuItem::with_id(app, "quit", "退出 BlockCell", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&status, &open, &stop, &quit])?;
+
+    let mut builder = TrayIconBuilder::with_id("main")
+        .tooltip("BlockCell Desktop")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "open" => show_main(app),
+            "stop-tasks" => {
+                let _ = app.emit("tray://stop-loaded-tasks", ());
+                show_main(app);
+            }
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                let app = tray.app_handle();
+                if let Some(window) = app.get_webview_window("main") {
+                    // 只有「在前台且可见」时才隐藏。窗口被别的应用挡住时点托盘，
+                    // 用户的意图是把它拿到前面来，直接 hide 会显得点了没反应。
+                    let visible = window.is_visible().unwrap_or(false);
+                    let focused = window.is_focused().unwrap_or(false);
+                    if visible && focused {
+                        let _ = window.hide();
+                    } else {
+                        show_main(app);
+                    }
+                }
+            }
+        });
+
+    // 托盘用剪影图标 + 模板模式（macOS 菜单栏会按明暗主题自动反色）。
+    // 之前这里挂的是 default_window_icon()，菜单栏里是个彩色小方块；
+    // 而 tauri.conf.json 里还声明了一份 trayIcon —— 于是菜单栏出现两个图标。
+    if let Ok(icon) = tauri::image::Image::from_bytes(include_bytes!("../icons/tray.png")) {
+        builder = builder.icon_templated(icon);
+    } else if let Some(icon) = app.default_window_icon().cloned() {
+        builder = builder.icon(icon);
+    }
+    builder.build(app)?;
+    app.manage(native::TrayControls {
+        status,
+        stop,
+        approvals: Mutex::default(),
+    });
+    Ok(())
+}
+
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            // 第二次启动只聚焦已有窗口，不新开进程
+            show_main(app);
+        }))
+        .plugin(tauri_plugin_notification::init())
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, _shortcut, event| {
+                    if event.state() == ShortcutState::Pressed {
+                        show_main(app);
+                    }
+                })
+                .build(),
+        )
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            None,
+        ))
+        .invoke_handler(tauri::generate_handler![
+            ensure_gateway,
+            native::desktop_settings,
+            native::sync_activity
+        ])
+        .manage(DesktopState {
+            gateway: Mutex::default(),
+        })
+        .setup(|app| {
+            native::setup(app.handle());
+            if let Err(error) = build_tray(app) {
+                eprintln!("[blockcell] 托盘不可用，关窗将退出：{error}");
+            }
+            let window =
+                WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+                    .title("BlockCell Desktop")
+                    .inner_size(1440.0, 900.0)
+                    .min_inner_size(1024.0, 680.0)
+                    // 13 寸本的有效高度常常不到 900：不收缩会顶到菜单栏下面、
+                    // 底边被 Dock 盖住，标题栏和状态栏都看不全。
+                    .prevent_overflow_with_margin(tauri::Size::Logical(tauri::LogicalSize::new(
+                        24.0, 24.0,
+                    )))
+                    .center()
+                    .title_bar_style(tauri::TitleBarStyle::Overlay)
+                    .hidden_title(true)
+                    .disable_drag_drop_handler()
+                    .visible(false)
+                    .build()?;
+            native::restore(&window);
+            window.show()?;
+            let _ = window.set_focus();
+
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                native::remember(window);
+                api.prevent_close();
+                if native::background(window.app_handle()) {
+                    let _ = window.hide();
+                } else {
+                    window.app_handle().exit(0);
+                }
+            }
+        })
+        .build(tauri::generate_context!())
+        .expect("failed to build BlockCell Desktop")
+        .run(|app, event| match event {
+            RunEvent::ExitRequested { .. } => {
+                if let Some(window) = app.get_webview_window("main") {
+                    native::remember(&window.as_ref().window());
+                }
+            }
+            RunEvent::Exit => {
+                if let Some(state) = app.try_state::<DesktopState>() {
+                    if let Ok(mut guard) = state.gateway.lock() {
+                        guard.shutdown();
+                    }
+                }
+            }
+            // macOS：窗口被隐藏（⌘W / 关窗）后再点 Dock 图标，系统只会激活应用，
+            // 不会自己把窗口放出来。不处理这里，用户会觉得「点了 Dock 没反应」。
+            #[cfg(target_os = "macos")]
+            RunEvent::Reopen {
+                has_visible_windows,
+                ..
+            } => {
+                if !has_visible_windows {
+                    show_main(app);
+                }
+            }
+            _ => {}
+        });
+}

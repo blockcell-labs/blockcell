@@ -1,0 +1,55 @@
+import { useEffect } from 'react';
+import { copyText } from '../lib/clipboard';
+import { formatDuration } from '../lib/format';
+import { store, useApp } from '../lib/store';
+import { isTauri } from '../lib/tauri';
+import { bindings } from '../shell/use-shortcuts';
+
+const connections = { ready: '已连接', error: '连接失败', connecting: '连接中', demo: '演示模式' };
+
+export function AboutView() {
+  const app = useApp();
+  const section = app.filters.about;
+  useEffect(() => {
+    if (section) document.getElementById(`about-${section}`)?.scrollIntoView({ block: 'start' });
+  }, [section, app.filterSeq]);
+
+  const version = app.health?.version ?? '';
+  const diagnostic = [
+    ['运行环境', isTauri() ? '桌面端' : '浏览器'],
+    ['网关状态', connections[app.conn]],
+    ['服务版本', /^v?\d+\.\d+\.\d+(?:-\d+)?$/.test(version) ? version : '未知'],
+  ];
+  const runtime = [...diagnostic, ['当前模型', store.modelLabel], ['智能体', app.agentId],
+    ['连接时服务已运行', typeof app.health?.uptime_secs === 'number' ? formatDuration(app.health.uptime_secs * 1000) : '—']];
+
+  return <section className="view help-view">
+    <div className="panel" id="about-runtime">
+      <div className="panel-head"><b>运行信息</b>
+        <button className="btn" onClick={() => void copyText(diagnostic.map(row => row.join('：')).join('\n'), '诊断摘要')}>复制诊断摘要</button>
+      </div>
+      <div className="panel-body">
+        {runtime.map(([label, value]) => <div className="shortcut-row" key={label}><span>{label}</span><b>{value}</b></div>)}
+        <p className="hint">诊断摘要只包含运行环境、网关状态和服务版本。</p>
+        {app.conn === 'error' && app.live && <button className="btn" onClick={() => void store.retryGateway()}>重试连接</button>}
+      </div>
+    </div>
+    <div className="panel" id="about-start">
+      <div className="panel-head"><b>快速上手</b></div>
+      <div className="panel-body">
+        <p>首次使用时，选择供应商并填写模型 ID。测试连接后保存设置，重启网关，再回到会话发送消息。</p>
+        <div className="help-actions">
+          {Object.entries({ model: '配置模型', appearance: '外观偏好', desktop: '系统集成' }).map(([group, label]) =>
+            <button key={group} className="btn" onClick={() => { store.setView('settings'); store.setFilter('settings', group); }}>{label}</button>)}
+          <button className="btn" onClick={() => store.setPalette(true)}>打开命令面板</button>
+        </div>
+      </div>
+    </div>
+    <div className="panel" id="about-shortcuts">
+      <div className="panel-head"><b>应用内快捷键</b></div>
+      <div className="panel-body">{bindings.map(binding => <div className="shortcut-row" key={binding.kbd}>
+        <span>{binding.label}</span><kbd>{binding.kbd}</kbd>
+      </div>)}</div>
+    </div>
+  </section>;
+}

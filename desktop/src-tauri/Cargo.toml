@@ -1,0 +1,35 @@
+[package]
+name = "blockcell-desktop"
+version = "0.1.0"
+description = "BlockCell Desktop shell (Tauri 2)"
+edition = "2021"
+rust-version = "1.96"
+
+# 独立 workspace：桌面壳的依赖与主仓 Rust workspace 互不干扰。
+# 主仓 Cargo.toml 里也 exclude 了 desktop/src-tauri，避免 cargo test --workspace 把它拉进来。
+[workspace]
+
+[lib]
+name = "blockcell_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-single-instance = "2"
+tauri-plugin-notification = "2"
+tauri-plugin-global-shortcut = "2"
+tauri-plugin-autostart = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+json5 = "0.4"
+dirs = "6"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true

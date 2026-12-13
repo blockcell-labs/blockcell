@@ -1,0 +1,341 @@
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+#[derive(Default)]
+pub struct GatewayManager {
+    handle: Option<GatewayHandle>,
+    closed: bool,
+}
+
+impl GatewayManager {
+    pub fn ensure(&mut self) -> Result<serde_json::Value, String> {
+        if self.closed {
+            return Err("桌面端正在退出".into());
+        }
+        if let Some(handle) = self.handle.as_mut() {
+            if handle.running()? {
+                if !health_ok(handle.port) {
+                    return Err("网关进程仍在运行，但暂时没有响应，请稍后重试".into());
+                }
+                return Ok(handle.connection());
+            }
+            self.handle.take();
+        }
+        let handle = GatewayHandle::spawn()?;
+        let connection = handle.connection();
+        self.handle = Some(handle);
+        Ok(connection)
+    }
+
+    pub fn shutdown(&mut self) {
+        self.closed = true;
+        self.handle.take();
+    }
+}
+
+pub struct GatewayHandle {
+    child: Option<Child>,
+    port: u16,
+    token: Option<String>,
+}
+
+impl GatewayHandle {
+    pub fn spawn() -> Result<Self, String> {
+        let port = free_port().map_err(|e| format!("找不到可用端口: {e}"))?;
+        let binary = resolve_binary()?;
+
+        let child = Command::new(&binary)
+            .args([
+                "gateway",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                &port.to_string(),
+                // 桌面端只用 HTTP/WS API。WebUI 监听的是 config 里固定的
+                // `gateway.webuiPort`：同时开两个桌面实例时第二个必然撞端口，
+                // 整个网关会因此回滚、窗口里只剩"网关没能启动"。
+                "--no-webui",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(|e| format!("启动 {} 失败: {e}", binary.display()))?;
+
+        let mut handle = Self {
+            child: Some(child),
+            port,
+            token: None,
+        };
+        handle.wait_healthy(Duration::from_secs(12))?;
+        handle.token = Some(
+            read_api_token()
+                .ok_or("无法读取网关令牌，请检查 gateway.apiToken 或 BLOCKCELL_API_TOKEN")?,
+        );
+        Ok(handle)
+    }
+
+    /// 探活：连不上就重试，超时则杀掉进程并报错（不静默失败）。
+    fn wait_healthy(&mut self, timeout: Duration) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if let Some(status) = self
+                .child
+                .as_mut()
+                .and_then(|c| c.try_wait().ok().flatten())
+            {
+                return Err(format!("网关进程提前退出（{status}）"));
+            }
+            if health_ok(self.port) {
+                return Ok(());
+            }
+            sleep(Duration::from_millis(250));
+        }
+        Err(format!(
+            "网关在 {:?} 内没有就绪：{}",
+            timeout,
+            self.health_hint()
+        ))
+    }
+
+    fn health_hint(&self) -> String {
+        match self.child.as_ref() {
+            Some(_) => format!("127.0.0.1:{} /v1/health 无响应", self.port),
+            None => "进程未启动".to_string(),
+        }
+    }
+
+    pub fn api_base(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    pub fn ws_url(&self) -> String {
+        format!("ws://127.0.0.1:{}/v1/ws", self.port)
+    }
+
+    fn running(&mut self) -> Result<bool, String> {
+        let Some(child) = self.child.as_mut() else {
+            return Ok(false);
+        };
+        child
+            .try_wait()
+            .map(|status| status.is_none())
+            .map_err(|error| error.to_string())
+    }
+
+    fn connection(&self) -> serde_json::Value {
+        serde_json::json!({
+            "apiBase": self.api_base(),
+            "wsUrl": self.ws_url(),
+            "token": self.token.clone().unwrap_or_default(),
+            "version": env!("CARGO_PKG_VERSION"),
+            "platform": std::env::consts::OS,
+        })
+    }
+}
+
+impl Drop for GatewayHandle {
+    fn drop(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        if let Ok(Some(_)) = child.try_wait() {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        if Command::new("/bin/kill")
+            .arg("-INT")
+            .arg(child.id().to_string())
+            .status()
+            .is_ok_and(|status| status.success())
+        {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while Instant::now() < deadline {
+                if let Ok(Some(_)) = child.try_wait() {
+                    return;
+                }
+                sleep(Duration::from_millis(50));
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+fn free_port() -> std::io::Result<u16> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    drop(listener);
+    Ok(port)
+}
+
+/// sidecar 位置：环境变量优先（便于开发时指向 target/release），
+/// 其次是打包后的 externalBin（binaries/blockcell-<triple>），最后是 PATH。
+fn resolve_binary() -> Result<PathBuf, String> {
+    if let Some(path) = std::env::var_os("BLOCKCELL_BIN") {
+        let path = PathBuf::from(path);
+        if path.exists() {
+            return Ok(path);
+        }
+        return Err(format!(
+            "BLOCKCELL_BIN 指向的文件不存在: {}",
+            path.display()
+        ));
+    }
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("blockcell"));
+            candidates.push(dir.join(format!("blockcell-{}", target_triple())));
+        }
+    }
+    candidates.push(PathBuf::from("binaries/blockcell"));
+    candidates.push(PathBuf::from(format!(
+        "binaries/blockcell-{}",
+        target_triple()
+    )));
+    for candidate in candidates {
+        if candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+    Err(
+        "找不到 blockcell sidecar：设置 BLOCKCELL_BIN，或先跑 scripts/prepare-sidecar.sh"
+            .to_string(),
+    )
+}
+
+fn target_triple() -> &'static str {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        "aarch64-apple-darwin"
+    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        "x86_64-apple-darwin"
+    } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        "x86_64-pc-windows-msvc"
+    } else {
+        "x86_64-unknown-linux-gnu"
+    }
+}
+
+/// 最小 HTTP 探活：只发一次 GET，读状态行。避免为一个健康检查引入 HTTP 客户端依赖。
+fn health_ok(port: u16) -> bool {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(600)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(600)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(600)));
+    let request = format!("GET /v1/health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    if stream.write_all(request.as_bytes()).is_err() {
+        return false;
+    }
+    let mut status = [0; 12];
+    stream.read_exact(&mut status).is_ok() && matches!(&status, b"HTTP/1.1 200" | b"HTTP/1.0 200")
+}
+
+fn read_api_token() -> Option<String> {
+    let root = dirs::home_dir()?.join(".blockcell");
+    let text = fs::read_to_string(root.join("config.json5")).ok()?;
+    let config: serde_json::Value = json5::from_str(&text).ok()?;
+    let env = fs::read_to_string(root.join(".env")).unwrap_or_default();
+    let lookup = |name: &str| {
+        env.lines()
+            .rev()
+            .find_map(|line| {
+                let line = line.trim();
+                let (key, value) = line
+                    .strip_prefix("export ")
+                    .unwrap_or(line)
+                    .split_once('=')?;
+                let value = value.trim();
+                let value = value
+                    .strip_prefix('"')
+                    .and_then(|inner| inner.strip_suffix('"'))
+                    .or_else(|| {
+                        value
+                            .strip_prefix('\'')
+                            .and_then(|inner| inner.strip_suffix('\''))
+                    })
+                    .unwrap_or(value);
+                (key.trim() == name && !value.is_empty()).then(|| value.to_owned())
+            })
+            .or_else(|| std::env::var(name).ok())
+            .filter(|value| !value.trim().is_empty())
+    };
+    let token = config["gateway"]["apiToken"].as_str().unwrap_or_default();
+    if let Some(expr) = token
+        .strip_prefix("${")
+        .and_then(|rest| rest.strip_suffix('}'))
+    {
+        let (key, fallback) = expr.split_once(":-").unwrap_or((expr, ""));
+        return lookup(key.trim())
+            .or_else(|| (!fallback.is_empty()).then(|| fallback.to_owned()))
+            .or_else(|| lookup("BLOCKCELL_API_TOKEN"));
+    }
+    if token.trim().is_empty() {
+        lookup("BLOCKCELL_API_TOKEN")
+    } else {
+        Some(token.to_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shutdown_prevents_late_start() {
+        let mut manager = GatewayManager::default();
+        manager.shutdown();
+        assert_eq!(manager.ensure().unwrap_err(), "桌面端正在退出");
+    }
+
+    #[test]
+    #[ignore = "requires an isolated HOME and BLOCKCELL_BIN; run tests/test_desktop_sidecar.py"]
+    fn sidecar_lifecycle() {
+        let expected = std::env::var("BLOCKCELL_TEST_EXPECTED_TOKEN").unwrap();
+        let mut manager = GatewayManager::default();
+        let payload = manager.ensure().unwrap();
+        assert_eq!(manager.ensure().unwrap()["wsUrl"], payload["wsUrl"]);
+        let handle = manager.handle.as_mut().unwrap();
+        let port = handle.port;
+        assert!(health_ok(port));
+        assert_eq!(payload["apiBase"], handle.api_base());
+        assert_eq!(payload["wsUrl"], handle.ws_url());
+        let token = payload["token"].as_str().unwrap();
+        if expected.is_empty() {
+            assert!(token.starts_with("bc_") && token.len() == 64);
+        } else {
+            assert!(token == expected, "sidecar token mismatch");
+        }
+        let mut connection = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        connection
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        write!(connection, "GET /v1/config HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n").unwrap();
+        let mut status = [0; 12];
+        connection.read_exact(&mut status).unwrap();
+        assert_eq!(&status, b"HTTP/1.1 200");
+        drop(connection);
+        let child = handle.child.as_mut().unwrap();
+        let pid = child.id();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(!health_ok(port));
+        let recovered = manager.ensure().unwrap();
+        let replacement = manager.handle.as_ref().unwrap();
+        assert_ne!(replacement.child.as_ref().unwrap().id(), pid);
+        let new_port = replacement.port;
+        assert_eq!(recovered["wsUrl"], replacement.ws_url());
+        assert!(health_ok(new_port));
+        manager.shutdown();
+        assert!(!health_ok(new_port));
+        assert!(manager.ensure().is_err());
+    }
+}
