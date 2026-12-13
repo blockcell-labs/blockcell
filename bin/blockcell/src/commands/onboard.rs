@@ -1,6 +1,6 @@
 use blockcell_core::{
     config::{
-        parse_json5_value_preserving_env, stringify_json5_pretty, write_raw_validated_config_json5,
+        parse_json5_value_preserving_env, provider_preset, stringify_json5_pretty, ProviderConfig,
     },
     Paths,
 };
@@ -67,55 +67,9 @@ const HEARTBEAT_MD: &str = r#"# Heartbeat Tasks
 <!-- Empty file or only comments = no action needed -->
 "#;
 
-const EXAMPLE_CONFIG: &str = r#"{
-  "providers": {
-    "openrouter": {
-      "apiKey": "",
-      "apiBase": "https://openrouter.ai/api/v1",
-      "apiType": "openai"
-    },
-    "anthropic": {
-      "apiKey": "",
-      "apiBase": "https://api.anthropic.com",
-      "apiType": "anthropic"
-    },
-    "openai": {
-      "apiKey": "",
-      "apiBase": "https://api.openai.com/v1",
-      "proxy": null,
-      "apiType": "openai_responses"
-    },
-    "deepseek": {
-      "apiKey": "",
-      "apiBase": "https://api.deepseek.com/v1",
-      "apiType": "openai"
-    },
-    "gemini": {
-      "apiKey": "",
-      "apiBase": "https://generativelanguage.googleapis.com/v1beta/openai",
-      "apiType": "openai"
-    },
-    "kimi": {
-      "apiKey": "",
-      "apiBase": "https://api.moonshot.cn/v1",
-      "apiType": "openai"
-    },
-    "groq": {
-      "apiKey": "",
-      "apiBase": "https://api.groq.com/openai/v1",
-      "apiType": "openai"
-    },
-    "zhipu": {
-      "apiKey": "",
-      "apiBase": "https://open.bigmodel.cn/api/paas/v4",
-      "apiType": "openai"
-    },
-    "ollama": {
-      "apiKey": "",
-      "apiBase": "http://localhost:11434",
-      "apiType": "ollama"
-    }
-  },
+fn example_config() -> anyhow::Result<String> {
+    let mut json = parse_json5_value_preserving_env(
+        r#"{
   "agents": {
     "defaults": {
       "maxTokens": 8192,
@@ -222,7 +176,11 @@ const EXAMPLE_CONFIG: &str = r#"{
     "maintenanceWindow": ""
   }
 }
-"#;
+"#,
+    )?;
+    json["providers"] = serde_json::to_value(blockcell_core::Config::default().providers)?;
+    Ok(stringify_json5_pretty(&json)?)
+}
 
 pub async fn run(
     force: bool,
@@ -277,7 +235,7 @@ pub async fn run(
         let config_str = if paths.config_file().exists() {
             std::fs::read_to_string(paths.config_file())?
         } else {
-            EXAMPLE_CONFIG.to_string()
+            example_config()?
         };
 
         let selected_model = if let Some(ref m) = model {
@@ -291,7 +249,7 @@ pub async fn run(
         if let Some(parent) = paths.config_file().parent() {
             std::fs::create_dir_all(parent)?;
         }
-        write_raw_validated_config_json5(&paths.config_file(), &patched)?;
+        super::host_config::save_raw(&paths.config_file(), &patched)?;
 
         println!("✓ Provider configured: {}", prov);
         if api_key.is_some() {
@@ -308,7 +266,7 @@ pub async fn run(
     if let Some(parent) = paths.config_file().parent() {
         std::fs::create_dir_all(parent)?;
     }
-    write_raw_validated_config_json5(&paths.config_file(), EXAMPLE_CONFIG)?;
+    super::host_config::save_raw(&paths.config_file(), &example_config()?)?;
     println!("✓ Created config: {}", paths.config_file().display());
 
     // Create workspace files
@@ -385,6 +343,23 @@ fn patch_provider_config(
     let mut json: serde_json::Value = parse_json5_value_preserving_env(config_str)?;
     ensure_auto_upgrade_defaults(&mut json);
 
+    if let Some(preset) = provider_preset(provider) {
+        let entry = &mut json["providers"][provider];
+        if entry.is_null() {
+            *entry = serde_json::to_value(ProviderConfig::from(preset))?;
+        } else if entry["apiBase"].is_null() {
+            let protocol = entry
+                .get("apiType")
+                .cloned()
+                .map(serde_json::from_value::<blockcell_core::config::ApiType>)
+                .transpose()?
+                .unwrap_or_default();
+            if protocol == preset.api_type {
+                entry["apiBase"] = serde_json::json!(preset.api_base);
+            }
+        }
+    }
+
     if let Some(key) = api_key {
         json["providers"][provider]["apiKey"] = serde_json::json!(key);
     }
@@ -449,10 +424,11 @@ mod auto_upgrade_tests {
 
     #[test]
     fn example_config_does_not_require_an_unconfigured_signature_key() {
-        let config = blockcell_core::config::parse_json5_value(EXAMPLE_CONFIG)
+        let config = blockcell_core::config::parse_json5_value(&example_config().unwrap())
             .expect("example config should parse");
 
         assert_eq!(config["autoUpgrade"]["requireSignature"], false);
+        assert_eq!(config["providers"]["openai"]["apiType"], "openai");
     }
 
     #[test]
@@ -490,15 +466,36 @@ mod provider_patch_tests {
     use super::*;
 
     #[test]
+    fn provider_patch_uses_presets_only_for_new_entries() {
+        let raw = patch_provider_config("{}", "minimax", Some("key"), None).unwrap();
+        let json = parse_json5_value_preserving_env(&raw).unwrap();
+        assert_eq!(json["providers"]["minimax"]["apiType"], "anthropic");
+        let raw = patch_provider_config(
+            "{providers:{openai:{apiType:'openai_responses',apiBase:'custom'}}}",
+            "openai",
+            Some("key"),
+            None,
+        )
+        .unwrap();
+        let json = parse_json5_value_preserving_env(&raw).unwrap();
+        assert_eq!(json["providers"]["openai"]["apiType"], "openai_responses");
+        assert_eq!(json["providers"]["openai"]["apiBase"], "custom");
+    }
+
+    #[test]
     fn provider_patch_rejects_malformed_existing_config() {
         assert!(patch_provider_config("{ broken", "openai", None, None).is_err());
     }
 
     #[test]
     fn provider_patch_preserves_environment_placeholders() {
-        let patched =
-            patch_provider_config(EXAMPLE_CONFIG, "openai", Some("${OPENAI_API_KEY}"), None)
-                .expect("patch provider config");
+        let patched = patch_provider_config(
+            &example_config().unwrap(),
+            "openai",
+            Some("${OPENAI_API_KEY}"),
+            None,
+        )
+        .expect("patch provider config");
 
         assert!(patched.contains("${OPENAI_API_KEY}"));
     }

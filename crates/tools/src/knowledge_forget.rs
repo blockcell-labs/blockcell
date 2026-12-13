@@ -1,5 +1,6 @@
 use async_trait::async_trait;
 use blockcell_core::{Error, Paths, Result};
+use blockcell_runtime_api::knowledge_index::KnowledgeIndexOps;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -92,11 +93,21 @@ impl Tool for KnowledgeForgetTool {
         // The index rebuild, SQLite writes and file removals are blocking (and
         // `collect_matches` can walk the whole knowledge directory): keep them off the
         // async worker.
-        tokio::task::spawn_blocking(move || {
+        blockcell_core::blocking::spawn_blocking(move || {
             let action = params["action"].as_str().unwrap_or_default();
             let query = params["query"].as_str().unwrap_or_default().trim();
             let paths = Paths::with_base_and_workspace(ctx.base.clone(), ctx.workspace.clone());
-            let matches = collect_matches(&paths, &ctx, query)?;
+            let index = ctx.memory_file_store.as_ref().ok_or_else(|| {
+                Error::Tool("Knowledge index unavailable: memory file store is not configured".into())
+            })?.forget_index(&paths)?;
+            let _lock = if action == "confirm" {
+                Some(blockcell_core::file_store::ExclusiveFileLock::acquire(
+                    &paths.knowledge_index_db().with_extension("forget.lock"),
+                )?)
+            } else {
+                None
+            };
+            let matches = collect_matches(&paths, &ctx, index.as_ref(), query)?;
             let preview_token = preview_token(query, &ctx.session_key, &matches)?;
 
             if action == "preview" {
@@ -120,7 +131,7 @@ impl Tool for KnowledgeForgetTool {
                 .get("reason")
                 .and_then(Value::as_str)
                 .unwrap_or("user request");
-            let removed = confirm_matches(&paths, &ctx, &matches, reason)?;
+            let removed = confirm_matches(&paths, &ctx, index.as_ref(), &matches, reason)?;
             audit_forget(&paths, &ctx, query, reason, &matches)?;
             Ok(json!({
                 "action": "confirm",
@@ -135,8 +146,12 @@ impl Tool for KnowledgeForgetTool {
     }
 }
 
-fn collect_matches(paths: &Paths, ctx: &ToolContext, query: &str) -> Result<Vec<ForgetMatch>> {
-    let index = blockcell_storage::KnowledgeIndex::open(&paths.knowledge_index_db())?;
+fn collect_matches(
+    paths: &Paths,
+    ctx: &ToolContext,
+    index: &dyn KnowledgeIndexOps,
+    query: &str,
+) -> Result<Vec<ForgetMatch>> {
     index.rebuild_from_files(paths)?;
     let mut canonical_entries = index.search(query, 100)?;
     if let Some(exact) = index.get_by_id(query)? {
@@ -146,18 +161,24 @@ fn collect_matches(paths: &Paths, ctx: &ToolContext, query: &str) -> Result<Vec<
     }
     let mut matches = canonical_entries
         .into_iter()
-        .map(|entry| ForgetMatch {
-            kind: "canonical_file".to_string(),
-            key: entry.id,
-            target: Some(if entry.file == "USER.md" {
-                "user".to_string()
-            } else {
-                "memory".to_string()
-            }),
-            scope: Some(entry.scope),
-            content: entry.content,
+        .map(|entry| {
+            Ok(ForgetMatch {
+                kind: "canonical_file".to_string(),
+                key: entry.id,
+                target: Some(match entry.file.as_str() {
+                    "USER.md" => "user".to_string(),
+                    "memory/MEMORY.md" => "memory".to_string(),
+                    _ => {
+                        return Err(Error::Validation(
+                            "Unknown canonical knowledge source".into(),
+                        ))
+                    }
+                }),
+                scope: Some(entry.scope),
+                content: entry.content,
+            })
         })
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>>>()?;
 
     matches.extend(collect_session_file_matches(
         paths,
@@ -246,28 +267,27 @@ fn preview_token(query: &str, session_key: &str, matches: &[ForgetMatch]) -> Res
 fn confirm_matches(
     paths: &Paths,
     ctx: &ToolContext,
+    index: &dyn KnowledgeIndexOps,
     matches: &[ForgetMatch],
     reason: &str,
 ) -> Result<usize> {
-    let _lock = blockcell_core::file_store::ExclusiveFileLock::acquire(
-        &paths.knowledge_index_db().with_extension("forget.lock"),
-    )?;
     let file_store = ctx.memory_file_store.as_ref();
-    let index = blockcell_storage::KnowledgeIndex::open(&paths.knowledge_index_db())?;
     let mut removed = 0usize;
-    for item in matches {
+    let deletions = matches.iter().try_for_each(|item| -> Result<()> {
         // Process entries individually; a failed deletion must not tombstone
         // unrelated entries later in the batch.
         if !matches!(
             item.kind.as_str(),
             "canonical_file" | "session_file" | "sqlite_short_term"
         ) {
-            continue;
+            return Ok(());
         }
         let already_forgotten = index.is_forgotten_content(&item.content)?;
         // Persist before destructive IO: a tombstone write failure must leave
         // the source intact. Compensate an ordinary deletion failure below.
-        index.record_forgotten_content(&item.content, reason)?;
+        if !already_forgotten {
+            index.record_forgotten_content(&item.content, reason)?;
+        }
         let previous_removed = removed;
         let deletion = (|| -> Result<()> {
             match item.kind.as_str() {
@@ -277,14 +297,11 @@ fn confirm_matches(
                             "Memory file store not available for canonical forget".to_string(),
                         )
                     })?;
-                    store.remove_scoped_file_memory_json(
-                        item.scope.as_deref().unwrap_or("workspace"),
+                    store.forget_file_entry(
+                        paths,
                         item.target.as_deref().unwrap_or("memory"),
-                        &if item.key.starts_with("legacy-") {
-                            item.content.clone()
-                        } else {
-                            format!("[id:{}]", item.key)
-                        },
+                        crate::ConfirmedMemoryEntry::Indexed { id: &item.key },
+                        &item.content,
                     )?;
                     removed += 1;
                 }
@@ -294,9 +311,12 @@ fn confirm_matches(
                             "Memory file store not available for session forget".to_string(),
                         )
                     })?;
-                    store.remove_scoped_file_memory_json(
-                        "session",
+                    store.forget_file_entry(
+                        paths,
                         item.target.as_deref().unwrap_or("memory"),
+                        crate::ConfirmedMemoryEntry::Session {
+                            session_key: &ctx.session_key,
+                        },
                         &item.content,
                     )?;
                     removed += 1;
@@ -316,10 +336,11 @@ fn confirm_matches(
         if (deletion.is_err() || removed == previous_removed) && !already_forgotten {
             index.remove_forgotten_content(&item.content)?;
         }
-        deletion?;
-    }
-
-    index.rebuild_from_files(paths)?;
+        deletion
+    });
+    let rebuild = index.rebuild_from_files(paths);
+    deletions?;
+    rebuild?;
     Ok(removed)
 }
 
@@ -358,9 +379,10 @@ fn audit_forget(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{MemoryFileStoreOps, MemoryStoreOps, Tool, ToolContext};
+    use crate::{MemoryStoreOps, Tool, ToolContext};
     use blockcell_core::types::PermissionSet;
     use blockcell_core::{Config, Paths, Result};
+    use blockcell_storage::memory_file_store::MemoryFileStore;
     use serde_json::{json, Value};
     use std::sync::{Arc, Mutex};
 
@@ -388,7 +410,8 @@ mod tests {
         fn soft_delete(&self, _id: &str) -> Result<bool> {
             Ok(false)
         }
-        fn soft_delete_in_session(&self, id: &str, _session_key: &str) -> Result<bool> {
+        fn soft_delete_in_session(&self, id: &str, session_key: &str) -> Result<bool> {
+            assert_eq!(session_key, "cli:test");
             if id == "short-1" {
                 *self.active.lock().unwrap() = false;
                 Ok(true)
@@ -422,72 +445,10 @@ mod tests {
         }
     }
 
-    struct TestFileStore {
-        paths: Paths,
-        session_key: String,
-    }
-
-    impl MemoryFileStoreOps for TestFileStore {
-        fn add_file_memory_json(&self, _target: &str, _content: &str) -> Result<Value> {
-            Ok(json!({"success": true}))
-        }
-        fn replace_file_memory_json(
-            &self,
-            _target: &str,
-            _old_text: &str,
-            _content: &str,
-        ) -> Result<Value> {
-            Ok(json!({"success": true}))
-        }
-        fn remove_file_memory_json(&self, target: &str, old_text: &str) -> Result<Value> {
-            let path = if target == "user" {
-                self.paths.user_md()
-            } else {
-                self.paths.memory_md()
-            };
-            remove_from_path(&path, old_text)
-        }
-        fn remove_scoped_file_memory_json(
-            &self,
-            scope: &str,
-            target: &str,
-            old_text: &str,
-        ) -> Result<Value> {
-            if scope != "session" {
-                return self.remove_file_memory_json(target, old_text);
-            }
-            let root = self
-                .paths
-                .memory_dir()
-                .join("sessions")
-                .join(blockcell_core::stable_hash_session_key(&self.session_key));
-            let path = if target == "user" {
-                root.join("USER.md")
-            } else {
-                root.join("MEMORY.md")
-            };
-            remove_from_path(&path, old_text)
-        }
-        fn restore_latest_file_memory_json(&self, _target: &str) -> Result<Value> {
-            Ok(json!({"success": true}))
-        }
-    }
-
-    fn remove_from_path(path: &std::path::Path, old_text: &str) -> Result<Value> {
-        let content = std::fs::read_to_string(path)?;
-        let retained = content
-            .lines()
-            .filter(|line| !line.contains(old_text))
-            .collect::<Vec<_>>()
-            .join("\n");
-        std::fs::write(path, retained)?;
-        Ok(json!({"success": true}))
-    }
-
     fn test_context(
         paths: &Paths,
         memory_store: Arc<TestMemoryStore>,
-        file_store: Arc<TestFileStore>,
+        file_store: Arc<MemoryFileStore>,
     ) -> ToolContext {
         ToolContext {
             workspace: paths.workspace(),
@@ -510,18 +471,48 @@ mod tests {
             skill_file_store: None,
             session_search: None,
             outbound_tx: None,
-            spawn_handle: None,
             capability_registry: None,
             core_evolution: None,
             event_emitter: None,
             channel_contacts_file: None,
+            channel_contacts: None,
             response_cache: None,
+            tool_results: None,
             runtime_handle: None,
             agent_identity: None,
             skill_mutex: None,
             agent_type_registry: None,
             evolution_workflow_store: None,
         }
+    }
+
+    #[tokio::test]
+    async fn unconfigured_index_rejects_preview_and_confirm_without_fallback() {
+        let paths = Paths::with_base(std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()));
+        paths.ensure_dirs().unwrap();
+        let memory = Arc::new(TestMemoryStore {
+            active: Mutex::new(true),
+        });
+        let mut ctx = test_context(
+            &paths,
+            memory.clone(),
+            Arc::new(MemoryFileStore::open(&paths).unwrap()),
+        );
+        for action in ["preview", "confirm"] {
+            let error = KnowledgeForgetTool
+                .execute(
+                    ctx.clone(),
+                    json!({
+                        "action": action, "query": "concise", "preview_token": "invalid"
+                    }),
+                )
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("Knowledge index"));
+            ctx.memory_file_store = None;
+        }
+        assert!(*memory.active.lock().unwrap());
+        assert!(!paths.knowledge_index_db().exists());
     }
 
     #[tokio::test]
@@ -536,7 +527,9 @@ mod tests {
             "- [id:pref-concise] [scope:user] [source:user_statement] [updated:2026-08-01] User prefers concise replies.\n",
         )
         .unwrap();
-        let index = blockcell_storage::KnowledgeIndex::open(&paths.knowledge_index_db()).unwrap();
+        let index = Arc::new(
+            blockcell_storage::KnowledgeIndex::open(&paths.base.join("selected.db")).unwrap(),
+        );
         index.rebuild_from_files(&paths).unwrap();
         let session_root = paths
             .memory_dir()
@@ -551,11 +544,9 @@ mod tests {
         let memory_store = Arc::new(TestMemoryStore {
             active: Mutex::new(true),
         });
-        let file_store = Arc::new(TestFileStore {
-            paths: paths.clone(),
-            session_key: "cli:test".to_string(),
-        });
-        let ctx = test_context(&paths, memory_store.clone(), file_store);
+        let mut file_store = MemoryFileStore::open(&paths).unwrap();
+        file_store.set_knowledge_index(index.clone(), "USER.md", "memory/MEMORY.md");
+        let ctx = test_context(&paths, memory_store.clone(), Arc::new(file_store));
 
         let preview = KnowledgeForgetTool
             .execute(
@@ -570,6 +561,17 @@ mod tests {
             .contains("pref-concise"));
         assert!(*memory_store.active.lock().unwrap());
 
+        let stale =
+            json!({"action": "confirm", "query": "concise replies", "preview_token": "wrong"});
+        assert!(KnowledgeForgetTool.requires_confirmation(&stale));
+        assert!(KnowledgeForgetTool
+            .execute(ctx.clone(), stale)
+            .await
+            .is_err());
+        assert!(!index
+            .is_forgotten_content("User prefers concise replies.")
+            .unwrap());
+
         let confirmed = KnowledgeForgetTool
             .execute(
                 ctx,
@@ -583,6 +585,13 @@ mod tests {
             .await
             .expect("confirm forgetting");
         assert_eq!(confirmed["removed"], 3);
+        assert!(!paths.knowledge_index_db().exists());
+        assert!(index
+            .is_forgotten_content("Session concise replies preference.")
+            .unwrap());
+        assert!(index
+            .is_forgotten_content("Temporary concise reply preference.")
+            .unwrap());
         assert!(!std::fs::read_to_string(paths.user_md())
             .unwrap()
             .contains("pref-concise"));
@@ -608,6 +617,28 @@ mod tests {
     }
 
     #[test]
+    fn sync_failure_after_committed_deletion_keeps_tombstone() {
+        let paths = Paths::with_base(std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()));
+        paths.ensure_dirs().unwrap();
+        std::fs::write(paths.user_md(), "- [id:gone] forgotten fact\n").unwrap();
+        let database = paths.base.join("selected.db");
+        let index = Arc::new(blockcell_storage::KnowledgeIndex::open(&database).unwrap());
+        let mut files = MemoryFileStore::open(&paths).unwrap();
+        files.set_knowledge_index(index.clone(), "USER.md", "memory/MEMORY.md");
+        let memory = Arc::new(TestMemoryStore {
+            active: Mutex::new(false),
+        });
+        let ctx = test_context(&paths, memory, Arc::new(files));
+        let matches = collect_matches(&paths, &ctx, index.as_ref(), "gone").unwrap();
+        assert_eq!(matches.len(), 1);
+        let conn = rusqlite::Connection::open(database).unwrap();
+        conn.execute_batch("CREATE TRIGGER reject_sync BEFORE DELETE ON knowledge_entries BEGIN SELECT RAISE(FAIL, 'sync failed'); END;").unwrap();
+        assert!(confirm_matches(&paths, &ctx, index.as_ref(), &matches, "test").is_err());
+        assert!(std::fs::read_to_string(paths.user_md()).unwrap().is_empty());
+        assert!(index.is_forgotten_content("forgotten fact").unwrap());
+    }
+
+    #[test]
     fn failed_deletion_removes_new_tombstone_but_preserves_existing_one() {
         let paths = Paths::with_base(
             std::env::temp_dir().join(format!("forget-failure-{}", uuid::Uuid::new_v4())),
@@ -616,12 +647,11 @@ mod tests {
         let memory = Arc::new(TestMemoryStore {
             active: Mutex::new(true),
         });
-        let files = Arc::new(TestFileStore {
-            paths: paths.clone(),
-            session_key: "cli:test".into(),
-        });
-        let mut ctx = test_context(&paths, memory, files);
-        ctx.memory_file_store = None;
+        let index =
+            Arc::new(blockcell_storage::KnowledgeIndex::open(&paths.knowledge_index_db()).unwrap());
+        let mut files = MemoryFileStore::open(&paths).unwrap();
+        files.set_knowledge_index(index.clone(), "USER.md", "memory/MEMORY.md");
+        let ctx = test_context(&paths, memory, Arc::new(files));
         let item = ForgetMatch {
             kind: "canonical_file".into(),
             key: "missing".into(),
@@ -629,13 +659,26 @@ mod tests {
             scope: Some("user".into()),
             content: "keep intact".into(),
         };
-        let index = blockcell_storage::KnowledgeIndex::open(&paths.knowledge_index_db()).unwrap();
-        assert!(confirm_matches(&paths, &ctx, std::slice::from_ref(&item), "test").is_err());
+        assert!(confirm_matches(
+            &paths,
+            &ctx,
+            index.as_ref(),
+            std::slice::from_ref(&item),
+            "test"
+        )
+        .is_err());
         assert!(!index.is_forgotten_content(&item.content).unwrap());
         index
             .record_forgotten_content(&item.content, "previous request")
             .unwrap();
-        assert!(confirm_matches(&paths, &ctx, std::slice::from_ref(&item), "test").is_err());
+        assert!(confirm_matches(
+            &paths,
+            &ctx,
+            index.as_ref(),
+            std::slice::from_ref(&item),
+            "test"
+        )
+        .is_err());
         assert!(index.is_forgotten_content(&item.content).unwrap());
     }
 
@@ -650,12 +693,11 @@ mod tests {
         let memory = Arc::new(TestMemoryStore {
             active: Mutex::new(true),
         });
-        let files = Arc::new(TestFileStore {
-            paths: paths.clone(),
-            session_key: "cli:test".into(),
-        });
-        let ctx = test_context(&paths, memory, files);
-        blockcell_storage::KnowledgeIndex::open(&paths.knowledge_index_db()).unwrap();
+        let index =
+            Arc::new(blockcell_storage::KnowledgeIndex::open(&paths.knowledge_index_db()).unwrap());
+        let mut files = MemoryFileStore::open(&paths).unwrap();
+        files.set_knowledge_index(index.clone(), "USER.md", "memory/MEMORY.md");
+        let ctx = test_context(&paths, memory, Arc::new(files));
         let conn = rusqlite::Connection::open(paths.knowledge_index_db()).unwrap();
         conn.execute_batch("CREATE TRIGGER reject_forget BEFORE INSERT ON forgotten BEGIN SELECT RAISE(FAIL, 'injected tombstone failure'); END;").unwrap();
         let item = ForgetMatch {
@@ -665,7 +707,7 @@ mod tests {
             scope: Some("user".into()),
             content: "must remain".into(),
         };
-        assert!(confirm_matches(&paths, &ctx, &[item], "test").is_err());
+        assert!(confirm_matches(&paths, &ctx, index.as_ref(), &[item], "test").is_err());
         assert_eq!(std::fs::read_to_string(paths.user_md()).unwrap(), content);
     }
 }

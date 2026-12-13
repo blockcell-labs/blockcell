@@ -1,16 +1,16 @@
 use async_trait::async_trait;
 use blockcell_core::{Error, Result};
 use blockcell_skills::dispatcher::{SkillDispatchResult, SkillDispatcher};
-use blockcell_skills::SkillMeta;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 
 use crate::exec_local::{
     resolve_script_path, validate_relative_skill_path, validate_runner, ExecLocalTool,
 };
 use crate::registry::ToolRegistry;
-use crate::tool_guard::{current_nested_tool_admission, NestedToolGuard};
+use crate::tool_guard::{
+    current_nested_tool_admission, with_nested_tool_admission, NestedToolGuard,
+};
 use crate::{Tool, ToolContext, ToolSchema};
 
 #[derive(Default)]
@@ -24,15 +24,6 @@ impl ExecSkillScriptTool {
             process: ExecLocalTool::from_config(config),
         }
     }
-}
-
-fn nested_tool_registry(config: &blockcell_core::Config) -> ToolRegistry {
-    let mut registry = ToolRegistry::with_defaults();
-    registry.register(Arc::new(ExecLocalTool::from_config(&config.tools.exec)));
-    registry.register(Arc::new(crate::exec::ExecTool::from_config(
-        &config.tools.exec,
-    )));
-    registry
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,24 +41,7 @@ fn resolve_runtime(path: &str) -> ScriptRuntime {
 }
 
 fn load_declared_skill_tools(skill_dir: &std::path::Path) -> Result<HashSet<String>> {
-    let meta_path = skill_dir.join("meta.yaml");
-    if !meta_path.exists() {
-        return Ok(HashSet::new());
-    }
-    let metadata = std::fs::read_to_string(&meta_path).map_err(|error| {
-        Error::Tool(format!(
-            "Failed to read skill metadata '{}': {}",
-            meta_path.display(),
-            error
-        ))
-    })?;
-    let metadata: SkillMeta = serde_yaml::from_str(&metadata).map_err(|error| {
-        Error::Tool(format!(
-            "Failed to parse skill metadata '{}': {}",
-            meta_path.display(),
-            error
-        ))
-    })?;
+    let metadata = blockcell_skills::load_skill_meta(skill_dir)?;
     Ok(metadata.effective_tools().into_iter().collect())
 }
 
@@ -222,7 +196,27 @@ impl Tool for ExecSkillScriptTool {
         Ok(())
     }
 
-    async fn execute(&self, ctx: ToolContext, params: Value) -> Result<Value> {
+    async fn execute(&self, _ctx: ToolContext, params: Value) -> Result<Value> {
+        self.validate(&params)?;
+        Err(Error::Tool(
+            "exec_skill_script requires a parent tool registry".into(),
+        ))
+    }
+
+    fn requires_parent_registry(&self) -> bool {
+        true
+    }
+
+    async fn execute_in_catalog(
+        &self,
+        ctx: ToolContext,
+        params: Value,
+        catalog: blockcell_tool_api::ToolCatalog,
+    ) -> Result<Value> {
+        let registry = catalog
+            .downcast_ref::<ToolRegistry>()
+            .cloned()
+            .ok_or_else(|| blockcell_core::Error::Tool("Foreign tool catalog binding".into()))?;
         let skill_dir = ctx.active_skill_dir.clone().ok_or_else(|| {
             // Use Tool error (not PermissionDenied) to avoid Permanent classification.
             // Hint tells the LLM to use activate_skill first.
@@ -269,13 +263,11 @@ impl Tool for ExecSkillScriptTool {
                 let rhai_ctx = ctx.clone();
                 let declared_tools = load_declared_skill_tools(&skill_dir)?;
                 let admission = current_nested_tool_admission();
+                // Tokio task locals do not cross spawn_blocking or scoped threads.
+                // Carry the host's executor alongside the existing admission hook.
+                let tool_executor = blockcell_runtime_api::tool_execution::current_tool_executor();
                 let dispatcher = SkillDispatcher::new();
-                let result = tokio::task::spawn_blocking(move || {
-                    // Nested exec must use the same configured shell policy as
-                    // the parent agent. A process-wide default registry would
-                    // silently fall back to workspace-write here.
-                    let registry = nested_tool_registry(&rhai_ctx.config);
-                    // 嵌套调用不经过 Runtime 的 Guarded Tool Pipeline，由守卫执行同一套准入检查与审计
+                let result = blockcell_core::blocking::spawn_blocking(move || {
                     let guard = NestedToolGuard::with_admission(&rhai_ctx, admission);
                     dispatcher.execute_sync(
                         &script,
@@ -294,16 +286,27 @@ impl Tool for ExecSkillScriptTool {
                                 )));
                             }
                             guard.admit(tool_name, &tool_params)?;
-                            let registry = registry.clone();
+                            if registry.requires_confirmation(tool_name, &tool_params) {
+                                let message = format!("Tool '{tool_name}' requires interactive confirmation");
+                                guard.audit(tool_name, &tool_params, json!({"error": message}), "rejected", 0);
+                                return Err(Error::PermissionDenied(message));
+                            }
                             let ctx = rhai_ctx.clone();
+                            let admission = guard.path_admission();
                             let audited_params = tool_params.clone();
                             let start = std::time::Instant::now();
                             let result = std::thread::scope(|scope| {
                                 scope
                                     .spawn(|| {
-                                        handle.block_on(async {
-                                            registry.execute(tool_name, ctx, tool_params).await
-                                        })
+                                        handle.block_on(
+                                            blockcell_runtime_api::tool_execution::with_tool_executor(
+                                                tool_executor.clone(),
+                                                with_nested_tool_admission(
+                                                    admission,
+                                                    registry.execute(tool_name, ctx, tool_params),
+                                                ),
+                                            ),
+                                        )
                                     })
                                     .join()
                                     .unwrap_or_else(|_| {
@@ -345,6 +348,7 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
+    use std::sync::Arc;
 
     fn temp_skill_dir(prefix: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("{}-{}", prefix, uuid::Uuid::new_v4()));
@@ -375,12 +379,13 @@ mod tests {
             skill_file_store: None,
             session_search: None,
             outbound_tx: None,
-            spawn_handle: None,
             capability_registry: None,
             core_evolution: None,
             event_emitter: None,
             channel_contacts_file: None,
+            channel_contacts: None,
             response_cache: None,
+            tool_results: None,
             runtime_handle: None,
             agent_identity: None,
             skill_mutex: None,
@@ -390,18 +395,18 @@ mod tests {
     }
 
     async fn run_exec_skill_script(skill_dir: PathBuf, params: Value) -> Value {
-        let mut registry = ToolRegistry::with_defaults();
-        registry.register(Arc::new(ExecSkillScriptTool::from_config(
-            &blockcell_core::config::ExecConfig {
-                sandbox_policy: Some("full-access".into()),
-                ..Default::default()
-            },
-        )));
+        let mut ctx = tool_context(skill_dir);
+        ctx.config.tools.exec.sandbox_policy = Some("full-access".into());
+        let registry = ToolRegistry::with_configured_exec_and_catalog(
+            &ctx.config.tools.exec,
+            crate::BuiltinToolCatalog::default(),
+        );
         let tool = registry
             .get("exec_skill_script")
             .expect("exec_skill_script should be registered");
         tool.validate(&params).expect("params should validate");
-        tool.execute(tool_context(skill_dir), params)
+        registry
+            .execute("exec_skill_script", ctx, params)
             .await
             .expect("exec_skill_script should succeed")
     }
@@ -478,8 +483,8 @@ mod tests {
 
         let mut ctx = tool_context(skill_dir);
         ctx.base = base.clone();
-        let result = ExecSkillScriptTool::default()
-            .execute(ctx, json!({"path": "SKILL.rhai"}))
+        let result = ToolRegistry::with_defaults()
+            .execute("exec_skill_script", ctx, json!({"path": "SKILL.rhai"}))
             .await
             .expect("exec_skill_script should succeed");
 
@@ -524,7 +529,7 @@ mod tests {
         fs::create_dir_all(&base).unwrap();
         fs::write(
             skill_dir.join("meta.yaml"),
-            "name: file-access\ndescription: test\ntools: [read_file, write_file, list_dir]\n",
+            "name: file-access\ndescription: test\ntools: [read_file, write_file, list_dir, grep]\n",
         )
         .unwrap();
         fs::write(
@@ -555,8 +560,9 @@ mod tests {
     }
 
     async fn run_nested_file_call(ctx: &ToolContext, name: &str, params: Value) -> Value {
-        ExecSkillScriptTool::default()
+        ToolRegistry::with_defaults()
             .execute(
+                "exec_skill_script",
                 ctx.clone(),
                 json!({
                     "path": "SKILL.rhai",
@@ -577,6 +583,192 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rhai_nested_call_keeps_host_executor_across_blocking_threads_and_restores_scope() {
+        use blockcell_runtime_api::tool_execution::{
+            with_tool_executor, PreparedToolCall, ToolExecutor,
+        };
+        use std::sync::{Arc, Mutex};
+
+        struct RecordingExecutor(Arc<Mutex<Vec<String>>>);
+        #[async_trait::async_trait]
+        impl ToolExecutor for RecordingExecutor {
+            async fn execute(&self, call: PreparedToolCall) -> Result<Value> {
+                self.0.lock().unwrap().push(call.name().to_owned());
+                call.execute().await
+            }
+        }
+
+        let (_dir, ctx) = nested_file_fixture();
+        fs::write(ctx.workspace.join("allowed.txt"), "executor marker").unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let result = with_tool_executor(
+            Arc::new(RecordingExecutor(calls.clone())),
+            run_nested_file_call(&ctx, "read_file", json!({"path":"allowed.txt"})),
+        )
+        .await;
+        assert_eq!(result["tool_calls"][0]["success"], true, "{result}");
+        assert!(result["output"].to_string().contains("executor marker"));
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec!["exec_skill_script".to_owned(), "read_file".to_owned()]
+        );
+
+        let outside = run_nested_file_call(&ctx, "read_file", json!({"path":"allowed.txt"})).await;
+        assert_eq!(outside["tool_calls"][0]["success"], true, "{outside}");
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            2,
+            "executor leaked past its scope"
+        );
+    }
+
+    #[test]
+    fn rhai_nested_registry_inherits_exec_policy_and_parent_catalog() {
+        let mut config = Config::default();
+        config.tools.exec.sandbox_policy = Some("full-access".into());
+        let catalog = crate::BuiltinToolCatalog::default().without_packages(&["tools.data"]);
+        let registry = ToolRegistry::with_configured_exec_and_catalog(&config.tools.exec, catalog)
+            .evaluation_view();
+        let params = json!({"path": "scripts/probe.py"});
+        for name in ["exec", "exec_local", "exec_skill_script"] {
+            assert_eq!(
+                registry.get(name).unwrap().execution_environment(&params),
+                crate::ExecutionEnvironment::FullAccess,
+                "{name}"
+            );
+        }
+        assert!(registry.get("data_process").is_none());
+        let empty = crate::BuiltinToolCatalog::from_package_ids(&[]).unwrap();
+        assert!(empty.build().evaluation_view().tool_names().is_empty());
+    }
+
+    #[tokio::test]
+    async fn rhai_uses_registered_parent_and_json_metadata() {
+        struct Probe;
+        #[async_trait::async_trait]
+        impl Tool for Probe {
+            fn schema(&self) -> ToolSchema {
+                ToolSchema {
+                    name: "probe__echo".into(),
+                    description: "probe".into(),
+                    parameters: json!({"type":"object"}),
+                }
+            }
+            fn validate(&self, _: &Value) -> Result<()> {
+                Ok(())
+            }
+            async fn execute(&self, _: ToolContext, _: Value) -> Result<Value> {
+                Ok(json!("parent-instance"))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = tool_context(dir.path().to_owned());
+        ctx.base = dir.path().to_owned();
+        fs::write(
+            dir.path().join("meta.json"),
+            r#"{"name":"probe","description":"probe","tools":["probe__echo"]}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("SKILL.rhai"),
+            r#"set_output(call_tool("probe__echo", #{}));"#,
+        )
+        .unwrap();
+        let mut registry = crate::BuiltinToolCatalog::from_package_ids(&["tools.execution"])
+            .unwrap()
+            .build();
+        registry.register_mcp(std::sync::Arc::new(Probe), false);
+        let result = with_nested_tool_admission(
+            std::sync::Arc::new(|name, _| {
+                assert_eq!(name, "probe__echo");
+                Ok(())
+            }),
+            registry.execute("exec_skill_script", ctx, json!({"path":"SKILL.rhai"})),
+        )
+        .await
+        .unwrap();
+        assert!(
+            result["output"].to_string().contains("parent-instance"),
+            "{result}"
+        );
+    }
+
+    async fn assert_rhai_data_catalog(registry: &ToolRegistry, data: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = tool_context(dir.path().to_path_buf());
+        ctx.base = dir.path().join("base");
+        fs::create_dir(&ctx.base).unwrap();
+        ctx.config.security.path_access.policy_file.clear();
+        write_file_path_policy(&ctx, json!([]));
+        fs::write(
+            dir.path().join("meta.yaml"),
+            "name: catalog-test\ndescription: test\ntools: [data_process, read_file]\n",
+        )
+        .unwrap();
+        fs::write(dir.path().join("marker.txt"), "still allowed").unwrap();
+        fs::write(
+            dir.path().join("SKILL.rhai"),
+            r#"call_tool("data_process", #{ action: "write_csv", path: "out.csv", data: [#{ label: "probe" }] });
+               set_output(call_tool("read_file", #{ path: "marker.txt" }));"#,
+        )
+        .unwrap();
+
+        let result = registry
+            .execute("exec_skill_script", ctx, json!({"path": "SKILL.rhai"}))
+            .await
+            .unwrap();
+        let calls = &result["tool_calls"];
+        assert_eq!(calls[1]["success"], true, "{result}");
+        assert_eq!(result["output"]["content"], "still allowed", "{result}");
+        assert_eq!(calls[0]["tool_name"], "data_process", "{result}");
+        let csv = dir.path().join("out.csv");
+        match data {
+            true => {
+                assert_eq!(calls[0]["success"], true, "{result}");
+                assert_eq!(calls[0]["result"]["rows"], 1, "{result}");
+                assert_eq!(fs::read_to_string(csv).unwrap(), "label\nprobe\n");
+            }
+            false => {
+                assert!(
+                    !csv.exists(),
+                    "excluded data_process wrote out.csv: {result}"
+                );
+                assert_eq!(calls[0]["success"], false, "{result}");
+                assert!(
+                    calls[0]["result"]["error"]
+                        .as_str()
+                        .unwrap()
+                        .contains("Unknown tool: data_process"),
+                    "{result}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_rhai_data_catalog_from_registry() {
+        for data in [true, false] {
+            let registry = ToolRegistry::with_configured_exec_and_catalog(
+                &Default::default(),
+                crate::BuiltinToolCatalog::default().without_packages(if data {
+                    &[]
+                } else {
+                    &["tools.data"]
+                }),
+            );
+            assert_rhai_data_catalog(&registry, data).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn test_rhai_data_catalog_from_skill_evaluation_view() {
+        let host = ToolRegistry::with_defaults();
+        let restricted = host.evaluation_without(&["tools.data"]);
+        assert_rhai_data_catalog(&restricted, false).await;
+        assert_rhai_data_catalog(&host, true).await;
+    }
+
+    #[tokio::test]
     async fn test_rhai_nested_path_denies_workspace_policy_block() {
         let (_dir, ctx) = nested_file_fixture();
         let blocked = ctx.workspace.join("blocked.txt");
@@ -588,6 +780,39 @@ mod tests {
         let result = run_nested_file_call(&ctx, "read_file", json!({"path": "blocked.txt"})).await;
         assert_eq!(result["tool_calls"][0]["success"], false, "{result}");
         assert!(!result["output"].to_string().contains("blocked marker"));
+    }
+
+    #[tokio::test]
+    async fn test_rhai_nested_grep_enforces_scoped_host_read_policy() {
+        use crate::tool_guard::{with_nested_tool_admission, NestedToolAdmission};
+
+        let (_dir, ctx) = nested_file_fixture();
+        let blocked = ctx.workspace.join("blocked.txt");
+        fs::write(&blocked, "needle blocked").unwrap();
+        fs::write(ctx.workspace.join("allowed.txt"), "needle allowed").unwrap();
+        let blocked = blocked.canonicalize().unwrap();
+        let admission: NestedToolAdmission = Arc::new(move |name, args| {
+            if name == "grep"
+                && args["path"]
+                    .as_str()
+                    .is_some_and(|path| std::path::Path::new(path) == blocked)
+            {
+                return Err(Error::PermissionDenied("blocked by host".into()));
+            }
+            Ok(())
+        });
+
+        let search = json!({"pattern": "^needle", "path": "."});
+        let result = with_nested_tool_admission(
+            admission,
+            run_nested_file_call(&ctx, "grep", search.clone()),
+        )
+        .await;
+        assert_eq!(result["tool_calls"][0]["success"], true, "{result}");
+        assert_eq!(result["output"]["count"], 1, "{result}");
+        assert_eq!(result["output"]["matches"][0]["path"], "allowed.txt");
+        let standalone = run_nested_file_call(&ctx, "grep", search).await;
+        assert_eq!(standalone["output"]["count"], 2, "{standalone}");
     }
 
     #[tokio::test]

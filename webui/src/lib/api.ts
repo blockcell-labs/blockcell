@@ -1,5 +1,7 @@
 import { clearAuthToken, getAuthToken } from './auth';
 import { authenticatedFileEndpoint } from './authenticated-file';
+import type { ApiType, ProviderPreset } from './provider';
+import { pluginUpdate, type PluginConfig, type PluginSelection } from './plugin-selection';
 
 declare global {
   interface Window {
@@ -135,25 +137,44 @@ export function getConfig() {
   return request<any>('/config');
 }
 
-export function updateConfig(config: any) {
-  return request<{ status: string; message: string }>('/config', {
-    method: 'PUT',
-    body: JSON.stringify(config),
-  });
+export function getPluginConfig() {
+  return request<PluginConfig & { status?: string; message?: string }>('/config/plugins').then(ensureStatusOk);
 }
 
-export function getConfigRaw() {
-  return request<{ status: string; content: string; path: string }>('/config/raw').then(ensureStatusOk);
-}
-
-export function updateConfigRaw(content: string) {
-  return request<{ status: string; message: string }>('/config/raw', {
+export function updatePluginConfig(previous: PluginSelection, selection: PluginSelection) {
+  return request<{ status: 'ok' | 'error'; message: string }>('/config/plugins', {
     method: 'PUT',
-    body: JSON.stringify({ content }),
+    body: JSON.stringify(pluginUpdate(previous, selection)),
   }).then(ensureStatusOk);
 }
 
-export function testProvider(params: { model?: string; api_key?: string; api_base?: string; proxy?: string; content?: string; provider?: string }) {
+type ConfigPatch =
+  | { domain: 'network'; previous: unknown; value: { proxy?: string; noProxy?: string[] } }
+  | { domain: 'models'; revision: string; providers: Record<string, unknown>; modelPool: unknown[]; model?: string; provider?: string };
+
+export function patchConfig(patch: ConfigPatch) {
+  return request<{ status: string; message: string; revision: string; network?: unknown }>('/config', {
+    method: 'PATCH',
+    body: JSON.stringify(patch),
+  }).then(ensureStatusOk);
+}
+
+export function getConfigRaw() {
+  return request<{ status: string; content: string; path: string; revision: string }>('/config/raw').then(ensureStatusOk);
+}
+
+export function updateConfigRaw(content: string, revision: string) {
+  return request<{ status: string; message: string; revision: string }>('/config/raw', {
+    method: 'PUT',
+    body: JSON.stringify({ content, revision }),
+  }).then(ensureStatusOk);
+}
+
+export function getProviderPresets() {
+  return request<ProviderPreset[]>('/config/provider-presets');
+}
+
+export function testProvider(params: { model?: string; api_key?: string; api_base?: string; api_type?: ApiType; proxy?: string; content?: string; provider?: string }) {
   return request<{ status: string; message: string }>('/config/test-provider', {
     method: 'POST',
     body: JSON.stringify(params),
@@ -604,15 +625,23 @@ export function getGhostModelOptions() {
 }
 
 // Channels
-export interface ChannelField {
+export interface ChannelFieldSpec {
   key: string;
   label: string;
   secret: boolean;
+  kind: 'text' | 'number' | 'list' | 'optional';
+}
+
+export interface ChannelField extends ChannelFieldSpec {
   value: string;
 }
 
 export interface ChannelInfo {
   id: string;
+  pluginId: string;
+  compiled: boolean;
+  selected: boolean;
+  health: { state: string; running: number; planned: number };
   name: string;
   icon: string;
   doc: string;
@@ -622,6 +651,8 @@ export interface ChannelInfo {
   accountOwners?: Record<string, string>;
   defaultAccountId?: string;
   accounts?: string[];
+  accountFields: ChannelFieldSpec[];
+  accountValues: Record<string, Record<string, string | boolean>>;
   listeners?: string[];
   listenerCount?: number;
   fields: ChannelField[];
@@ -634,7 +665,7 @@ export interface ChannelRuntimeStatus {
 }
 
 export function getChannels() {
-  return request<{ channels: ChannelInfo[] }>('/channels');
+  return request<{ channels: ChannelInfo[]; agentIds: string[] }>('/channels');
 }
 
 export function getChannelsStatus() {

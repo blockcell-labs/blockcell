@@ -7,62 +7,36 @@
 //!
 //! 参考 Hermes `agent_core/skill_index.py`
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-/// Skill 索引条目 (轻量, 仅 meta)
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SkillIndexEntry {
-    /// Skill 名称
-    pub name: String,
-    /// 分类
-    pub category: String,
-    /// 描述 (从 meta.yaml 或 SKILL.md frontmatter 提取)
-    pub description: String,
-    /// 需要的工具列表
-    pub tools: Vec<String>,
-    /// 是否始终加载 (always: true)
-    pub always: bool,
-    /// Skill 目录路径
-    pub path: PathBuf,
-    /// 版本号 (从 meta.json 读取, 默认 "1.0.0")
-    #[serde(default = "default_version")]
-    pub version: String,
-    /// 最后更新时间 (ISO 8601 格式)
-    #[serde(default)]
-    pub updated_at: Option<String>,
-}
+use blockcell_runtime_api::skills::SkillCatalogHandle;
+pub use blockcell_runtime_api::skills::SkillIndexEntry;
 
 fn default_version() -> String {
-    "1.0.0".to_string()
+    "1.0.0".into()
 }
 
 /// Skill Progressive Index
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SkillIndex {
+    #[serde(skip)]
+    catalog: Option<SkillCatalogHandle>,
     /// 所有已索引的 Skill (key: "category/name" or "name" for no-category skills)
     entries: HashMap<String, SkillIndexEntry>,
     /// 已加载完整内容的 Skill (name → content)
     loaded: HashMap<String, String>,
 }
 
-/// Build a composite key for the entries map to avoid name collisions across categories
-fn composite_key(category: &str, name: &str) -> String {
-    if category.is_empty() {
-        name.to_string()
-    } else {
-        format!("{}/{}", category, name)
-    }
-}
-
 impl SkillIndex {
-    pub fn from_manager(
-        manager: &blockcell_skills::SkillManager,
+    pub fn from_manager<M: Clone + Into<blockcell_runtime_api::skills::SkillCatalogHandle>>(
+        manager: &M,
         disabled: &HashSet<String>,
     ) -> Self {
+        let manager: blockcell_runtime_api::skills::SkillCatalogHandle = manager.clone().into();
         let mut index = Self::new();
+        index.catalog = Some(manager.clone());
         for skill in manager.list_enabled_skills(disabled) {
             if skill.meta.disable_model_invocation {
                 continue;
@@ -90,339 +64,42 @@ impl SkillIndex {
     /// 创建空索引
     pub fn new() -> Self {
         Self {
+            catalog: None,
             entries: HashMap::new(),
             loaded: HashMap::new(),
         }
     }
 
-    /// 从 skills 目录构建索引
-    pub fn build_from_dir(skills_dir: &Path) -> Self {
-        Self::build_from_dirs([skills_dir.to_path_buf()])
-    }
-
-    /// Build an index from multiple skill roots. Later roots override earlier
-    /// roots when they expose the same category/name key.
-    pub fn build_from_dirs<I>(skills_dirs: I) -> Self
+    /// Build through the explicitly selected catalog. No local discovery fallback.
+    pub fn build_with_catalog<I>(
+        catalog: SkillCatalogHandle,
+        roots: I,
+    ) -> blockcell_core::Result<Self>
     where
         I: IntoIterator<Item = PathBuf>,
     {
-        let mut index = Self::new();
-
-        for skills_dir in skills_dirs {
-            index.scan_dir(&skills_dir);
-        }
-
-        tracing::info!(
-            skill_count = index.entries.len(),
-            "[SkillIndex] Built index from configured skill roots"
-        );
-
-        index
+        let roots: Vec<_> = roots.into_iter().collect();
+        let entries = catalog
+            .scan_index(&roots)?
+            .into_iter()
+            .map(|entry| (entry.name.clone(), entry))
+            .collect();
+        Ok(Self {
+            entries,
+            loaded: HashMap::new(),
+            catalog: Some(catalog),
+        })
     }
 
-    /// 判断目录是否包含 skill 标识文件
-    fn is_skill_dir(path: &Path) -> bool {
-        path.join("SKILL.md").exists()
-            || path.join("meta.yaml").exists()
-            || path.join("meta.json").exists()
-            || path.join("SKILL.rhai").exists()
-            || path.join("SKILL.py").exists()
+    #[cfg(test)]
+    pub fn build_from_dir(root: &Path) -> Self {
+        Self::build_from_dirs([root.to_path_buf()])
     }
 
-    fn scan_dir(&mut self, skills_dir: &Path) {
-        self.scan_dir_recursive(skills_dir, "");
-    }
-
-    /// 递归扫描技能目录，维护完整 category 路径
-    ///
-    /// 与 SkillFileStore 的路径解析保持一致：
-    /// - skill 目录 → 输出 `category/name` 复合名称
-    /// - manifest.json 包目录 → 递归进入，包目录名计入 category
-    /// - 其他非 skill 目录 → 视为 category，递归扫描子目录
-    fn scan_dir_recursive(&mut self, dir: &Path, category: &str) {
-        if !dir.exists() {
-            return;
-        }
-
-        const EXCLUDED_DIRS: &[&str] = &[".git", ".github", ".hub", "__pycache__", "node_modules"];
-
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if !path.is_dir() {
-                    continue;
-                }
-                let dir_name = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("unknown")
-                    .to_string();
-
-                if EXCLUDED_DIRS.contains(&dir_name.as_str()) {
-                    continue;
-                }
-
-                let sub_category = if category.is_empty() {
-                    dir_name.clone()
-                } else {
-                    format!("{}/{}", category, dir_name)
-                };
-
-                // 判断: 如果该目录直接包含 skill 标识文件, 则它是一个 skill
-                if Self::is_skill_dir(&path) {
-                    let entry = Self::build_entry(&dir_name, category, &path);
-                    self.entries
-                        .insert(composite_key(category, &dir_name), entry);
-                    // 若同时是 skill 包（含 manifest.json），也递归扫描子目录
-                    if path.join("manifest.json").exists() {
-                        self.scan_dir_recursive(&path, &sub_category);
-                    }
-                    continue;
-                }
-
-                // 非 skill 目录但含 manifest.json：作为 skill 包递归扫描子目录
-                // 包目录名计入 category 路径，确保子 skill 可被 SkillFileStore 解析
-                if path.join("manifest.json").exists() {
-                    self.scan_dir_recursive(&path, &sub_category);
-                    continue;
-                }
-
-                // 否则：视为 category 目录，递归扫描子目录
-                self.scan_dir_recursive(&path, &sub_category);
-            }
-        }
-
-        tracing::debug!(
-            category = category,
-            dir = %dir.display(),
-            "[SkillIndex] Scanned directory"
-        );
-    }
-
-    /// 从单个 Skill 目录构建索引条目
-    /// 优先级: meta.yaml → meta.json → SKILL.md frontmatter
-    fn build_entry(name: &str, category: &str, path: &Path) -> SkillIndexEntry {
-        let mut description = String::new();
-        let mut tools = Vec::new();
-        let mut always = false;
-        let mut version = default_version();
-        let mut updated_at: Option<String> = None;
-
-        // 1. 尝试从 meta.yaml 读取
-        let meta_yaml_path = path.join("meta.yaml");
-        if meta_yaml_path.exists() {
-            if let Ok(content) = std::fs::read_to_string(&meta_yaml_path) {
-                if let Ok(yaml) = serde_yaml::from_str::<serde_yaml::Value>(&content) {
-                    if let Some(desc) = yaml.get("description").and_then(|v| v.as_str()) {
-                        let trimmed = desc.trim();
-                        if !trimmed.is_empty() {
-                            description = trimmed.to_string();
-                        }
-                    }
-                    if tools.is_empty() {
-                        if let Some(arr) = yaml.get("tools").and_then(|v| v.as_sequence()) {
-                            tools = arr
-                                .iter()
-                                .filter_map(|v| v.as_str().map(String::from))
-                                .collect();
-                        }
-                        // Legacy fallback: capabilities → tools (same as SkillMeta::effective_tools)
-                        if tools.is_empty() {
-                            if let Some(arr) =
-                                yaml.get("capabilities").and_then(|v| v.as_sequence())
-                            {
-                                tools = arr
-                                    .iter()
-                                    .filter_map(|v| v.as_str().map(String::from))
-                                    .collect();
-                            }
-                        }
-                    }
-                    if !always {
-                        always = yaml
-                            .get("always")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false);
-                    }
-                    if version == default_version() {
-                        if let Some(v) = yaml.get("version").and_then(|v| v.as_str()) {
-                            version = v.to_string();
-                        }
-                    }
-                }
-            }
-        }
-
-        // 2. 尝试从 meta.json 读取
-        let meta_path = path.join("meta.json");
-        if meta_path.exists() {
-            if let Ok(content) = std::fs::read_to_string(&meta_path) {
-                if let Ok(meta) = serde_json::from_str::<serde_json::Value>(&content) {
-                    if description.is_empty() {
-                        if let Some(desc) = meta.get("description").and_then(|v| v.as_str()) {
-                            description = desc.to_string();
-                        }
-                    }
-                    if tools.is_empty() {
-                        if let Some(t) = meta.get("tools").and_then(|v| v.as_array()) {
-                            tools = t
-                                .iter()
-                                .filter_map(|v| v.as_str().map(String::from))
-                                .collect();
-                        }
-                        // Legacy fallback: capabilities → tools (same as SkillMeta::effective_tools)
-                        if tools.is_empty() {
-                            if let Some(c) = meta.get("capabilities").and_then(|v| v.as_array()) {
-                                tools = c
-                                    .iter()
-                                    .filter_map(|v| v.as_str().map(String::from))
-                                    .collect();
-                            }
-                        }
-                    }
-                    if !always {
-                        if let Some(a) = meta.get("always").and_then(|v| v.as_bool()) {
-                            always = a;
-                        }
-                    }
-                    if version == default_version() {
-                        if let Some(v) = meta.get("version").and_then(|v| v.as_str()) {
-                            version = v.to_string();
-                        }
-                    }
-                    if updated_at.is_none() {
-                        if let Some(u) = meta.get("updated_at").and_then(|v| v.as_str()) {
-                            updated_at = Some(u.to_string());
-                        }
-                    }
-                }
-            }
-        }
-
-        // 3. 回退到 SKILL.md frontmatter
-        if description.is_empty() {
-            let skill_md = path.join("SKILL.md");
-            if let Ok(content) = std::fs::read_to_string(&skill_md) {
-                description = Self::extract_description(&content);
-                if tools.is_empty() {
-                    tools = Self::extract_tools(&content);
-                }
-                if !always {
-                    always = Self::extract_always(&content);
-                }
-                if version == default_version() {
-                    version = Self::extract_version(&content);
-                }
-            }
-        }
-
-        // 4. 从文件修改时间获取 updated_at
-        if updated_at.is_none() {
-            // 尝试 SKILL.md, meta.yaml, meta.json 的修改时间
-            for file_name in &["SKILL.md", "meta.yaml", "meta.json"] {
-                let fpath = path.join(file_name);
-                if fpath.exists() {
-                    if let Ok(metadata) = std::fs::metadata(&fpath) {
-                        if let Ok(modified) = metadata.modified() {
-                            let dt: DateTime<Utc> = modified.into();
-                            updated_at = Some(dt.to_rfc3339());
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-
-        // 5. 最终回退
-        if description.is_empty() {
-            description = format!("Skill: {}", name);
-        }
-
-        SkillIndexEntry {
-            name: name.to_string(),
-            category: category.to_string(),
-            description,
-            tools,
-            always,
-            path: path.to_path_buf(),
-            version,
-            updated_at,
-        }
-    }
-
-    /// 从 SKILL.md 内容提取描述
-    fn extract_description(content: &str) -> String {
-        if let Some(frontmatter) = Self::extract_frontmatter_value(content) {
-            if let Some(description) = frontmatter.get("description").and_then(|v| v.as_str()) {
-                return description.trim().to_string();
-            }
-        }
-
-        // 回退到第一个标题
-        for line in content.lines() {
-            let line = line.trim();
-            if let Some(heading) = line.strip_prefix("# ") {
-                return heading.to_string();
-            }
-        }
-
-        String::new()
-    }
-
-    /// 从 SKILL.md 内容提取工具列表
-    fn extract_tools(content: &str) -> Vec<String> {
-        if let Some(frontmatter) = Self::extract_frontmatter_value(content) {
-            if let Some(tools) = frontmatter.get("tools").and_then(|v| v.as_sequence()) {
-                return tools
-                    .iter()
-                    .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
-                    .filter(|s| !s.is_empty())
-                    .collect();
-            }
-        }
-
-        Vec::new()
-    }
-
-    /// 从 SKILL.md 内容提取 always 标志
-    fn extract_always(content: &str) -> bool {
-        if let Some(frontmatter) = Self::extract_frontmatter_value(content) {
-            return frontmatter
-                .get("always")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-        }
-
-        false
-    }
-
-    /// 从 SKILL.md frontmatter 提取版本号
-    fn extract_version(content: &str) -> String {
-        if let Some(frontmatter) = Self::extract_frontmatter_value(content) {
-            if let Some(version) = frontmatter.get("version") {
-                if let Some(v) = version.as_str() {
-                    if !v.trim().is_empty() {
-                        return v.trim().to_string();
-                    }
-                } else if let Some(v) = version.as_f64() {
-                    return v.to_string();
-                } else if let Some(v) = version.as_i64() {
-                    return v.to_string();
-                }
-            }
-        }
-
-        default_version()
-    }
-
-    fn extract_frontmatter_value(content: &str) -> Option<serde_yaml::Value> {
-        let content = content.strip_prefix('\u{feff}').unwrap_or(content);
-        let content = content.replace("\r\n", "\n");
-        let trimmed = content.trim_start();
-        let rest = trimmed.strip_prefix("---")?;
-        let end_idx = rest.find("\n---")?;
-        let frontmatter = rest[..end_idx].trim();
-        serde_yaml::from_str::<serde_yaml::Value>(frontmatter).ok()
+    #[cfg(test)]
+    pub fn build_from_dirs<I: IntoIterator<Item = PathBuf>>(roots: I) -> Self {
+        let catalog: SkillCatalogHandle = blockcell_skills::SkillManager::new().into();
+        Self::build_with_catalog(catalog, roots).unwrap()
     }
 
     /// 获取所有 Skill 的索引条目
@@ -449,7 +126,10 @@ impl SkillIndex {
         let entry = if let Some(entry) = self.entries.get(name) {
             entry
         } else {
-            let mut matches = self.entries.values().filter(|e| e.name == name);
+            let mut matches = self
+                .entries
+                .values()
+                .filter(|entry| entry.name.rsplit('/').next() == Some(name));
             let first = matches.next()?;
             if matches.next().is_some() {
                 tracing::warn!(
@@ -461,47 +141,9 @@ impl SkillIndex {
             first
         };
 
-        // 按优先级尝试读取 skill 文件；meta-only skill 至少应能加载元信息。
-        for file_name in &[
-            "SKILL.md",
-            "SKILL.rhai",
-            "SKILL.py",
-            "meta.yaml",
-            "meta.json",
-        ] {
-            let file_path = entry.path.join(file_name);
-            if file_path.exists() {
-                let content = match std::fs::read_to_string(&file_path) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        tracing::warn!(
-                            skill_name = name,
-                            path = %file_path.display(),
-                            error = %e,
-                            "[SkillIndex] Failed to read skill file"
-                        );
-                        continue;
-                    }
-                };
-                self.loaded.insert(name.to_string(), content.clone());
-
-                tracing::debug!(
-                    skill_name = name,
-                    file = file_name,
-                    content_len = content.len(),
-                    "[SkillIndex] Loaded skill content"
-                );
-
-                return Some(content);
-            }
-        }
-
-        tracing::warn!(
-            skill_name = name,
-            path = %entry.path.display(),
-            "[SkillIndex] No readable skill file found"
-        );
-        None
+        let content = self.catalog.as_ref()?.read_indexed_skill(entry).ok()??;
+        self.loaded.insert(name.to_string(), content.clone());
+        Some(content)
     }
 
     /// 卸载 Skill 内容 (释放内存)
@@ -657,12 +299,16 @@ impl SkillIndex {
     ///
     /// 重新扫描后，已加载的技能内容缓存会被清除，
     /// 因为磁盘上的文件可能已被修改（如 skill_manage patch/edit）。
-    pub fn refresh(&mut self, skills_dir: &Path) {
-        let new_index = Self::build_from_dir(skills_dir);
+    pub fn refresh(&mut self, skills_dir: &Path) -> blockcell_core::Result<()> {
+        let catalog = self.catalog.clone().ok_or_else(|| {
+            blockcell_core::Error::Skill("Skill catalog is not configured".into())
+        })?;
+        let new_index = Self::build_with_catalog(catalog, [skills_dir.to_path_buf()])?;
         self.entries = new_index.entries;
         // 清除已加载的内容缓存，强制下次 load_skill 从磁盘重新读取
         // 原因: refresh 通常在 skill 被修改后调用，缓存可能已过时
         self.loaded.clear();
+        Ok(())
     }
 
     /// 使指定技能的内容缓存失效
@@ -676,6 +322,15 @@ impl SkillIndex {
                 "[SkillIndex] Invalidated cached content for skill"
             );
         }
+    }
+}
+
+impl std::fmt::Debug for SkillIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SkillIndex")
+            .field("entries", &self.entries)
+            .field("loaded", &self.loaded)
+            .finish_non_exhaustive()
     }
 }
 
@@ -729,10 +384,10 @@ mod tests {
 
         let index = SkillIndex::build_from_dir(&dir);
         assert_eq!(index.entries().len(), 2);
-        assert!(index.entries().contains_key("devops/flask-deploy"));
+        assert!(index.entries().contains_key("flask-deploy"));
         assert!(index.entries().contains_key("general/hello"));
 
-        let flask = index.entries().get("devops/flask-deploy").unwrap();
+        let flask = index.entries().get("flask-deploy").unwrap();
         assert_eq!(flask.category, "devops");
         assert_eq!(flask.description, "Deploy Flask apps");
         assert_eq!(flask.tools, vec!["exec", "write_file"]);
@@ -840,7 +495,7 @@ mod tests {
 
         // 添加新 skill
         create_test_skill(&dir, "general", "skill2", "# Skill 2");
-        index.refresh(&dir);
+        index.refresh(&dir).unwrap();
         assert_eq!(index.entries().len(), 2);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -852,17 +507,29 @@ mod tests {
         assert!(index.entries().is_empty());
     }
 
+    fn index_markdown(content: &str) -> SkillIndexEntry {
+        let dir = temp_skills_dir();
+        create_test_skill(&dir, "group", "folder", content);
+        let entry = SkillIndex::build_from_dir(&dir)
+            .entries
+            .into_values()
+            .next()
+            .unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        entry
+    }
+
     #[test]
     fn test_extract_description_from_heading() {
         let content = "# My Great Skill\n\nSome content";
-        let desc = SkillIndex::extract_description(content);
+        let desc = index_markdown(content).description;
         assert_eq!(desc, "My Great Skill");
     }
 
     #[test]
     fn test_extract_description_from_frontmatter() {
         let content = "---\ndescription: A test skill\n---\n\n# Title";
-        let desc = SkillIndex::extract_description(content);
+        let desc = index_markdown(content).description;
         assert_eq!(desc, "A test skill");
     }
 
@@ -881,11 +548,11 @@ tools:
 
 # Query Skill
 "#;
-        let desc = SkillIndex::extract_description(content);
-        let tools = SkillIndex::extract_tools(content);
+        let desc = index_markdown(content).description;
+        let tools = index_markdown(content).tools;
         assert!(desc.contains("brain's knowledge"));
         assert_eq!(tools, vec!["search", "query", "get_page"]);
-        assert_eq!(SkillIndex::extract_version(content), "1.0.0");
+        assert_eq!(index_markdown(content).version, "1.0.0");
     }
 
     #[test]
@@ -998,7 +665,7 @@ tools:
     #[test]
     fn test_extract_version_from_frontmatter() {
         let content = "---\nversion: 3.0.1\n---\n\n# Title";
-        let version = SkillIndex::extract_version(content);
+        let version = index_markdown(content).version;
         assert_eq!(version, "3.0.1");
     }
 
@@ -1015,7 +682,7 @@ tools:
         std::fs::write(skill_dir.join("SKILL.md"), "# Legacy Skill").unwrap();
 
         let index = SkillIndex::build_from_dir(&dir);
-        let entry = index.entries().get("general/legacy-skill").unwrap();
+        let entry = index.entries().get("legacy-skill").unwrap();
         assert_eq!(entry.tools, vec!["web_fetch", "web_search"]);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1033,7 +700,7 @@ tools:
         .unwrap();
 
         let mut index = SkillIndex::build_from_dir(&dir);
-        let content = index.load_skill("general/metadata-only").unwrap();
+        let content = index.load_skill("metadata-only").unwrap();
         assert!(content.contains("Metadata only skill"));
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1072,7 +739,7 @@ tools:
         std::fs::write(skill_dir.join("SKILL.md"), "# Both Skill").unwrap();
 
         let index = SkillIndex::build_from_dir(&dir);
-        let entry = index.entries().get("general/both-skill").unwrap();
+        let entry = index.entries().get("both-skill").unwrap();
         assert_eq!(entry.tools, vec!["finance_api", "chart_generate"]);
 
         let _ = std::fs::remove_dir_all(&dir);

@@ -1,0 +1,30 @@
+[package]
+name = "blockcell-dream"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+blockcell-memory = { path = "../memory" }
+blockcell-core = { path = "../core" }
+blockcell-model-api = { path = "../model-api" }
+blockcell-storage = { path = "../storage" }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+async-trait = { workspace = true }
+blockcell-runtime-api = { path = "../runtime-api" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }

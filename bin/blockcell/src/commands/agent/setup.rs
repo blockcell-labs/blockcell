@@ -1,44 +1,11 @@
-//! Agent CLI 启动期的辅助逻辑：Provider/Pool 构建、技能进化 Provider 装配、
+//! Agent CLI 启动期的辅助逻辑：Provider/Pool 构建、
 //! 媒体路径解析、以及把命令行参数解析为具体 agent 运行上下文。
 //!
 //! 这些都是 `run()` 启动阶段调用的独立纯函数，从 `commands/agent.rs` 抽离以
 //! 缩小主文件体积，不改变任何行为。
 
-use blockcell_agent::SkillEvolutionLLMBridge;
 use blockcell_core::{Config, Paths};
-use blockcell_providers::{Provider, ProviderPool};
-use std::sync::Arc;
-use tracing::{info, warn};
-
-pub(super) fn create_skill_evolution_llm_provider(
-    config: &Config,
-    provider_pool: &ProviderPool,
-) -> Option<Arc<dyn blockcell_skills::LLMProvider>> {
-    let provider: Option<Arc<dyn Provider>> = if config.agents.defaults.evolution_model.is_some()
-        || config.agents.defaults.evolution_provider.is_some()
-    {
-        match crate::commands::provider::create_evolution_provider(config) {
-            Ok(evo_provider) => {
-                info!("Skill evolution provider configured with independent model");
-                Some(Arc::from(evo_provider))
-            }
-            Err(e) => {
-                warn!(
-                    "Failed to create skill evolution provider: {}, using main provider",
-                    e
-                );
-                provider_pool.acquire().map(|(_, p)| p)
-            }
-        }
-    } else {
-        provider_pool.acquire().map(|(_, p)| p)
-    };
-
-    provider.map(|p| {
-        Arc::new(SkillEvolutionLLMBridge::new_arc(p)) as Arc<dyn blockcell_skills::LLMProvider>
-    })
-}
-
+use blockcell_providers::ProviderPool;
 /// Extract image file paths from user input.
 /// Supports:
 /// - Inline absolute paths: `/path/to/image.png what is this image`
@@ -82,11 +49,6 @@ pub(super) fn extract_media_from_input(input: &str) -> (String, Vec<String>) {
     (text, media)
 }
 
-#[allow(dead_code)]
-pub(super) fn create_provider(config: &Config) -> anyhow::Result<Box<dyn Provider>> {
-    crate::commands::provider::create_provider(config)
-}
-
 pub(super) fn build_pool_with_overrides(
     config: &mut Config,
     model_override: Option<String>,
@@ -102,7 +64,7 @@ pub(super) fn build_pool_with_overrides(
     if let Some(ref p) = provider_override {
         config.agents.defaults.provider = Some(p.clone());
     }
-    ProviderPool::from_config(config)
+    blockcell_providers::create_provider_pool(config)
 }
 
 #[derive(Debug)]
@@ -124,14 +86,8 @@ pub(super) fn resolve_agent_context(
         .filter(|agent_id| !agent_id.is_empty())
         .unwrap_or("default");
 
-    if !config.agent_exists(agent_id) {
-        anyhow::bail!("Unknown agent '{}'", agent_id);
-    }
-
-    let agent_config = config
-        .config_for_agent(agent_id)
-        .ok_or_else(|| anyhow::anyhow!("Unknown agent '{}'", agent_id))?;
-    let agent_paths = paths.for_agent(agent_id);
+    let (agent_config, agent_paths) =
+        crate::commands::runtime_builder::resolve_agent(config, paths, agent_id)?;
     let session = requested_session
         .map(str::trim)
         .filter(|session| !session.is_empty())

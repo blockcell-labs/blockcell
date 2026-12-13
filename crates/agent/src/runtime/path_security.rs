@@ -14,7 +14,7 @@ use tracing::{info, warn};
 /// Without a bound, a UI that never answers the oneshot leaves the turn pending forever.
 const CONFIRM_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
-pub(super) type PathAccess = blockcell_tools::tool_guard::ToolPathAccess;
+pub(super) type PathAccess = blockcell_tool_api::admission::ToolPathAccess;
 
 type SessionPathAuthorizations = Arc<Mutex<HashSet<(String, PathBuf, PathOp)>>>;
 
@@ -51,14 +51,15 @@ fn path_has_session_grant(
         .any(|path| authorized_dirs.contains(&(session_key.to_string(), path.to_path_buf(), op)))
 }
 
-fn build_nested_path_admission(
+fn build_nested_path_admission_with_runtime(
+    tool_runtime: blockcell_tool_api::ToolRuntimeHandle,
     policy: PathPolicy,
     workspace: PathBuf,
     active_skill_dir: Option<PathBuf>,
     authorized_dirs: SessionPathAuthorizations,
     session_key: String,
     tool_session_key: String,
-) -> blockcell_tools::tool_guard::NestedToolAdmission {
+) -> blockcell_tool_api::admission::NestedToolAdmission {
     Arc::new(move |tool_name, args| {
         let mut args = args.clone();
         if tool_name == "shell"
@@ -74,8 +75,8 @@ fn build_nested_path_admission(
         {
             args["session_id"] = format!("default-{tool_session_key}").into();
         }
-        for access in extract_path_accesses(tool_name, &args) {
-            let resolved = blockcell_tools::expand_path(&access.path, &workspace);
+        for access in extract_path_accesses_with_runtime(tool_runtime.as_ref(), tool_name, &args) {
+            let resolved = blockcell_tool_api::expand_path(&access.path, &workspace);
             let action = policy.evaluate(&resolved, access.op);
             if action == PolicyAction::Deny {
                 return Err(blockcell_core::Error::PermissionDenied(format!(
@@ -123,10 +124,10 @@ fn sandboxed_shell_expansion(
     command: &str,
     cwd: &Path,
     workspace: &Path,
-    backend: blockcell_tools::sandbox::SandboxBackend,
-    policy: blockcell_tools::sandbox::SandboxPolicy,
+    backend: blockcell_tool_api::sandbox::SandboxBackend,
+    policy: blockcell_tool_api::sandbox::SandboxPolicy,
 ) -> Option<(String, Vec<PathAccess>)> {
-    use blockcell_tools::sandbox::{SandboxBackend, SandboxPolicy};
+    use blockcell_tool_api::sandbox::{SandboxBackend, SandboxPolicy};
     if policy == SandboxPolicy::FullAccess
         || !matches!(
             backend,
@@ -257,14 +258,15 @@ fn sandboxed_shell_expansion(
 impl super::AgentRuntime {
     pub(super) fn nested_tool_path_admission(
         &self,
-        ctx: &blockcell_tools::ToolContext,
+        ctx: &blockcell_runtime_api::ToolContext,
         session_key: &str,
-    ) -> blockcell_tools::tool_guard::NestedToolAdmission {
-        build_nested_path_admission(
+    ) -> blockcell_tool_api::admission::NestedToolAdmission {
+        build_nested_path_admission_with_runtime(
+            self.services.tool_runtime(),
             self.path_policy.clone(),
             self.paths.workspace(),
             ctx.active_skill_dir.clone(),
-            Arc::clone(&self.authorized_dirs),
+            Arc::clone(&self.session_state.authorized_dirs),
             session_key.to_string(),
             ctx.session_key.clone(),
         )
@@ -276,7 +278,13 @@ impl super::AgentRuntime {
         tool_name: &str,
         args: &serde_json::Value,
     ) -> Vec<PathAccess> {
-        let fallback = || extract_path_accesses(tool_name, args);
+        let fallback = || {
+            extract_path_accesses_with_runtime(
+                self.services.tool_runtime().as_ref(),
+                tool_name,
+                args,
+            )
+        };
         if !matches!(tool_name, "shell" | "exec") {
             return fallback();
         }
@@ -295,7 +303,7 @@ impl super::AgentRuntime {
         let workspace = self.paths.workspace();
         let session = args.get("session_id").and_then(serde_json::Value::as_str);
         let cwd = if tool_name == "shell" {
-            match session.and_then(blockcell_tools::shell_session::session_cwd) {
+            match session.and_then(|id| self.services.tool_runtime().session_cwd(id)) {
                 Some(Some(cwd)) => cwd,
                 Some(None) => return fallback(),
                 None => workspace.clone(),
@@ -308,17 +316,23 @@ impl super::AgentRuntime {
         };
         let policy = if tool_name == "shell" {
             session
-                .and_then(blockcell_tools::shell_session::session_sandbox_policy)
+                .and_then(|id| self.services.tool_runtime().session_sandbox_policy(id))
                 .map(Ok)
                 .unwrap_or_else(|| {
-                    blockcell_tools::sandbox::SandboxPolicy::parse(
-                        args.get("sandbox_policy")
-                            .and_then(serde_json::Value::as_str)
-                            .or(self.config.tools.exec.sandbox_policy.as_deref()),
-                    )
+                    match args
+                        .get("sandbox_policy")
+                        .and_then(serde_json::Value::as_str)
+                    {
+                        Some(policy) => {
+                            blockcell_tool_api::sandbox::SandboxPolicy::parse(Some(policy))
+                        }
+                        None => self.config.tools.exec.shell_policy(),
+                    }
                 })
         } else {
-            blockcell_tools::exec::ExecTool::resolve_config_policy(&self.config.tools.exec)
+            self.services
+                .tool_runtime()
+                .resolve_exec_policy(&self.config.tools.exec)
         };
         let Ok(policy) = policy else {
             return fallback();
@@ -327,14 +341,18 @@ impl super::AgentRuntime {
             command,
             &cwd,
             &workspace,
-            blockcell_tools::sandbox::native_backend(policy),
+            self.services.tool_runtime().native_backend(policy),
             policy,
         ) else {
             return fallback();
         };
         let mut normalized = args.clone();
         normalized["command"] = serde_json::Value::String(command);
-        extra.extend(extract_path_accesses(tool_name, &normalized));
+        extra.extend(extract_path_accesses_with_runtime(
+            self.services.tool_runtime().as_ref(),
+            tool_name,
+            &normalized,
+        ));
         extra
     }
 }
@@ -344,8 +362,12 @@ impl super::AgentRuntime {
 /// The table itself needs no runtime state, so it is testable in isolation
 /// (P3-022): a missed branch here silently exempts a tool's paths from the
 /// path policy, which is exactly the class of bug the table exists to prevent.
-pub(super) fn extract_path_accesses(tool_name: &str, args: &serde_json::Value) -> Vec<PathAccess> {
-    if let Some(accesses) = blockcell_tools::tool_guard::extract_file_tool_paths(tool_name, args) {
+pub(super) fn extract_path_accesses_with_runtime(
+    tool_runtime: &dyn blockcell_tool_api::ToolRuntime,
+    tool_name: &str,
+    args: &serde_json::Value,
+) -> Vec<PathAccess> {
+    if let Some(accesses) = tool_runtime.extract_file_tool_paths(tool_name, args) {
         return accesses;
     }
     let mut accesses = Vec::new();
@@ -389,10 +411,7 @@ pub(super) fn extract_path_accesses(tool_name: &str, args: &serde_json::Value) -
                     .and_then(|v| v.as_str())
                     .map(String::from),
                 "write_stdin" => args.get("input").and_then(|v| v.as_str()).map(|input| {
-                    blockcell_tools::shell_session::preview_session_stdin(
-                        session_id.unwrap_or_default(),
-                        input,
-                    )
+                    tool_runtime.preview_session_stdin(session_id.unwrap_or_default(), input)
                 }),
                 _ => None,
             };
@@ -404,7 +423,7 @@ pub(super) fn extract_path_accesses(tool_name: &str, args: &serde_json::Value) -
                 // external path that policy treats as Confirm. A command
                 // that itself changes directory mid-string cannot be
                 // mapped to a single cwd — treat relative paths as unknown.
-                let initial_cwd = session_id.and_then(blockcell_tools::shell_session::session_cwd);
+                let initial_cwd = session_id.and_then(|id| tool_runtime.session_cwd(id));
                 let session_cwd = infer_command_cwd(&cmd, &initial_cwd).or_else(|| {
                     if command_mutates_cwd(&cmd) {
                         Some(None)
@@ -460,6 +479,7 @@ impl super::AgentRuntime {
         session_key: &str,
     ) -> bool {
         let authorized_dirs = self
+            .session_state
             .authorized_dirs
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -491,6 +511,7 @@ impl super::AgentRuntime {
             return;
         }
         let mut authorized_dirs = self
+            .session_state
             .authorized_dirs
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -660,7 +681,10 @@ impl super::AgentRuntime {
                 }
                 PolicyAction::Confirm => {
                     if policy_confirmed {
-                        if confirmed_may_cache && self.path_policy.cache_confirmed_dirs() {
+                        if msg.channel != "ws"
+                            && confirmed_may_cache
+                            && self.path_policy.cache_confirmed_dirs()
+                        {
                             cacheable.push(access.clone());
                         }
                     } else {
@@ -716,7 +740,9 @@ impl super::AgentRuntime {
 
             match tokio::time::timeout(CONFIRM_REQUEST_TIMEOUT, response_rx).await {
                 Ok(Ok(true)) => {
-                    cacheable.extend(confirm_paths.iter().cloned());
+                    if msg.channel != "ws" {
+                        cacheable.extend(confirm_paths.iter().cloned());
+                    }
                     self.cache_authorized_paths(&cacheable, &session_key);
                     Ok(())
                 }
@@ -2130,7 +2156,7 @@ mod tests {
 #[cfg(test)]
 mod sandbox_expansion_tests {
     use super::*;
-    use blockcell_tools::sandbox::{SandboxBackend, SandboxPolicy};
+    use blockcell_tool_api::sandbox::{SandboxBackend, SandboxPolicy};
 
     fn expand(command: &str, workspace: &Path) -> Option<(String, Vec<PathAccess>)> {
         sandboxed_shell_expansion(
@@ -2249,4 +2275,32 @@ mod sandbox_expansion_tests {
         )
         .is_none());
     }
+}
+
+#[cfg(test)]
+fn extract_path_accesses(tool_name: &str, args: &serde_json::Value) -> Vec<PathAccess> {
+    extract_path_accesses_with_runtime(
+        &blockcell_tools::runtime_adapter::LocalToolRuntime,
+        tool_name,
+        args,
+    )
+}
+#[cfg(test)]
+fn build_nested_path_admission(
+    policy: PathPolicy,
+    workspace: PathBuf,
+    active_skill_dir: Option<PathBuf>,
+    authorized_dirs: SessionPathAuthorizations,
+    session_key: String,
+    tool_session_key: String,
+) -> blockcell_tool_api::admission::NestedToolAdmission {
+    build_nested_path_admission_with_runtime(
+        Arc::new(blockcell_tools::runtime_adapter::LocalToolRuntime),
+        policy,
+        workspace,
+        active_skill_dir,
+        authorized_dirs,
+        session_key,
+        tool_session_key,
+    )
 }

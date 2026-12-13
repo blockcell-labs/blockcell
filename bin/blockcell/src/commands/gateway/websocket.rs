@@ -161,28 +161,26 @@ fn ws_confirm_response_allowed(
     }
 }
 
-fn route_chat_to_active_steering(
-    active_steering: &std::collections::HashMap<
-        blockcell_agent::SteeringSessionKey,
-        blockcell_agent::SteeringSender,
-    >,
-    agent_id: &str,
-    chat_id: &str,
-    content: String,
-    channel: &str,
-) -> bool {
-    let key = blockcell_agent::ActiveConversationKey::from_channel_chat(agent_id, channel, chat_id);
-    let Some(sender) = active_steering.get(&key) else {
-        return false;
+fn enqueue_ws_inbound(
+    inbound: &mpsc::Sender<InboundMessage>,
+    errors: &mpsc::Sender<String>,
+    msg: InboundMessage,
+) {
+    let (msg, reason) = match inbound.try_send(msg) {
+        Ok(()) => return,
+        Err(mpsc::error::TrySendError::Full(msg)) => (msg, "Gateway queue full; retry later"),
+        Err(mpsc::error::TrySendError::Closed(msg)) => (msg, "Gateway shutting down"),
     };
-
-    sender
-        .try_send(blockcell_agent::SteeringMessage {
-            content,
-            channel: channel.to_string(),
-            chat_id: chat_id.to_string(),
-        })
-        .is_ok()
+    let agent_id = msg
+        .metadata
+        .get("route_agent_id")
+        .and_then(|value| value.as_str())
+        .unwrap_or("default");
+    if let Err(error) = errors
+        .try_send(WsEvent::error(agent_id.to_string(), msg.chat_id, reason.to_string()).to_json())
+    {
+        warn!(%error, "WebSocket queue rejection could not be delivered");
+    }
 }
 
 pub(super) async fn handle_ws_upgrade(
@@ -276,6 +274,52 @@ fn with_ws_session_handle(event: String) -> String {
     value.to_string()
 }
 
+async fn set_ws_permission(
+    state: &GatewayState,
+    connection: &str,
+    frame: &serde_json::Value,
+) -> String {
+    let agent = frame["agent_id"].as_str().unwrap_or_default();
+    let chat = frame["chat_id"].as_str().unwrap_or_default();
+    let mode = frame["mode"].as_str().unwrap_or_default();
+    let change = frame["change_id"].as_str().unwrap_or_default();
+    let mut reply = serde_json::json!({"type":"permission_state", "agent_id":agent, "chat_id":chat, "change_id":change});
+    let result = if state.api_token.as_deref().is_none_or(str::is_empty) {
+        Err("请先为网关配置认证令牌")
+    } else if chat.is_empty()
+        || chat.trim() != chat
+        || chat == "default"
+        || chat.len() > 512
+        || change.is_empty()
+        || change.len() > 128
+        || !matches!(mode, "default" | "full_access")
+        || !state.config.agent_exists(agent)
+        || frame.get("request_id").is_some_and(|id| !id.is_string())
+    {
+        Err("无效的会话权限请求")
+    } else {
+        let scope = PendingWsConfirmScope {
+            agent_id: agent.into(),
+            chat_id: chat.into(),
+            ws_connection_id: Some(connection.into()),
+        };
+        state.pending_confirms.lock().await.set_mode(
+            &scope,
+            mode == "full_access",
+            frame["request_id"].as_str(),
+        )
+    };
+    match result {
+        Ok(approved) => {
+            info!(%agent, %chat, %mode, "WebSocket session permission changed");
+            reply["mode"] = mode.into();
+            reply["approved"] = approved.into();
+        }
+        Err(error) => reply["error"] = error.into(),
+    }
+    reply.to_string()
+}
+
 pub(super) async fn handle_ws_connection(socket: WebSocket, state: GatewayState) {
     info!("WebSocket client connected");
 
@@ -291,7 +335,7 @@ pub(super) async fn handle_ws_connection(socket: WebSocket, state: GatewayState)
     // Task: forward broadcast events to this WS client
     let send_subscriptions = Arc::clone(&subscriptions);
     let send_connection_id = connection_id.clone();
-    let send_task = tokio::spawn(async move {
+    let mut send_task = tokio::spawn(async move {
         let mut direct_open = true;
         loop {
             tokio::select! {
@@ -328,7 +372,10 @@ pub(super) async fn handle_ws_connection(socket: WebSocket, state: GatewayState)
     let ws_broadcast = state.ws_broadcast.clone();
     let mut rate_limiter = WsRateLimiter::new(MAX_WS_MESSAGES_PER_WINDOW, WS_RATE_LIMIT_WINDOW);
 
-    while let Some(msg) = ws_receiver.next().await {
+    while let Some(msg) = tokio::select! {
+        _ = &mut send_task => None,
+        incoming = ws_receiver.next() => incoming,
+    } {
         let msg = match msg {
             Ok(m) => m,
             Err(e) => {
@@ -360,6 +407,12 @@ pub(super) async fn handle_ws_connection(socket: WebSocket, state: GatewayState)
                         .unwrap_or("chat");
 
                     match msg_type {
+                        "set_permission" => {
+                            let reply = set_ws_permission(&state, &connection_id, &parsed).await;
+                            if direct_tx.try_send(reply).is_err() {
+                                break;
+                            }
+                        }
                         "chat" => {
                             let mut content = parsed
                                 .get("content")
@@ -408,6 +461,18 @@ pub(super) async fn handle_ws_connection(socket: WebSocket, state: GatewayState)
                                 None => "default".to_string(),
                             };
 
+                            if !media.is_empty() {
+                                let workspace =
+                                    state.paths.for_agent(&resolved_agent_id).workspace();
+                                if let Err(message) = validate_chat_media(&workspace, &media).await
+                                {
+                                    let _ = direct_tx.send(serde_json::json!({
+                                        "type": "error", "channel": "ws", "message": message,
+                                        "chat_id": client_chat_id, "agent_id": resolved_agent_id,
+                                    }).to_string()).await;
+                                    continue;
+                                }
+                            }
                             let chat_id = assign_session_id(&client_chat_id, &resolved_agent_id);
                             {
                                 let mut subscriptions = subscriptions.lock().await;
@@ -438,6 +503,13 @@ pub(super) async fn handle_ws_connection(socket: WebSocket, state: GatewayState)
                                     state.task_manager.clone(),
                                     chat_id.clone(),
                                     &resolved_agent_id,
+                                )
+                                .with_tools(
+                                    state
+                                        .command_tools
+                                        .get(&resolved_agent_id)
+                                        .cloned()
+                                        .unwrap_or_default(),
                                 )
                                 .with_clear_callback(
                                     super::create_session_clear_callback(
@@ -528,27 +600,6 @@ pub(super) async fn handle_ws_connection(socket: WebSocket, state: GatewayState)
                                 }
                             }
 
-                            let is_runtime_command =
-                                ws_metadata.get("source").and_then(|v| v.as_str())
-                                    == Some("slash_command");
-                            if !is_runtime_command && media.is_empty() {
-                                let active_steering = state.active_steering.lock().await;
-                                if route_chat_to_active_steering(
-                                    &active_steering,
-                                    &resolved_agent_id,
-                                    &chat_id,
-                                    content.clone(),
-                                    "ws",
-                                ) {
-                                    tracing::info!(
-                                        agent_id = %resolved_agent_id,
-                                        chat_id = %chat_id,
-                                        "Routed WebSocket chat message to active steering channel"
-                                    );
-                                    continue;
-                                }
-                            }
-
                             let inbound = InboundMessage {
                                 channel: "ws".to_string(),
                                 account_id: None,
@@ -562,17 +613,7 @@ pub(super) async fn handle_ws_connection(socket: WebSocket, state: GatewayState)
 
                             let inbound = with_route_agent_id(inbound, &resolved_agent_id);
 
-                            if let Err(e) = inbound_tx.send(inbound).await {
-                                let _ = ws_broadcast.send(
-                                    WsEvent::error(
-                                        resolved_agent_id.clone(),
-                                        chat_id.clone(),
-                                        format!("{}", e),
-                                    )
-                                    .to_json(),
-                                );
-                                break;
-                            }
+                            enqueue_ws_inbound(&inbound_tx, &direct_tx, inbound);
                         }
                         "confirm_response" => {
                             let request_id = parsed
@@ -585,7 +626,8 @@ pub(super) async fn handle_ws_connection(socket: WebSocket, state: GatewayState)
                                 .and_then(|v| v.as_bool())
                                 .unwrap_or(false);
                             if !request_id.is_empty() {
-                                let mut map = state.pending_confirms.lock().await;
+                                let mut confirmations = state.pending_confirms.lock().await;
+                                let map = &mut confirmations.pending;
                                 map.retain(|_, p| !p.response_tx.is_closed());
                                 let allowed = if let Some(pending) = map.get(&request_id) {
                                     let subscriptions = subscriptions.lock().await;
@@ -624,6 +666,7 @@ pub(super) async fn handle_ws_connection(socket: WebSocket, state: GatewayState)
                                 media: vec![],
                                 metadata: serde_json::json!({
                                     "cancel": true,
+                                    "ws_connection_id": connection_id.clone(),
                                 }),
                                 timestamp_ms: chrono::Utc::now().timestamp_millis(),
                             };
@@ -652,14 +695,7 @@ pub(super) async fn handle_ws_connection(socket: WebSocket, state: GatewayState)
                                 None => inbound,
                             };
 
-                            let event_agent_id = resolve_runtime_agent_id(&state.config, &inbound)
-                                .unwrap_or_else(|| "default".to_string());
-                            if let Err(e) = inbound_tx.send(inbound).await {
-                                let _ = ws_broadcast.send(
-                                    WsEvent::error(event_agent_id, chat_id, format!("{}", e))
-                                        .to_json(),
-                                );
-                            }
+                            enqueue_ws_inbound(&inbound_tx, &direct_tx, inbound);
                         }
                         _ => {
                             // Fallback: treat as plain chat
@@ -682,7 +718,7 @@ pub(super) async fn handle_ws_connection(socket: WebSocket, state: GatewayState)
                                 }),
                                 timestamp_ms: chrono::Utc::now().timestamp_millis(),
                             };
-                            let _ = inbound_tx.send(inbound).await;
+                            enqueue_ws_inbound(&inbound_tx, &direct_tx, inbound);
                         }
                     }
                 } else {
@@ -706,7 +742,7 @@ pub(super) async fn handle_ws_connection(socket: WebSocket, state: GatewayState)
                         }),
                         timestamp_ms: chrono::Utc::now().timestamp_millis(),
                     };
-                    let _ = inbound_tx.send(inbound).await;
+                    enqueue_ws_inbound(&inbound_tx, &direct_tx, inbound);
                 }
             }
             WsMessage::Close(_) => break,
@@ -715,6 +751,11 @@ pub(super) async fn handle_ws_connection(socket: WebSocket, state: GatewayState)
     }
 
     send_task.abort();
+    state
+        .pending_confirms
+        .lock()
+        .await
+        .disconnect(&connection_id);
     info!("WebSocket client disconnected");
 }
 
@@ -996,26 +1037,19 @@ mod tests {
     }
 
     #[test]
-    fn active_ws_chat_routes_to_steering_channel() {
-        let (mut channel, sender) = blockcell_agent::SteeringChannel::new(4);
-        let active_steering = std::collections::HashMap::from([(
-            blockcell_agent::ActiveConversationKey::from_channel_chat("ops", "ws", "chat-a"),
-            sender,
-        )]);
-
-        let routed = route_chat_to_active_steering(
-            &active_steering,
-            "ops",
-            "chat-a",
-            "adjust course".to_string(),
-            "ws",
-        );
-
-        assert!(routed);
-        let drained = channel.drain();
-        assert_eq!(drained.len(), 1);
-        assert_eq!(drained[0].content, "adjust course");
-        assert_eq!(drained[0].channel, "ws");
-        assert_eq!(drained[0].chat_id, "chat-a");
+    fn ws_inbound_preserves_identity_and_reports_backpressure_to_origin() {
+        let (sender, mut inbound) = mpsc::channel(1);
+        let (errors, mut responses) = mpsc::channel(1);
+        let mut msg = InboundMessage::cli("adjust course");
+        msg.channel = "ws".into();
+        msg.metadata = serde_json::json!({"route_agent_id": "ops", "ws_connection_id": "origin"});
+        enqueue_ws_inbound(&sender, &errors, msg.clone());
+        enqueue_ws_inbound(&sender, &errors, msg.clone());
+        assert_eq!(inbound.try_recv().unwrap().metadata, msg.metadata);
+        let event: serde_json::Value =
+            serde_json::from_str(&responses.try_recv().unwrap()).unwrap();
+        assert_eq!(event["type"], "error");
+        assert_eq!(event["agent_id"], "ops");
+        assert!(event["message"].as_str().unwrap().contains("queue full"));
     }
 }

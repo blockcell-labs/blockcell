@@ -265,8 +265,14 @@ async fn write_file_result(
 ) -> Result<Value> {
     let path = expand_path(path_str, workspace);
     let _write_guard = fs.lock_for_write(&path).await?;
+    let status = match fs.kind(&path).await {
+        Ok(None) => "created",
+        Ok(Some(FsEntryKind::File)) => "updated",
+        _ => "written",
+    };
     fs.write(&path, content).await?;
     Ok(json!({
+        "status": status,
         "path": path.display().to_string(),
         "bytes_written": content.len()
     }))
@@ -738,12 +744,13 @@ mod tests {
             skill_file_store: None,
             session_search: None,
             outbound_tx: None,
-            spawn_handle: None,
             capability_registry: None,
             core_evolution: None,
             event_emitter: None,
             channel_contacts_file: None,
+            channel_contacts: None,
             response_cache: None,
+            tool_results: None,
             runtime_handle: None,
             agent_identity: None,
             skill_mutex: None,
@@ -788,6 +795,17 @@ mod tests {
         assert_eq!(result["files"].as_array().unwrap().len(), 2);
         assert_eq!(result["files"][0]["content"], "first");
         assert_eq!(result["files"][1]["content"], "second");
+    }
+
+    #[tokio::test]
+    async fn write_receipt_distinguishes_creation_from_overwrite() {
+        let dir = tempdir().unwrap();
+        for expected in ["created", "updated"] {
+            let result = write_file_result(&LocalFilesystem, dir.path(), "sample.txt", expected)
+                .await
+                .unwrap();
+            assert_eq!(result["status"], expected);
+        }
     }
 
     #[tokio::test]

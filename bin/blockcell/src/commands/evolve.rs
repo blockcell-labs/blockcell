@@ -1,6 +1,5 @@
 use blockcell_core::{Config, Paths};
 use blockcell_skills::evolution::{EvolutionRecord, EvolutionStatus, LLMProvider, SkillEvolution};
-use blockcell_skills::is_builtin_tool;
 use blockcell_skills::service::{EvolutionService, EvolutionServiceConfig};
 use std::io::Write;
 
@@ -48,6 +47,12 @@ pub async fn run(description: &str, watch: bool) -> anyhow::Result<()> {
     // 从 Config.evolution 转换配置，而非使用默认值
     let evo_config: EvolutionServiceConfig = config.evolution.clone().into();
     let service = EvolutionService::new(skills_dir, evo_config);
+    service.sync_tool_names(&blockcell_runtime_api::skills::SkillToolSnapshot {
+        known: blockcell_tools::BuiltinToolCatalog::known_tool_names()
+            .map(str::to_owned)
+            .collect(),
+        ..Default::default()
+    });
 
     println!();
     println!("🧬 Self-Evolution");
@@ -210,7 +215,10 @@ pub async fn list(all: bool, verbose: bool) -> anyhow::Result<()> {
 
     if !all {
         // Filter out built-in tool records
-        records.retain(|r| !is_builtin_tool(&r.skill_name));
+        records.retain(|record| {
+            !blockcell_tools::BuiltinToolCatalog::known_tool_names()
+                .any(|name| name == record.skill_name)
+        });
     }
 
     if records.is_empty() {

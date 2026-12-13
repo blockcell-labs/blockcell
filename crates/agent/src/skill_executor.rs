@@ -1,3 +1,4 @@
+use crate::context::ActiveSkillContext;
 use blockcell_core::types::ChatMessage;
 
 const RECENT_SKILL_TRACE_WINDOW: usize = 12;
@@ -16,8 +17,10 @@ pub(crate) enum SkillManualLoadMode {
 }
 
 impl SkillManualLoadMode {
-    pub(crate) fn should_load_manual(self) -> bool {
-        !matches!(self, Self::ReuseRecent)
+    pub(crate) fn should_inject(self, skill: &ActiveSkillContext, continued: Option<&str>) -> bool {
+        skill.inject_prompt_md
+            && continued != Some(skill.name.as_str())
+            && self != Self::ReuseRecent
     }
 }
 
@@ -91,7 +94,6 @@ mod tests {
             determine_manual_load_mode("weather", &history),
             SkillManualLoadMode::Initial
         );
-        assert!(SkillManualLoadMode::Initial.should_load_manual());
     }
 
     #[test]
@@ -108,7 +110,6 @@ mod tests {
             determine_manual_load_mode("weather", &history),
             SkillManualLoadMode::ReuseRecent
         );
-        assert!(!SkillManualLoadMode::ReuseRecent.should_load_manual());
     }
 
     #[test]
@@ -131,6 +132,5 @@ mod tests {
             determine_manual_load_mode("xiaohongshu", &history),
             SkillManualLoadMode::ReloadInsufficient
         );
-        assert!(SkillManualLoadMode::ReloadInsufficient.should_load_manual());
     }
 }

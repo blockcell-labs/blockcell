@@ -175,21 +175,21 @@ impl Tool for FileOpsTool {
             "compress" => {
                 let ws = workspace.clone();
                 let p = params.clone();
-                tokio::task::spawn_blocking(move || action_compress(&ws, &p))
+                blockcell_core::blocking::spawn_blocking(move || action_compress(&ws, &p))
                     .await
                     .map_err(|e| Error::Tool(format!("Compress task failed: {}", e)))?
             }
             "decompress" => {
                 let ws = workspace.clone();
                 let p = params.clone();
-                tokio::task::spawn_blocking(move || action_decompress(&ws, &p))
+                blockcell_core::blocking::spawn_blocking(move || action_decompress(&ws, &p))
                     .await
                     .map_err(|e| Error::Tool(format!("Decompress task failed: {}", e)))?
             }
             "read_pdf" => {
                 let ws = workspace.clone();
                 let p = params.clone();
-                tokio::task::spawn_blocking(move || action_read_pdf(&ws, &p))
+                blockcell_core::blocking::spawn_blocking(move || action_read_pdf(&ws, &p))
                     .await
                     .map_err(|e| Error::Tool(format!("PDF read task failed: {}", e)))?
             }
@@ -260,7 +260,7 @@ async fn action_move(workspace: &Path, params: &Value) -> Result<Value> {
         // Fallback: copy then delete (cross-device move)
         if src.is_dir() {
             let (src_c, dst_c) = (src.clone(), dst.clone());
-            tokio::task::spawn_blocking(move || copy_dir_recursive(&src_c, &dst_c))
+            blockcell_core::blocking::spawn_blocking(move || copy_dir_recursive(&src_c, &dst_c))
                 .await
                 .map_err(|e| Error::Tool(format!("Move task failed: {}", e)))??;
             tokio::fs::remove_dir_all(&src).await?;
@@ -306,7 +306,7 @@ async fn action_copy(workspace: &Path, params: &Value) -> Result<Value> {
     if src.is_dir() {
         let (src_c, dst_c) = (src.clone(), dst.clone());
         // Recursive copy + count can walk large trees; keep it off the async worker.
-        let count = tokio::task::spawn_blocking(move || {
+        let count = blockcell_core::blocking::spawn_blocking(move || {
             copy_dir_recursive(&src_c, &dst_c)?;
             count_files_recursive(&dst_c)
         })
@@ -1085,9 +1085,10 @@ async fn action_file_info(workspace: &Path, params: &Value) -> Result<Value> {
 
     if metadata.is_dir() {
         let path_c = path.clone();
-        let count = tokio::task::spawn_blocking(move || count_files_recursive(&path_c))
-            .await
-            .map_err(|e| Error::Tool(format!("File count task failed: {}", e)))??;
+        let count =
+            blockcell_core::blocking::spawn_blocking(move || count_files_recursive(&path_c))
+                .await
+                .map_err(|e| Error::Tool(format!("File count task failed: {}", e)))??;
         info["total_files"] = json!(count);
     }
 

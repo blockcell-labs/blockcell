@@ -1,24 +1,9 @@
 use super::*;
-use blockcell_core::config::{
-    parse_json5_value_preserving_env, stringify_json5_pretty, write_raw_validated_config_json5,
-};
+use blockcell_channels::account::known_account_ids;
+use blockcell_core::config::{parse_json5_value_preserving_env, stringify_json5_pretty};
 
-const SUPPORTED_OWNER_CHANNELS: [&str; 11] = [
-    "telegram", "whatsapp", "feishu", "slack", "discord", "dingtalk", "wecom", "lark", "qq",
-    "napcat", "weixin",
-];
+const SUPPORTED_OWNER_CHANNELS: &[&str] = blockcell_channels::CHANNEL_NAMES;
 
-fn load_config_or_state(state: &GatewayState) -> Config {
-    Config::load(&state.paths.config_file()).unwrap_or_else(|_| state.config.clone())
-}
-
-fn load_config_value_or_state(state: &GatewayState) -> anyhow::Result<serde_json::Value> {
-    let config_path = state.paths.config_file();
-    match std::fs::read_to_string(&config_path) {
-        Ok(content) => parse_json5_value_preserving_env(&content).map_err(Into::into),
-        Err(_) => Ok(serde_json::to_value(&state.config)?),
-    }
-}
 // ---------------------------------------------------------------------------
 // Channels status endpoint
 // ---------------------------------------------------------------------------
@@ -31,6 +16,8 @@ pub(super) async fn handle_channels_status(State(state): State<GatewayState>) ->
         .map(|(name, active, detail)| {
             serde_json::json!({
                 "name": name,
+                "health": state.channel_manager.health(&name),
+                "selected": state.channel_manager.is_selected(&name),
                 "active": active,
                 "detail": detail,
             })
@@ -40,267 +27,50 @@ pub(super) async fn handle_channels_status(State(state): State<GatewayState>) ->
 }
 
 // ---------------------------------------------------------------------------
-// Channels list — all 10 supported channels with config status
+// Channels list
 // ---------------------------------------------------------------------------
 
-/// GET /v1/channels — list all 10 supported channels with their configuration status
 pub(super) async fn handle_channels_list(State(state): State<GatewayState>) -> impl IntoResponse {
-    // Read from disk each time so updates via PUT take effect immediately
-    // without requiring a gateway restart.
-    let loaded_config = load_config_or_state(&state);
-    let cfg = &loaded_config.channels;
-    let owners = &loaded_config.channel_owners;
-
-    let channels = serde_json::json!([
-        {
-            "id": "telegram",
-            "name": "Telegram",
-            "icon": "telegram",
-            "doc": "docs/channels/zh/01_telegram.md",
-            "configured": cfg.telegram.enabled && blockcell_channels::account::channel_configured(&loaded_config, "telegram"),
-            "enabled": cfg.telegram.enabled,
-            "ownerAgent": owners.get("telegram").cloned().unwrap_or_default(),
-            "accountOwners": loaded_config.channel_account_owners.get("telegram").cloned().unwrap_or_default(),
-            "defaultAccountId": cfg.telegram.default_account_id.clone().unwrap_or_default(),
-            "accounts": cfg.telegram.accounts.keys().cloned().collect::<Vec<_>>(),
-            "listeners": blockcell_channels::account::listener_labels(&loaded_config, "telegram"),
-            "listenerCount": blockcell_channels::account::listener_labels(&loaded_config, "telegram").len(),
-            "fields": [
-                {"key": "token", "label": "Bot Token", "secret": true, "value": cfg.telegram.token.clone()},
-                {"key": "proxy", "label": "Proxy (可选, 如 socks5://127.0.0.1:7890)", "secret": false, "value": cfg.telegram.proxy.clone().unwrap_or_default()}
-            ]
-        },
-        {
-            "id": "discord",
-            "name": "Discord",
-            "icon": "discord",
-            "doc": "docs/channels/zh/02_discord.md",
-            "configured": cfg.discord.enabled && blockcell_channels::account::channel_configured(&loaded_config, "discord"),
-            "enabled": cfg.discord.enabled,
-            "ownerAgent": owners.get("discord").cloned().unwrap_or_default(),
-            "accountOwners": loaded_config.channel_account_owners.get("discord").cloned().unwrap_or_default(),
-            "defaultAccountId": cfg.discord.default_account_id.clone().unwrap_or_default(),
-            "accounts": cfg.discord.accounts.keys().cloned().collect::<Vec<_>>(),
-            "listeners": blockcell_channels::account::listener_labels(&loaded_config, "discord"),
-            "listenerCount": blockcell_channels::account::listener_labels(&loaded_config, "discord").len(),
-            "fields": [
-                {"key": "botToken", "label": "Bot Token", "secret": true, "value": cfg.discord.bot_token.clone()},
-                {"key": "channels", "label": "Channel IDs (逗号分隔)", "secret": false, "value": cfg.discord.channels.join(",")}
-            ]
-        },
-        {
-            "id": "slack",
-            "name": "Slack",
-            "icon": "slack",
-            "doc": "docs/channels/zh/03_slack.md",
-            "configured": cfg.slack.enabled && blockcell_channels::account::channel_configured(&loaded_config, "slack"),
-            "enabled": cfg.slack.enabled,
-            "ownerAgent": owners.get("slack").cloned().unwrap_or_default(),
-            "accountOwners": loaded_config.channel_account_owners.get("slack").cloned().unwrap_or_default(),
-            "defaultAccountId": cfg.slack.default_account_id.clone().unwrap_or_default(),
-            "accounts": cfg.slack.accounts.keys().cloned().collect::<Vec<_>>(),
-            "listeners": blockcell_channels::account::listener_labels(&loaded_config, "slack"),
-            "listenerCount": blockcell_channels::account::listener_labels(&loaded_config, "slack").len(),
-            "fields": [
-                {"key": "botToken", "label": "Bot Token", "secret": true, "value": cfg.slack.bot_token.clone()},
-                {"key": "appToken", "label": "App Token", "secret": true, "value": cfg.slack.app_token.clone()},
-                {"key": "channels", "label": "Channel IDs (逗号分隔)", "secret": false, "value": cfg.slack.channels.join(",")},
-                {"key": "pollIntervalSecs", "label": "轮询间隔 (秒)", "secret": false, "value": cfg.slack.poll_interval_secs.to_string()}
-            ]
-        },
-        {
-            "id": "feishu",
-            "name": "飞书",
-            "icon": "feishu",
-            "doc": "docs/channels/zh/04_feishu.md",
-            "configured": cfg.feishu.enabled && blockcell_channels::account::channel_configured(&loaded_config, "feishu"),
-            "enabled": cfg.feishu.enabled,
-            "ownerAgent": owners.get("feishu").cloned().unwrap_or_default(),
-            "accountOwners": loaded_config.channel_account_owners.get("feishu").cloned().unwrap_or_default(),
-            "defaultAccountId": cfg.feishu.default_account_id.clone().unwrap_or_default(),
-            "accounts": cfg.feishu.accounts.keys().cloned().collect::<Vec<_>>(),
-            "listeners": blockcell_channels::account::listener_labels(&loaded_config, "feishu"),
-            "listenerCount": blockcell_channels::account::listener_labels(&loaded_config, "feishu").len(),
-            "fields": [
-                {"key": "appId", "label": "App ID", "secret": false, "value": cfg.feishu.app_id.clone()},
-                {"key": "appSecret", "label": "App Secret", "secret": true, "value": cfg.feishu.app_secret.clone()},
-                {"key": "encryptKey", "label": "Encrypt Key (事件加密密钥)", "secret": true, "value": cfg.feishu.encrypt_key.clone()},
-                {"key": "verificationToken", "label": "Verification Token (事件验证Token)", "secret": true, "value": cfg.feishu.verification_token.clone()}
-            ]
-        },
-        {
-            "id": "dingtalk",
-            "name": "钉钉",
-            "icon": "dingtalk",
-            "doc": "docs/channels/zh/05_dingtalk.md",
-            "configured": cfg.dingtalk.enabled && blockcell_channels::account::channel_configured(&loaded_config, "dingtalk"),
-            "enabled": cfg.dingtalk.enabled,
-            "ownerAgent": owners.get("dingtalk").cloned().unwrap_or_default(),
-            "accountOwners": loaded_config.channel_account_owners.get("dingtalk").cloned().unwrap_or_default(),
-            "defaultAccountId": cfg.dingtalk.default_account_id.clone().unwrap_or_default(),
-            "accounts": cfg.dingtalk.accounts.keys().cloned().collect::<Vec<_>>(),
-            "listeners": blockcell_channels::account::listener_labels(&loaded_config, "dingtalk"),
-            "listenerCount": blockcell_channels::account::listener_labels(&loaded_config, "dingtalk").len(),
-            "fields": [
-                {"key": "appKey", "label": "App Key", "secret": false, "value": cfg.dingtalk.app_key.clone()},
-                {"key": "appSecret", "label": "App Secret", "secret": true, "value": cfg.dingtalk.app_secret.clone()},
-                {"key": "robotCode", "label": "Robot Code (机器人编码, 用于主动发消息)", "secret": false, "value": cfg.dingtalk.robot_code.clone()}
-            ]
-        },
-        {
-            "id": "wecom",
-            "name": "企业微信",
-            "icon": "wecom",
-            "doc": "docs/channels/zh/06_wecom.md",
-            "configured": cfg.wecom.enabled && blockcell_channels::account::channel_configured(&loaded_config, "wecom"),
-            "enabled": cfg.wecom.enabled,
-            "ownerAgent": owners.get("wecom").cloned().unwrap_or_default(),
-            "accountOwners": loaded_config.channel_account_owners.get("wecom").cloned().unwrap_or_default(),
-            "defaultAccountId": cfg.wecom.default_account_id.clone().unwrap_or_default(),
-            "accounts": cfg.wecom.accounts.keys().cloned().collect::<Vec<_>>(),
-            "listeners": blockcell_channels::account::listener_labels(&loaded_config, "wecom"),
-            "listenerCount": blockcell_channels::account::listener_labels(&loaded_config, "wecom").len(),
-            "fields": [
-                {"key": "corpId", "label": "Corp ID", "secret": false, "value": cfg.wecom.corp_id.clone()},
-                {"key": "corpSecret", "label": "Corp Secret", "secret": true, "value": cfg.wecom.corp_secret.clone()},
-                {"key": "agentId", "label": "Agent ID", "secret": false, "value": cfg.wecom.agent_id.to_string()},
-                {"key": "callbackToken", "label": "Callback Token (回调Token, 可选)", "secret": true, "value": cfg.wecom.callback_token.clone()},
-                {"key": "encodingAesKey", "label": "EncodingAESKey (消息加解密密钥, 可选)", "secret": true, "value": cfg.wecom.encoding_aes_key.clone()},
-                {"key": "pollIntervalSecs", "label": "轮询间隔 (秒)", "secret": false, "value": cfg.wecom.poll_interval_secs.to_string()}
-            ]
-        },
-        {
-            "id": "whatsapp",
-            "name": "WhatsApp",
-            "icon": "whatsapp",
-            "doc": "docs/channels/zh/07_whatsapp.md",
-            "configured": cfg.whatsapp.enabled && blockcell_channels::account::channel_configured(&loaded_config, "whatsapp"),
-            "enabled": cfg.whatsapp.enabled,
-            "ownerAgent": owners.get("whatsapp").cloned().unwrap_or_default(),
-            "accountOwners": loaded_config.channel_account_owners.get("whatsapp").cloned().unwrap_or_default(),
-            "defaultAccountId": cfg.whatsapp.default_account_id.clone().unwrap_or_default(),
-            "accounts": cfg.whatsapp.accounts.keys().cloned().collect::<Vec<_>>(),
-            "listeners": blockcell_channels::account::listener_labels(&loaded_config, "whatsapp"),
-            "listenerCount": blockcell_channels::account::listener_labels(&loaded_config, "whatsapp").len(),
-            "fields": [
-                {"key": "bridgeUrl", "label": "Bridge URL", "secret": false, "value": cfg.whatsapp.bridge_url.clone()}
-            ]
-        },
-        {
-            "id": "lark",
-            "name": "Lark (飞书国际版)",
-            "icon": "lark",
-            "doc": "docs/channels/zh/08_lark.md",
-            "configured": cfg.lark.enabled && blockcell_channels::account::channel_configured(&loaded_config, "lark"),
-            "enabled": cfg.lark.enabled,
-            "ownerAgent": owners.get("lark").cloned().unwrap_or_default(),
-            "accountOwners": loaded_config.channel_account_owners.get("lark").cloned().unwrap_or_default(),
-            "defaultAccountId": cfg.lark.default_account_id.clone().unwrap_or_default(),
-            "accounts": cfg.lark.accounts.keys().cloned().collect::<Vec<_>>(),
-            "listeners": blockcell_channels::account::listener_labels(&loaded_config, "lark"),
-            "listenerCount": blockcell_channels::account::listener_labels(&loaded_config, "lark").len(),
-            "fields": [
-                {"key": "appId", "label": "App ID", "secret": false, "value": cfg.lark.app_id.clone()},
-                {"key": "appSecret", "label": "App Secret", "secret": true, "value": cfg.lark.app_secret.clone()},
-                {"key": "encryptKey", "label": "Encrypt Key (Event encryption key)", "secret": true, "value": cfg.lark.encrypt_key.clone()},
-                {"key": "verificationToken", "label": "Verification Token (Event verification)", "secret": true, "value": cfg.lark.verification_token.clone()}
-            ]
-        },
-        {
-            "id": "qq",
-            "name": "QQ频道",
-            "icon": "qq",
-            "doc": "docs/channels/zh/09_qq.md",
-            "configured": cfg.qq.enabled && blockcell_channels::account::channel_configured(&loaded_config, "qq"),
-            "enabled": cfg.qq.enabled,
-            "ownerAgent": owners.get("qq").cloned().unwrap_or_default(),
-            "accountOwners": loaded_config.channel_account_owners.get("qq").cloned().unwrap_or_default(),
-            "defaultAccountId": cfg.qq.default_account_id.clone().unwrap_or_default(),
-            "accounts": cfg.qq.accounts.keys().cloned().collect::<Vec<_>>(),
-            "listeners": blockcell_channels::account::listener_labels(&loaded_config, "qq"),
-            "listenerCount": blockcell_channels::account::listener_labels(&loaded_config, "qq").len(),
-            "fields": [
-                {"key": "appId", "label": "App ID", "secret": false, "value": cfg.qq.app_id.clone()},
-                {"key": "appSecret", "label": "App Secret", "secret": true, "value": cfg.qq.app_secret.clone()},
-                {"key": "environment", "label": "Environment (production/sandbox)", "secret": false, "value": cfg.qq.environment.clone()}
-            ]
-        },
-        {
-            "id": "napcat",
-            "name": "NapCatQQ",
-            "icon": "napcat",
-            "doc": "docs/channels/zh/10_napcat.md",
-            "configured": cfg.napcat.enabled && blockcell_channels::account::channel_configured(&loaded_config, "napcat"),
-            "enabled": cfg.napcat.enabled,
-            "ownerAgent": owners.get("napcat").cloned().unwrap_or_default(),
-            "accountOwners": loaded_config.channel_account_owners.get("napcat").cloned().unwrap_or_default(),
-            "defaultAccountId": cfg.napcat.default_account_id.clone().unwrap_or_default(),
-            "accounts": cfg.napcat.accounts.keys().cloned().collect::<Vec<_>>(),
-            "listeners": blockcell_channels::account::listener_labels(&loaded_config, "napcat"),
-            "listenerCount": blockcell_channels::account::listener_labels(&loaded_config, "napcat").len(),
-            "fields": [
-                {"key": "mode", "label": "连接模式 (client/server)", "secret": false, "value": cfg.napcat.mode.clone()},
-                {"key": "wsUrl", "label": "WebSocket URL (client模式)", "secret": false, "value": cfg.napcat.ws_url.clone()},
-                {"key": "accessToken", "label": "Access Token", "secret": true, "value": cfg.napcat.access_token.clone()},
-                {"key": "serverPort", "label": "服务端口 (server模式)", "secret": false, "value": cfg.napcat.server_port.to_string()}
-            ]
-        }
-        ,
-        {
-            "id": "weixin",
-            "name": "微信",
-            "icon": "weixin",
-            "doc": "docs/23_weixin_integration.md",
-            "configured": cfg.weixin.enabled && blockcell_channels::account::channel_configured(&loaded_config, "weixin"),
-            "enabled": cfg.weixin.enabled,
-            "ownerAgent": owners.get("weixin").cloned().unwrap_or_default(),
-            "accountOwners": loaded_config.channel_account_owners.get("weixin").cloned().unwrap_or_default(),
-            "defaultAccountId": cfg.weixin.default_account_id.clone().unwrap_or_default(),
-            "accounts": cfg.weixin.accounts.keys().cloned().collect::<Vec<_>>(),
-            "listeners": blockcell_channels::account::listener_labels(&loaded_config, "weixin"),
-            "listenerCount": blockcell_channels::account::listener_labels(&loaded_config, "weixin").len(),
-            "fields": [
-                {"key": "token", "label": "Token", "secret": true, "value": cfg.weixin.token.clone()},
-                {"key": "proxy", "label": "Proxy (可选)", "secret": false, "value": cfg.weixin.proxy.clone().unwrap_or_default()}
-            ]
-        }
-    ]);
-
-    // Never echo channel credentials back over HTTP: mask every field the payload
-    // itself marks as secret. `apply_channel_fields` treats the mask as "unchanged".
-    let mut payload = serde_json::json!({ "channels": channels });
-    mask_secret_channel_fields(&mut payload);
-    Json(payload)
-}
-
-/// Replace the value of every field flagged `"secret": true` with the shared mask.
-fn mask_secret_channel_fields(payload: &mut serde_json::Value) {
-    let Some(channels) = payload
-        .get_mut("channels")
-        .and_then(|value| value.as_array_mut())
-    else {
-        return;
-    };
-    for channel in channels {
-        let Some(fields) = channel
-            .get_mut("fields")
-            .and_then(|value| value.as_array_mut())
-        else {
-            continue;
-        };
-        for field in fields {
-            if field.get("secret").and_then(|value| value.as_bool()) != Some(true) {
-                continue;
-            }
-            let Some(value) = field.get_mut("value") else {
-                continue;
-            };
-            // An empty value carries no secret; leaving it empty keeps the UI honest.
-            if value.as_str().is_some_and(|text| !text.is_empty()) {
-                *value = serde_json::Value::String(blockcell_core::config::SECRET_MASK.to_string());
-            }
-        }
-    }
+    let config = state.load_config_or_snapshot();
+    let raw = serde_json::json!(config.channels);
+    let channels = blockcell_channels::channel_plugin_catalog()
+        .map(|plugin| {
+            let id = plugin.channel;
+            let schema = blockcell_channels::schema::channel_schema(id);
+            let channel = &raw[id];
+            let accounts = channel["accounts"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .map(|(key, value)| (key.clone(), schema.account_values(value)))
+                .collect::<std::collections::BTreeMap<_, _>>();
+            let listeners = blockcell_channels::account::listener_labels(&config, id);
+            serde_json::json!({
+                "id": id,
+                "pluginId": plugin.id,
+                "compiled": plugin.compiled,
+                "listener": plugin.listener,
+                "webhook": plugin.webhook,
+                "selected": state.channel_manager.is_selected(id),
+                "health": state.channel_manager.health(id),
+                "name": schema.name,
+                "icon": id,
+                "doc": format!("docs/channels/zh/{}", schema.doc),
+                "configured": blockcell_channels::account::channel_configured(&config, id),
+                "enabled": blockcell_channels::account::channel_enabled(&config, id),
+                "ownerAgent": config.channel_owners.get(id).cloned().unwrap_or_default(),
+                "accountOwners": config.channel_account_owners.get(id).cloned().unwrap_or_default(),
+                "defaultAccountId": channel["defaultAccountId"].as_str().unwrap_or_default(),
+                "accounts": accounts.keys().collect::<Vec<_>>(),
+                "accountValues": accounts,
+                "accountFields": schema.account_fields,
+                "listeners": listeners,
+                "listenerCount": listeners.len(),
+                "fields": schema.field_values(channel),
+            })
+        })
+        .collect::<Vec<_>>();
+    Json(serde_json::json!({ "channels": channels, "agentIds": config.known_agent_ids() }))
 }
 
 /// PUT /v1/channels/:id — update channel config fields
@@ -327,25 +97,37 @@ fn apply_channel_fields(
         .as_object_mut()
         .ok_or_else(|| anyhow::anyhow!("invalid channel config for '{}'", channel_id))?;
 
+    use blockcell_channels::schema::{channel_schema, FieldKind};
+    let plugin = blockcell_channels::channel_plugin_catalog()
+        .find(|plugin| plugin.channel == channel_id)
+        .ok_or_else(|| anyhow::anyhow!("Unsupported channel '{}'", channel_id))?;
+    let schema = channel_schema(plugin.channel);
     for (key, value) in fields {
-        // A masked value coming back from the UI means "keep the stored secret".
+        let spec = schema
+            .fields
+            .iter()
+            .find(|field| field.key == key)
+            .ok_or_else(|| anyhow::anyhow!("Unsupported field '{}'", key))?;
         if value.as_str() == Some(blockcell_core::config::SECRET_MASK) {
             continue;
         }
-        let coerced = match key.as_str() {
-            "proxy" => match value.as_str().unwrap_or("") {
-                "" => serde_json::Value::Null,
-                _ => value.clone(),
-            },
-            "channels" => serde_json::json!(value
+        let coerced = match spec.kind {
+            FieldKind::Optional if value.as_str() == Some("") => serde_json::Value::Null,
+            FieldKind::List if value.is_string() => serde_json::json!(value
                 .as_str()
-                .unwrap_or("")
+                .unwrap_or_default()
                 .split(',')
                 .map(str::trim)
                 .filter(|item| !item.is_empty())
                 .collect::<Vec<_>>()),
-            "pollIntervalSecs" | "agentId" => {
-                serde_json::json!(value.as_str().unwrap_or("0").parse::<i64>().unwrap_or(0))
+            FieldKind::Number if value.is_string() => {
+                let number = value
+                    .as_str()
+                    .unwrap_or_default()
+                    .trim()
+                    .parse::<i64>()
+                    .map_err(|_| anyhow::anyhow!("Invalid number for '{}'", key))?;
+                serde_json::json!(number)
             }
             _ => value.clone(),
         };
@@ -382,23 +164,14 @@ pub(super) async fn handle_channel_update(
     AxumPath(channel_id): AxumPath<String>,
     Json(req): Json<ChannelUpdateRequest>,
 ) -> impl IntoResponse {
-    let _config_guard = state.config_write_lock.lock().await;
-    let config_path = state.paths.config_file();
-    let result: anyhow::Result<serde_json::Value> = async {
-        let mut root = load_config_value_or_state(&state)?;
-
-        let ch_key = channel_id.as_str();
-        apply_channel_fields(&mut root, ch_key, &req.fields, req.enabled)?;
-
-        write_raw_validated_config_json5(&config_path, &stringify_json5_pretty(&root)?)?;
-        Ok(serde_json::json!({ "status": "ok", "channel": ch_key }))
-    }
-    .await;
-
-    match result {
-        Ok(v) => Json(v),
-        Err(e) => Json(serde_json::json!({ "status": "error", "message": e.to_string() })),
-    }
+    state
+        .config_transaction(move |path| {
+            let mut root = parse_json5_value_preserving_env(&std::fs::read_to_string(path)?)?;
+            apply_channel_fields(&mut root, &channel_id, &req.fields, req.enabled)?;
+            crate::commands::host_config::save_raw(path, &stringify_json5_pretty(&root)?)?;
+            Ok(serde_json::json!({"status":"ok", "channel":channel_id}))
+        })
+        .await
 }
 
 #[derive(Deserialize)]
@@ -429,7 +202,36 @@ fn apply_channel_config_update(
         .and_then(|value| value.get_mut(channel))
         .and_then(|value| value.as_object_mut())
         .ok_or_else(|| anyhow::anyhow!("invalid channel config for '{}'", channel))?;
-    channel_value.insert("accounts".to_string(), req.accounts.clone());
+    let previous = channel_value
+        .get("accounts")
+        .and_then(serde_json::Value::as_object);
+    let mut accounts = serde_json::Map::new();
+    for (id, patch) in req
+        .accounts
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("Invalid accounts"))?
+    {
+        let patch = patch
+            .as_object()
+            .ok_or_else(|| anyhow::anyhow!("Invalid account"))?;
+        let original = patch
+            .get("_originalId")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(id);
+        let mut row = previous
+            .and_then(|rows| rows.get(original))
+            .and_then(serde_json::Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        for (key, value) in patch {
+            if key == "_originalId" || value.as_str() == Some(blockcell_core::config::SECRET_MASK) {
+                continue;
+            }
+            row.insert(key.clone(), value.clone());
+        }
+        accounts.insert(id.clone(), serde_json::Value::Object(row));
+    }
+    channel_value.insert("accounts".into(), serde_json::Value::Object(accounts));
     channel_value.insert(
         "defaultAccountId".to_string(),
         if req.default_account_id.trim().is_empty() {
@@ -475,90 +277,12 @@ pub(super) async fn handle_channel_config_update(
     AxumPath(channel): AxumPath<String>,
     Json(req): Json<ChannelConfigUpdateRequest>,
 ) -> impl IntoResponse {
-    let _config_guard = state.config_write_lock.lock().await;
-    let result: anyhow::Result<serde_json::Value> = async {
-        let mut cfg = load_config_or_state(&state);
-        apply_channel_config_update(&mut cfg, &channel, &req)?;
-        cfg.save(&state.paths.config_file())?;
-        Ok(serde_json::json!({ "status": "ok", "channel": channel }))
-    }
-    .await;
-    match result {
-        Ok(value) => Json(value),
-        Err(error) => Json(serde_json::json!({ "status": "error", "message": error.to_string() })),
-    }
-}
-
-fn known_account_ids(cfg: &Config, channel: &str) -> Vec<String> {
-    let mut ids = match channel {
-        "telegram" => cfg
-            .channels
-            .telegram
-            .accounts
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>(),
-        "whatsapp" => cfg
-            .channels
-            .whatsapp
-            .accounts
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>(),
-        "feishu" => cfg
-            .channels
-            .feishu
-            .accounts
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>(),
-        "slack" => cfg
-            .channels
-            .slack
-            .accounts
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>(),
-        "discord" => cfg
-            .channels
-            .discord
-            .accounts
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>(),
-        "dingtalk" => cfg
-            .channels
-            .dingtalk
-            .accounts
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>(),
-        "wecom" => cfg
-            .channels
-            .wecom
-            .accounts
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>(),
-        "lark" => cfg
-            .channels
-            .lark
-            .accounts
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>(),
-        "qq" => cfg.channels.qq.accounts.keys().cloned().collect::<Vec<_>>(),
-        "napcat" => cfg
-            .channels
-            .napcat
-            .accounts
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>(),
-        _ => Vec::new(),
-    };
-    ids.sort();
-    ids
+    state
+        .update_config(move |config| {
+            apply_channel_config_update(config, &channel, &req)?;
+            Ok(serde_json::json!({"status":"ok", "channel":channel}))
+        })
+        .await
 }
 
 fn channel_owner_bindings_payload(cfg: &Config) -> serde_json::Value {
@@ -645,7 +369,7 @@ fn clear_owner_binding(
 pub(super) async fn handle_channel_owners_get(
     State(state): State<GatewayState>,
 ) -> impl IntoResponse {
-    let cfg = load_config_or_state(&state);
+    let cfg = state.load_config_or_snapshot();
     Json(channel_owner_bindings_payload(&cfg))
 }
 
@@ -661,21 +385,9 @@ pub(super) async fn handle_channel_owner_put(
     AxumPath(channel): AxumPath<String>,
     Json(req): Json<ChannelOwnerUpdateRequest>,
 ) -> impl IntoResponse {
-    let _config_guard = state.config_write_lock.lock().await;
-    let config_path = state.paths.config_file();
-    let result: anyhow::Result<serde_json::Value> = async {
-        let mut cfg = load_config_or_state(&state);
-
-        let payload = set_owner_binding(&mut cfg, &channel, None, &req.agent)?;
-        cfg.save(&config_path)?;
-        Ok(payload)
-    }
-    .await;
-
-    match result {
-        Ok(v) => Json(v),
-        Err(e) => Json(serde_json::json!({ "status": "error", "message": e.to_string() })),
-    }
+    state
+        .update_config(move |config| set_owner_binding(config, &channel, None, &req.agent))
+        .await
 }
 
 /// PUT /v1/channel-owners/:channel/accounts/:account_id — set account-level owner binding
@@ -684,21 +396,11 @@ pub(super) async fn handle_channel_account_owner_put(
     AxumPath((channel, account_id)): AxumPath<(String, String)>,
     Json(req): Json<ChannelOwnerUpdateRequest>,
 ) -> impl IntoResponse {
-    let _config_guard = state.config_write_lock.lock().await;
-    let config_path = state.paths.config_file();
-    let result: anyhow::Result<serde_json::Value> = async {
-        let mut cfg = load_config_or_state(&state);
-
-        let payload = set_owner_binding(&mut cfg, &channel, Some(&account_id), &req.agent)?;
-        cfg.save(&config_path)?;
-        Ok(payload)
-    }
-    .await;
-
-    match result {
-        Ok(v) => Json(v),
-        Err(e) => Json(serde_json::json!({ "status": "error", "message": e.to_string() })),
-    }
+    state
+        .update_config(move |config| {
+            set_owner_binding(config, &channel, Some(&account_id), &req.agent)
+        })
+        .await
 }
 
 /// DELETE /v1/channel-owners/:channel — clear channel-level owner binding
@@ -706,20 +408,9 @@ pub(super) async fn handle_channel_owner_delete(
     State(state): State<GatewayState>,
     AxumPath(channel): AxumPath<String>,
 ) -> impl IntoResponse {
-    let _config_guard = state.config_write_lock.lock().await;
-    let config_path = state.paths.config_file();
-    let result: anyhow::Result<serde_json::Value> = async {
-        let mut cfg = load_config_or_state(&state);
-        let payload = clear_owner_binding(&mut cfg, &channel, None)?;
-        cfg.save(&config_path)?;
-        Ok(payload)
-    }
-    .await;
-
-    match result {
-        Ok(v) => Json(v),
-        Err(e) => Json(serde_json::json!({ "status": "error", "message": e.to_string() })),
-    }
+    state
+        .update_config(move |config| clear_owner_binding(config, &channel, None))
+        .await
 }
 
 /// DELETE /v1/channel-owners/:channel/accounts/:account_id — clear account-level owner binding
@@ -727,20 +418,9 @@ pub(super) async fn handle_channel_account_owner_delete(
     State(state): State<GatewayState>,
     AxumPath((channel, account_id)): AxumPath<(String, String)>,
 ) -> impl IntoResponse {
-    let _config_guard = state.config_write_lock.lock().await;
-    let config_path = state.paths.config_file();
-    let result: anyhow::Result<serde_json::Value> = async {
-        let mut cfg = load_config_or_state(&state);
-        let payload = clear_owner_binding(&mut cfg, &channel, Some(&account_id))?;
-        cfg.save(&config_path)?;
-        Ok(payload)
-    }
-    .await;
-
-    match result {
-        Ok(v) => Json(v),
-        Err(e) => Json(serde_json::json!({ "status": "error", "message": e.to_string() })),
-    }
+    state
+        .update_config(move |config| clear_owner_binding(config, &channel, Some(&account_id)))
+        .await
 }
 
 #[cfg(test)]
@@ -808,6 +488,39 @@ mod tests {
         let payload = clear_owner_binding(&mut cfg, "telegram", Some("bot2")).unwrap();
         assert_eq!(cfg.resolve_channel_account_owner("telegram", "bot2"), None);
         assert_eq!(payload["accountId"], serde_json::json!("bot2"));
+    }
+
+    #[test]
+    fn masked_account_rename_preserves_credentials_and_inherited_settings() {
+        let mut cfg = Config::default();
+        cfg.channels.weixin.token = "legacy".into();
+        cfg.channels.weixin.accounts.insert(
+            "old".into(),
+            serde_json::from_value(serde_json::json!({
+                "enabled": true, "token": "private", "allowFrom": ["alice"]
+            }))
+            .unwrap(),
+        );
+        let request = serde_json::from_value(serde_json::json!({
+            "fields": {"token": blockcell_core::config::SECRET_MASK},
+            "accounts": {"new": {"_originalId":"old", "token":blockcell_core::config::SECRET_MASK}},
+            "defaultAccountId": "new"
+        }))
+        .unwrap();
+        apply_channel_config_update(&mut cfg, "weixin", &request).unwrap();
+        assert_eq!(cfg.channels.weixin.token, "legacy");
+        assert_eq!(cfg.channels.weixin.accounts["new"].token, "private");
+        assert_eq!(cfg.channels.weixin.accounts["new"].allow_from, ["alice"]);
+        assert!(!cfg.channels.weixin.accounts.contains_key("old"));
+    }
+
+    #[test]
+    fn schema_converts_server_port_and_keeps_special_config() {
+        let mut root = serde_json::json!({"channels":{"napcat":{"groupResponseMode":"mention"}}});
+        let fields = serde_json::Map::from_iter([("serverPort".into(), serde_json::json!("8081"))]);
+        apply_channel_fields(&mut root, "napcat", &fields, None).unwrap();
+        assert_eq!(root["channels"]["napcat"]["serverPort"], 8081);
+        assert_eq!(root["channels"]["napcat"]["groupResponseMode"], "mention");
     }
 
     #[test]

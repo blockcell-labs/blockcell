@@ -2,7 +2,7 @@
 //!
 //! Post-Compact 阶段恢复文件和技能状态。
 
-use crate::token::estimate_tokens;
+use blockcell_memory::token::estimate_tokens;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 

@@ -8,6 +8,7 @@ rust-version.workspace = true
 
 [dependencies]
 blockcell-core = { path = "../core" }
+blockcell-runtime-api = { path = "../runtime-api" }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -27,6 +28,9 @@ fs2 = "0.4"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[dev-dependencies]
+tempfile = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }

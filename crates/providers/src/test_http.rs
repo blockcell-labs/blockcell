@@ -15,6 +15,13 @@ pub(crate) async fn serve(body: String) -> (String, tokio::task::JoinHandle<()>)
 pub(crate) async fn serve_capture(
     body: String,
 ) -> (String, tokio::task::JoinHandle<serde_json::Value>) {
+    let (url, capture) = serve_request(body).await;
+    (url, tokio::spawn(async move { capture.await.unwrap().1 }))
+}
+
+pub(crate) async fn serve_request(
+    body: String,
+) -> (String, tokio::task::JoinHandle<(String, serde_json::Value)>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let task = tokio::spawn(async move {
@@ -37,13 +44,15 @@ pub(crate) async fn serve_capture(
                 }
                 assert!(request.len() < 64 * 1024, "fixture request too large");
             };
+            let headers = String::from_utf8(request[..body_start].to_vec()).unwrap();
             let request: serde_json::Value = serde_json::from_slice(&request[body_start..]).unwrap();
-            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").await.unwrap();
+            let content_type = if body.starts_with("data:") { "text/event-stream" } else { "application/json" };
+            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
             for byte in body.bytes() {
                 socket.write_all(&[b'1', b'\r', b'\n', byte, b'\r', b'\n']).await.unwrap();
             }
             socket.write_all(b"0\r\n\r\n").await.unwrap();
-            request
+            (headers, request)
         }).await.expect("mock HTTP server timed out")
     });
     (url, task)

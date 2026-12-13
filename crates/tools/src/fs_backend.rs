@@ -74,7 +74,7 @@ pub struct LocalFilesystem;
 impl FilesystemBackend for LocalFilesystem {
     async fn lock_for_write(&self, path: &Path) -> Result<Box<dyn Send>> {
         let path = path.to_path_buf();
-        let guard = tokio::task::spawn_blocking(move || {
+        let guard = blockcell_core::blocking::spawn_blocking(move || {
             let canonical = match std::fs::canonicalize(&path) {
                 Ok(path) => path,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -128,7 +128,7 @@ impl FilesystemBackend for LocalFilesystem {
             return self.read_to_string(path).await;
         }
         let path = path.to_path_buf();
-        tokio::task::spawn_blocking(move || crate::office::read_office_file(&path))
+        blockcell_core::blocking::spawn_blocking(move || crate::office::read_office_file(&path))
             .await
             .map_err(|e| Error::Tool(format!("Failed to read office file: {}", e)))?
     }

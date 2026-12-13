@@ -49,69 +49,14 @@ impl AgentRuntime {
     /// Build an extractive summary from session history (no LLM call).
     /// Extracts user questions and final assistant answers, truncated to fit.
     pub(crate) fn build_extractive_summary(history: &[ChatMessage]) -> String {
-        let mut summary_parts: Vec<String> = Vec::new();
-        let mut i = 0;
-        while i < history.len() {
-            let msg = &history[i];
-            if msg.role == "user" {
-                let user_text = match &msg.content {
-                    serde_json::Value::String(s) => {
-                        let chars: String = s.chars().take(100).collect();
-                        if s.chars().count() > 100 {
-                            format!("{}...", chars)
-                        } else {
-                            chars
-                        }
-                    }
-                    _ => "(media)".to_string(),
-                };
-                // Find the last assistant text reply in this round
-                let mut assistant_text = String::new();
-                let mut j = i + 1;
-                while j < history.len() && history[j].role != "user" {
-                    if history[j].role == "assistant" && history[j].tool_calls.is_none() {
-                        assistant_text = match &history[j].content {
-                            serde_json::Value::String(s) => {
-                                let chars: String = s.chars().take(150).collect();
-                                if s.chars().count() > 150 {
-                                    format!("{}...", chars)
-                                } else {
-                                    chars
-                                }
-                            }
-                            _ => String::new(),
-                        };
-                    }
-                    j += 1;
-                }
-                if !assistant_text.is_empty() {
-                    summary_parts.push(format!("Q: {} → A: {}", user_text, assistant_text));
-                } else {
-                    summary_parts.push(format!("Q: {} → (tool interaction)", user_text));
-                }
-                i = j;
-            } else {
-                i += 1;
-            }
-        }
-
-        // Cap total summary length
-        let mut summary = summary_parts.join("\n");
-        if summary.chars().count() > 800 {
-            // Keep only the most recent entries
-            while summary.chars().count() > 800 && summary_parts.len() > 1 {
-                summary_parts.remove(0);
-                summary = summary_parts.join("\n");
-            }
-        }
-        summary
+        blockcell_memory::compact::build_extractive_summary(history)
     }
 
     /// Replace `messages` in place with the compacted form: a system summary,
     /// a continuation user turn, then the retained recent messages.
     pub(crate) fn rebuild_messages_after_compact(
         messages: &mut Vec<ChatMessage>,
-        compact: &crate::compact::CompactResult,
+        compact: &blockcell_memory::compact::CompactResult,
     ) {
         messages.clear();
         messages.push(ChatMessage::system(&compact.to_compact_message()));
@@ -195,7 +140,7 @@ impl AgentRuntime {
         session_key: &str,
         phase: &str,
         is_auto: bool,
-    ) -> crate::compact::CompactResult {
+    ) -> blockcell_memory::compact::CompactResult {
         let compactor = self.context_compactor.name().to_string();
         let tokens_before = estimate_messages_tokens(messages);
         self.dispatch_event(
@@ -256,10 +201,10 @@ impl AgentRuntime {
         _session_key: &str,
         compact_ctx: Option<CompactContext<'_>>,
         is_auto: bool,
-    ) -> crate::compact::CompactResult {
-        use crate::compact::{CompactResult, CompactionRequest};
-        use crate::session_memory::get_session_memory_path;
-        use crate::session_metrics::get_compact_circuit_breaker;
+    ) -> blockcell_memory::compact::CompactResult {
+        use crate::compact::CompactionRequest;
+        use blockcell_memory::circuit_breaker::get_compact_circuit_breaker;
+        use blockcell_memory::compact::CompactResult;
 
         let pre_compact_tokens = estimate_messages_tokens(messages);
         let keep_recent_messages = self
@@ -274,25 +219,25 @@ impl AgentRuntime {
         if let Some(ms) = self.memory_system.as_ref() {
             if ms.compact_hooks().has_pre_hooks() {
                 let token_budget = ms.config().token_budget;
-                let pre_ctx = crate::compact::PreCompactContext {
+                let pre_ctx = blockcell_memory::compact::PreCompactContext {
                     session_id: _session_key.to_string(),
                     current_tokens: pre_compact_tokens,
                     budget_tokens: token_budget,
                     has_pending_background_tasks: ms.has_pending_extraction(),
                 };
                 match ms.compact_hooks().execute_pre_hooks(pre_ctx).await {
-                    crate::compact::PreCompactResult::Cancel => {
+                    blockcell_memory::compact::PreCompactResult::Cancel => {
                         info!("[layer4] Compact cancelled by pre-hook");
                         return CompactResult::failed("Cancelled by pre-hook");
                     }
-                    crate::compact::PreCompactResult::Delay(duration) => {
+                    blockcell_memory::compact::PreCompactResult::Delay(duration) => {
                         info!(
                             delay_ms = duration.as_millis() as u64,
                             "[layer4] Compact delayed by pre-hook"
                         );
                         tokio::time::sleep(duration).await;
                     }
-                    crate::compact::PreCompactResult::Continue => {}
+                    blockcell_memory::compact::PreCompactResult::Continue => {}
                 }
             }
         }
@@ -326,7 +271,7 @@ impl AgentRuntime {
             .as_ref()
             .map(|m| m.config().layer4.compact_threshold_ratio)
             .unwrap_or(0.8);
-        crate::memory_event!(
+        blockcell_memory::memory_event!(
             layer4,
             compact_started,
             pre_compact_tokens,
@@ -363,7 +308,13 @@ impl AgentRuntime {
                 warn!(error = %e, "[layer4] Failed to generate compact summary");
 
                 // 记录失败事件和熔断器状态
-                crate::memory_event!(layer4, compact_failed, &error_msg, pre_compact_tokens, 1);
+                blockcell_memory::memory_event!(
+                    layer4,
+                    compact_failed,
+                    &error_msg,
+                    pre_compact_tokens,
+                    1
+                );
                 circuit_breaker.record_failure();
 
                 // 发送失败通知
@@ -384,97 +335,53 @@ impl AgentRuntime {
         };
 
         // ========== 7. 收集恢复信息 ==========
-        // 先等待后台 Session Memory 提取完成，避免读取过时内容
-        if let Some(memory_system) = self.memory_system.as_ref() {
-            // 检查跨 runtime 可见的提取 pending 标记
-            // 在 gateway/异步消息模式下，前一个 runtime 的提取可能仍在运行
-            // 但其 extraction_started_at (Instant) 在当前 runtime 中为 None
-            let has_cross_runtime_pending = memory_system.has_pending_extraction_marker();
-            let extraction_started_at = memory_system.session_memory_state().extraction_started_at;
-
-            // 如果有跨 runtime pending 标记且不是过期的，使用 marker 中存储的时间戳
-            // 构造准确的 started_at，避免使用 Instant::now() 导致无意义超时
-            let effective_started_at = if extraction_started_at.is_some() {
-                extraction_started_at
-            } else if has_cross_runtime_pending {
-                let stale_threshold_ms =
-                    memory_system.config().layer3.extraction_stale_threshold_ms;
-                let marker_path = memory_system.session_dir().join(".extraction_pending");
-                // 读取 marker 中存储的 Unix epoch 毫秒时间戳
-                let marker_ts_ms = memory_system.read_extraction_marker_timestamp_ms();
-                let is_stale = marker_ts_ms
-                    .map(|ts_ms| {
-                        let now_ms = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_millis() as u64;
-                        now_ms.saturating_sub(ts_ms) >= stale_threshold_ms
-                    })
-                    .unwrap_or(true);
-                if is_stale {
-                    // 标记已过期，清理并跳过等待
-                    let _ = std::fs::remove_file(&marker_path);
-                    None
-                } else {
-                    info!("[layer4] 检测到跨 runtime 提取 pending 标记，等待提取完成");
-                    // 从 marker 时间戳恢复准确的 Instant，避免从 Instant::now() 开始导致的无意义超时
-                    marker_ts_ms.and_then(|ts_ms| {
-                        let now_ms = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .ok()?
-                            .as_millis() as u64;
-                        let elapsed_ms = now_ms.saturating_sub(ts_ms);
-                        // `Instant - Duration` panics on underflow (e.g. very
-                        // large configured stale thresholds on a freshly booted
-                        // machine); `checked_sub` degrades to "unknown start".
-                        std::time::Instant::now()
-                            .checked_sub(std::time::Duration::from_millis(elapsed_ms))
-                    })
-                }
-            } else {
-                None
-            };
-
-            if effective_started_at.is_some() {
-                let wait_timeout_ms = memory_system.config().layer3.extraction_wait_timeout_ms;
-                let stale_threshold_ms =
-                    memory_system.config().layer3.extraction_stale_threshold_ms;
-                let session_memory_path = get_session_memory_path(
-                    memory_system.workspace_dir(),
+        let mut recovery_message = if let Some(memory_system) = self.memory_system.as_ref() {
+            let layer3 = &memory_system.config().layer3;
+            let started_at = memory_system
+                .session_memory_state()
+                .extraction_started_at
+                .or_else(|| {
+                    let timestamp_ms = memory_system.read_extraction_marker_timestamp_ms()?;
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .ok()?
+                        .as_millis() as u64;
+                    let age_ms = now_ms.saturating_sub(timestamp_ms);
+                    if age_ms >= layer3.extraction_stale_threshold_ms {
+                        return None;
+                    }
+                    std::time::Instant::now().checked_sub(std::time::Duration::from_millis(age_ms))
+                });
+            let memory_io = memory_system.memory_io();
+            if let Err(error) =
+                blockcell_memory::session_memory::wait_for_session_memory_extraction_with_timeout(
+                    &memory_io,
                     memory_system.session_id(),
-                );
-                match crate::session_memory::recovery::wait_for_session_memory_extraction_with_timeout(
-                    &session_memory_path,
-                    effective_started_at,
-                    wait_timeout_ms,
-                    stale_threshold_ms,
+                    started_at,
+                    layer3.extraction_wait_timeout_ms,
+                    layer3.extraction_stale_threshold_ms,
                 )
                 .await
-                {
-                    Ok(_) => info!("[layer4] Session Memory 提取已完成，继续压缩"),
-                    Err(e) => warn!(
-                        error = %e,
-                        "[layer4] 等待 Session Memory 提取超时，使用当前内容继续压缩"
-                    ),
-                }
+            {
+                warn!(%error, "[layer4] Session Memory 等待失败，使用当前内容继续压缩");
             }
-        }
-
-        let mut recovery_message = if let Some(memory_system) = self.memory_system.as_ref() {
-            let session_memory_path =
-                get_session_memory_path(memory_system.workspace_dir(), memory_system.session_id());
-            let session_memory_content =
-                if tokio::fs::try_exists(&session_memory_path).await.ok() == Some(true) {
-                    tokio::fs::read_to_string(&session_memory_path).await.ok()
-                } else {
-                    None
-                };
-
-            memory_system.generate_compact_recovery(session_memory_content.as_deref())
+            let session_id = memory_system.session_id().to_owned();
+            let content = blockcell_core::blocking::spawn_blocking(move || {
+                memory_io.read_session_summary(&session_id)
+            })
+            .await
+            .ok()
+            .and_then(|result| result.ok())
+            .flatten();
+            memory_system.generate_compact_recovery(content.as_deref())
         } else {
             String::new()
         };
-        append_plan_recovery(&mut recovery_message, _session_key);
+        append_plan_recovery_with_runtime(
+            self.services.tool_runtime().as_ref(),
+            &mut recovery_message,
+            _session_key,
+        );
 
         // ========== 8. 构建 CompactResult（初始 token 估算） ==========
         let mut post_compact_tokens = estimate_messages_tokens(&[
@@ -488,21 +395,25 @@ impl AgentRuntime {
         // 因此指标记录必须在 post-hooks 之后，确保 token 指标准确
         if let Some(ms) = self.memory_system.as_ref() {
             if ms.compact_hooks().has_post_hooks() {
-                let session_memory_path = crate::session_memory::get_session_memory_path(
-                    ms.workspace_dir(),
-                    ms.session_id(),
-                );
-                let post_ctx = crate::compact::PostCompactContext {
+                let memory_io = ms.memory_io();
+                let session_memory_path = if memory_io
+                    .session_summary_exists(ms.session_id())
+                    .unwrap_or(false)
+                {
+                    memory_io
+                        .session_edit_location(ms.session_id())
+                        .ok()
+                        .map(|location| location.file)
+                } else {
+                    None
+                };
+                let post_ctx = blockcell_memory::compact::PostCompactContext {
                     session_id: _session_key.to_string(),
                     recovery_message: recovery_message.clone(),
-                    session_memory_path: if session_memory_path.exists() {
-                        Some(session_memory_path)
-                    } else {
-                        None
-                    },
+                    session_memory_path,
                 };
                 match ms.compact_hooks().execute_post_hooks(post_ctx).await {
-                    crate::compact::PostCompactResult::NeedRecovery(hook_recovery) => {
+                    blockcell_memory::compact::PostCompactResult::NeedRecovery(hook_recovery) => {
                         warn!(
                             recovery_msg = %hook_recovery,
                             "[layer4] Post-compact hook requested recovery, 追加恢复消息"
@@ -521,14 +432,14 @@ impl AgentRuntime {
                             ]);
                         }
                     }
-                    crate::compact::PostCompactResult::Success => {}
+                    blockcell_memory::compact::PostCompactResult::Success => {}
                 }
             }
         }
 
         // ========== 10. 记录成功事件（post-hooks 之后，token 指标准确） ==========
         // 使用来自 LLM API 响应的真实 cache usage 数据
-        crate::memory_event!(
+        blockcell_memory::memory_event!(
             layer4,
             compact_completed,
             pre_compact_tokens,
@@ -540,9 +451,9 @@ impl AgentRuntime {
         circuit_breaker.record_success();
 
         // 注意：如果 compact 路径中包含重试逻辑，应在重试时记录：
-        //   crate::memory_event!(layer4, ptl_retry, retry_count);
+        //   blockcell_memory::memory_event!(layer4, ptl_retry, retry_count);
         // 如果 token 预算从缓存中失效（需要重建缓存），应记录：
-        //   crate::memory_event!(layer4, cache_break);
+        //   blockcell_memory::memory_event!(layer4, cache_break);
 
         info!(
             pre_compact_tokens,
@@ -590,8 +501,12 @@ impl AgentRuntime {
     }
 }
 
-fn append_plan_recovery(recovery_message: &mut String, session_key: &str) {
-    let Some(plan) = blockcell_tools::plan::render_plan_for_recovery(session_key) else {
+fn append_plan_recovery_with_runtime(
+    tool_runtime: &dyn blockcell_tool_api::ToolRuntime,
+    recovery_message: &mut String,
+    session_key: &str,
+) {
+    let Some(plan) = tool_runtime.render_plan_for_recovery(session_key) else {
         return;
     };
     if !recovery_message.is_empty() {
@@ -659,4 +574,13 @@ mod tests {
         assert!(recovery.contains("Current Plan (Recovery)"));
         assert!(recovery.contains("[pending] verify"));
     }
+}
+
+#[cfg(test)]
+fn append_plan_recovery(recovery_message: &mut String, session_key: &str) {
+    append_plan_recovery_with_runtime(
+        &blockcell_tools::runtime_adapter::LocalToolRuntime,
+        recovery_message,
+        session_key,
+    )
 }

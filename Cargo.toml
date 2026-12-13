@@ -2,16 +2,30 @@
 resolver = "2"
 members = [
     "crates/core",
+    "crates/runtime-api",
+    "crates/tool-api",
+    "crates/security",
+    "crates/kernel",
+    "crates/model-api",
+    "crates/memory",
+    "crates/knowledge",
+    "crates/learning",
+    "crates/dream",
     "crates/agent",
+    "crates/host-services",
     "crates/tools",
     "crates/skills",
     "crates/scheduler",
     "crates/channels",
+    "crates/channel-api",
     "crates/providers",
     "crates/updater",
     "crates/storage",
     "bin/blockcell",
 ]
+# 桌面壳（Tauri 2）是独立 workspace，有自己的 lockfile 与依赖树；
+# 不排除的话 `cargo test --workspace` 会把它一起拉进来（需要 WebKit 系统依赖）。
+exclude = ["desktop/src-tauri"]
 
 [workspace.package]
 version = "0.1.8"
@@ -152,6 +166,10 @@ mime_guess = "2.0"
 
 # Workspace crates
 blockcell-core = { path = "crates/core" }
+blockcell-runtime-api = { path = "crates/runtime-api" }
+blockcell-kernel = { path = "crates/kernel" }
+blockcell-model-api = { path = "crates/model-api" }
+blockcell-dream = { path = "crates/dream" }
 blockcell-agent = { path = "crates/agent" }
 blockcell-tools = { path = "crates/tools" }
 blockcell-skills = { path = "crates/skills" }

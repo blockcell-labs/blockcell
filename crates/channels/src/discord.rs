@@ -98,16 +98,15 @@ pub struct DiscordChannel {
 }
 
 impl DiscordChannel {
-    pub fn new(config: Config, inbound_tx: mpsc::Sender<InboundMessage>) -> Self {
+    pub fn new(
+        config: Config,
+        inbound_tx: mpsc::Sender<InboundMessage>,
+        media_dir: std::path::PathBuf,
+    ) -> Self {
         let client = Client::builder()
             .timeout(Duration::from_secs(30))
             .build()
             .unwrap_or_else(|_| Client::new());
-
-        let media_dir = std::env::var("BLOCKCELL_WORKSPACE")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from("workspace"))
-            .join("media");
 
         Self {
             config,

@@ -4,21 +4,15 @@ use std::sync::{Arc, Mutex};
 use blockcell_core::{Error, Result};
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
 const REVIEW_RETRY_DELAYS_SECS: [i64; 2] = [60, 300];
 
-pub struct RecordedGhostReview {
-    pub run_id: String,
-    pub dead_lettered: bool,
-}
-
-pub enum ReviewFailureKind {
-    Retryable,
-    Permanent,
-}
+pub use blockcell_runtime_api::ghost_ledger::{
+    GhostDeadLetterRecord, GhostEpisodeRecord, GhostEpisodeSource, GhostReviewRunRecord,
+    NewGhostEpisode, NewGhostReviewRun, RecordedGhostReview, ReviewFailureKind,
+};
 
 #[derive(Clone)]
 pub struct GhostLedger {
@@ -27,97 +21,55 @@ pub struct GhostLedger {
     db_path: PathBuf,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct GhostEpisodeSource {
-    pub source_type: String,
-    pub source_key: String,
-    pub role: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct NewGhostEpisode {
-    pub boundary_kind: String,
-    pub subject_key: Option<String>,
-    pub status: String,
-    pub summary: String,
-    #[serde(default)]
-    pub metadata: Value,
-    #[serde(default)]
-    pub sources: Vec<GhostEpisodeSource>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct GhostEpisodeRecord {
-    pub id: String,
-    pub boundary_kind: String,
-    pub subject_key: Option<String>,
-    pub status: String,
-    pub summary: String,
-    pub metadata: Value,
-    pub created_at: String,
-    pub updated_at: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct NewGhostReviewRun {
-    pub episode_id: String,
-    pub reviewer: String,
-    pub status: String,
-    #[serde(default)]
-    pub result: Value,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct GhostReviewRunRecord {
-    pub id: String,
-    pub episode_id: String,
-    pub reviewer: String,
-    pub status: String,
-    pub result: Value,
-    pub created_at: String,
-    pub updated_at: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct GhostDeadLetterRecord {
-    pub id: String,
-    pub stage: String,
-    pub ref_id: Option<String>,
-    pub error_message: String,
-    pub payload: Value,
-    pub created_at: String,
+impl blockcell_runtime_api::ghost_ledger::GhostLedgerOps for GhostLedger {
+    fn insert_episode(&self, episode: NewGhostEpisode) -> Result<String> {
+        GhostLedger::insert_episode(self, episode)
+    }
+    fn merge_episode_metadata(&self, id: &str, patch: &Value) -> Result<bool> {
+        GhostLedger::merge_episode_metadata(self, id, patch)
+    }
+    fn get_episode_for_review(&self, id: &str) -> Result<Option<GhostEpisodeRecord>> {
+        GhostLedger::get_episode_for_review(self, id)
+    }
+    fn cleanup_expired_leases(&self) -> Result<usize> {
+        GhostLedger::cleanup_expired_leases(self)
+    }
+    fn claim_reviewable_episodes(
+        &self,
+        limit: usize,
+        owner: &str,
+        lease_secs: i64,
+    ) -> Result<Vec<GhostEpisodeRecord>> {
+        GhostLedger::claim_reviewable_episodes(self, limit, owner, lease_secs)
+    }
+    fn heartbeat_review_lease(&self, id: &str, owner: &str, lease_secs: i64) -> Result<bool> {
+        GhostLedger::heartbeat_review_lease(self, id, owner, lease_secs)
+    }
+    fn insert_review_run_if_review_owned(
+        &self,
+        run: NewGhostReviewRun,
+        owner: Option<&str>,
+        status: &str,
+    ) -> Result<Option<String>> {
+        GhostLedger::insert_review_run_if_review_owned(self, run, owner, status)
+    }
+    fn record_failed_review_if_owned(
+        &self,
+        run: NewGhostReviewRun,
+        owner: Option<&str>,
+        kind: ReviewFailureKind,
+    ) -> Result<Option<RecordedGhostReview>> {
+        GhostLedger::record_failed_review_if_owned(self, run, owner, kind)
+    }
 }
 
 impl GhostLedger {
     pub fn open(db_path: &Path) -> Result<Self> {
-        if let Some(parent) = db_path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| Error::Storage(format!("Failed to create ghost ledger dir: {}", e)))?;
-        }
-
-        let conn = Connection::open(db_path).map_err(map_sqlite_error)?;
-        conn.execute_batch(
-            "
-            PRAGMA journal_mode=WAL;
-            PRAGMA foreign_keys=ON;
-            PRAGMA busy_timeout=5000;
-            ",
-        )
-        .map_err(map_sqlite_error)?;
-
-        let ledger = Self {
+        let conn = crate::sqlite::open(db_path, "ghost ledger", Self::init_schema)?;
+        Ok(Self {
             inner: Arc::new(Mutex::new(conn)),
             db_path: db_path.to_path_buf(),
-        };
-        ledger.init_schema()?;
-        ledger.migrate_schema()?;
-        Ok(ledger)
+        })
     }
 
     pub fn insert_episode(&self, episode: NewGhostEpisode) -> Result<String> {
@@ -942,8 +894,7 @@ impl GhostLedger {
         Ok(count as usize)
     }
 
-    fn init_schema(&self) -> Result<()> {
-        let conn = self.lock_conn()?;
+    fn init_schema(conn: &Connection) -> Result<()> {
         conn.execute_batch(
             "
             CREATE TABLE IF NOT EXISTS episodes (
@@ -1013,12 +964,10 @@ impl GhostLedger {
             ",
         )
         .map_err(map_sqlite_error)?;
-        Ok(())
+        Self::migrate_schema(conn)
     }
 
-    /// 为已有数据库添加新列（review lease 语义）
-    fn migrate_schema(&self) -> Result<()> {
-        let conn = self.lock_conn()?;
+    fn migrate_schema(conn: &Connection) -> Result<()> {
         // 用 PRAGMA table_info 判定列存在性，替代错误文案嗅探
         //（"duplicate column name" 依赖 rusqlite/SQLite 的错误字符串，脆弱且
         //  会把其他 ALTER 失败误判为已迁移）。
@@ -1026,7 +975,7 @@ impl GhostLedger {
             .prepare("PRAGMA table_info(episodes)")
             .and_then(|mut stmt| {
                 stmt.query_map([], |row| row.get::<_, String>(1))
-                    .map(|rows| rows.filter_map(|r| r.ok()).collect())
+                    .and_then(|rows| rows.collect())
             })
             .map_err(map_sqlite_error)?;
         for (column, col_sql) in [
@@ -1046,15 +995,7 @@ impl GhostLedger {
             if existing.contains(column) {
                 continue;
             }
-            if let Err(error) = conn.execute_batch(col_sql) {
-                let already_added: bool = conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('episodes') WHERE name = ?1)",
-                    [column], |row| row.get(0),
-                ).map_err(map_sqlite_error)?;
-                if !already_added {
-                    return Err(map_sqlite_error(error));
-                }
-            }
+            conn.execute_batch(col_sql).map_err(map_sqlite_error)?;
         }
         Ok(())
     }

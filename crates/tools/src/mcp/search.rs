@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use crate::mcp::client::McpTool;
 use crate::{PromptContext, Tool, ToolContext, ToolSchema};
 
-pub const MCP_SEARCH_TOOL_NAME: &str = "mcp_search_tools";
+pub use blockcell_tool_api::MCP_SEARCH_TOOL_NAME;
 
 #[derive(Debug, Clone, Serialize)]
 struct ToolIndexEntry {
@@ -199,20 +199,15 @@ impl Tool for McpSearchTool {
             .and_then(|value| usize::try_from(value).ok())
             .unwrap_or(5);
 
-        let profile_id = ctx.config.resolve_intent_profile_id(
+        let profile = ctx.config.tool_profile(
             ctx.agent_identity
                 .as_ref()
                 .map(|identity| identity.agent_id.as_str()),
         );
-        let profile = ctx
-            .config
-            .intent_router
-            .as_ref()
-            .and_then(|router| profile_id.as_ref().and_then(|id| router.profiles.get(id)));
         // Filter before ranking/limit: denied tools must neither expose their
         // schemas nor occupy all result slots ahead of authorized tools.
         Ok(self.search_value_filtered(query, limit, |name| {
-            !profile.is_some_and(|profile| profile.deny_tools.iter().any(|denied| denied == name))
+            !profile.is_some_and(|profile| profile.denies_tool(name))
         }))
     }
 }

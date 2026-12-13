@@ -5,11 +5,9 @@
 
 use blockcell_core::types::ChatMessage;
 use blockcell_core::AbortToken;
+use blockcell_memory::response_cache::ContentReplacementState;
 use std::sync::Arc;
 use uuid::Uuid;
-
-// 重新导出 ContentReplacementState，避免重复定义
-pub use crate::response_cache::ContentReplacementState;
 
 /// 子代理上下文覆盖选项
 ///

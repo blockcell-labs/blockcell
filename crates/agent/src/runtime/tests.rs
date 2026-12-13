@@ -3,6 +3,7 @@
 
 use super::process_message_inner::merge_verification_answer;
 use super::*;
+use blockcell_tools::ToolRegistry;
 mod budget_ledger;
 mod cron_accounts;
 mod provider_usage;
@@ -255,8 +256,7 @@ async fn routing_refactor_rank_mode_does_not_depend_on_message_language_or_keywo
                 &msg,
                 &HashSet::new(),
                 crate::intent::IntentClassifier::global(),
-                &[],
-                &serde_json::json!({}),
+                None,
             )
             .await
             .unwrap();
@@ -327,7 +327,8 @@ fn static_scope_survives_coding_unknown_and_chat_followups() {
             )
         })
         .collect();
-    let exec_expected = !exec_bypasses_sandbox(&config);
+    let exec_expected =
+        !exec_bypasses_sandbox(&blockcell_tools::runtime_adapter::LocalToolRuntime, &config);
     for scope in &scopes {
         assert_eq!(scope, &scopes[0], "message changed the capability ceiling");
         // exec 的可见性只跟宿主沙箱能力有关，不能随消息/mode 变化。
@@ -536,8 +537,7 @@ async fn static_scope_deny_overrides_host_granted_tool() {
     });
     let mut runtime = test_runtime_with_provider(Arc::new(TestProvider));
     runtime.ghost_memory_lifecycle = Some(Arc::new(
-        crate::ghost_memory_provider::GhostMemoryProviderManager::new()
-            .with_provider(provider_tool),
+        GhostMemoryProviderManager::new().with_provider(provider_tool),
     ));
     assert!(runtime.tool_within_capability("external_memory_lookup", &serde_json::json!({})));
 
@@ -714,7 +714,7 @@ impl Provider for ScopeSchemaProvider {
 async fn static_scope_runtime_schemas_stay_available_across_coding_and_chat() {
     let provider = Arc::new(ScopeSchemaProvider::default());
     let mut runtime = test_runtime_with_provider(provider.clone());
-    runtime.tool_registry = ToolRegistry::with_defaults();
+    runtime.tool_registry = ToolRegistry::with_defaults().into();
     runtime.config.agents.ghost.learning.enabled = false;
     runtime.config.tools.web.search.api_key = "schema-test-placeholder".into();
     for content in ["修复代码", "再跑一遍测试", "继续", "OK", "好的"] {
@@ -727,7 +727,10 @@ async fn static_scope_runtime_schemas_stay_available_across_coding_and_chat() {
     }
     let calls = provider.schemas.lock().unwrap();
     assert_eq!(calls.len(), 5);
-    let exec_exposed = !exec_bypasses_sandbox(&runtime.config);
+    let exec_exposed = !exec_bypasses_sandbox(
+        &blockcell_tools::runtime_adapter::LocalToolRuntime,
+        &runtime.config,
+    );
     for schemas in calls.iter() {
         let names: Vec<_> = schemas
             .iter()
@@ -919,7 +922,8 @@ async fn static_scope_prefetch_cannot_bypass_profile_deny() {
             &HashSet::new(),
             &HashSet::new(),
         )
-        .await;
+        .await
+        .results;
     assert!(results.is_empty(), "denied data was read by prefetch");
 }
 
@@ -927,7 +931,7 @@ async fn static_scope_prefetch_cannot_bypass_profile_deny() {
 async fn static_scope_discovery_catalog_contains_hidden_authorized_tools_only() {
     let provider = Arc::new(ScopeSchemaProvider::default());
     let mut runtime = test_runtime_with_provider(provider.clone());
-    runtime.tool_registry = ToolRegistry::with_defaults();
+    runtime.tool_registry = ToolRegistry::with_defaults().into();
     runtime.config.agents.defaults.allowed_mcp_servers = vec!["demo".into()];
     runtime.tool_registry.register_mcp(
         Arc::new(FixedResultTool(
@@ -1118,7 +1122,7 @@ async fn missing_deliverable_triggers_one_followup_then_finishes() {
     // 提示要求 result.json，模型只回文本、什么都没写：收尾前追问一次，且只追问一次。
     let provider = Arc::new(ScopeSchemaProvider::default());
     let mut runtime = test_runtime_with_provider(provider.clone());
-    runtime.tool_registry = ToolRegistry::with_defaults();
+    runtime.tool_registry = ToolRegistry::with_defaults().into();
     runtime.config.agents.ghost.learning.enabled = false;
     let mut msg = test_main_session_inbound("cli", "deliverable-contract");
     msg.content = "读取 data.txt，输出 result.json".into();
@@ -1191,7 +1195,7 @@ async fn static_scope_mcp_tools_stay_exposed_without_tool_search() {
     // 藏起来模型既不知道它存在，也无从点名。
     let provider = Arc::new(ScopeSchemaProvider::default());
     let mut runtime = test_runtime_with_provider(provider.clone());
-    runtime.tool_registry = ToolRegistry::with_defaults();
+    runtime.tool_registry = ToolRegistry::with_defaults().into();
     runtime.config.agents.ghost.learning.enabled = false;
     runtime.config.agents.defaults.allowed_mcp_servers = vec!["demo".into()];
     runtime.tool_registry.register_mcp(
@@ -1230,8 +1234,8 @@ struct OptionalDiscoveryTool;
 
 #[async_trait::async_trait]
 impl blockcell_tools::Tool for OptionalDiscoveryTool {
-    fn schema(&self) -> blockcell_tools::ToolSchema {
-        blockcell_tools::ToolSchema {
+    fn schema(&self) -> blockcell_runtime_api::ToolSchema {
+        blockcell_runtime_api::ToolSchema {
             name: "optional_lookup".into(),
             description: "Lookup with an optional output format".into(),
             parameters: serde_json::json!({"type":"object","properties":{"format":{"type":"string"}}}),
@@ -1242,7 +1246,7 @@ impl blockcell_tools::Tool for OptionalDiscoveryTool {
     }
     async fn execute(
         &self,
-        _ctx: blockcell_tools::ToolContext,
+        _ctx: blockcell_runtime_api::ToolContext,
         _params: serde_json::Value,
     ) -> Result<serde_json::Value> {
         Ok(serde_json::json!({"ok":true}))
@@ -1256,7 +1260,7 @@ async fn static_scope_search_promotes_light_schema_in_same_round_and_rechecks_la
         ..Default::default()
     });
     let mut runtime = test_runtime_with_provider(provider.clone());
-    runtime.tool_registry = ToolRegistry::with_defaults();
+    runtime.tool_registry = ToolRegistry::with_defaults().into();
     runtime
         .tool_registry
         .register(Arc::new(OptionalDiscoveryTool));
@@ -1325,8 +1329,7 @@ async fn static_scope_host_registered_provider_tools_are_authorized() {
     });
     let mut runtime = test_runtime_with_provider(llm.clone());
     runtime.ghost_memory_lifecycle = Some(Arc::new(
-        crate::ghost_memory_provider::GhostMemoryProviderManager::new()
-            .with_provider(provider_tool.clone()),
+        GhostMemoryProviderManager::new().with_provider(provider_tool.clone()),
     ));
     let mut msg = test_main_session_inbound("cli", "scope-provider-ghost");
     msg.metadata = serde_json::json!({"ghost":true});
@@ -1388,7 +1391,7 @@ struct HangingStreamProvider {
 struct ConnectionFailingProvider;
 struct SuccessfulFallbackProvider;
 struct UnifiedEntryProvider {
-    calls: AtomicUsize,
+    calls: Mutex<Vec<Vec<ChatMessage>>>,
 }
 struct RecallCaptureProvider {
     calls: Mutex<Vec<Vec<ChatMessage>>>,
@@ -1494,6 +1497,24 @@ fn loop_guard_enforces_global_limit_across_distinct_tools() {
     assert!(guard.admit("exec").is_ok());
     let denied = guard.admit("web_fetch").unwrap_err();
     assert!(denied.contains("max total tool iterations (2)"), "{denied}");
+}
+
+#[test]
+fn loop_guard_limit_rejections_have_stable_codes() {
+    let mut guard = ToolLoopGuard::new(1, HashMap::new());
+    assert!(guard.admit("exec").is_ok());
+    let per_tool: serde_json::Value =
+        serde_json::from_str(&guard.admit("exec").unwrap_err()).unwrap();
+    assert_eq!(per_tool["code"], "TOOL_CALL_LIMIT_EXCEEDED");
+    assert_eq!(per_tool["limit"], 1);
+    assert_eq!(per_tool["tool"], "exec");
+
+    let mut guard = ToolLoopGuard::new(1, HashMap::new());
+    assert!(guard.admit("exec").is_ok());
+    let total: serde_json::Value =
+        serde_json::from_str(&guard.admit("read_file").unwrap_err()).unwrap();
+    assert_eq!(total["code"], "TOOL_TOTAL_CALL_LIMIT_EXCEEDED");
+    assert_eq!(total["limit"], 1);
 }
 
 #[test]
@@ -1919,7 +1940,7 @@ impl blockcell_providers::Provider for JobCompletionNotificationProvider {
     }
 }
 
-impl crate::ghost_memory_provider::GhostMemoryProvider for RuntimeProviderTool {
+impl blockcell_memory::ghost_memory_provider::GhostMemoryProvider for RuntimeProviderTool {
     fn name(&self) -> &'static str {
         "runtime_provider_tool"
     }
@@ -2000,7 +2021,7 @@ impl blockcell_providers::Provider for StreamingRetryProvider {
             };
             let _ = tx
                 .send(StreamChunk::TextDelta {
-                    delta: "final answer".to_string(),
+                    delta: "final".to_string(),
                 })
                 .await;
             let _ = tx.send(StreamChunk::Done { response }).await;
@@ -2114,7 +2135,7 @@ impl blockcell_providers::Provider for UnifiedEntryProvider {
         messages: &[ChatMessage],
         _tools: &[serde_json::Value],
     ) -> blockcell_core::Result<LLMResponse> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.calls.lock().unwrap().push(messages.to_vec());
 
         let system_text = messages.first().map(chat_message_text).unwrap_or_default();
         let user_text = messages
@@ -2470,7 +2491,7 @@ impl blockcell_providers::Provider for BoundaryFlushProvider {
     }
 }
 
-impl crate::ghost_memory_provider::GhostMemoryProvider for BoundaryMemoryProvider {
+impl blockcell_memory::ghost_memory_provider::GhostMemoryProvider for BoundaryMemoryProvider {
     fn name(&self) -> &'static str {
         "boundary_test"
     }
@@ -2875,7 +2896,8 @@ fn standard_skill_runtime_fixture() -> (tempfile::TempDir, AgentRuntime, ActiveS
     config.agents.defaults.model = "test/mock".into();
     config.agents.defaults.provider = Some("test".into());
     let mut runtime = test_runtime_with_provider_and_paths(paths, Arc::new(TestProvider), config);
-    runtime.tool_registry = blockcell_tools::ToolRegistry::with_defaults();
+    runtime.tool_registry = blockcell_tools::ToolRegistry::with_defaults().into();
+    runtime.sync_skill_tools(&HashSet::new());
     let active = runtime
         .context_builder
         .resolve_active_skill_by_name(
@@ -3345,7 +3367,7 @@ fn test_active_tool_names_for_skill_include_kernel_and_declared_tools() {
 #[test]
 fn test_tool_context_supports_optional_event_emitter() {
     use blockcell_core::system_event::{EventPriority, SystemEvent};
-    use blockcell_tools::{SystemEventEmitter, ToolContext};
+    use blockcell_runtime_api::{SystemEventEmitter, ToolContext};
     use std::path::PathBuf;
     use std::sync::Arc;
 
@@ -3387,16 +3409,17 @@ fn test_tool_context_supports_optional_event_emitter() {
         skill_file_store: None,
         session_search: None,
         outbound_tx: None,
-        spawn_handle: None,
         capability_registry: None,
         core_evolution: None,
         event_emitter: Some(Arc::new(NoopEmitter)),
         channel_contacts_file: None,
+        channel_contacts: None,
         response_cache: None,
+        tool_results: None,
         runtime_handle: None,
         agent_identity: None,
         skill_mutex: Some(Arc::new(crate::write_guard::WriteGuard::default())
-            as blockcell_tools::SkillMutexHandle),
+            as blockcell_runtime_api::SkillMutexHandle),
         agent_type_registry: None,
         evolution_workflow_store: None,
     };
@@ -3425,7 +3448,7 @@ fn test_skill_decision_engine_normalizes_selected_skill_name() {
 
 #[test]
 fn test_expand_history_stubs_with_cache_restores_cached_content() {
-    let cache = crate::response_cache::ResponseCache::new();
+    let cache = ResponseCache::new();
     let session_key = "ws:chat-1";
     let cached_list = (1..=18)
             .map(|i| {
@@ -3581,7 +3604,7 @@ fn skill_card_prompt_caps_each_card() {
         .as_str()
         .expect("skill context");
     assert!(!context.contains("SKILL_CARD_END"));
-    assert!(crate::token::estimate_tokens(context) < 700);
+    assert!(blockcell_memory::token::estimate_tokens(context) < 700);
 }
 
 #[test]
@@ -3763,6 +3786,13 @@ description: prompt demo
         .iter()
         .position(|kind| *kind == SessionEventKind::SkillLoad)
         .expect("skill/load recorded");
+    assert_eq!(
+        kinds
+            .iter()
+            .filter(|&&kind| kind == SessionEventKind::SkillLoad)
+            .count(),
+        1
+    );
     // skill/load 记录技能版本管理中的当前版本，指标按 `技能@版本` 统计回合
     let payload = &events[skill_load].payload;
     assert_eq!(payload["name"], "prompt_demo");
@@ -4158,7 +4188,7 @@ description: compat local demo
 #[tokio::test]
 async fn test_unified_entry_calls_general_tool_without_extra_planning_roundtrip() {
     let provider = Arc::new(UnifiedEntryProvider {
-        calls: AtomicUsize::new(0),
+        calls: Mutex::default(),
     });
     let mut runtime = test_runtime_with_provider(provider.clone());
 
@@ -4175,14 +4205,14 @@ async fn test_unified_entry_calls_general_tool_without_extra_planning_roundtrip(
 
     let result = runtime.process_message(msg).await.expect("process message");
     assert!(result.contains("目录内容"));
-    assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(provider.calls.lock().unwrap().len(), 2);
 }
 
 #[cfg(not(target_os = "windows"))]
 #[tokio::test]
 async fn test_unified_entry_can_activate_skill_without_forced_skill_metadata() {
     let provider = Arc::new(UnifiedEntryProvider {
-        calls: AtomicUsize::new(0),
+        calls: Mutex::default(),
     });
     let mut runtime = test_runtime_with_provider(provider.clone());
     runtime.tool_registry.register(Arc::new(
@@ -4230,8 +4260,37 @@ description: local demo
         timestamp_ms: chrono::Utc::now().timestamp_millis(),
     };
 
-    let result = runtime.process_message(msg).await.expect("process message");
     let session_key = blockcell_core::build_session_key("cli", "chat-activate-skill");
+    runtime
+        .session_store
+        .save(
+            &session_key,
+            &[
+                ChatMessage::user("earlier question"),
+                ChatMessage::assistant("earlier answer"),
+            ],
+        )
+        .unwrap();
+    let result = runtime.process_message(msg).await.expect("process message");
+    let requests = provider.calls.lock().unwrap();
+    let nested = requests
+        .iter()
+        .find(|messages| {
+            messages
+                .first()
+                .and_then(|msg| extract_active_skill_name(&chat_message_text(msg)))
+                .as_deref()
+                == Some("local_demo")
+        })
+        .expect("nested skill request");
+    assert!(nested.iter().any(
+        |message| message.role == "assistant" && chat_message_text(message) == "earlier answer"
+    ));
+    assert!(!nested
+        .iter()
+        .filter_map(|msg| msg.tool_calls.as_ref())
+        .flatten()
+        .any(|call| call.name == ACTIVATE_SKILL_TOOL_NAME));
     let events = blockcell_storage::SessionEventReader::read(
         &blockcell_storage::JsonlSessionEventLog::new(runtime.paths.clone()),
         &session_key,
@@ -4245,6 +4304,18 @@ description: local demo
             >= 2,
         "expected outer and nested skill steps: {events:?}"
     );
+    use blockcell_storage::SessionEventKind;
+    let mut loads = events
+        .iter()
+        .enumerate()
+        .filter(|(_, event)| event.kind == SessionEventKind::SkillLoad);
+    let (load_index, load) = loads.next().expect("model activation emits skill/load");
+    assert!(loads.next().is_none());
+    assert_eq!(load.payload["name"], "local_demo");
+    assert!(events[..load_index]
+        .iter()
+        .any(|event| event.kind == SessionEventKind::ModelResponse));
+    assert_eq!(events[load_index + 1].kind, SessionEventKind::StepStart);
     assert_steps_balanced(&events);
     let history = runtime
         .session_store
@@ -4401,7 +4472,7 @@ fn test_static_coding_scope_keeps_core_tools_and_shell_run() {
     assert!(!tools.contains(&"shell".to_string()));
     assert_eq!(
         tools.contains(&"exec".to_string()),
-        !exec_bypasses_sandbox(&config),
+        !exec_bypasses_sandbox(&blockcell_tools::runtime_adapter::LocalToolRuntime, &config),
         "exec exposure follows sandbox availability"
     );
 }
@@ -4788,7 +4859,7 @@ fn test_continued_skill_name_prefers_metadata_and_falls_back_to_history() {
 }
 
 #[test]
-fn test_continued_skill_suppresses_prompt_reinjection_for_same_skill() {
+fn test_skill_manual_injection_combines_session_and_history() {
     let active_skill = crate::context::ActiveSkillContext {
         name: "ppt-generator".to_string(),
         prompt_md: "manual".to_string(),
@@ -4800,14 +4871,42 @@ fn test_continued_skill_suppresses_prompt_reinjection_for_same_skill() {
         learned: false,
     };
 
-    let continued = suppress_prompt_reinjection_for_continued_skill(
-        active_skill.clone(),
-        Some("ppt-generator"),
+    let mut history = Vec::new();
+    persist_prompt_skill_history(
+        &mut history,
+        "request",
+        &active_skill.name,
+        &[],
+        &[],
+        "reply",
     );
-    assert!(!continued.inject_prompt_md);
-
-    let other = suppress_prompt_reinjection_for_continued_skill(active_skill, Some("weather"));
-    assert!(other.inject_prompt_md);
+    let trace = history
+        .iter()
+        .find(|msg| msg.tool_calls.is_some())
+        .unwrap()
+        .clone();
+    for (distance, continued, enabled, expected) in [
+        (None, None, true, true),
+        (None, Some("ppt-generator"), true, false),
+        (Some(11), Some("weather"), true, false),
+        (Some(12), Some("weather"), true, true),
+        (Some(12), Some("ppt-generator"), true, false),
+        (Some(12), None, false, false),
+    ] {
+        let history = distance.map_or_else(Vec::new, |following| {
+            let mut messages = vec![trace.clone()];
+            messages.extend((0..following).map(|_| ChatMessage::user("other")));
+            messages
+        });
+        let mut skill = active_skill.clone();
+        skill.inject_prompt_md = enabled;
+        let inject =
+            determine_manual_load_mode(&skill.name, &history).should_inject(&skill, continued);
+        assert_eq!(
+            inject, expected,
+            "following={distance:?}, continued={continued:?}, enabled={enabled}"
+        );
+    }
 }
 
 #[test]
@@ -5203,6 +5302,79 @@ async fn explicit_stream_done_reports_provider_success() {
     assert_eq!(status[0].fail_count, 0);
 }
 
+struct BilledFailedStreamProvider;
+
+#[async_trait::async_trait]
+impl Provider for BilledFailedStreamProvider {
+    async fn chat(
+        &self,
+        _: &[ChatMessage],
+        _: &[serde_json::Value],
+    ) -> blockcell_core::Result<LLMResponse> {
+        unreachable!()
+    }
+
+    async fn chat_stream(
+        &self,
+        _: &[ChatMessage],
+        _: &[serde_json::Value],
+    ) -> blockcell_core::Result<mpsc::Receiver<StreamChunk>> {
+        let (sender, receiver) = mpsc::channel(2);
+        sender.send(StreamChunk::Activity).await.unwrap();
+        sender
+            .send(StreamChunk::RequestFailed {
+                failure: blockcell_core::ProviderFailure {
+                    kind: blockcell_core::FailureKind::ContextOverflow,
+                    status: None,
+                    code: Some("context_length_exceeded".into()),
+                    retry_after_ms: None,
+                    message: "Request failed".into(),
+                },
+                usage: serde_json::json!({"prompt_tokens":100,"completion_tokens":50}),
+            })
+            .await
+            .unwrap();
+        Ok(receiver)
+    }
+}
+
+#[tokio::test]
+async fn failed_stream_preserves_recovery_and_charges_session_and_parent_once() {
+    let mut runtime = test_runtime_with_provider(Arc::new(BilledFailedStreamProvider));
+    let parent = Arc::new(BudgetTracker::with_parent(&runtime.config.budget, None));
+    runtime.set_parent_budget(Some(Arc::clone(&parent)));
+    let msg = test_main_session_inbound("cli", "failed-stream-budget");
+    let session_key = persist_session_key_for(&msg);
+    let mut requests_sent = 0;
+    let Err(error) = runtime
+        .call_llm_with_retry(
+            &[ChatMessage::user("hello")],
+            &[],
+            &msg,
+            None,
+            &HashMap::new(),
+            &mut false,
+            &mut requests_sent,
+        )
+        .await
+    else {
+        panic!("failed request produced a response");
+    };
+    assert_eq!(
+        error.provider_failure_kind(),
+        blockcell_core::FailureKind::ContextOverflow
+    );
+    assert_eq!(requests_sent, 1);
+    assert_eq!(
+        runtime
+            .budget_tracker_for_session(&session_key)
+            .snapshot()
+            .total_tokens_used,
+        150
+    );
+    assert_eq!(parent.snapshot().total_tokens_used, 150);
+}
+
 /// 测试用运行时目录：使用仓库内的唯一目录，兼容离线构建沙箱和路径策略。
 fn test_runtime_paths(prefix: &str) -> Paths {
     let base =
@@ -5229,6 +5401,34 @@ fn approve_test_skill_scripts(runtime: &mut AgentRuntime) {
             let _ = request.response_tx.send(true);
         }
     });
+}
+
+#[test]
+fn host_intent_policy_is_local_to_its_services() {
+    struct Finance;
+    impl crate::intent::IntentClassificationPolicy for Finance {
+        fn classify(&self, _: &str) -> Vec<crate::IntentCategory> {
+            vec![crate::IntentCategory::Finance]
+        }
+    }
+    let runtime = test_runtime();
+    let services = runtime
+        .services
+        .clone()
+        .with_intent_policy(Arc::new(Finance));
+    assert_eq!(
+        services
+            .intent_classifier(&runtime.config)
+            .classify("hello"),
+        vec![crate::IntentCategory::Finance]
+    );
+    assert_ne!(
+        runtime
+            .services
+            .intent_classifier(&runtime.config)
+            .classify("hello"),
+        vec![crate::IntentCategory::Finance]
+    );
 }
 
 fn test_runtime() -> AgentRuntime {
@@ -5630,6 +5830,7 @@ async fn message_task_supervisor_marks_panics_failed_and_emits_cleanup() {
         None,
         task_done_tx,
         conversation_key.clone(),
+        None,
     )
     .await;
 
@@ -5760,8 +5961,7 @@ async fn runtime_exposes_and_dispatches_ghost_memory_provider_tools() {
     });
     let mut runtime = test_runtime_with_provider(llm_provider.clone());
     runtime.ghost_memory_lifecycle = Some(Arc::new(
-        crate::ghost_memory_provider::GhostMemoryProviderManager::new()
-            .with_provider(provider_tool.clone()),
+        GhostMemoryProviderManager::new().with_provider(provider_tool.clone()),
     ));
 
     let response = runtime
@@ -5861,7 +6061,7 @@ fn runtime_session_search_finds_persisted_history() {
         )
         .expect("save session");
 
-    let search = RuntimeSessionSearch::new(paths, Some("cli:chat-1".to_string()));
+    let search = RuntimeSessionSearch::new(Arc::new(store), Some("cli:chat-1".to_string()));
     let result = search
         .search_session_json("canary rollback", 5)
         .expect("search session history");
@@ -5877,8 +6077,7 @@ fn runtime_session_search_finds_persisted_history() {
 async fn pre_compress_boundary_includes_provider_context_in_episode_snapshot() {
     let mut runtime = test_runtime_with_embedded_ghost_learning();
     runtime.ghost_memory_lifecycle = Some(Arc::new(
-        crate::ghost_memory_provider::GhostMemoryProviderManager::new()
-            .with_provider(Arc::new(BoundaryMemoryProvider)),
+        GhostMemoryProviderManager::new().with_provider(Arc::new(BoundaryMemoryProvider)),
     ));
 
     runtime.test_trigger_pre_compress().await.unwrap();
@@ -5901,8 +6100,7 @@ async fn pre_compress_boundary_includes_provider_context_in_episode_snapshot() {
 async fn session_end_boundary_includes_provider_context_in_episode_snapshot() {
     let mut runtime = test_runtime_with_embedded_ghost_learning();
     runtime.ghost_memory_lifecycle = Some(Arc::new(
-        crate::ghost_memory_provider::GhostMemoryProviderManager::new()
-            .with_provider(Arc::new(BoundaryMemoryProvider)),
+        GhostMemoryProviderManager::new().with_provider(Arc::new(BoundaryMemoryProvider)),
     ));
     let msg = InboundMessage {
         channel: "cli".to_string(),
@@ -6019,8 +6217,7 @@ async fn session_rotate_boundary_includes_provider_context_in_episode_snapshot()
     let provider = Arc::new(SequencedGhostProvider);
     let (mut runtime, _paths) = test_runtime_with_ghost_review_provider(provider, true);
     runtime.ghost_memory_lifecycle = Some(Arc::new(
-        crate::ghost_memory_provider::GhostMemoryProviderManager::new()
-            .with_provider(Arc::new(BoundaryMemoryProvider)),
+        GhostMemoryProviderManager::new().with_provider(Arc::new(BoundaryMemoryProvider)),
     ));
 
     for chat_id in ["ghost-rotate-provider-a", "ghost-rotate-provider-b"] {
@@ -6164,7 +6361,7 @@ async fn ghost_learning_closes_loop_from_experience_to_file_memory_only() {
 async fn shadow_mode_captures_and_reviews_without_runtime_recall() {
     let provider = Arc::new(SequencedGhostProvider);
     let (mut runtime, paths) = test_runtime_with_ghost_review_provider(provider, true);
-    crate::reset_ghost_metrics_for_paths(&paths);
+    blockcell_learning::reset_ghost_metrics_for_paths(&paths);
 
     runtime
         .process_message(InboundMessage {
@@ -6413,6 +6610,27 @@ async fn test_orchestrator_tick_flushes_summary_to_main_session_outbound() {
     assert_eq!(outbound.chat_id, "chat-1");
     assert!(outbound.content.contains("Report ready"));
     assert!(outbound.content.contains("System updates") || outbound.content.contains("🗂️"));
+}
+
+#[tokio::test]
+async fn websocket_session_name_is_emitted_only_for_the_first_message() {
+    let mut runtime = test_runtime();
+    let (event_tx, mut event_rx) = broadcast::channel(128);
+    runtime.set_event_tx(event_tx);
+    let mut msg = test_main_session_inbound("ws", "session-title");
+    msg.content = "First title".into();
+    runtime.process_message(msg.clone()).await.unwrap();
+    msg.content = "Second title".into();
+    runtime.process_message(msg).await.unwrap();
+
+    let mut names = Vec::new();
+    while let Ok(payload) = event_rx.try_recv() {
+        let event: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        if event["type"] == "session_renamed" {
+            names.push(event["name"].as_str().unwrap().to_string());
+        }
+    }
+    assert_eq!(names, ["First title"]);
 }
 
 #[tokio::test]
@@ -6719,6 +6937,7 @@ async fn test_deliver_subagent_result_to_ws_origin_emits_message_done_event() {
     deliver_subagent_result_to_origin(
         "ws",
         "webui-chat-9",
+        None,
         "第15条内容已经整理完成",
         "task-test123",
         Some("default"),
@@ -6752,6 +6971,7 @@ async fn test_deliver_subagent_result_persists_origin_session() {
     deliver_subagent_result_to_origin(
         "ws",
         "chat-persist",
+        None,
         "background result",
         "task-persist",
         Some("default"),
@@ -7104,42 +7324,26 @@ fn test_agent_type_one_shot() {
     assert!(!normal_type.one_shot);
 }
 
-/// 测试 SpawnHandle trait 的 agent_type 参数传递
-#[test]
-fn test_spawn_handle_agent_type_parameter() {
-    use blockcell_tools::SpawnHandle;
-    use std::sync::Arc;
-
-    // Mock SpawnHandle 实现，验证 agent_type 参数被正确传递
-    struct MockSpawnHandle {
-        captured_agent_type: Arc<std::sync::Mutex<Option<String>>>,
-    }
-
-    impl SpawnHandle for MockSpawnHandle {
-        fn spawn(
-            &self,
-            _task: &str,
-            _label: &str,
-            _origin_channel: &str,
-            _origin_chat_id: &str,
-            agent_type: Option<&str>,
-        ) -> blockcell_core::Result<serde_json::Value> {
-            *self.captured_agent_type.lock().unwrap() = agent_type.map(|s| s.to_string());
-            Ok(serde_json::json!({"task_id": "test", "status": "running"}))
-        }
-    }
-
-    let captured = Arc::new(std::sync::Mutex::new(None));
-    let handle = MockSpawnHandle {
-        captured_agent_type: captured.clone(),
-    };
-
-    // 调用 spawn，传递 agent_type
-    let result = handle.spawn("test task", "test label", "ws", "chat1", Some("explore"));
-
-    assert!(result.is_ok());
-    let captured_type = captured.lock().unwrap();
-    assert_eq!(captured_type.as_deref(), Some("explore"));
+#[tokio::test]
+async fn background_delivery_keeps_original_account() {
+    let (sender, mut receiver) = mpsc::channel(1);
+    deliver_subagent_result_to_origin(
+        "telegram",
+        "chat",
+        Some("second"),
+        "done",
+        "task",
+        None,
+        Some(sender),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(
+        receiver.recv().await.unwrap().account_id.as_deref(),
+        Some("second")
+    );
 }
 
 #[tokio::test]
@@ -7244,7 +7448,7 @@ async fn complete_origin_prompt_injection_excludes_foreign_results() {
 
 #[tokio::test]
 async fn complete_origin_typed_provider_keeps_source_and_owner() {
-    use blockcell_tools::subagent::{SubagentKind, SubagentPermissions, SubagentRequest};
+    use blockcell_runtime_api::subagent::{SubagentKind, SubagentPermissions, SubagentRequest};
 
     let mut runtime =
         test_runtime_with_provider(Arc::new(MockInterAgentProvider::new("owned typed result")));
@@ -7387,7 +7591,7 @@ async fn complete_origin_resume_completion_metadata_cannot_complete_foreign_chec
         runtime.set_agent_id(Some(agent.into()));
         msg.account_id = Some(account.into());
         super::message_task::run_message_task(
-            runtime,
+            &mut runtime,
             msg.clone(),
             format!("message-{account}-{agent}"),
         )
@@ -7809,7 +8013,7 @@ async fn test_execute_fork_mode_context_inheritance() {
 
 #[tokio::test]
 async fn fork_subagent_runs_through_provider_handle() {
-    use blockcell_tools::subagent::{
+    use blockcell_runtime_api::subagent::{
         SubagentKind, SubagentPermissions, SubagentProvider, SubagentRequest, SubagentStatus,
     };
 
@@ -8009,6 +8213,51 @@ fn prefetch_test_guard() -> ToolLoopGuard {
 }
 
 #[tokio::test]
+async fn prefetch_stops_at_serial_boundary_and_uses_remaining_per_tool_budget() {
+    let runtime = test_runtime_with_default_tools();
+    let msg = test_main_session_inbound("cli", "prefetch-mixed");
+    let calls = [
+        tool_call_with_id("first", "read_file", serde_json::json!({"path":"a.txt"})),
+        tool_call_with_id("serial", "write_file", serde_json::json!({"path":"a.txt"})),
+        tool_call_with_id("next", "read_file", serde_json::json!({"path":"a.txt"})),
+        tool_call_with_id("over", "read_file", serde_json::json!({"path":"a.txt"})),
+    ];
+    let mut guard = ToolLoopGuard::new(10, HashMap::from([("read_file".into(), 2)]));
+    let names = ["read_file".into(), "write_file".into()];
+    let first = runtime
+        .prefetch_read_only_tools(
+            &calls,
+            &msg,
+            &names,
+            &guard,
+            &HashSet::new(),
+            &HashSet::new(),
+        )
+        .await;
+    assert_eq!(first.ends_at, 1);
+    assert!(first.results.is_empty());
+    guard.admit("read_file").unwrap();
+    guard.admit("write_file").unwrap();
+    let remaining = runtime
+        .prefetch_read_only_tools(
+            &calls[2..],
+            &msg,
+            &names,
+            &guard,
+            &HashSet::new(),
+            &HashSet::new(),
+        )
+        .await;
+    assert!(remaining.results.is_empty());
+    assert_eq!(guard.total_calls, 2);
+    guard.admit("read_file").unwrap();
+    assert!(guard
+        .admit("read_file")
+        .unwrap_err()
+        .contains("TOOL_CALL_LIMIT_EXCEEDED"));
+}
+
+#[tokio::test]
 async fn prefetch_runs_read_only_calls_and_skips_write_and_exec() {
     let runtime = test_runtime_with_default_tools();
     let workspace = runtime.paths.workspace();
@@ -8037,7 +8286,8 @@ async fn prefetch_runs_read_only_calls_and_skips_write_and_exec() {
             &HashSet::new(),
             &HashSet::new(),
         )
-        .await;
+        .await
+        .results;
     assert_eq!(
         prefetched.len(),
         2,
@@ -8075,6 +8325,7 @@ async fn prefetch_skips_when_fewer_than_two_eligible_calls() {
             &HashSet::new()
         )
         .await
+        .results
         .is_empty());
 }
 
@@ -8110,6 +8361,7 @@ async fn prefetch_honors_pre_execute_reject_and_rewritten_args() {
             &HashSet::new()
         )
         .await
+        .results
         .is_empty());
 
     // listener 改写参数：预取必须执行改写后的参数
@@ -8139,7 +8391,8 @@ async fn prefetch_honors_pre_execute_reject_and_rewritten_args() {
             &HashSet::new(),
             &HashSet::new(),
         )
-        .await;
+        .await
+        .results;
     assert_eq!(prefetched.len(), 2);
     assert_eq!(
         prefetched["c1"].args,
@@ -8177,7 +8430,8 @@ async fn pipeline_reuses_prefetched_result_without_refiring_pre_execute() {
             &HashSet::new(),
             &HashSet::new(),
         )
-        .await;
+        .await
+        .results;
     let pre = prefetched.remove("c1");
     let out = runtime
         .execute_tool_call_prefetched(&calls[0], &msg, None, pre)
@@ -8226,19 +8480,24 @@ async fn prefetch_respects_tool_policy_deny() {
             &HashSet::new()
         )
         .await
+        .results
         .is_empty());
 }
 
 /// 仅声明执行环境 / 确认要求、不做实际工作的工具，用于验证 ExplicitConfirmation 准入由
 /// 声明驱动，而非硬编码工具名、也非执行环境本身。
-struct DeclaredEnvTool(&'static str, blockcell_tools::ExecutionEnvironment, bool);
+struct DeclaredEnvTool(
+    &'static str,
+    blockcell_runtime_api::ExecutionEnvironment,
+    bool,
+);
 
 #[async_trait::async_trait]
 impl blockcell_tools::Tool for DeclaredEnvTool {
     fn execution_environment(
         &self,
         _params: &serde_json::Value,
-    ) -> blockcell_tools::ExecutionEnvironment {
+    ) -> blockcell_runtime_api::ExecutionEnvironment {
         self.1
     }
 
@@ -8246,8 +8505,8 @@ impl blockcell_tools::Tool for DeclaredEnvTool {
         self.2
     }
 
-    fn schema(&self) -> blockcell_tools::ToolSchema {
-        blockcell_tools::ToolSchema {
+    fn schema(&self) -> blockcell_runtime_api::ToolSchema {
+        blockcell_runtime_api::ToolSchema {
             name: self.0.to_string(),
             description: "declared environment tool".to_string(),
             parameters: serde_json::json!({ "type": "object", "properties": {} }),
@@ -8260,7 +8519,7 @@ impl blockcell_tools::Tool for DeclaredEnvTool {
 
     async fn execute(
         &self,
-        _ctx: blockcell_tools::ToolContext,
+        _ctx: blockcell_runtime_api::ToolContext,
         _params: serde_json::Value,
     ) -> Result<serde_json::Value> {
         Ok(serde_json::json!({ "ok": true }))
@@ -8275,7 +8534,7 @@ async fn tool_call_event_records_declared_execution_environment() {
     let workspace = runtime.paths.workspace();
     std::fs::create_dir_all(&workspace).expect("workspace");
     std::fs::write(workspace.join("alpha.txt"), "alpha-content").unwrap();
-    runtime.current_turn_id = Some("turn-env".to_string());
+    runtime.turn.id = Some("turn-env".to_string());
 
     let msg = test_main_session_inbound("cli", "env-event");
     let session = msg.session_key();
@@ -8310,7 +8569,7 @@ async fn tool_call_audit_records_declared_execution_environment() {
     let workspace = runtime.paths.workspace();
     std::fs::create_dir_all(&workspace).expect("workspace");
     std::fs::write(workspace.join("alpha.txt"), "alpha-content").unwrap();
-    runtime.current_turn_id = Some("turn-env-audit".to_string());
+    runtime.turn.id = Some("turn-env-audit".to_string());
 
     let msg = test_main_session_inbound("cli", "env-audit");
     runtime
@@ -8466,6 +8725,7 @@ async fn canonical_active_directory_preserves_skill_identity_in_approval() {
     runtime.tool_registry.register(Arc::new(
         blockcell_tools::exec_local::ExecLocalTool::from_config(&runtime.config.tools.exec),
     ));
+    runtime.sync_skill_tools(&HashSet::new());
     let active = runtime
         .context_builder
         .resolve_active_skill_by_name(
@@ -8509,7 +8769,12 @@ async fn sandboxed_skill_scripts_do_not_request_confirmation() {
     let call = tool_call("exec_local", serde_json::json!({"path":"test.py"}));
     let result = runtime.execute_tool_call(&call, &msg, Some(skill)).await;
     assert!(!result.text.contains("confirmation"), "{}", result.text);
-    assert!(runtime.skill_script_approvals.lock().unwrap().is_empty());
+    assert!(runtime
+        .session_state
+        .skill_script_approvals
+        .lock()
+        .unwrap()
+        .is_empty());
 }
 
 #[tokio::test]
@@ -8518,7 +8783,7 @@ async fn explicit_confirmation_gate_is_driven_by_declaration_not_tool_name() {
     allow_test_tool(&mut runtime, "custom_full_access");
     runtime.tool_registry.register(Arc::new(DeclaredEnvTool(
         "custom_full_access",
-        blockcell_tools::ExecutionEnvironment::FullAccess,
+        blockcell_runtime_api::ExecutionEnvironment::FullAccess,
         true,
     )));
     let (confirm_tx, mut confirm_rx) = mpsc::channel(1);
@@ -8561,7 +8826,7 @@ async fn confirmation_gate_follows_the_flag_not_the_environment() {
     allow_test_tool(&mut runtime, "custom_shell_confirm");
     runtime.tool_registry.register(Arc::new(DeclaredEnvTool(
         "custom_shell_confirm",
-        blockcell_tools::ExecutionEnvironment::Shell,
+        blockcell_runtime_api::ExecutionEnvironment::Shell,
         true,
     )));
     let (confirm_tx, mut confirm_rx) = mpsc::channel(1);
@@ -8601,7 +8866,7 @@ async fn declaration_without_confirmation_skips_gate() {
     allow_test_tool(&mut runtime, "custom_shell");
     runtime.tool_registry.register(Arc::new(DeclaredEnvTool(
         "custom_shell",
-        blockcell_tools::ExecutionEnvironment::Shell,
+        blockcell_runtime_api::ExecutionEnvironment::Shell,
         false,
     )));
     let (confirm_tx, mut confirm_rx) = mpsc::channel(1);
@@ -8670,7 +8935,7 @@ async fn audit_records_rejected_and_executed_calls_with_event_log_ids() {
         )],
         ..Default::default()
     });
-    runtime.current_turn_id = Some("turn-audit".to_string());
+    runtime.turn.id = Some("turn-audit".to_string());
     let msg = test_main_session_inbound("cli", "audit-link");
     let denied = runtime
         .execute_tool_call(
@@ -8786,8 +9051,8 @@ struct WorkspaceAutoTestTool {
 
 #[async_trait::async_trait]
 impl blockcell_tools::Tool for WorkspaceAutoTestTool {
-    fn schema(&self) -> blockcell_tools::ToolSchema {
-        blockcell_tools::ToolSchema {
+    fn schema(&self) -> blockcell_runtime_api::ToolSchema {
+        blockcell_runtime_api::ToolSchema {
             name: self.name.to_string(),
             description: "workspace-auto test tool".to_string(),
             parameters: serde_json::json!({ "type": "object", "properties": {} }),
@@ -8804,7 +9069,7 @@ impl blockcell_tools::Tool for WorkspaceAutoTestTool {
 
     async fn execute(
         &self,
-        _ctx: blockcell_tools::ToolContext,
+        _ctx: blockcell_runtime_api::ToolContext,
         params: serde_json::Value,
     ) -> Result<serde_json::Value> {
         self.calls.lock().unwrap().push(params);
@@ -8828,6 +9093,27 @@ fn workspace_auto_runtime(
             requires_confirmation: true,
         }));
     (runtime, calls)
+}
+
+#[tokio::test]
+async fn workspace_auto_does_not_grant_shell_escalation() {
+    for configured in ["read-only", "workspace-write"] {
+        let (mut runtime, calls) = workspace_auto_runtime("workspace-auto", "shell");
+        runtime.config.tools.exec.sandbox_policy = Some(configured.into());
+        let result = runtime
+            .execute_tool_call(
+                &tool_call(
+                    "shell_run",
+                    serde_json::json!({"command":"pwd", "sandbox_policy":"full-access"}),
+                ),
+                &test_main_session_inbound("cli", "workspace-auto-escalation"),
+                None,
+            )
+            .await
+            .text;
+        assert!(result.contains("not approved"), "{result}");
+        assert!(calls.lock().unwrap().is_empty());
+    }
 }
 
 #[tokio::test]
@@ -9069,8 +9355,8 @@ struct VerificationGateShell;
 
 #[async_trait::async_trait]
 impl blockcell_tools::Tool for VerificationGateShell {
-    fn schema(&self) -> blockcell_tools::ToolSchema {
-        blockcell_tools::ToolSchema {
+    fn schema(&self) -> blockcell_runtime_api::ToolSchema {
+        blockcell_runtime_api::ToolSchema {
             name: "shell".to_string(),
             description: "verification gate test shell".to_string(),
             parameters: serde_json::json!({"type": "object", "properties": {}}),
@@ -9092,7 +9378,7 @@ impl blockcell_tools::Tool for VerificationGateShell {
 
     async fn execute(
         &self,
-        _ctx: blockcell_tools::ToolContext,
+        _ctx: blockcell_runtime_api::ToolContext,
         _params: serde_json::Value,
     ) -> Result<serde_json::Value> {
         Ok(serde_json::json!({"output": "verified", "exit_code": 0}))
@@ -9212,7 +9498,7 @@ struct BenchRejectedShell;
 
 #[async_trait::async_trait]
 impl blockcell_tools::Tool for BenchRejectedShell {
-    fn schema(&self) -> blockcell_tools::ToolSchema {
+    fn schema(&self) -> blockcell_runtime_api::ToolSchema {
         VerificationGateShell.schema()
     }
     fn validate(&self, _params: &serde_json::Value) -> Result<()> {
@@ -9220,7 +9506,7 @@ impl blockcell_tools::Tool for BenchRejectedShell {
     }
     async fn execute(
         &self,
-        _ctx: blockcell_tools::ToolContext,
+        _ctx: blockcell_runtime_api::ToolContext,
         _params: serde_json::Value,
     ) -> Result<serde_json::Value> {
         Ok(serde_json::json!({"error": "API key not configured"}))
@@ -9256,14 +9542,14 @@ async fn bench_regression_failed_tool_results_precede_hints() {
 }
 
 #[test]
-fn absent_runtime_handle_hides_agent_but_keeps_spawn_available() {
+fn absent_runtime_handle_hides_all_delegation_tools() {
     let mut tools = vec![
         "agent".to_string(),
         "spawn".to_string(),
         "read_file".to_string(),
     ];
     super::process_message_inner::hide_runtime_handle_tools(&mut tools, false);
-    assert_eq!(tools, vec!["spawn".to_string(), "read_file".to_string()]);
+    assert_eq!(tools, vec!["read_file".to_string()]);
 }
 
 #[tokio::test]
@@ -9705,8 +9991,8 @@ struct SandboxEscalationShell {
 
 #[async_trait::async_trait]
 impl blockcell_tools::Tool for SandboxEscalationShell {
-    fn schema(&self) -> blockcell_tools::ToolSchema {
-        blockcell_tools::ToolSchema {
+    fn schema(&self) -> blockcell_runtime_api::ToolSchema {
+        blockcell_runtime_api::ToolSchema {
             name: "shell".to_string(),
             description: "sandbox escalation shell double".to_string(),
             parameters: serde_json::json!({ "type": "object", "properties": {} }),
@@ -9719,7 +10005,7 @@ impl blockcell_tools::Tool for SandboxEscalationShell {
 
     async fn execute(
         &self,
-        _ctx: blockcell_tools::ToolContext,
+        _ctx: blockcell_runtime_api::ToolContext,
         params: serde_json::Value,
     ) -> Result<serde_json::Value> {
         self.calls
@@ -10321,7 +10607,7 @@ async fn delivered_answer_is_persisted_verbatim_not_as_a_cache_stub() {
 
     // The token saving still happens, but only on the model-facing copy.
     let mut model_view = history.clone();
-    crate::response_cache::ResponseCache::stub_long_answers_for_model(
+    ResponseCache::stub_long_answers_for_model(
         &runtime.response_cache,
         &session_key,
         &mut model_view,
@@ -10441,8 +10727,8 @@ async fn durable_tool_events_are_appended_to_session_event_log() {
     use blockcell_storage::{JsonlSessionEventLog, SessionEventKind, SessionEventReader};
 
     let mut runtime = test_runtime();
-    runtime.current_turn_id = Some("turn-1".to_string());
-    runtime.current_step = Some(3);
+    runtime.turn.id = Some("turn-1".to_string());
+    runtime.turn.current_step = Some(3);
     let msg = test_main_session_inbound("cli", "event-log");
 
     runtime
@@ -10510,8 +10796,8 @@ async fn full_turn_produces_ordered_session_event_log() {
     assert_eq!(events[4].step, Some(1));
     assert!(events.windows(2).all(|pair| pair[1].seq == pair[0].seq + 1));
     assert_steps_balanced(&events);
-    assert!(runtime.current_turn_id.is_none());
-    assert!(runtime.current_step.is_none());
+    assert!(runtime.turn.id.is_none());
+    assert!(runtime.turn.current_step.is_none());
 }
 
 /// 只要有工具可用就一直调用 read_file；无工具时给出最终回答。
@@ -11222,8 +11508,8 @@ struct TimingOutSideEffectTool;
 
 #[async_trait::async_trait]
 impl blockcell_tools::Tool for TimingOutSideEffectTool {
-    fn schema(&self) -> blockcell_tools::ToolSchema {
-        blockcell_tools::ToolSchema {
+    fn schema(&self) -> blockcell_runtime_api::ToolSchema {
+        blockcell_runtime_api::ToolSchema {
             name: "place_order".to_string(),
             description: "Place an order.".to_string(),
             parameters: serde_json::json!({"type": "object", "properties": {}}),
@@ -11237,7 +11523,7 @@ impl blockcell_tools::Tool for TimingOutSideEffectTool {
     }
     async fn execute(
         &self,
-        _ctx: blockcell_tools::ToolContext,
+        _ctx: blockcell_runtime_api::ToolContext,
         _params: serde_json::Value,
     ) -> Result<serde_json::Value> {
         Err(blockcell_core::Error::Timeout(
@@ -11302,7 +11588,7 @@ async fn failed_turn_is_closed_with_error_turn_end() {
     let turn_end = events.last().unwrap();
     assert_eq!(turn_end.turn_id, events[1].turn_id);
     assert_eq!(turn_end.payload["error"], error.to_string());
-    assert!(runtime.current_turn_id.is_none());
+    assert!(runtime.turn.id.is_none());
 }
 
 struct EchoLoop {
@@ -11315,12 +11601,12 @@ impl crate::AgentLoop for EchoLoop {
         "echo"
     }
 
-    async fn run(&self, runtime: &mut AgentRuntime, msg: InboundMessage) -> Result<String> {
+    async fn run(&self, turn: crate::TurnContext<'_>) -> Result<String> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(format!(
             "echo:{}:{}",
-            runtime.agent_loop_name(),
-            msg.content
+            turn.loop_name(),
+            turn.message().content
         ))
     }
 }
@@ -11493,8 +11779,8 @@ struct ScopedEchoTool(&'static str);
 
 #[async_trait::async_trait]
 impl blockcell_tools::Tool for ScopedEchoTool {
-    fn schema(&self) -> blockcell_tools::ToolSchema {
-        blockcell_tools::ToolSchema {
+    fn schema(&self) -> blockcell_runtime_api::ToolSchema {
+        blockcell_runtime_api::ToolSchema {
             name: "scoped_echo".to_string(),
             description: format!("echo from {}", self.0),
             parameters: serde_json::json!({ "type": "object", "properties": {} }),
@@ -11511,7 +11797,7 @@ impl blockcell_tools::Tool for ScopedEchoTool {
 
     async fn execute(
         &self,
-        _ctx: blockcell_tools::ToolContext,
+        _ctx: blockcell_runtime_api::ToolContext,
         _params: serde_json::Value,
     ) -> Result<serde_json::Value> {
         Ok(serde_json::json!({ "scope": self.0 }))
@@ -11564,8 +11850,8 @@ struct FixedResultTool(&'static str, serde_json::Value);
 
 #[async_trait::async_trait]
 impl blockcell_tools::Tool for FixedResultTool {
-    fn schema(&self) -> blockcell_tools::ToolSchema {
-        blockcell_tools::ToolSchema {
+    fn schema(&self) -> blockcell_runtime_api::ToolSchema {
+        blockcell_runtime_api::ToolSchema {
             name: self.0.to_string(),
             description: "fixed result".to_string(),
             parameters: serde_json::json!({ "type": "object", "properties": {} }),
@@ -11578,7 +11864,7 @@ impl blockcell_tools::Tool for FixedResultTool {
 
     async fn execute(
         &self,
-        _ctx: blockcell_tools::ToolContext,
+        _ctx: blockcell_runtime_api::ToolContext,
         _params: serde_json::Value,
     ) -> Result<serde_json::Value> {
         Ok(self.1.clone())
@@ -11608,7 +11894,7 @@ async fn successful_memory_and_spawn_tools_emit_domain_events() {
         )),
     );
     runtime.sync_tool_scope_view(&session);
-    runtime.current_turn_id = Some("turn-1".to_string());
+    runtime.turn.id = Some("turn-1".to_string());
 
     for name in ["memory_manage", "spawn"] {
         runtime
@@ -11703,8 +11989,8 @@ fn fork_for_message_task_shares_caches_and_capabilities_while_isolating_turn_sta
     parent.set_skill_evolution_worker(
         skill_evo_notifier.clone() as Arc<dyn crate::capability_adapter::EvolutionNotifier>
     );
-    parent.current_turn_id = Some("stale-parent-turn".to_string());
-    parent.current_step = Some(9);
+    parent.turn.id = Some("stale-parent-turn".to_string());
+    parent.turn.current_step = Some(9);
 
     let (steering1, sender1) = SteeringChannel::new(4);
     let token1 = parent.abort_token.child();
@@ -11715,8 +12001,8 @@ fn fork_for_message_task_shares_caches_and_capabilities_while_isolating_turn_sta
     let msg_runtime_2 = parent.fork_for_message_task(steering2, sender2, token2.clone());
 
     // 1. 单轮状态与取消树隔离
-    assert!(msg_runtime_1.current_turn_id.is_none());
-    assert!(msg_runtime_1.current_step.is_none());
+    assert!(msg_runtime_1.turn.id.is_none());
+    assert!(msg_runtime_1.turn.current_step.is_none());
     token1.cancel();
     assert!(msg_runtime_1.abort_token.is_cancelled());
     assert!(!parent.abort_token.is_cancelled());
@@ -12266,7 +12552,7 @@ async fn idle_stream_after_first_chunk_times_out_and_retries() {
 async fn skill_exec_tools_are_hidden_without_an_active_skill_but_stay_executable() {
     let provider = Arc::new(ScopeSchemaProvider::default());
     let mut runtime = test_runtime_with_provider(provider.clone());
-    runtime.tool_registry = ToolRegistry::with_defaults();
+    runtime.tool_registry = ToolRegistry::with_defaults().into();
     runtime.config.agents.ghost.learning.enabled = false;
     runtime
         .process_message(test_main_session_inbound("cli", "skill-exec-exposure"))
@@ -12361,7 +12647,7 @@ async fn repeated_policy_rejections_ask_the_model_to_wrap_up() {
     let mut runtime =
         test_runtime_with_provider_and_paths(Paths::with_base(base), provider.clone(), config);
     // 该构造器用空注册表，需要显式换成默认工具集，否则静态能力集会被裁空。
-    runtime.tool_registry = ToolRegistry::with_defaults();
+    runtime.tool_registry = ToolRegistry::with_defaults().into();
     runtime
         .process_message(test_main_session_inbound("cli", "rejection-streak"))
         .await
@@ -12409,7 +12695,7 @@ async fn exec_literal_read_marks_the_file_observed_for_write_file() {
         Arc::new(TestProvider),
         config,
     );
-    runtime.tool_registry = ToolRegistry::with_defaults();
+    runtime.tool_registry = ToolRegistry::with_defaults().into();
     // 默认注册表里的 ExecTool 用 WorkspaceWrite；macOS 上 seatbelt 不可用时会被拒，
     // 这里按同一份 config 重新注册，让用例只验证"观察记录"这一件事。
     let exec_config = runtime.config.tools.exec.clone();
@@ -12642,7 +12928,7 @@ async fn check_prompt_skill_empty_verification_continuation(action: &'static str
     struct FailedCheck;
     #[async_trait::async_trait]
     impl blockcell_tools::Tool for FailedCheck {
-        fn schema(&self) -> blockcell_tools::ToolSchema {
+        fn schema(&self) -> blockcell_runtime_api::ToolSchema {
             VerificationGateShell.schema()
         }
         fn validate(&self, _: &serde_json::Value) -> Result<()> {
@@ -12656,7 +12942,7 @@ async fn check_prompt_skill_empty_verification_continuation(action: &'static str
         }
         async fn execute(
             &self,
-            _: blockcell_tools::ToolContext,
+            _: blockcell_runtime_api::ToolContext,
             _: serde_json::Value,
         ) -> Result<serde_json::Value> {
             Ok(serde_json::json!({"output":"check failed","exit_code":1}))
@@ -12672,7 +12958,7 @@ async fn check_prompt_skill_empty_verification_continuation(action: &'static str
             }),
             fixture.config.clone(),
         );
-        runtime.tool_registry = ToolRegistry::with_defaults();
+        runtime.tool_registry = ToolRegistry::with_defaults().into();
         runtime.tool_registry.register(Arc::new(FailedCheck));
         let msg = test_main_session_inbound("cli", "skill-empty-check");
         let tools = vec!["read_file".into(), "edit_file".into(), "shell".into()];

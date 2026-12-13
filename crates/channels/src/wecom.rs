@@ -286,7 +286,6 @@ pub struct WeComChannel {
     #[allow(dead_code)]
     inbound_tx: mpsc::Sender<InboundMessage>,
     token_cache: Arc<tokio::sync::Mutex<CachedToken>>,
-    /// 媒体文件下载目录，在 new() 中从 BLOCKCELL_WORKSPACE 环境变量解析并缓存
     media_dir: PathBuf,
 }
 

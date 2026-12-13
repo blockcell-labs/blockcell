@@ -2,7 +2,6 @@ use crate::{Tool, ToolContext, ToolSchema};
 use async_trait::async_trait;
 use blockcell_core::Result;
 use serde_json::{json, Value};
-use std::path::PathBuf;
 
 /// 通过缓存 ID 检索之前缓存的助手响应（列表/表格）。
 ///
@@ -88,7 +87,13 @@ impl Tool for SessionRecallTool {
                     "status": "invalid"
                 }));
             }
-            let workspace_dir = &ctx.workspace;
+            let Some(store) = ctx.tool_results.as_ref() else {
+                return Ok(json!({
+                    "tool_id": tool_id,
+                    "error": "持久化工具输出后端不可用",
+                    "status": "backend_unavailable"
+                }));
+            };
 
             // 对 session_key 做与写入侧 (response_cache::sanitize_session_key) 相同的清洗：
             // 前缀保留 48 字符 ascii 字母数字 + -_，附加 SHA-256 64 位哈希后缀保证唯一性
@@ -109,72 +114,26 @@ impl Tool for SessionRecallTool {
                 }
             };
 
-            let session_dir = workspace_dir.join(".tool_results").join(&session_id);
-
-            let mut found_content: Option<String> = None;
-
-            // ── 路径 1（新）：精确目录匹配 ──
-            // 格式 tool:{tool_id}:{call_uuid}
-            // 写入侧 (persist_tool_result / try_persist_large_tool_result) 使用
-            // {tool_id}_{call_uuid} 作为目录名，UUID 保证唯一性，无需前缀扫描
-            // is_new_format 标记：当 tool_id 包含 ':' 时为新格式（tool:{base}:{uuid}），
-            // 精确匹配失败后不应回退到前缀扫描，否则可能静默返回另一轮调用的内容
-            let is_new_format = tool_id.contains(':');
-            if is_new_format {
-                if let Some((base_id, call_uuid)) = tool_id.rsplit_once(':') {
-                    if !call_uuid.is_empty() && !base_id.is_empty() {
-                        let exact_dir_name = format!("{base_id}_{call_uuid}");
-                        let exact_path = session_dir.join(&exact_dir_name).join("output.txt");
-                        if tokio::fs::metadata(&exact_path).await.is_ok() {
-                            found_content = tokio::fs::read_to_string(&exact_path).await.ok();
-                        }
-                    }
+            // New references require an exact UUID. An invalid or expired
+            // invocation must not silently return another turn's output.
+            let found_content = if tool_id.contains(':') {
+                match tool_id.rsplit_once(':') {
+                    Some((base_id, uuid)) if !base_id.is_empty() && !uuid.is_empty() => store
+                        .recall(&session_id, base_id, Some(uuid))
+                        .await
+                        .ok()
+                        .flatten(),
+                    _ => None,
                 }
-            }
-
-            // ── 路径 2（回退）：前缀扫描 + 最新修改时间 ──
-            // 仅旧格式 tool:{tool_id}（无 UUID）走此路径。
-            // 新格式 tool:{base}:{uuid} 精确匹配失败后直接返回 not_found，
-            // 避免文件被清理、ID 拼错或 stub 过期时静默返回另一轮 text_call_0 的内容。
-            if !is_new_format && found_content.is_none() {
-                let base_tool_id = tool_id;
-
-                if let Ok(mut entries) = tokio::fs::read_dir(&session_dir).await {
-                    let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
-                    let prefix = format!("{base_tool_id}_");
-
-                    while let Ok(Some(entry)) = entries.next_entry().await {
-                        let name = entry.file_name();
-                        let name_str = name.to_string_lossy();
-                        // 匹配 {base_tool_id}_* 前缀
-                        if !name_str.starts_with(&prefix) {
-                            continue;
-                        }
-                        let output_file = entry.path().join("output.txt");
-                        if tokio::fs::metadata(&output_file).await.is_ok() {
-                            if let Ok(meta) = entry.metadata().await {
-                                if let Ok(modified) = meta.modified() {
-                                    candidates.push((modified, output_file));
-                                }
-                            }
-                        }
-                    }
-
-                    if !candidates.is_empty() {
-                        // 同一 tool_id 可能被多次调用（跨轮次），按修改时间降序取最新的
-                        candidates.sort_by_key(|b| std::cmp::Reverse(b.0));
-                        if let Some((_, path)) = candidates.into_iter().next() {
-                            found_content = tokio::fs::read_to_string(&path).await.ok();
-                        }
-                    }
-                }
-            }
-
-            // 旧路径格式 .tool_results/{tool_id}/output.txt 已移除。
-            // 该路径没有 session 隔离，允许任何会话读取其他 session 的工具输出，
-            // 违背了 session scoped 目录的隔离目标。
-            // 迁移方式：通过离线脚本将旧目录迁到 .tool_results/{session_id}/...，
-            // 例如: for d in .tool_results/*/; do mv "$d" ".tool_results/{session_id}/$(basename $d)/"; done
+            } else {
+                store
+                    .recall(&session_id, tool_id, None)
+                    .await
+                    .ok()
+                    .flatten()
+            };
+            // Preserve the tool's existing best-effort not_found response on
+            // read failures, without trying another backend or global directory.
 
             return match found_content {
                 Some(content) => Ok(json!({
@@ -209,6 +168,125 @@ impl Tool for SessionRecallTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn context(
+        workspace: &std::path::Path,
+        store: Option<blockcell_runtime_api::tool_results::ToolResultStoreHandle>,
+    ) -> ToolContext {
+        ToolContext {
+            workspace: workspace.to_path_buf(),
+            sandbox_writable_roots: None,
+            base: workspace.to_path_buf(),
+            builtin_skills_dir: None,
+            active_skill_dir: None,
+            session_key: "cli:a.b".into(),
+            channel: "cli".into(),
+            account_id: None,
+            sender_id: None,
+            sender_role: None,
+            chat_id: "chat".into(),
+            config: blockcell_core::Config::default(),
+            permissions: blockcell_core::types::PermissionSet::new(),
+            task_manager: None,
+            memory_store: None,
+            memory_file_store: None,
+            ghost_memory_lifecycle: None,
+            skill_file_store: None,
+            session_search: None,
+            outbound_tx: None,
+            capability_registry: None,
+            core_evolution: None,
+            event_emitter: None,
+            channel_contacts_file: None,
+            channel_contacts: None,
+            response_cache: None,
+            tool_results: store,
+            runtime_handle: None,
+            agent_identity: None,
+            skill_mutex: None,
+            agent_type_registry: None,
+            evolution_workflow_store: None,
+        }
+    }
+
+    fn session_directory(key: &str) -> String {
+        let prefix: String = key
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .take(48)
+            .collect();
+        format!("{prefix}_{}", blockcell_core::stable_hash_session_key(key))
+    }
+
+    #[tokio::test]
+    async fn selected_backend_recall_preserves_uuid_and_session_isolation() {
+        use blockcell_runtime_api::tool_results::ToolResultStoreOps;
+        use blockcell_storage::tool_results::LocalToolResultStore;
+        let root = tempfile::tempdir().unwrap();
+        let selected = std::sync::Arc::new(LocalToolResultStore::new(root.path().join("selected")));
+        let decoy = LocalToolResultStore::new(root.path().join("runtime"));
+        let session = session_directory("cli:a.b");
+        selected
+            .persist("original🦀\r\n", &session, "call", "first")
+            .await
+            .unwrap();
+        selected
+            .persist("second invocation", &session, "call", "second")
+            .await
+            .unwrap();
+        decoy
+            .persist("wrong local result", &session, "call", "first")
+            .await
+            .unwrap();
+        let ctx = context(&root.path().join("runtime"), Some(selected));
+        let result = SessionRecallTool
+            .execute(ctx.clone(), json!({"id":"tool:call:first"}))
+            .await
+            .unwrap();
+        assert_eq!(result["status"], "found");
+        assert_eq!(result["content"], "original🦀\r\n");
+        let missing = SessionRecallTool
+            .execute(ctx.clone(), json!({"id":"tool:call:missing"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            missing["status"], "not_found",
+            "exact UUID must never fall back to another invocation"
+        );
+        let mut other = ctx;
+        other.session_key = "cli:ab".into();
+        let isolated = SessionRecallTool
+            .execute(other, json!({"id":"tool:call:first"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            isolated["status"], "not_found",
+            "identical sanitized prefixes must remain isolated by raw-session hash"
+        );
+    }
+
+    #[tokio::test]
+    async fn absent_backend_never_reads_local_tool_results() {
+        use blockcell_runtime_api::tool_results::ToolResultStoreOps;
+        let root = tempfile::tempdir().unwrap();
+        let local =
+            blockcell_storage::tool_results::LocalToolResultStore::new(root.path().to_path_buf());
+        local
+            .persist(
+                "must not read",
+                &session_directory("cli:a.b"),
+                "call",
+                "first",
+            )
+            .await
+            .unwrap();
+        let result = SessionRecallTool
+            .execute(context(root.path(), None), json!({"id":"tool:call:first"}))
+            .await
+            .unwrap();
+        assert_eq!(result["status"], "backend_unavailable");
+        assert!(result.get("content").is_none());
+    }
 
     #[test]
     fn test_schema() {

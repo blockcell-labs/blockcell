@@ -53,10 +53,9 @@ impl RabitqIndex {
         let layout = resolve_layout(uri, table_name);
         ensure_parent_dirs(&layout)?;
 
-        let conn = Connection::open(&layout.db_path).map_err(map_sqlite_error)?;
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;")
-            .map_err(map_sqlite_error)?;
-        init_schema(&conn, &layout.table_name)?;
+        let conn = crate::sqlite::open(&layout.db_path, "Rabitq index", |conn| {
+            init_schema(conn, &layout.table_name)
+        })?;
 
         let dimensions = load_dimensions(&conn, &layout.table_name)?;
         let vector_count = count_vectors(&conn, &layout.table_name)?;

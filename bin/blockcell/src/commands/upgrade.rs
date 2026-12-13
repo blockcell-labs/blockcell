@@ -1,24 +1,50 @@
 use blockcell_core::{Config, Paths};
 use blockcell_updater::UpdateManager;
 use std::time::Duration;
+use tokio::sync::broadcast;
 
 const AUTO_UPGRADE_START_DELAY: Duration = Duration::from_secs(30);
 
 pub fn spawn_auto_upgrade_if_enabled(
     config: Config,
     paths: Paths,
+    shutdown: broadcast::Receiver<()>,
 ) -> Option<tokio::task::JoinHandle<()>> {
     if !config.auto_upgrade.enabled {
         return None;
     }
 
-    Some(tokio::spawn(async move {
-        tokio::time::sleep(AUTO_UPGRADE_START_DELAY).await;
-        let manager = UpdateManager::new(config, paths);
-        if let Err(error) = manager.update_flow().await {
-            tracing::warn!(error = %error, "Automatic update failed");
+    tracing::info!("Automatic update scheduled");
+    Some(tokio::spawn(run_auto_upgrade_after(
+        AUTO_UPGRADE_START_DELAY,
+        shutdown,
+        move || async move {
+            let manager = UpdateManager::new(config, paths);
+            if let Err(error) = manager.update_flow().await {
+                tracing::warn!(error = %error, "Automatic update failed");
+            }
+        },
+    )))
+}
+
+async fn run_auto_upgrade_after<F, Fut>(
+    delay: Duration,
+    mut shutdown: broadcast::Receiver<()>,
+    update: F,
+) where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    tokio::select! {
+        biased;
+        _ = shutdown.recv() => {
+            tracing::info!("Automatic update cancelled before start");
+            return;
         }
-    }))
+        _ = tokio::time::sleep(delay) => {}
+    }
+    tracing::info!("Automatic update started");
+    update().await;
 }
 
 pub async fn check() -> anyhow::Result<()> {
@@ -151,13 +177,67 @@ mod tests {
             std::process::id()
         )));
         let mut config = Config::default();
+        let (shutdown, _) = broadcast::channel(1);
 
         config.auto_upgrade.enabled = false;
-        assert!(spawn_auto_upgrade_if_enabled(config.clone(), paths.clone()).is_none());
+        assert!(
+            spawn_auto_upgrade_if_enabled(config.clone(), paths.clone(), shutdown.subscribe())
+                .is_none()
+        );
 
         config.auto_upgrade.enabled = true;
-        let handle = spawn_auto_upgrade_if_enabled(config, paths)
+        let handle = spawn_auto_upgrade_if_enabled(config, paths, shutdown.subscribe())
             .expect("enabled auto-upgrade should start a task");
-        handle.abort();
+        shutdown.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_during_delay_does_not_construct_the_update() {
+        let (shutdown, receiver) = broadcast::channel(1);
+        shutdown.send(()).unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            run_auto_upgrade_after(AUTO_UPGRADE_START_DELAY, receiver, || async {
+                panic!("update factory must remain lazy during shutdown");
+            }),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_does_not_drop_an_update_that_has_already_started() {
+        let (shutdown, receiver) = broadcast::channel(1);
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let completed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let completion = completed.clone();
+        let mut worker = Box::pin(run_auto_upgrade_after(
+            Duration::ZERO,
+            receiver,
+            || async move {
+                started_tx.send(()).unwrap();
+                release_rx.await.unwrap();
+                completion.store(true, std::sync::atomic::Ordering::SeqCst);
+            },
+        ));
+        tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::select! {
+                _ = started_rx => {}
+                _ = &mut worker => panic!("update must wait for completion"),
+            }
+            shutdown.send(()).unwrap();
+            assert!(futures::poll!(&mut worker).is_pending());
+            assert!(!completed.load(std::sync::atomic::Ordering::SeqCst));
+            release_tx.send(()).unwrap();
+            worker.await;
+        })
+        .await
+        .unwrap();
+        assert!(completed.load(std::sync::atomic::Ordering::SeqCst));
     }
 }

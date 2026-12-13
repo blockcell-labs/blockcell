@@ -1,37 +1,18 @@
-use async_trait::async_trait;
 use blockcell_core::system_event::{DeliveryPolicy, EventPriority, EventScope, SystemEvent};
 use blockcell_core::{AbortToken, AgentResult, Error};
-use blockcell_tools::{EventEmitterHandle, TaskManagerOps};
+use blockcell_runtime_api::EventEmitterHandle;
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{HashMap, VecDeque};
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::{broadcast, mpsc, Mutex};
 
 use crate::agent_progress::AgentProgress;
 
-/// Immutable authorization identity for a task's source conversation and owner.
-/// History and delivery session keys must not be used in place of the source key.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct TaskOrigin {
-    session_key: String,
-    agent_id: String,
-}
-
-impl TaskOrigin {
-    pub fn new(session_key: impl Into<String>, agent_id: Option<&str>) -> Self {
-        Self {
-            session_key: session_key.into(),
-            agent_id: normalized_agent_key(agent_id),
-        }
-    }
-
-    pub(crate) fn is_valid(&self) -> bool {
-        !self.session_key.trim().is_empty()
-    }
-}
+pub use blockcell_runtime_api::checkpoint::TaskOrigin;
 
 fn accountless_origin_key(channel: &str, chat_id: &str) -> Option<String> {
     if channel.trim().is_empty() || chat_id.trim().is_empty() {
@@ -42,121 +23,8 @@ fn accountless_origin_key(channel: &str, chat_id: &str) -> Option<String> {
     ))
 }
 
-/// Status of a background task.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "snake_case")]
-pub enum TaskStatus {
-    /// Task is queued but not yet started.
-    Queued,
-    /// Task is currently being processed by a subagent.
-    Running,
-    /// Task completed successfully.
-    Completed,
-    /// Task failed with an error.
-    Failed,
-    /// Task was cancelled before completion.
-    Cancelled,
-}
-
-impl std::fmt::Display for TaskStatus {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            TaskStatus::Queued => write!(f, "queued"),
-            TaskStatus::Running => write!(f, "running"),
-            TaskStatus::Completed => write!(f, "completed"),
-            TaskStatus::Failed => write!(f, "failed"),
-            TaskStatus::Cancelled => write!(f, "cancelled"),
-        }
-    }
-}
-
-/// A background task tracked by the TaskManager.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TaskInfo {
-    pub id: String,
-    pub label: String,
-    pub task_description: String,
-    pub status: TaskStatus,
-    pub created_at: DateTime<Utc>,
-    pub started_at: Option<DateTime<Utc>>,
-    pub completed_at: Option<DateTime<Utc>>,
-    /// Short progress note updated by the subagent during execution.
-    pub progress: Option<String>,
-    /// Final result summary (truncated).
-    pub result: Option<String>,
-    /// Error message if failed.
-    pub error: Option<String>,
-    /// Origin channel that spawned this task.
-    pub origin_channel: String,
-    /// Origin chat_id that spawned this task.
-    pub origin_chat_id: String,
-    /// Optional channel account that owns this task's origin conversation.
-    #[serde(default)]
-    pub origin_account_id: Option<String>,
-    /// Canonical immutable source session key for authorization and event delivery.
-    #[serde(default)]
-    pub origin_session_key: Option<String>,
-    /// Agent that owns this task. Missing values are treated as the default agent.
-    pub agent_id: Option<String>,
-    #[serde(default)]
-    emit_system_events: bool,
-    /// Agent type identifier (e.g., "explore", "plan", "verification", "viper", "general").
-    #[serde(default)]
-    pub agent_type: Option<String>,
-    /// Whether this is a ONE_SHOT task (cannot receive SendMessage after completion).
-    #[serde(default)]
-    pub one_shot: bool,
-    /// Transcript storage ID for retrieving full conversation history.
-    #[serde(default)]
-    pub transcript_id: Option<String>,
-
-    // ===== 新增字段 =====
-    /// 是否已发送完成通知（防止重复通知）
-    #[serde(default)]
-    pub notified: bool,
-    /// 输出文件路径（用于断点恢复和结果持久化）
-    #[serde(default)]
-    pub output_file: Option<String>,
-    /// 延迟清理截止时间（失败后保留一段时间供用户查看）
-    #[serde(default)]
-    pub evict_after: Option<DateTime<Utc>>,
-    /// 结果是否已注入到主agent的LLM对话中（防止重复注入）
-    #[serde(default)]
-    pub result_injected: bool,
-    /// Set when an unfinished persisted task is converted to Failed on startup.
-    #[serde(default)]
-    pub restored_after_restart: bool,
-}
-
-impl TaskInfo {
-    pub fn belongs_to_origin(&self, origin: &TaskOrigin) -> bool {
-        origin.is_valid()
-            && self.origin_session_key.as_deref() == Some(origin.session_key.as_str())
-            && normalized_agent_key(self.agent_id.as_deref()) == origin.agent_id
-    }
-
-    /// 是否发送系统事件
-    pub fn emit_system_events(&self) -> bool {
-        self.emit_system_events
-    }
-
-    /// 获取任务执行时长（毫秒）
-    /// 利用现有 started_at/completed_at 计算
-    /// 负值（时钟偏移/数据损坏）返回 0 而非 wrap 为巨大值
-    pub fn duration_ms(&self) -> Option<u64> {
-        match (self.started_at, self.completed_at) {
-            (Some(start), Some(end)) => {
-                let ms = (end - start).num_milliseconds();
-                Some(ms.try_into().unwrap_or(0))
-            }
-            (Some(start), None) if self.status == TaskStatus::Running => {
-                let ms = (Utc::now() - start).num_milliseconds();
-                Some(ms.try_into().unwrap_or(0))
-            }
-            _ => None,
-        }
-    }
-}
+use blockcell_runtime_api::task_record::TaskRecordStoreHandle;
+pub use blockcell_runtime_api::task_record::{TaskInfo, TaskStatus};
 
 /// 任务完成事件，用于广播子Agent完成状态
 #[derive(Debug, Clone)]
@@ -177,7 +45,7 @@ pub struct TaskManager {
     /// in non-async context (from execution loop).
     message_queues: Arc<StdMutex<HashMap<String, VecDeque<String>>>>,
     /// Cooperative cancellation tokens for typed/background agent tasks.
-    abort_tokens: Arc<StdMutex<HashMap<String, AbortToken>>>,
+    supervisor: Arc<TaskSupervisor>,
     /// Persistent shell session IDs mapped to their process-group leaders.
     shell_processes: Arc<StdMutex<HashMap<String, u32>>>,
     /// Claimed workspace paths for concurrently running coding agents.
@@ -186,8 +54,27 @@ pub struct TaskManager {
     progress_tx: Option<mpsc::Sender<AgentProgress>>,
     /// 任务完成事件广播通道，用于Lead Agent订阅子Agent完成事件
     completed_events_tx: broadcast::Sender<TaskCompletedEvent>,
-    /// 工作目录，用于任务持久化
-    workspace_dir: Option<PathBuf>,
+    /// Selected persistence backend. None is an explicitly in-memory manager.
+    record_store: Option<TaskRecordStoreHandle>,
+}
+
+#[derive(Default)]
+struct TaskSupervisor {
+    settled: tokio::sync::Notify,
+    tokens: StdMutex<HashMap<String, AbortToken>>,
+    writes: [Arc<Mutex<()>>; 32],
+}
+
+impl TaskSupervisor {
+    async fn write_guard(&self, id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        use std::hash::{Hash, Hasher};
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        id.hash(&mut hash);
+        self.writes[hash.finish() as usize % self.writes.len()]
+            .clone()
+            .lock_owned()
+            .await
+    }
 }
 
 fn normalized_agent_key(agent_id: Option<&str>) -> String {
@@ -227,11 +114,61 @@ fn truncate_event_text(text: &str, max_chars: usize) -> String {
     truncated
 }
 
+mod ops;
 mod persistence;
 
 #[cfg(test)]
 mod workspace_scope_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn delegation_wait_ignores_unrelated_running_siblings() {
+        let manager = TaskManager::new();
+        for id in ["child", "unrelated"] {
+            manager
+                .create_and_start_task(id, id, id, "ws", "a", None, false, Some("review"), false)
+                .await;
+        }
+        let group = std::collections::HashSet::from(["child".into()]);
+        let waiting = manager.wait_for_group(&group);
+        tokio::pin!(waiting);
+        assert!(futures::poll!(&mut waiting).is_pending());
+        manager.cancel_task("child").await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), waiting)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancellation_wins_before_late_completion_and_restart() {
+        let manager = TaskManager::new();
+        let token = AbortToken::new();
+        manager
+            .create_and_start_task_with_token(
+                "active",
+                "work",
+                "work",
+                "ws",
+                "a",
+                None,
+                Some("ws:a"),
+                None,
+                false,
+                None,
+                false,
+                token.clone(),
+            )
+            .await;
+        manager.cancel_task("active").await.unwrap();
+        assert!(token.is_cancelled());
+        assert!(!manager.try_complete("active", "late").await);
+        assert!(!manager.try_fail("active", "late").await);
+        manager.set_running("active").await;
+        assert_eq!(
+            manager.get_task("active").await.unwrap().status,
+            TaskStatus::Cancelled
+        );
+    }
 
     #[test]
     fn overlapping_workspace_scopes_fail_fast_until_owner_releases() {
@@ -293,68 +230,62 @@ impl TaskManager {
     }
 
     pub fn new() -> Self {
-        let (completed_events_tx, _) = broadcast::channel(100);
-        Self {
-            tasks: Arc::new(Mutex::new(HashMap::new())),
-            event_emitters: Arc::new(StdMutex::new(HashMap::new())),
-            message_queues: Arc::new(StdMutex::new(HashMap::new())),
-            abort_tokens: Arc::new(StdMutex::new(HashMap::new())),
-            shell_processes: Arc::new(StdMutex::new(HashMap::new())),
-            workspace_locks: Arc::new(StdMutex::new(HashMap::new())),
-            progress_tx: None,
-            completed_events_tx,
-            workspace_dir: None,
-        }
+        Self::with_options(None, None)
     }
 
     /// Create TaskManager with workspace directory for task persistence.
+    #[cfg(test)]
     pub fn with_workspace(workspace_dir: &Path) -> Self {
-        let (completed_events_tx, _) = broadcast::channel(100);
-        Self {
-            tasks: Arc::new(Mutex::new(HashMap::new())),
-            event_emitters: Arc::new(StdMutex::new(HashMap::new())),
-            message_queues: Arc::new(StdMutex::new(HashMap::new())),
-            abort_tokens: Arc::new(StdMutex::new(HashMap::new())),
-            shell_processes: Arc::new(StdMutex::new(HashMap::new())),
-            workspace_locks: Arc::new(StdMutex::new(HashMap::new())),
-            progress_tx: None,
-            completed_events_tx,
-            workspace_dir: Some(workspace_dir.to_path_buf()),
-        }
+        Self::with_record_store(Arc::new(
+            blockcell_storage::task_record::LocalTaskRecordStore::new(workspace_dir),
+        ))
     }
 
     /// Create TaskManager with a progress callback channel.
     pub fn with_progress_tx(progress_tx: mpsc::Sender<AgentProgress>) -> Self {
-        let (completed_events_tx, _) = broadcast::channel(100);
-        Self {
-            tasks: Arc::new(Mutex::new(HashMap::new())),
-            event_emitters: Arc::new(StdMutex::new(HashMap::new())),
-            message_queues: Arc::new(StdMutex::new(HashMap::new())),
-            abort_tokens: Arc::new(StdMutex::new(HashMap::new())),
-            shell_processes: Arc::new(StdMutex::new(HashMap::new())),
-            workspace_locks: Arc::new(StdMutex::new(HashMap::new())),
-            progress_tx: Some(progress_tx),
-            completed_events_tx,
-            workspace_dir: None,
-        }
+        Self::with_options(None, Some(progress_tx))
     }
 
     /// Create TaskManager with both workspace and progress channel.
+    #[cfg(test)]
     pub fn with_workspace_and_progress(
         workspace_dir: &Path,
         progress_tx: mpsc::Sender<AgentProgress>,
+    ) -> Self {
+        Self::with_record_store_and_progress(
+            Arc::new(blockcell_storage::task_record::LocalTaskRecordStore::new(
+                workspace_dir,
+            )),
+            progress_tx,
+        )
+    }
+
+    pub fn with_record_store(store: TaskRecordStoreHandle) -> Self {
+        Self::with_options(Some(store), None)
+    }
+
+    pub fn with_record_store_and_progress(
+        store: TaskRecordStoreHandle,
+        progress_tx: mpsc::Sender<AgentProgress>,
+    ) -> Self {
+        Self::with_options(Some(store), Some(progress_tx))
+    }
+
+    fn with_options(
+        record_store: Option<TaskRecordStoreHandle>,
+        progress_tx: Option<mpsc::Sender<AgentProgress>>,
     ) -> Self {
         let (completed_events_tx, _) = broadcast::channel(100);
         Self {
             tasks: Arc::new(Mutex::new(HashMap::new())),
             event_emitters: Arc::new(StdMutex::new(HashMap::new())),
             message_queues: Arc::new(StdMutex::new(HashMap::new())),
-            abort_tokens: Arc::new(StdMutex::new(HashMap::new())),
+            supervisor: Arc::default(),
             shell_processes: Arc::new(StdMutex::new(HashMap::new())),
             workspace_locks: Arc::new(StdMutex::new(HashMap::new())),
-            progress_tx: Some(progress_tx),
+            progress_tx,
             completed_events_tx,
-            workspace_dir: Some(workspace_dir.to_path_buf()),
+            record_store,
         }
     }
 
@@ -374,8 +305,8 @@ impl TaskManager {
     }
 
     /// Register a cooperative cancellation token for a task.
-    pub fn register_abort_token(&self, task_id: &str, token: AbortToken) {
-        let mut tokens = match self.abort_tokens.lock() {
+    fn register_abort_token(&self, task_id: &str, token: AbortToken) {
+        let mut tokens = match self.supervisor.tokens.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
@@ -383,8 +314,8 @@ impl TaskManager {
     }
 
     /// Remove a task's cancellation token once the task reaches a terminal state.
-    pub fn unregister_abort_token(&self, task_id: &str) {
-        let mut tokens = match self.abort_tokens.lock() {
+    fn unregister_abort_token(&self, task_id: &str) {
+        let mut tokens = match self.supervisor.tokens.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
@@ -436,7 +367,7 @@ impl TaskManager {
 
     fn cancel_registered_abort_token(&self, task_id: &str) -> bool {
         let token = {
-            let tokens = match self.abort_tokens.lock() {
+            let tokens = match self.supervisor.tokens.lock() {
                 Ok(guard) => guard,
                 Err(poisoned) => poisoned.into_inner(),
             };
@@ -462,10 +393,10 @@ impl TaskManager {
         queues.remove(task_id);
     }
 
-    /// Persist task to disk if workspace_dir is configured.
+    /// Persist through the selected backend when persistence is configured.
     async fn persist_if_configured(&self, task: &TaskInfo) {
-        if let Some(workspace_dir) = &self.workspace_dir {
-            self.persist_task_to_disk(workspace_dir, task).await;
+        if self.record_store.is_some() {
+            self.persist_task_record(task).await;
         }
     }
 
@@ -680,6 +611,39 @@ impl TaskManager {
         agent_type: Option<&str>,
         one_shot: bool,
     ) -> TaskInfo {
+        self.create_and_start_task_with_token(
+            task_id,
+            label,
+            description,
+            origin_channel,
+            origin_chat_id,
+            origin_account_id,
+            origin_session_key,
+            agent_id,
+            emit_system_events,
+            agent_type,
+            one_shot,
+            AbortToken::new(),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_and_start_task_with_token(
+        &self,
+        task_id: &str,
+        label: &str,
+        description: &str,
+        origin_channel: &str,
+        origin_chat_id: &str,
+        origin_account_id: Option<&str>,
+        origin_session_key: Option<&str>,
+        agent_id: Option<&str>,
+        emit_system_events: bool,
+        agent_type: Option<&str>,
+        one_shot: bool,
+        token: AbortToken,
+    ) -> TaskInfo {
         let now = Utc::now();
         let info = TaskInfo {
             id: task_id.to_string(),
@@ -709,6 +673,7 @@ impl TaskManager {
         };
         {
             let mut tasks = self.tasks.lock().await;
+            self.register_abort_token(task_id, token);
             tasks.insert(task_id.to_string(), info.clone());
         }
         self.emit_lifecycle_event(&info, "created");
@@ -722,6 +687,9 @@ impl TaskManager {
         let updated = {
             let mut tasks = self.tasks.lock().await;
             if let Some(task) = tasks.get_mut(task_id) {
+                if task.status != TaskStatus::Queued {
+                    return;
+                }
                 task.status = TaskStatus::Running;
                 task.started_at = Some(Utc::now());
                 Some(task.clone())
@@ -782,110 +750,82 @@ impl TaskManager {
         }
     }
 
-    /// Mark a task as completed with a result summary.
-    /// 如果任务已处于终态（Cancelled/Completed/Failed），则跳过更新，防止状态回退或重复完成。
     pub async fn set_completed(&self, task_id: &str, result: &str) {
-        let updated = {
-            let mut tasks = self.tasks.lock().await;
-            if let Some(task) = tasks.get_mut(task_id) {
-                // 防止覆盖已处于终态的任务（cancel/complete/fail 的竞态保护）
-                if matches!(
-                    task.status,
-                    TaskStatus::Cancelled | TaskStatus::Completed | TaskStatus::Failed
-                ) {
-                    tracing::warn!(
-                        task_id = %task_id,
-                        status = ?task.status,
-                        "Skipping set_completed: task already in terminal state"
-                    );
-                    None
-                } else {
-                    task.status = TaskStatus::Completed;
-                    task.completed_at = Some(Utc::now());
-                    let truncated = if result.chars().count() > 50000 {
-                        let end = result
-                            .char_indices()
-                            .nth(50000)
-                            .map(|(i, _)| i)
-                            .unwrap_or(result.len());
-                        format!("{}... (truncated)", &result[..end])
-                    } else {
-                        result.to_string()
-                    };
-                    task.result = Some(truncated);
-                    Some(task.clone())
-                }
-            } else {
-                tracing::warn!(
-                    task_id = %task_id,
-                    "set_completed: task not found, may have been cleaned up"
-                );
-                None
+        self.try_complete(task_id, result).await;
+    }
+
+    pub(crate) async fn wait_for_group(&self, ids: &std::collections::HashSet<String>) {
+        loop {
+            let settled = self.supervisor.settled.notified();
+            let tasks = self.tasks.lock().await;
+            if ids.iter().all(|id| {
+                tasks
+                    .get(id)
+                    .is_none_or(|task| is_terminal_status(&task.status))
+            }) {
+                return;
             }
-        };
-
-        // Drain any pending messages that arrived after the task stopped reading
-        let orphaned = self.drain_pending_messages(task_id);
-        if !orphaned.is_empty() {
-            tracing::warn!(
-                task_id = %task_id,
-                count = orphaned.len(),
-                "Messages arrived after task completion, discarding"
-            );
-        }
-        self.unregister_abort_token(task_id);
-        self.release_workspace_scope(task_id);
-
-        if let Some(task) = updated {
-            self.emit_lifecycle_event(&task, "completed");
-            self.persist_if_configured(&task).await;
+            drop(tasks);
+            settled.await;
         }
     }
 
-    /// Mark a task as failed with an error message.
-    /// 如果任务已处于终态（Cancelled/Completed/Failed），则跳过更新，防止状态回退。
-    pub async fn set_failed(&self, task_id: &str, error: &str) {
-        let updated = {
-            let mut tasks = self.tasks.lock().await;
-            if let Some(task) = tasks.get_mut(task_id) {
-                // 防止覆盖已处于终态的任务（cancel/complete/fail 的竞态保护）
-                if matches!(
-                    task.status,
-                    TaskStatus::Cancelled | TaskStatus::Completed | TaskStatus::Failed
-                ) {
-                    tracing::warn!(
-                        task_id = %task_id,
-                        status = ?task.status,
-                        "Skipping set_failed: task already in terminal state"
-                    );
-                    None
-                } else {
-                    task.status = TaskStatus::Failed;
-                    task.completed_at = Some(Utc::now());
-                    task.error = Some(error.to_string());
-                    Some(task.clone())
-                }
-            } else {
-                None
-            }
+    pub async fn try_complete(&self, task_id: &str, result: &str) -> bool {
+        let result = match result.char_indices().nth(50_000) {
+            Some((end, _)) => format!("{}... (truncated)", &result[..end]),
+            None => result.to_owned(),
         };
+        self.finish(task_id, Ok(result), false).await
+    }
 
-        // 清理残留消息，防止内存泄漏
-        let orphaned = self.drain_pending_messages(task_id);
-        if !orphaned.is_empty() {
-            tracing::warn!(
-                task_id = %task_id,
-                count = orphaned.len(),
-                "Messages in queue when task failed, discarding"
-            );
-        }
-        self.unregister_abort_token(task_id);
+    pub async fn set_failed(&self, task_id: &str, error: &str) {
+        self.try_fail(task_id, error).await;
+    }
+
+    pub async fn try_fail(&self, task_id: &str, error: &str) -> bool {
+        self.finish(task_id, Err(error.to_owned()), false).await
+    }
+
+    async fn finish(&self, task_id: &str, outcome: Result<String, String>, grace: bool) -> bool {
+        let task = {
+            let mut tasks = self.tasks.lock().await;
+            let Some(task) = tasks.get_mut(task_id) else {
+                return false;
+            };
+            if is_terminal_status(&task.status) {
+                return false;
+            }
+            match outcome {
+                Ok(result) => {
+                    task.status = TaskStatus::Completed;
+                    task.result = Some(result);
+                }
+                Err(error) => {
+                    task.status = TaskStatus::Failed;
+                    task.error = Some(error);
+                }
+            }
+            task.completed_at = Some(Utc::now());
+            if grace {
+                task.evict_after =
+                    Some(Utc::now() + chrono::Duration::seconds(EVICT_GRACE_PERIOD_SECS));
+            }
+            self.unregister_abort_token(task_id);
+            task.clone()
+        };
+        self.supervisor.settled.notify_waiters();
+        self.drain_pending_messages(task_id);
         self.release_workspace_scope(task_id);
-
-        if let Some(task) = updated {
-            self.emit_lifecycle_event(&task, "failed");
-            self.persist_if_configured(&task).await;
-        }
+        self.emit_lifecycle_event(
+            &task,
+            if task.status == TaskStatus::Completed {
+                "completed"
+            } else {
+                "failed"
+            },
+        );
+        self.persist_if_configured(&task).await;
+        true
     }
 
     /// Mark a task's result as injected into the main agent's LLM conversation.
@@ -956,7 +896,7 @@ impl TaskManager {
                         task.status = TaskStatus::Cancelled;
                         task.completed_at = Some(Utc::now());
                         task.error = Some(reason.to_string());
-                        Some(task.clone())
+                        Some((task.clone(), self.cancel_registered_abort_token(task_id)))
                     }
                     TaskStatus::Cancelled => return Ok(()),
                     _ => None, // 已完成/已失败的任务不能再取消
@@ -976,10 +916,12 @@ impl TaskManager {
             );
         }
 
-        if let Some(task) = updated {
-            let token_cancelled = self.cancel_registered_abort_token(task_id);
+        if let Some((task, token_cancelled)) = updated {
+            self.supervisor.settled.notify_waiters();
             self.unregister_abort_token(task_id);
-            self.release_workspace_scope(task_id);
+            if !token_cancelled {
+                self.release_workspace_scope(task_id);
+            }
             if token_cancelled {
                 tracing::info!(task_id = %task_id, "Cancelled registered AbortToken for task");
             }
@@ -1093,7 +1035,7 @@ impl TaskManager {
                 }
             }
             {
-                let mut tokens = match self.abort_tokens.lock() {
+                let mut tokens = match self.supervisor.tokens.lock() {
                     Ok(guard) => guard,
                     Err(poisoned) => poisoned.into_inner(),
                 };
@@ -1104,14 +1046,8 @@ impl TaskManager {
 
             // Also delete persisted JSON files to prevent disk leak
             // (done after releasing the mutex to avoid holding lock across await)
-            if let Some(ref workspace_dir) = self.workspace_dir {
-                let tasks_dir = Self::tasks_dir(workspace_dir);
-                for id in &removed_ids {
-                    let file_path = tasks_dir.join(format!("{}.json", id));
-                    if tokio::fs::remove_file(&file_path).await.is_ok() {
-                        tracing::debug!(task_id = %id, "Deleted persisted task file");
-                    }
-                }
+            for id in &removed_ids {
+                self.remove_task_record(id).await;
             }
 
             tracing::debug!(
@@ -1129,9 +1065,8 @@ impl TaskManager {
             tasks.remove(task_id);
         }
         self.cleanup_task_runtime_state(task_id);
-        if let Some(ref workspace_dir) = self.workspace_dir {
-            self.cleanup_task_file(workspace_dir, task_id).await;
-        }
+        self.supervisor.settled.notify_waiters();
+        self.remove_task_record(task_id).await;
     }
 
     /// Send a message to a running task's message queue.
@@ -1236,51 +1171,10 @@ impl TaskManager {
     /// This is used by child agents to report their completion status to Lead Agent.
     /// 如果任务已处于终态（Cancelled/Completed/Failed），则跳过更新，防止状态回退或重复广播。
     pub async fn complete_task(&self, task_id: &str, agent_type: String, result: AgentResult) {
-        let task_info = {
-            // 更新 TaskInfo 状态
-            let mut tasks = self.tasks.lock().await;
-            if let Some(task) = tasks.get_mut(task_id) {
-                // 防止覆盖已取消/已完成/已失败的任务状态
-                if matches!(
-                    task.status,
-                    TaskStatus::Cancelled | TaskStatus::Completed | TaskStatus::Failed
-                ) {
-                    tracing::warn!(
-                        task_id = %task_id,
-                        status = ?task.status,
-                        "Skipping complete_task: task already in terminal state"
-                    );
-                    None
-                } else {
-                    task.status = TaskStatus::Completed;
-                    task.completed_at = Some(Utc::now());
-                    // 将 AgentResult 转换为字符串存储
-                    task.result = Some(result.to_json_string());
-                    Some(task.clone())
-                }
-            } else {
-                None
-            }
-        };
-
-        // 清理残留消息，防止内存泄漏
-        let orphaned = self.drain_pending_messages(task_id);
-        if !orphaned.is_empty() {
-            tracing::warn!(
-                task_id = %task_id,
-                count = orphaned.len(),
-                "Messages in queue when task completed, discarding"
-            );
-        }
-        self.unregister_abort_token(task_id);
-        self.release_workspace_scope(task_id);
-
-        // 持久化任务状态 + 发送生命周期事件
-        if let Some(task) = &task_info {
-            self.emit_lifecycle_event(task, "completed");
-            self.persist_if_configured(task).await;
-
-            // 广播完成事件
+        if self
+            .finish(task_id, Ok(result.to_json_string()), false)
+            .await
+        {
             let event = TaskCompletedEvent {
                 task_id: task_id.to_string(),
                 agent_type,
@@ -1342,50 +1236,7 @@ impl TaskManager {
     /// 设置失败并延迟清理（失败后保留一段时间供用户查看）
     /// 参考: Claude Code LocalAgentTask.tsx evictAfter
     pub async fn set_failed_with_grace(&self, task_id: &str, error: &str) {
-        let updated = {
-            let mut tasks = self.tasks.lock().await;
-            if let Some(task) = tasks.get_mut(task_id) {
-                // 防止覆盖已取消/已完成的任务状态
-                if matches!(
-                    task.status,
-                    TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Cancelled
-                ) {
-                    tracing::warn!(
-                        task_id = %task_id,
-                        current_status = ?task.status,
-                        "set_failed_with_grace: task already in terminal state, ignoring"
-                    );
-                    None
-                } else {
-                    task.status = TaskStatus::Failed;
-                    task.completed_at = Some(Utc::now());
-                    task.error = Some(error.to_string());
-                    // 设置延迟清理
-                    task.evict_after =
-                        Some(Utc::now() + chrono::Duration::seconds(EVICT_GRACE_PERIOD_SECS));
-                    Some(task.clone())
-                }
-            } else {
-                None
-            }
-        };
-
-        if let Some(task) = updated {
-            // 清理残留消息，防止内存泄漏（与 set_failed 保持一致）
-            let orphaned = self.drain_pending_messages(task_id);
-            if !orphaned.is_empty() {
-                tracing::warn!(
-                    task_id = %task_id,
-                    count = orphaned.len(),
-                    "Messages in queue when task failed (grace), discarding"
-                );
-            }
-            self.unregister_abort_token(task_id);
-            self.release_workspace_scope(task_id);
-
-            self.emit_lifecycle_event(&task, "failed");
-            self.persist_if_configured(&task).await;
-        }
+        self.finish(task_id, Err(error.to_owned()), true).await;
     }
 }
 
@@ -1401,184 +1252,107 @@ pub struct OriginScopedTaskManager {
     origin: TaskOrigin,
 }
 
-impl OriginScopedTaskManager {
-    pub fn new(inner: TaskManager, origin: TaskOrigin) -> Self {
-        Self { inner, origin }
-    }
-
-    async fn get_owned_task(&self, task_id: &str) -> Option<TaskInfo> {
-        self.inner
-            .get_task(task_id)
-            .await
-            .filter(|task| task.belongs_to_origin(&self.origin))
-    }
-}
-
-fn task_summary_json(t: &TaskInfo) -> serde_json::Value {
-    json!({
-        "id": t.id,
-        "label": t.label,
-        "task": t.task_description,
-        "status": t.status.to_string(),
-        "created_at": t.created_at.to_rfc3339(),
-        "started_at": t.started_at.map(|d| d.to_rfc3339()),
-        "completed_at": t.completed_at.map(|d| d.to_rfc3339()),
-        "progress": t.progress,
-        "result": t.result,
-        "error": t.error,
-        "agent_id": t.agent_id,
-        "agent_type": t.agent_type,
-        "one_shot": t.one_shot,
-    })
-}
-
-fn task_detail_json(t: &TaskInfo) -> serde_json::Value {
-    let mut value = task_summary_json(t);
-    if let Some(object) = value.as_object_mut() {
-        object.insert("origin_channel".to_string(), json!(t.origin_channel));
-        object.insert("origin_chat_id".to_string(), json!(t.origin_chat_id));
-    }
-    value
-}
-
-#[async_trait]
-impl TaskManagerOps for OriginScopedTaskManager {
-    async fn cancel_task(&self, task_id: &str) -> Result<(), Error> {
-        let task = self
-            .get_owned_task(task_id)
-            .await
-            .ok_or_else(|| Error::NotFound(format!("Task not found: {}", task_id)))?;
-        if task.status == TaskStatus::Cancelled {
-            return Ok(());
-        }
-        self.inner.cancel_task(task_id).await
-    }
-
-    async fn list_tasks_json(&self, status_filter: Option<String>) -> serde_json::Value {
-        let filter = status_filter.and_then(|status| match status.as_str() {
-            "queued" => Some(TaskStatus::Queued),
-            "running" => Some(TaskStatus::Running),
-            "completed" => Some(TaskStatus::Completed),
-            "failed" => Some(TaskStatus::Failed),
-            "cancelled" => Some(TaskStatus::Cancelled),
-            _ => None,
-        });
-        serde_json::Value::Array(
-            self.inner
-                .list_tasks_for_origin(&self.origin, filter.as_ref())
-                .await
-                .iter()
-                .map(task_summary_json)
-                .collect(),
-        )
-    }
-
-    async fn get_task_json(&self, task_id: &str) -> Option<serde_json::Value> {
-        self.get_owned_task(task_id)
-            .await
-            .as_ref()
-            .map(task_detail_json)
-    }
-
-    async fn summary_json(&self) -> serde_json::Value {
-        let (queued, running, completed, failed) =
-            self.inner.summary_for_origin(&self.origin).await;
-        let cancelled = self
-            .inner
-            .list_tasks_for_origin(&self.origin, Some(&TaskStatus::Cancelled))
-            .await
-            .len();
-        json!({
-            "queued": queued,
-            "running": running,
-            "completed": completed,
-            "failed": failed,
-            "cancelled": cancelled,
-            "total": queued + running + completed + failed + cancelled
-        })
-    }
-
-    async fn send_message(&self, task_id: &str, message: String) -> Result<(), Error> {
-        if self.get_owned_task(task_id).await.is_none() {
-            return Err(Error::NotFound(format!("Task not found: {}", task_id)));
-        }
-        self.inner.send_message(task_id, message).await
-    }
-
-    async fn is_one_shot_task(&self, task_id: &str) -> bool {
-        self.get_owned_task(task_id)
-            .await
-            .is_some_and(|task| task.one_shot)
-    }
-
-    fn register_shell_process(&self, session_id: &str, pid: u32) {
-        self.inner.register_shell_process(session_id, pid);
-    }
-
-    fn unregister_shell_process(&self, session_id: &str) {
-        self.inner.unregister_shell_process(session_id);
-    }
-}
-
-#[async_trait]
-impl TaskManagerOps for TaskManager {
-    async fn cancel_task(&self, task_id: &str) -> Result<(), Error> {
-        TaskManager::cancel_task(self, task_id).await
-    }
-
-    async fn list_tasks_json(&self, status_filter: Option<String>) -> serde_json::Value {
-        let filter = status_filter.and_then(|s| match s.as_str() {
-            "queued" => Some(TaskStatus::Queued),
-            "running" => Some(TaskStatus::Running),
-            "completed" => Some(TaskStatus::Completed),
-            "failed" => Some(TaskStatus::Failed),
-            "cancelled" => Some(TaskStatus::Cancelled),
-            _ => None,
-        });
-        let tasks = self.list_tasks(filter.as_ref()).await;
-        let items: Vec<serde_json::Value> = tasks.iter().map(task_summary_json).collect();
-        serde_json::Value::Array(items)
-    }
-
-    async fn get_task_json(&self, task_id: &str) -> Option<serde_json::Value> {
-        self.get_task(task_id).await.as_ref().map(task_detail_json)
-    }
-
-    async fn summary_json(&self) -> serde_json::Value {
-        let (queued, running, completed, failed_with_cancelled) = self.summary().await;
-        let cancelled = self.list_tasks(Some(&TaskStatus::Cancelled)).await.len();
-        let failed = failed_with_cancelled.saturating_sub(cancelled);
-        json!({
-            "queued": queued,
-            "running": running,
-            "completed": completed,
-            "failed": failed,
-            "cancelled": cancelled,
-            "total": queued + running + completed + failed + cancelled
-        })
-    }
-
-    async fn send_message(&self, task_id: &str, message: String) -> Result<(), Error> {
-        self.send_message(task_id, message).await
-    }
-
-    async fn is_one_shot_task(&self, task_id: &str) -> bool {
-        self.is_one_shot_task(task_id).await
-    }
-
-    fn register_shell_process(&self, session_id: &str, pid: u32) {
-        self.register_shell_process(session_id, pid);
-    }
-
-    fn unregister_shell_process(&self, session_id: &str) {
-        self.unregister_shell_process(session_id);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blockcell_runtime_api::TaskManagerOps;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn selected_record_backend_controls_recovery_and_cleanup_without_workspace_fallback() {
+        let root = tempfile::tempdir().unwrap();
+        let selected = root.path().join("selected");
+        let nominal = root.path().join("nominal");
+        let store = Arc::new(blockcell_storage::task_record::LocalTaskRecordStore::new(
+            &selected,
+        ));
+        let manager = TaskManager::with_record_store(store.clone());
+        manager
+            .create_task(
+                "selected-task",
+                "selected",
+                "description",
+                "cli",
+                "test",
+                None,
+                false,
+                None,
+                false,
+            )
+            .await;
+        let file = selected.join(".blockcell/tasks/selected-task.json");
+        assert!(file.is_file());
+        let restarted = TaskManager::with_record_store(store);
+        assert_eq!(restarted.restore_from_disk(&nominal).await, 1);
+        let task = restarted.get_task("selected-task").await.unwrap();
+        assert_eq!(task.status, TaskStatus::Failed);
+        assert!(task.restored_after_restart);
+        assert!(!task.notified);
+        assert!(
+            serde_json::from_str::<TaskInfo>(&std::fs::read_to_string(&file).unwrap())
+                .unwrap()
+                .restored_after_restart
+        );
+        restarted.cleanup_task_file(&nominal, "selected-task").await;
+        assert!(!file.exists());
+        assert!(!nominal.exists());
+    }
+
+    #[tokio::test]
+    async fn constructors_keep_workspace_and_progress_independent() {
+        let workspace = tempfile::tempdir().unwrap();
+        let (sender, _receiver) = mpsc::channel(1);
+        for (manager, persists, sends) in [
+            (TaskManager::new(), false, false),
+            (TaskManager::with_workspace(workspace.path()), true, false),
+            (TaskManager::with_progress_tx(sender.clone()), false, true),
+            (
+                TaskManager::with_workspace_and_progress(workspace.path(), sender.clone()),
+                true,
+                true,
+            ),
+        ] {
+            let id = format!("constructor-{persists}-{sends}");
+            manager
+                .create_task(&id, "task", "test", "ws", "chat", None, false, None, false)
+                .await;
+            assert_eq!(
+                manager
+                    .progress_tx()
+                    .is_some_and(|tx| tx.same_channel(&sender)),
+                sends
+            );
+            let path = TaskManager::tasks_dir(workspace.path()).join(format!("{id}.json"));
+            assert_eq!(path.is_file(), persists);
+            assert!(manager.clone().get_task(&id).await.is_some());
+            assert!(TaskManager::new().get_task(&id).await.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn query_filters_and_cancelled_counts_keep_their_scope() {
+        let manager = same_chat_origin_fixture().await;
+        let origin = TaskOrigin::new("telegram:account-a:same-chat", None);
+        let scoped = OriginScopedTaskManager::new(manager.clone(), origin.clone());
+        manager.set_cancelled("task-owned", "test").await.unwrap();
+        assert_eq!(manager.summary().await, (0, 2, 0, 1));
+        assert_eq!(manager.summary_for_origin(&origin).await, (0, 0, 0, 0));
+        for (ops, count) in [
+            (&manager as &dyn TaskManagerOps, 3),
+            (&scoped as &dyn TaskManagerOps, 1),
+        ] {
+            let all = ops.list_tasks_json(None).await;
+            assert_eq!(all.as_array().unwrap().len(), count);
+            assert_eq!(ops.list_tasks_json(Some("unknown".into())).await, all);
+            let cancelled = ops.list_tasks_json(Some("cancelled".into())).await;
+            assert_eq!(cancelled.as_array().unwrap().len(), 1);
+            assert_eq!(cancelled[0]["id"], "task-owned");
+            let summary = ops.summary_json().await;
+            assert_eq!(summary["failed"], 0);
+            assert_eq!(summary["cancelled"], 1);
+            assert_eq!(summary["total"], count);
+        }
+    }
 
     #[test]
     fn shell_process_registration_can_be_cleaned_up() {
@@ -2026,7 +1800,7 @@ mod tests {
         }
     }
 
-    impl blockcell_tools::SystemEventEmitter for RecordingEmitter {
+    impl blockcell_runtime_api::SystemEventEmitter for RecordingEmitter {
         fn emit(&self, event: SystemEvent) {
             self.events
                 .lock()

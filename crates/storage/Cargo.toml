@@ -8,9 +8,13 @@ rust-version.workspace = true
 
 [dependencies]
 blockcell-core = { path = "../core" }
+blockcell-runtime-api = { path = "../runtime-api" }
+blockcell-security = { path = "../security" }
+async-trait = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+serde_yaml = { workspace = true }
 chrono = { workspace = true }
 tracing = { workspace = true }
 sha2 = { workspace = true }
@@ -23,6 +27,7 @@ rabitq_rs = { workspace = true }
 fs2 = "0.4"
 
 [dev-dependencies]
+blockcell-skills = { path = "../skills" }
 tempfile = "3.8"
 
 [target.'cfg(windows)'.dependencies]

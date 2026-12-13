@@ -25,6 +25,7 @@ pub(super) fn generate_temp_password() -> String {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn print_startup_banner(
     config: &Config,
+    manager: &ChannelManager,
     host: &str,
     webui_host: &str,
     webui_port: u16,
@@ -32,6 +33,7 @@ pub(super) fn print_startup_banner(
     webui_pass_is_temp: bool,
     is_exposed: bool,
     bind_addr: &str,
+    webui_disabled: bool,
 ) {
     let ver = env!("CARGO_PKG_VERSION");
     let (model, provider, source) = active_model_and_provider(config);
@@ -76,7 +78,9 @@ pub(super) fn print_startup_banner(
 
     // ── WebUI Password box ──
     let box_w = 62;
-    if webui_pass_is_temp {
+    if webui_disabled {
+        // --no-webui：WebUI 没起，别显示一个连不上的地址和用不到的密码
+    } else if webui_pass_is_temp {
         // Temp password — show prominently, warn it changes each restart
         eprintln!("  {}┌{}┐{}", ansi::YELLOW, "─".repeat(box_w), ansi::RESET);
         let pw_label = "🔑 WebUI Password: ";
@@ -171,432 +175,22 @@ pub(super) fn print_startup_banner(
     // ── Channels status ──
     eprintln!("  {}{}Channels{}", ansi::BOLD, ansi::WHITE, ansi::RESET);
 
-    let ch = &config.channels;
-
-    struct ChannelInfo {
-        id: &'static str,
-        name: &'static str,
-        enabled: bool,
-        configured: bool,
-        detail: String,
-    }
-
-    #[derive(Clone)]
-    struct ChannelRouteLine {
-        text: String,
-    }
-
-    fn owner_for(config: &Config, channel: &str, account_id: Option<&str>) -> String {
-        if let Some(account_id) = account_id {
-            if let Some(owner) = config
-                .channel_account_owners
-                .get(channel)
-                .and_then(|m| m.get(account_id))
-                .filter(|s| !s.trim().is_empty())
-            {
-                return owner.clone();
-            }
+    let mut enabled_routes = Vec::new();
+    let mut disabled = Vec::new();
+    for plugin in blockcell_channels::channel_plugin_catalog() {
+        let channel = plugin.channel;
+        let schema = blockcell_channels::schema::channel_schema(channel);
+        let health = manager.health(channel);
+        if health.planned == 0 {
+            disabled.push(format!("○ {} — {:?}", schema.name, health.state));
+            continue;
         }
-
-        config
-            .channel_owners
-            .get(channel)
-            .filter(|s| !s.trim().is_empty())
-            .cloned()
-            .unwrap_or_else(|| "default".to_string())
-    }
-
-    fn default_marker(
-        default_account_id: Option<&String>,
-        account_id: Option<&str>,
-    ) -> &'static str {
-        if default_account_id.map(|s| s.as_str()) == account_id {
-            " [default]"
-        } else {
-            ""
-        }
-    }
-
-    fn route_text(
-        channel_name: &str,
-        account_id: Option<&str>,
-        owner: &str,
-        detail: &str,
-        suffix: &str,
-    ) -> String {
-        match account_id {
-            Some(account) => format!(
-                "● {}:{}{} -> agent={}{}{}",
-                channel_name,
-                account,
-                suffix,
-                owner,
-                if detail.is_empty() { "" } else { "  " },
-                detail
-            ),
-            None => format!(
-                "● {} -> agent={}{}{}",
-                channel_name,
-                owner,
-                if detail.is_empty() { "" } else { "  " },
-                detail
-            ),
-        }
-    }
-
-    let channels = vec![
-        ChannelInfo {
-            id: "telegram",
-            name: "Telegram",
-            enabled: ch.telegram.enabled,
-            configured: blockcell_channels::account::channel_configured(config, "telegram"),
-            detail: if !ch.telegram.token.is_empty() {
-                format!("allow_from: {:?}", ch.telegram.allow_from)
-            } else {
-                "no token configured".into()
-            },
-        },
-        ChannelInfo {
-            id: "slack",
-            name: "Slack",
-            enabled: ch.slack.enabled,
-            configured: blockcell_channels::account::channel_configured(config, "slack"),
-            detail: if !ch.slack.bot_token.is_empty() {
-                format!("channels: {:?}", ch.slack.channels)
-            } else {
-                "no bot_token configured".into()
-            },
-        },
-        ChannelInfo {
-            id: "discord",
-            name: "Discord",
-            enabled: ch.discord.enabled,
-            configured: blockcell_channels::account::channel_configured(config, "discord"),
-            detail: if !ch.discord.bot_token.is_empty() {
-                format!("channels: {:?}", ch.discord.channels)
-            } else {
-                "no bot_token configured".into()
-            },
-        },
-        ChannelInfo {
-            id: "feishu",
-            name: "Feishu",
-            enabled: ch.feishu.enabled,
-            configured: blockcell_channels::account::channel_configured(config, "feishu"),
-            detail: if !ch.feishu.app_id.is_empty() {
-                format!("app_id: {}", ch.feishu.app_id)
-            } else {
-                "no app_id configured".into()
-            },
-        },
-        ChannelInfo {
-            id: "lark",
-            name: "Lark",
-            enabled: ch.lark.enabled,
-            configured: blockcell_channels::account::channel_configured(config, "lark"),
-            detail: if !ch.lark.app_id.is_empty() {
-                format!("app_id: {}", ch.lark.app_id)
-            } else {
-                "no app_id configured".into()
-            },
-        },
-        ChannelInfo {
-            id: "dingtalk",
-            name: "DingTalk",
-            enabled: ch.dingtalk.enabled,
-            configured: blockcell_channels::account::channel_configured(config, "dingtalk"),
-            detail: if !ch.dingtalk.app_key.is_empty() {
-                format!("robot_code: {}", ch.dingtalk.robot_code)
-            } else {
-                "no app_key configured".into()
-            },
-        },
-        ChannelInfo {
-            id: "wecom",
-            name: "WeCom",
-            enabled: ch.wecom.enabled,
-            configured: blockcell_channels::account::channel_configured(config, "wecom"),
-            detail: if ch.wecom.mode == "long_connection"
-                || ch.wecom.mode == "long-connection"
-                || ch.wecom.mode == "stream"
-            {
-                if !ch.wecom.bot_id.is_empty() {
-                    format!("mode: {}  bot_id: {}", ch.wecom.mode, ch.wecom.bot_id)
-                } else {
-                    "no bot_id configured".into()
-                }
-            } else if !ch.wecom.corp_id.is_empty() {
-                format!("mode: {}  agent_id: {}", ch.wecom.mode, ch.wecom.agent_id)
-            } else {
-                "no corp_id configured".into()
-            },
-        },
-        ChannelInfo {
-            id: "whatsapp",
-            name: "WhatsApp",
-            enabled: ch.whatsapp.enabled,
-            configured: blockcell_channels::account::channel_configured(config, "whatsapp"),
-            detail: if !ch.whatsapp.bridge_url.is_empty() {
-                format!("bridge: {}", ch.whatsapp.bridge_url)
-            } else {
-                "not enabled".into()
-            },
-        },
-        ChannelInfo {
-            id: "qq",
-            name: "QQ",
-            enabled: ch.qq.enabled,
-            configured: blockcell_channels::account::channel_configured(config, "qq"),
-            detail: if !ch.qq.app_id.is_empty() {
-                format!(
-                    "app_id: {}  env: {}",
-                    ch.qq.app_id,
-                    if ch.qq.environment.is_empty() {
-                        "production"
-                    } else {
-                        &ch.qq.environment
-                    }
-                )
-            } else {
-                "no app_id configured".into()
-            },
-        },
-        ChannelInfo {
-            id: "napcat",
-            name: "NapCatQQ",
-            enabled: ch.napcat.enabled,
-            configured: blockcell_channels::account::channel_configured(config, "napcat"),
-            detail: {
-                let mode = &ch.napcat.mode;
-                let conn_display = match mode.as_str() {
-                    "ws-server" | "server" => {
-                        // For server mode, show the listening address
-                        if ch.napcat.server_port > 0 {
-                            format!("ws://{}:{}", ch.napcat.server_host, ch.napcat.server_port)
-                        } else {
-                            "-".to_string()
-                        }
-                    }
-                    "ws-client" | "client" => {
-                        // For ws-client mode, show the remote WebSocket URL
-                        if ch.napcat.ws_url.is_empty() {
-                            "-".to_string()
-                        } else {
-                            ch.napcat.ws_url.clone()
-                        }
-                    }
-                    _ => {
-                        // Unknown mode, show the remote WebSocket URL as fallback
-                        if ch.napcat.ws_url.is_empty() {
-                            "-".to_string()
-                        } else {
-                            ch.napcat.ws_url.clone()
-                        }
-                    }
-                };
-                format!("mode: {}  conn: {}", mode, conn_display)
-            },
-        },
-        ChannelInfo {
-            id: "weixin",
-            name: "Weixin",
-            enabled: ch.weixin.enabled,
-            configured: blockcell_channels::account::channel_configured(config, "weixin"),
-            detail: if !ch.weixin.token.is_empty() {
-                format!("allow_from: {:?}", ch.weixin.allow_from)
-            } else {
-                "no token configured".into()
-            },
-        },
-    ];
-
-    let mut enabled_routes: Vec<ChannelRouteLine> = Vec::new();
-    let mut disabled: Vec<String> = Vec::new();
-
-    for ch_info in &channels {
-        let listener_labels = blockcell_channels::account::listener_labels(config, ch_info.id);
-        if ch_info.enabled && ch_info.configured {
-            if listener_labels.is_empty() {
-                let owner = owner_for(config, ch_info.id, None);
-                enabled_routes.push(ChannelRouteLine {
-                    text: route_text(ch_info.name, None, &owner, &ch_info.detail, ""),
-                });
-            } else {
-                for label in listener_labels {
-                    let account_id = label.split_once(':').map(|(_, account)| account);
-                    let owner = owner_for(config, ch_info.id, account_id);
-                    let detail = match (ch_info.id, account_id) {
-                        ("telegram", Some(account)) => config
-                            .channels
-                            .telegram
-                            .accounts
-                            .get(account)
-                            .map(|acc| format!("allow_from: {:?}", acc.allow_from))
-                            .unwrap_or_else(|| ch_info.detail.clone()),
-                        ("slack", Some(account)) => config
-                            .channels
-                            .slack
-                            .accounts
-                            .get(account)
-                            .map(|acc| format!("channels: {:?}", acc.channels))
-                            .unwrap_or_else(|| ch_info.detail.clone()),
-                        ("discord", Some(account)) => config
-                            .channels
-                            .discord
-                            .accounts
-                            .get(account)
-                            .map(|acc| format!("channels: {:?}", acc.channels))
-                            .unwrap_or_else(|| ch_info.detail.clone()),
-                        ("feishu", Some(account)) => config
-                            .channels
-                            .feishu
-                            .accounts
-                            .get(account)
-                            .map(|acc| format!("app_id: {}", acc.app_id))
-                            .unwrap_or_else(|| ch_info.detail.clone()),
-                        ("lark", Some(account)) => config
-                            .channels
-                            .lark
-                            .accounts
-                            .get(account)
-                            .map(|acc| format!("app_id: {}", acc.app_id))
-                            .unwrap_or_else(|| ch_info.detail.clone()),
-                        ("dingtalk", Some(account)) => config
-                            .channels
-                            .dingtalk
-                            .accounts
-                            .get(account)
-                            .map(|acc| format!("robot_code: {}", acc.robot_code))
-                            .unwrap_or_else(|| ch_info.detail.clone()),
-                        ("wecom", Some(account)) => config
-                            .channels
-                            .wecom
-                            .accounts
-                            .get(account)
-                            .map(|acc| format!("agent_id: {}", acc.agent_id))
-                            .unwrap_or_else(|| ch_info.detail.clone()),
-                        ("whatsapp", Some(account)) => config
-                            .channels
-                            .whatsapp
-                            .accounts
-                            .get(account)
-                            .map(|acc| format!("bridge: {}", acc.bridge_url))
-                            .unwrap_or_else(|| ch_info.detail.clone()),
-                        ("qq", Some(account)) => config
-                            .channels
-                            .qq
-                            .accounts
-                            .get(account)
-                            .map(|acc| {
-                                format!(
-                                    "app_id: {}  env: {}",
-                                    acc.app_id,
-                                    if acc.environment.is_empty() {
-                                        "production"
-                                    } else {
-                                        &acc.environment
-                                    }
-                                )
-                            })
-                            .unwrap_or_else(|| ch_info.detail.clone()),
-                        ("napcat", Some(account)) => config
-                            .channels
-                            .napcat
-                            .accounts
-                            .get(account)
-                            .map(|acc| {
-                                let mode = acc.mode.as_deref().unwrap_or(&ch.napcat.mode);
-                                let conn_display = match mode {
-                                    "ws-server" | "server" => {
-                                        // For server mode, show the listening address
-                                        let port = acc.server_port.unwrap_or(ch.napcat.server_port);
-                                        if port > 0 {
-                                            format!(
-                                                "ws://{}:{}",
-                                                acc.server_host
-                                                    .as_deref()
-                                                    .unwrap_or(&ch.napcat.server_host),
-                                                port
-                                            )
-                                        } else {
-                                            "-".to_string()
-                                        }
-                                    }
-                                    "ws-client" | "client" => {
-                                        // For ws-client mode, show the remote WebSocket URL
-                                        acc.ws_url.as_deref().unwrap_or("-").to_string()
-                                    }
-                                    _ => {
-                                        // Unknown mode, show the remote WebSocket URL as fallback
-                                        acc.ws_url.as_deref().unwrap_or("-").to_string()
-                                    }
-                                };
-                                format!("mode: {}  conn: {}", mode, conn_display)
-                            })
-                            .unwrap_or_else(|| ch_info.detail.clone()),
-                        ("weixin", Some(account)) => config
-                            .channels
-                            .weixin
-                            .accounts
-                            .get(account)
-                            .map(|acc| format!("allow_from: {:?}", acc.allow_from))
-                            .unwrap_or_else(|| ch_info.detail.clone()),
-                        _ => ch_info.detail.clone(),
-                    };
-                    let suffix = match ch_info.id {
-                        "telegram" => default_marker(
-                            config.channels.telegram.default_account_id.as_ref(),
-                            account_id,
-                        ),
-                        "slack" => default_marker(
-                            config.channels.slack.default_account_id.as_ref(),
-                            account_id,
-                        ),
-                        "discord" => default_marker(
-                            config.channels.discord.default_account_id.as_ref(),
-                            account_id,
-                        ),
-                        "feishu" => default_marker(
-                            config.channels.feishu.default_account_id.as_ref(),
-                            account_id,
-                        ),
-                        "lark" => default_marker(
-                            config.channels.lark.default_account_id.as_ref(),
-                            account_id,
-                        ),
-                        "dingtalk" => default_marker(
-                            config.channels.dingtalk.default_account_id.as_ref(),
-                            account_id,
-                        ),
-                        "wecom" => default_marker(
-                            config.channels.wecom.default_account_id.as_ref(),
-                            account_id,
-                        ),
-                        "whatsapp" => default_marker(
-                            config.channels.whatsapp.default_account_id.as_ref(),
-                            account_id,
-                        ),
-                        "qq" => default_marker(
-                            config.channels.qq.default_account_id.as_ref(),
-                            account_id,
-                        ),
-                        "napcat" => default_marker(
-                            config.channels.napcat.default_account_id.as_ref(),
-                            account_id,
-                        ),
-                        "weixin" => default_marker(
-                            config.channels.weixin.default_account_id.as_ref(),
-                            account_id,
-                        ),
-                        _ => "",
-                    };
-                    enabled_routes.push(ChannelRouteLine {
-                        text: route_text(ch_info.name, account_id, &owner, &detail, suffix),
-                    });
-                }
-            }
-        } else {
-            disabled.push(format!("○ {}  — {}", ch_info.name, ch_info.detail));
+        for label in blockcell_channels::account::listener_labels(config, channel) {
+            let account = label.split_once(':').map(|(_, account)| account);
+            let owner = config
+                .resolve_effective_channel_owner(channel, account)
+                .unwrap_or("default");
+            enabled_routes.push(format!("● {label} -> agent={owner}  {:?}", health.state));
         }
     }
 
@@ -604,20 +198,20 @@ pub(super) fn print_startup_banner(
     if !enabled_routes.is_empty() {
         let content_width = enabled_routes
             .iter()
-            .map(|line| display_width(&format!("  {}", line.text)))
+            .map(|line| display_width(&format!("  {}", line)))
             .max()
             .unwrap_or(0);
         let box_w = content_width.max(62);
         eprintln!("  {}┌{}┐{}", ansi::GREEN, "─".repeat(box_w), ansi::RESET);
         for line in &enabled_routes {
-            let rendered = format!("  {}", line.text);
+            let rendered = format!("  {}", line);
             let pad = box_w.saturating_sub(display_width(&rendered));
             eprintln!(
                 "  {}│{} {}{}{}{}│{}",
                 ansi::GREEN,
                 ansi::RESET,
                 ansi::BOLD,
-                line.text,
+                line,
                 ansi::RESET,
                 " ".repeat(pad),
                 ansi::RESET,
@@ -633,7 +227,7 @@ pub(super) fn print_startup_banner(
         }
     }
 
-    if channels.iter().all(|c| !c.enabled) {
+    if enabled_routes.is_empty() {
         eprintln!(
             "  {}  No channels enabled. WebSocket is the only input.{}",
             ansi::DIM,
@@ -651,13 +245,21 @@ pub(super) fn print_startup_banner(
         ansi::RESET,
         bind_addr,
     );
-    eprintln!(
-        "  {}WebUI:{}   http://{}:{}/",
-        ansi::CYAN,
-        ansi::RESET,
-        webui_host,
-        webui_port,
-    );
+    if webui_disabled {
+        eprintln!(
+            "  {}WebUI:{}   skipped (--no-webui)",
+            ansi::CYAN,
+            ansi::RESET,
+        );
+    } else {
+        eprintln!(
+            "  {}WebUI:{}   http://{}:{}/",
+            ansi::CYAN,
+            ansi::RESET,
+            webui_host,
+            webui_port,
+        );
+    }
 
     let api_base = config
         .gateway

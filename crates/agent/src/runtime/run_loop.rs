@@ -1,4 +1,177 @@
 use super::*;
+use crate::steering::{receipt_id, ConversationMailbox, SteeringIdentity};
+
+/// Own the supervisor that joins the raw message task, as well as the child
+/// cancellation handles. Explicit removal joins; Drop can only request abort.
+struct ActiveMessageTask {
+    id: String,
+    mailbox: ConversationMailbox,
+    identity: SteeringIdentity,
+    child: tokio::task::AbortHandle,
+    token: AbortToken,
+    supervisor: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl ActiveMessageTask {
+    async fn join(mut self) {
+        if let Some(supervisor) = self.supervisor.take() {
+            if let Err(error) = supervisor.await {
+                warn!(error = %error, "Message supervisor failed while joining");
+            }
+        }
+    }
+
+    #[cfg(test)]
+    async fn cancel_and_join(self) {
+        self.token.cancel();
+        self.child.abort();
+        self.join().await;
+    }
+}
+
+impl Drop for ActiveMessageTask {
+    fn drop(&mut self) {
+        if !self.child.is_finished() {
+            self.token.cancel();
+            self.child.abort();
+        }
+        // Never abort the supervisor: it retains the only raw child join.
+        // Dropping its handle detaches that reaper; it does not mean joined.
+    }
+}
+
+#[derive(Default)]
+struct ActiveMessageTasks {
+    by_conversation: HashMap<ActiveConversationKey, ActiveMessageTask>,
+    background: Arc<background_tasks::LoopTasks>,
+}
+
+impl ActiveMessageTasks {
+    async fn start(
+        &mut self,
+        runtime: &AgentRuntime,
+        conversation_key: ActiveConversationKey,
+        mut msg: InboundMessage,
+        mailbox: ConversationMailbox,
+        task_done_tx: mpsc::UnboundedSender<(String, ActiveConversationKey)>,
+    ) {
+        let task_id = format!("msg_{}", uuid::Uuid::new_v4());
+        let identity = SteeringIdentity::of(&msg);
+        let task_id_clone = task_id.clone();
+        let done_task_id = task_id.clone();
+        let done_conversation_key = conversation_key.clone();
+        let completion_receipt_id = msg
+            .metadata
+            .get(blockcell_core::message_receipt::MESSAGE_RECEIPT_ID)
+            .and_then(|value| value.as_str())
+            .map(str::to_string);
+
+        if !msg.metadata.is_object() {
+            msg.metadata = serde_json::json!({});
+        }
+        if let Some(metadata) = msg.metadata.as_object_mut() {
+            metadata.insert(
+                "runtime_task_id".to_string(),
+                serde_json::Value::String(task_id.clone()),
+            );
+        }
+
+        let (steering, steering_sender) = mailbox.channel();
+        let token = runtime.abort_token.child();
+        let mut message = background_tasks::MessageRuntime {
+            runtime: runtime.fork_for_message_task(
+                steering,
+                steering_sender.clone(),
+                token.clone(),
+            ),
+            owner: self.background.clone(),
+        };
+        let route = if let Some(registry) = &runtime.active_steering_registry {
+            registry
+                .lock()
+                .await
+                .insert(conversation_key.clone(), steering_sender.clone());
+            Some((registry.clone(), steering_sender.clone()))
+        } else {
+            None
+        };
+        let handle = tokio::spawn(async move {
+            run_message_task(&mut message.runtime, msg, task_id_clone).await;
+        });
+        let child = handle.abort_handle();
+        let supervisor = tokio::spawn(supervise_message_task(
+            handle,
+            runtime.task_manager.clone(),
+            done_task_id,
+            completion_receipt_id,
+            task_done_tx,
+            done_conversation_key,
+            route,
+        ));
+        self.by_conversation.insert(
+            conversation_key,
+            ActiveMessageTask {
+                id: task_id,
+                mailbox,
+                identity,
+                child,
+                token,
+                supervisor: Some(supervisor),
+            },
+        );
+    }
+
+    fn take_if_current(
+        &mut self,
+        key: &ActiveConversationKey,
+        id: &str,
+    ) -> Option<ActiveMessageTask> {
+        if self.by_conversation.get(key)?.id != id {
+            return None;
+        }
+        self.by_conversation.remove(key)
+    }
+
+    fn cancel(
+        &self,
+        key: &ActiveConversationKey,
+        msg: &InboundMessage,
+        id: Option<&str>,
+    ) -> Option<String> {
+        let task = self.by_conversation.get(key)?;
+        if task.identity != SteeringIdentity::of(msg)
+            || id.is_some_and(|id| id != task.id)
+            || task.child.is_finished()
+            || task.token.is_cancelled()
+        {
+            return None;
+        }
+        task.token.cancel();
+        Some(task.id.clone())
+    }
+
+    async fn shutdown(&mut self, manager: &TaskManager) {
+        let stopping: Vec<_> = self
+            .by_conversation
+            .drain()
+            .map(|(_, task)| {
+                let running = !task.child.is_finished();
+                if running {
+                    task.token.cancel();
+                    task.child.abort();
+                }
+                (task, running)
+            })
+            .collect();
+        for (task, running) in stopping {
+            let id = task.id.clone();
+            task.join().await;
+            if running {
+                manager.remove_task(&id).await;
+            }
+        }
+    }
+}
 
 impl AgentRuntime {
     pub async fn run_loop(
@@ -16,119 +189,61 @@ impl AgentRuntime {
         info!(tick_secs = tick_secs, "Tick interval configured");
         let mut tick_interval = tokio::time::interval(std::time::Duration::from_secs(tick_secs));
         tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut active_chat_tasks: HashMap<ActiveConversationKey, String> = HashMap::new();
-        let mut active_steering_senders: HashMap<ActiveConversationKey, SteeringSender> =
-            HashMap::new();
-        let mut active_message_tasks: HashMap<String, tokio::task::AbortHandle> = HashMap::new();
-        let mut active_abort_tokens: HashMap<String, AbortToken> = HashMap::new();
+        let mut active = ActiveMessageTasks::default();
+        let runtime_token = self.abort_token.clone();
+        let mut ready = VecDeque::<ConversationMailbox>::new();
         let (task_done_tx, mut task_done_rx) =
             mpsc::unbounded_channel::<(String, ActiveConversationKey)>();
-        let active_steering_registry = self.active_steering_registry.clone();
         let runtime_agent_id = self
             .agent_id
             .clone()
             .unwrap_or_else(|| "default".to_string());
 
-        async fn abort_active_message_tasks(
-            task_manager: &TaskManager,
-            active_steering_registry: Option<&SteeringRegistry>,
-            active_chat_tasks: &mut HashMap<ActiveConversationKey, String>,
-            active_steering_senders: &mut HashMap<ActiveConversationKey, SteeringSender>,
-            active_message_tasks: &mut HashMap<String, tokio::task::AbortHandle>,
-            active_abort_tokens: &mut HashMap<String, AbortToken>,
-        ) {
-            let active_task_ids: Vec<String> = active_message_tasks.keys().cloned().collect();
-            for task_id in active_task_ids {
-                // Graceful cancellation via AbortToken
-                if let Some(token) = active_abort_tokens.remove(&task_id) {
-                    token.cancel();
-                }
-                if let Some(handle) = active_message_tasks.remove(&task_id) {
-                    handle.abort();
-                }
-                task_manager.remove_task(&task_id).await;
-            }
-            if let Some(registry) = active_steering_registry {
-                let mut registry = registry.lock().await;
-                for conversation_key in active_chat_tasks.keys() {
-                    registry.remove(conversation_key);
-                }
-            }
-            active_chat_tasks.clear();
-            active_steering_senders.clear();
-        }
-
-        loop {
+        let shutdown_requested = loop {
             tokio::select! {
+                _ = runtime_token.cancelled() => break true,
                 _ = async {
                     if let Some(ref mut rx) = shutdown_rx {
                         let _ = rx.recv().await;
                     } else {
                         std::future::pending::<()>().await;
                     }
-                } => {
-                    if let Err(e) = self.capture_main_session_end_learning_boundary().await {
-                        warn!(error = %e, "Ghost learning session-end capture failed during shutdown");
-                    }
-                    abort_active_message_tasks(
-                        &self.task_manager,
-                        active_steering_registry.as_ref(),
-                        &mut active_chat_tasks,
-                        &mut active_steering_senders,
-                        &mut active_message_tasks,
-                        &mut active_abort_tokens,
-                    ).await;
-                    self.task_manager.shutdown_shell_processes();
-                    break;
-                }
+                } => break true,
                 done = task_done_rx.recv() => {
-                    if let Some((task_id, conversation_key)) = done {
-                        active_message_tasks.remove(&task_id);
-                        active_abort_tokens.remove(&task_id);
-                        if active_chat_tasks.get(&conversation_key).is_some_and(|id| id == &task_id) {
-                            active_chat_tasks.remove(&conversation_key);
-                            active_steering_senders.remove(&conversation_key);
-                            if let Some(registry) = active_steering_registry.as_ref() {
-                                registry.lock().await.remove(&conversation_key);
-                            }
+                    if let Some((id, key)) = done {
+                        active.background.reap();
+                        if let Some(task) = active.take_if_current(&key, &id) {
+                            let mailbox = task.mailbox.clone();
+                            task.join().await;
+                            ready.push_back(mailbox);
                         }
                     }
                 }
-                msg = inbound_rx.recv() => {
+                msg = async {
+                    while let Some(mailbox) = ready.front() {
+                        if let Some(msg) = mailbox.next() {
+                            return Some(msg);
+                        }
+                        ready.pop_front();
+                    }
+                    inbound_rx.recv().await
+                } => {
                     match msg {
                         Some(mut msg) => {
+                            let key = ActiveConversationKey::from_message(&runtime_agent_id, &msg);
                             if msg.metadata.get("cancel").and_then(|v| v.as_bool()).unwrap_or(false) {
                                 let chat_id = msg.chat_id.clone();
-                                let conversation_key = ActiveConversationKey::from_message(
-                                    &runtime_agent_id,
-                                    &msg,
-                                );
-                                let mut cancelled = false;
-                                if let Some(task_id) = active_chat_tasks.remove(&conversation_key) {
-                                    active_steering_senders.remove(&conversation_key);
-                                    if let Some(registry) = active_steering_registry.as_ref() {
-                                        registry.lock().await.remove(&conversation_key);
-                                    }
-                                    // Graceful cancellation via AbortToken
-                                    if let Some(token) = active_abort_tokens.remove(&task_id) {
-                                        token.cancel();
-                                    }
-                                    if let Some(handle) = active_message_tasks.remove(&task_id) {
-                                        handle.abort();
-                                        cancelled = true;
-                                        self.task_manager.remove_task(&task_id).await;
-                                        info!(chat_id = %chat_id, task_id = %task_id, "Cancelled running chat task");
-                                    }
-                                }
-                                if cancelled {
+                                if let Some(task_id) = active.cancel(&key, &msg, None) {
+                                    info!(chat_id = %chat_id, task_id = %task_id, "Cancelled running chat task");
                                     if let Some(ref event_tx) = self.event_tx {
                                         let _ = event_tx.send(
                                             serde_json::json!({
                                                 "type": "message_done",
-                                                "channel": "ws",
+                                                "channel": msg.channel,
                                                 "agent_id": self.agent_id.clone().unwrap_or_else(|| "default".to_string()),
                                                 "chat_id": chat_id,
-                                                "task_id": "",
+                                                "task_id": task_id,
+                                                "ws_connection_id": msg.metadata.get("ws_connection_id"),
                                                 "content": "⏹️ 当前对话已终止",
                                                 "tool_calls": 0,
                                                 "duration_ms": 0
@@ -159,36 +274,37 @@ impl AgentRuntime {
                                         warn!(task_id = %task_id, "Ignoring cancel directive outside its source origin");
                                         continue;
                                     }
-                                    // 1. 触发 AbortToken 取消（链式取消子任务）
-                                    if let Some(token) = active_abort_tokens.remove(task_id) {
-                                        token.cancel();
-                                        info!(task_id = %task_id, "Cancelled AbortToken for task");
-                                    } else {
-                                        warn!(task_id = %task_id, "No AbortToken found for cancel");
+                                    if active.cancel(&key, &msg, Some(task_id)).is_some() {
+                                        info!(task_id = %task_id, "Task cancellation requested");
                                     }
+                                }
+                                continue;
+                            }
 
-                                    // 2. 终止 JoinHandle（停止 tokio task）
-                                    if let Some(handle) = active_message_tasks.remove(task_id) {
-                                        handle.abort();
-                                        info!(task_id = %task_id, "Aborted JoinHandle for task");
-                                    }
-
-                                    // 3. 从 active_chat_tasks 中移除
-                                    let conversation_key_to_remove: Option<ActiveConversationKey> = {
-                                        active_chat_tasks
-                                            .iter()
-                                            .find(|(_, tid)| *tid == task_id)
-                                            .map(|(key, _)| key.clone())
-                                    };
-                                    if let Some(conversation_key) = conversation_key_to_remove {
-                                        active_chat_tasks.remove(&conversation_key);
-                                        active_steering_senders.remove(&conversation_key);
-                                        if let Some(registry) = active_steering_registry.as_ref() {
-                                            registry.lock().await.remove(&conversation_key);
+                            if let Some(task) = active.by_conversation.get(&key) {
+                                let replace_cron = msg.channel == "cron"
+                                    && task.identity == SteeringIdentity::of(&msg)
+                                    && receipt_id(&msg).is_some_and(|id| {
+                                        blockcell_core::message_receipt::observe_message_receipt(id)
+                                            .is_some_and(|receipt| !receipt.was_claimed())
+                                    });
+                                match task.mailbox.enqueue(msg) {
+                                    Ok(()) if replace_cron => task.token.cancel(),
+                                    Ok(()) => {}
+                                    Err(rejected) => {
+                                        let reason = "当前任务正在处理中，输入队列已满，请稍后重发这条消息";
+                                        if let Some(id) = receipt_id(&rejected) {
+                                            blockcell_core::message_receipt::complete_message_receipt(id, Err(reason.into()));
                                         }
+                                        super::message_task::deliver_message_task_failure(
+                                            &rejected,
+                                            "steering_rejected",
+                                            self.agent_id.as_deref(),
+                                            reason,
+                                            self.event_tx.as_ref(),
+                                            self.outbound_tx.as_ref(),
+                                        ).await;
                                     }
-
-                                    info!(task_id = %task_id, "Task cancellation completed");
                                 }
                                 continue;
                             }
@@ -208,8 +324,7 @@ impl AgentRuntime {
                                     .to_string(); // 转为 owned String，解除对 msg.content 的借用
                                 if !task_id.is_empty() {
                                     // 从 checkpoint 加载对话历史并注入当前会话
-                                    let checkpoint_manager = crate::checkpoint::CheckpointManager::new(&self.paths.workspace());
-                                    match checkpoint_manager.load_for_origin(
+                                    match self.checkpoint_store.load_for_origin(
                                         &task_id,
                                         &TaskOrigin::new(msg.session_key(), self.agent_id.as_deref()),
                                     ) {
@@ -291,182 +406,12 @@ impl AgentRuntime {
                                 }
                             }
 
-                            let source = msg.metadata.get("source").and_then(|v| v.as_str());
-                            let may_route_to_steering = msg.metadata.get(blockcell_core::message_receipt::MESSAGE_RECEIPT_ID).is_none()
-                                && msg.media.is_empty()
-                                && !matches!(
-                                    source,
-                                    Some("slash_command") | Some("resume_auto_continue")
-                                );
-                            if may_route_to_steering {
-                                let conversation_key = ActiveConversationKey::from_message(
-                                    &runtime_agent_id,
-                                    &msg,
-                                );
-                                if let Some(sender) = active_steering_senders.get(&conversation_key).cloned() {
-                                    let steering_message = SteeringMessage {
-                                        content: msg.content.clone(),
-                                        channel: msg.channel.clone(),
-                                        chat_id: msg.chat_id.clone(),
-                                    };
-                                    match sender.try_route(steering_message) {
-                                        SteeringRouteOutcome::Enqueued => {
-                                            info!(
-                                                channel = %msg.channel,
-                                                chat_id = %msg.chat_id,
-                                                "Routed inbound message to active steering channel"
-                                            );
-                                            continue;
-                                        }
-                                        SteeringRouteOutcome::Full => {
-                                            warn!(
-                                                channel = %msg.channel,
-                                                chat_id = %msg.chat_id,
-                                                "Active steering channel is full; rejecting newest steering message"
-                                            );
-                                            super::message_task::deliver_message_task_failure(
-                                                &msg,
-                                                "steering_rejected",
-                                                self.agent_id.as_deref(),
-                                                "当前任务正在处理中，输入队列已满，请稍后重发这条消息",
-                                                self.event_tx.as_ref(),
-                                                self.outbound_tx.as_ref(),
-                                            )
-                                            .await;
-                                            continue;
-                                        }
-                                        SteeringRouteOutcome::Closed => {
-                                            warn!(
-                                                chat_id = %msg.chat_id,
-                                                "Active steering channel closed; falling back to new message task"
-                                            );
-                                            active_steering_senders.remove(&conversation_key);
-                                            if let Some(registry) = active_steering_registry.as_ref() {
-                                                registry.lock().await.remove(&conversation_key);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
                             self.update_main_session_target(&msg).await;
-
-                            // Spawn each message as a background task so the loop
-                            // stays responsive for new user input.
-                            let task_id = format!("msg_{}", uuid::Uuid::new_v4());
-                            let label = if msg.content.chars().count() > 40 {
-                                format!("{}...", truncate_str(&msg.content, 40))
-                            } else {
-                                msg.content.clone()
-                            };
-
-                            let task_manager = self.task_manager.clone();
-                            let task_id_clone = task_id.clone();
-                            let conversation_key =
-                                ActiveConversationKey::from_message(&runtime_agent_id, &msg);
-                            let task_done_tx = task_done_tx.clone();
-                            let done_task_id = task_id.clone();
-                            let done_conversation_key = conversation_key.clone();
-                            let completion_receipt_id = msg
-                                .metadata
-                                .get(blockcell_core::message_receipt::MESSAGE_RECEIPT_ID)
-                                .and_then(|value| value.as_str())
-                                .map(str::to_string);
-
-                            // 原子性地注册任务并标记为 Running（消除竞态窗口）
-                            task_manager.create_and_start_task_with_route(
-                                &task_id,
-                                &label,
-                                &msg.content,
-                                &msg.channel,
-                                &msg.chat_id,
-                                msg.account_id.as_deref(),
-                                Some(&msg.session_key()),
-                                self.agent_id.as_deref(),
-                                false,
-                                None,   // agent_type
-                                false,  // one_shot
-                            ).await;
-
-                            if !msg.metadata.is_object() {
-                                msg.metadata = serde_json::json!({});
-                            }
-                            if let Some(metadata) = msg.metadata.as_object_mut() {
-                                metadata.insert(
-                                    "runtime_task_id".to_string(),
-                                    serde_json::Value::String(task_id.clone()),
-                                );
-                            }
-
-                            if let Some(prev_task_id) = active_chat_tasks.remove(&conversation_key) {
-                                active_steering_senders.remove(&conversation_key);
-                                if let Some(registry) = active_steering_registry.as_ref() {
-                                    registry.lock().await.remove(&conversation_key);
-                                }
-                                // 清理前一个任务的 AbortToken（防止内存泄漏）
-                                if let Some(prev_token) = active_abort_tokens.remove(&prev_task_id) {
-                                    prev_token.cancel();
-                                }
-                                if let Some(prev_handle) = active_message_tasks.remove(&prev_task_id) {
-                                    prev_handle.abort();
-                                    self.task_manager.remove_task(&prev_task_id).await;
-                                    info!(
-                                        session_key = %conversation_key.session_key,
-                                        task_id = %prev_task_id,
-                                        "Cancelled previous running chat task"
-                                    );
-                                }
-                            }
-
-                            let (steering, steering_sender) = SteeringChannel::new(16);
-                            active_chat_tasks.insert(conversation_key.clone(), task_id.clone());
-                            active_steering_senders
-                                .insert(conversation_key.clone(), steering_sender.clone());
-                            if let Some(registry) = active_steering_registry.as_ref() {
-                                registry.lock().await.insert(
-                                    conversation_key.clone(),
-                                    steering_sender.clone(),
-                                );
-                            }
-                            // Create AbortToken for this message task (child of runtime's token)
-                            let msg_abort_token = self.abort_token.child();
-                            active_abort_tokens.insert(task_id.clone(), msg_abort_token.clone());
-                            let message_runtime = self.fork_for_message_task(
-                                steering,
-                                steering_sender,
-                                msg_abort_token,
-                            );
-                            let handle = tokio::spawn(async move {
-                                run_message_task(
-                                    message_runtime,
-                                    msg,
-                                    task_id_clone,
-                                ).await;
-                            });
-                            let abort_handle = handle.abort_handle();
-                            active_message_tasks.insert(task_id, abort_handle);
-                            tokio::spawn(supervise_message_task(
-                                handle,
-                                self.task_manager.clone(),
-                                done_task_id,
-                                completion_receipt_id,
-                                task_done_tx,
-                                done_conversation_key,
-                            ));
+                            let mailbox = ready.pop_front().unwrap_or_default();
+                            active.start(self, key, msg, mailbox, task_done_tx.clone()).await;
                         }
                         None => {
-                            if let Err(e) = self.capture_main_session_end_learning_boundary().await {
-                                warn!(error = %e, "Ghost learning session-end capture failed on inbound close");
-                            }
-                            abort_active_message_tasks(
-                                &self.task_manager,
-                                active_steering_registry.as_ref(),
-                                &mut active_chat_tasks,
-                                &mut active_steering_senders,
-                                &mut active_message_tasks,
-                                &mut active_abort_tokens,
-                            ).await;
-                            break
+                            break false;
                         }, // channel closed
                     }
                 }
@@ -494,22 +439,22 @@ impl AgentRuntime {
                         .layer1
                         .cache_max_per_session;
                     let (removed_entries, _removed_dirs) = cleanup_tool_results(
-                        &self.paths.workspace(),
+                        self.tool_results.as_ref(),
                         7, // 7 天 TTL（磁盘持久化结果的标准保留期）
                         max_per_session,
                     ).await;
                     // 同步更新 Layer1 指标，避免 /session-metrics 显示只增不减的存储数
                     if removed_entries > 0 {
-                        crate::session_metrics::get_memory_metrics()
+                        blockcell_memory::metrics::get_memory_metrics()
                             .layer1
                             .decrement_stored_count(removed_entries as u64);
                     }
 
                     // session_events 清理：会话超过保留期未产生新事件时删除其事件日志
-                    let event_log = blockcell_storage::JsonlSessionEventLog::new(self.paths.clone());
-                    match tokio::task::spawn_blocking(move || {
+                    let event_log = self.session_event_log.clone();
+                    match blockcell_core::blocking::spawn_blocking(move || {
                         event_log.cleanup_older_than(std::time::Duration::from_secs(
-                            blockcell_storage::SESSION_EVENT_RETENTION_DAYS * 86_400,
+                            blockcell_runtime_api::session_event::SESSION_EVENT_RETENTION_DAYS * 86_400,
                         ))
                     })
                     .await
@@ -521,119 +466,109 @@ impl AgentRuntime {
                         _ => {}
                     }
 
+                    let previous = self.background_task_handles.len();
                     let _ = self
                         .process_system_event_tick(chrono::Utc::now().timestamp_millis())
                         .await;
+                    active.background.adopt(self.background_task_handles.drain(previous..));
+                    active.background.reap();
 
-                    // Wake skill evolution worker. The worker owns the long LLM/audit/compile
-                    // pipeline, so this select branch stays responsive.
-                    if let Some(ref worker) = self.skill_evolution_worker {
-                        worker.notify();
-                    }
-
-                    // 唤醒核心进化 worker — 轻量操作，不执行长任务，不拿 mutex
-                    if let Some(ref worker) = self.evolution_worker {
-                        worker.notify();
-                    }
-
-                    // Periodic skill hot-reload (picks up skills created by chat)
-                    let new_skills = self.context_builder.reload_skills();
-                    if !new_skills.is_empty() {
-                        info!(skills = ?new_skills, "🔄 Tick: hot-reloaded new skills");
-                        if let Some(ref event_tx) = self.event_tx {
-                            let event = serde_json::json!({
-                                "type": "skills_updated",
-                                "new_skills": new_skills,
-                            });
-                            let _ = event_tx.send(event.to_string());
-                        }
-                    }
-
-                    // Refresh capability brief for prompt injection + sync capability IDs to SkillManager
-                    if let Some(ref registry_handle) = self.capability_registry {
-                        let brief = registry_handle.generate_brief().await;
-                        self.context_builder.set_capability_brief(brief);
-                        // Sync available capability IDs so SkillManager can validate skill dependencies
-                        let cap_ids = registry_handle.list_available_ids().await;
-                        self.context_builder.sync_capabilities(cap_ids);
-                    }
-
-                    // 自动触发缺失能力的进化 — 通过 workflow store 快速入队，不拿 engine mutex
-                    // 24 小时冷却，防止重复请求
-                    if let Some(ref workflow_store) = self.evolution_workflow_store {
-                        let missing = self.context_builder.get_missing_capabilities();
-                        let now = chrono::Utc::now().timestamp();
-                        const COOLDOWN_SECS: i64 = 86400; // 24 小时
-
-                        for (skill_name, cap_id) in missing {
-                            // 冷却检查：24 小时内不重复请求
-                            if let Some(&last_request) = self.cap_request_cooldown.get(&cap_id) {
-                                if now - last_request < COOLDOWN_SECS {
-                                    continue;
-                                }
-                            }
-
-                            // 检查是否已有活跃或阻塞的工作流
-                            match workflow_store.is_active_or_blocked(&cap_id) {
-                                Ok(true) => {
-                                    debug!(
-                                        capability_id = %cap_id,
-                                        "🧬 能力 '{}' 已有活跃/阻塞工作流，跳过",
-                                        cap_id
-                                    );
-                                    continue;
-                                }
-                                Err(e) => {
-                                    warn!(error = %e, "检查工作流状态失败");
-                                    continue;
-                                }
-                                _ => {}
-                            }
-
-                            let description = format!(
-                                "Auto-requested: required by skill '{}'",
-                                skill_name
-                            );
-                            match workflow_store.enqueue(&cap_id, &description, "script") {
-                                Ok(_) => {
-                                    self.cap_request_cooldown.insert(cap_id.clone(), now);
-                                    info!(
-                                        capability_id = %cap_id,
-                                        skill = %skill_name,
-                                        "🧬 自动入队缺失能力 '{}' (skill '{}')",
-                                        cap_id, skill_name
-                                    );
-                                    // 唤醒 worker 处理新入队的工作流
-                                    if let Some(ref worker) = self.evolution_worker {
-                                        worker.notify();
-                                    }
-                                }
-                                Err(e) => {
-                                    self.cap_request_cooldown.insert(cap_id.clone(), now);
-                                    debug!(
-                                        capability_id = %cap_id,
-                                        error = %e,
-                                        "入队能力进化失败（已设冷却）"
-                                    );
-                                }
-                            }
-                        }
-                    }
+                    self.evolution_tick().await;
                 }
             }
+        };
+        inbound_rx.close();
+        while let Ok(msg) = inbound_rx.try_recv() {
+            if let Some(id) = receipt_id(&msg) {
+                blockcell_core::message_receipt::cancel_message_receipt(id);
+            }
         }
-        abort_active_message_tasks(
-            &self.task_manager,
-            active_steering_registry.as_ref(),
-            &mut active_chat_tasks,
-            &mut active_steering_senders,
-            &mut active_message_tasks,
-            &mut active_abort_tokens,
-        )
-        .await;
+        ready.clear();
+        runtime_token.cancel();
+        active.shutdown(&self.task_manager).await;
+        self.children.finish().await;
+        if let Err(error) = self.capture_main_session_end_learning_boundary().await {
+            warn!(%error, "Ghost learning session-end capture failed during shutdown");
+        }
+        if shutdown_requested {
+            self.task_manager.shutdown_shell_processes();
+        }
+        active.background.finish().await;
         if let Some(manager) = self.ghost_memory_lifecycle.as_ref() {
             manager.shutdown_all();
         }
         info!("AgentRuntime stopped");
+    }
+}
+
+#[cfg(test)]
+mod mailbox_tests;
+
+#[cfg(test)]
+mod ownership_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn dropping_active_message_owner_cancels_descendants_before_aborting() {
+        let runtime_token = AbortToken::new();
+        let message_token = runtime_token.child();
+        let descendant = message_token.child();
+        let sibling = runtime_token.child();
+        let handle = tokio::spawn(std::future::pending::<()>());
+        let child = handle.abort_handle();
+        let (joined_tx, joined_rx) = tokio::sync::oneshot::channel();
+        let supervisor = tokio::spawn(async move {
+            let _ = joined_tx.send(handle.await);
+        });
+        let mut tasks = ActiveMessageTasks::default();
+        let key = ActiveConversationKey::from_channel_chat("default", "ws", "fixture");
+        tasks.by_conversation.insert(
+            key.clone(),
+            ActiveMessageTask {
+                id: "owned-message".into(),
+                mailbox: ConversationMailbox::default(),
+                identity: SteeringIdentity::of(&InboundMessage::cli("fixture")),
+                child,
+                token: message_token,
+                supervisor: Some(supervisor),
+            },
+        );
+        drop(tasks);
+        assert!(descendant.is_cancelled());
+        assert!(!runtime_token.is_cancelled());
+        assert!(!sibling.is_cancelled());
+        assert!(joined_rx.await.unwrap().unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn removing_message_owner_does_not_cancel_its_token() {
+        let token = AbortToken::new();
+        let descendant = token.child();
+        let handle = tokio::spawn(std::future::pending::<()>());
+        let child = handle.abort_handle();
+        let (joined_tx, joined_rx) = tokio::sync::oneshot::channel();
+        let supervisor = tokio::spawn(async move {
+            let _ = joined_tx.send(handle.await);
+        });
+        let mut tasks = ActiveMessageTasks::default();
+        let key = ActiveConversationKey::from_channel_chat("default", "ws", "fixture");
+        tasks.by_conversation.insert(
+            key.clone(),
+            ActiveMessageTask {
+                id: "removed-message".into(),
+                mailbox: ConversationMailbox::default(),
+                identity: SteeringIdentity::of(&InboundMessage::cli("fixture")),
+                child,
+                token: token.clone(),
+                supervisor: Some(supervisor),
+            },
+        );
+        assert!(tasks.take_if_current(&key, "stale-message").is_none());
+        let removed = tasks.take_if_current(&key, "removed-message").unwrap();
+        drop(tasks);
+        assert!(!token.is_cancelled());
+        assert!(!descendant.is_cancelled());
+        removed.cancel_and_join().await;
+        assert!(joined_rx.await.unwrap().unwrap_err().is_cancelled());
     }
 }

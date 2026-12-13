@@ -20,6 +20,10 @@ pub enum ScopeTarget {
     Global,
     Agent(String),
     Session(String),
+    AgentSession {
+        agent_id: String,
+        session_id: String,
+    },
     /// 进化候选，仅对 `candidate_id` 相同的视图可见。
     Candidate(String),
 }
@@ -34,13 +38,14 @@ pub struct ScopeView<'a> {
 }
 
 impl ScopeTarget {
-    /// 同名条目的覆盖优先级：Candidate > Session > Agent > Global。
+    /// 同名条目的覆盖优先级：Candidate > AgentSession > Session > Agent > Global。
     pub fn specificity(&self) -> u8 {
         match self {
             Self::Global => 0,
             Self::Agent(_) => 1,
             Self::Session(_) => 2,
-            Self::Candidate(_) => 3,
+            Self::AgentSession { .. } => 3,
+            Self::Candidate(_) => 4,
         }
     }
 
@@ -49,6 +54,10 @@ impl ScopeTarget {
             Self::Global => true,
             Self::Agent(agent_id) => agent_id == view.agent_id,
             Self::Session(session_id) => session_id == view.session_id,
+            Self::AgentSession {
+                agent_id,
+                session_id,
+            } => agent_id == view.agent_id && session_id == view.session_id,
             Self::Candidate(candidate_id) => view.candidate_id == Some(candidate_id.as_str()),
         }
     }
@@ -122,6 +131,25 @@ impl<T: Clone> ScopedRegistry<T> {
             .filter(|entry| entry.target.is_visible_to(view))
             .map(|entry| entry.value.clone())
             .collect()
+    }
+
+    pub fn visible_with_id(&self, view: ScopeView<'_>) -> Vec<(ScopeId, T)> {
+        self.entries
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .filter(|entry| entry.target.is_visible_to(view))
+            .map(|entry| (entry.id, entry.value.clone()))
+            .collect()
+    }
+
+    pub fn get(&self, id: ScopeId) -> Option<T> {
+        self.entries
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .find(|entry| entry.id == id)
+            .map(|entry| entry.value.clone())
     }
 
     /// 与 [`Self::visible`] 相同，但同时返回条目所属作用域，供调用方做覆盖决策。

@@ -41,12 +41,13 @@ async fn execute_memory_create_via_tool(
         skill_file_store: None,
         session_search: None,
         outbound_tx: None,
-        spawn_handle: None,
         capability_registry: None,
         core_evolution: None,
         event_emitter: None,
         channel_contacts_file: Some(agent_paths.channel_contacts_file()),
+        channel_contacts: None,
         response_cache: None,
+        tool_results: Some(blockcell_host_services::tool_result_store(&agent_paths)),
         runtime_handle: None,
         agent_identity: None,
         skill_mutex: None,
@@ -135,7 +136,15 @@ pub(super) async fn handle_memory_stats(
     };
 
     match store.stats_json() {
-        Ok(result) => Json(result),
+        Ok(mut result) => {
+            if let Some(stats) = result.as_object_mut() {
+                stats.insert(
+                    "configuredBackends".into(),
+                    super::super::memory::configured_backends(&state.config),
+                );
+            }
+            Json(result)
+        }
         Err(e) => Json(serde_json::json!({ "error": format!("{}", e) })),
     }
 }
@@ -144,7 +153,7 @@ pub(super) async fn handle_memory_stats(
 mod tests {
     use super::*;
     use axum::body::to_bytes;
-    use blockcell_agent::{CheckpointManager, TaskManager};
+    use blockcell_agent::TaskManager;
     use blockcell_channels::ChannelManager;
     use blockcell_core::{build_session_key, Paths};
     use blockcell_skills::{EvolutionService, EvolutionServiceConfig};
@@ -263,10 +272,11 @@ mod tests {
         let paths = Paths::with_base(PathBuf::from("/tmp/blockcell-gateway-memory-tests"));
         let (inbound_tx, _inbound_rx) = mpsc::channel(4);
         let (ws_broadcast, _) = broadcast::channel(4);
-        let channel_manager = Arc::new(ChannelManager::new(
+        let channel_manager = Arc::new(ChannelManager::assemble(
             config.clone(),
             paths.clone(),
             inbound_tx.clone(),
+            &[],
         ));
         let evolution_service = Arc::new(Mutex::new(EvolutionService::new(
             paths.skills_dir(),
@@ -281,18 +291,19 @@ mod tests {
             paths,
             api_token: None,
             ws_broadcast,
-            pending_confirms: Arc::new(Mutex::new(HashMap::new())),
+            pending_confirms: Default::default(),
             pending_channel_confirms: Arc::new(Mutex::new(HashMap::new())),
             memory_store: Some(memory_store.clone()),
             memory_stores: Arc::new(HashMap::from([("default".to_string(), memory_store)])),
             cron_services: Arc::new(HashMap::new()),
             tool_registry: Arc::new(ToolRegistry::with_defaults()),
+            evaluation: test_evaluation(),
+            command_tools: Default::default(),
             web_password: "test-password".to_string(),
             login_rate_limiter: Arc::new(Mutex::new(LoginRateLimiter::default())),
             channel_manager,
             evolution_service,
             response_caches: Arc::new(RwLock::new(HashMap::new())),
-            active_steering: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 

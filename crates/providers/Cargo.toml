@@ -8,6 +8,7 @@ rust-version.workspace = true
 
 [dependencies]
 blockcell-core = { path = "../core" }
+blockcell-model-api = { path = "../model-api" }
 blockcell-storage = { path = "../storage" }
 tokio = { workspace = true }
 serde = { workspace = true }

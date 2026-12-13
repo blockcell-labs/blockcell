@@ -1,311 +1,299 @@
-//! Global sender for NapCatQQ outbound messages.
-//!
-//! This module provides a mechanism to send messages via WebSocket when
-//! in ws-client or ws-server mode, bypassing HTTP entirely.
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
-use std::collections::HashMap;
-use std::sync::OnceLock;
-use tokio::sync::{mpsc, oneshot};
+use async_trait::async_trait;
+use blockcell_channel_api::napcat::{NapCatApi, NapCatHandle};
+use serde_json::Value;
+use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::time::timeout;
 
 use super::super::types::{ApiRequest, ApiResponse, StreamChunkData};
 
-/// Maximum capacity for the outbound message queue.
 const QUEUE_CAPACITY: usize = 256;
 
-/// Global outbound message sender.
-/// Set when the WebSocket client/server starts.
-static OUTBOUND_SENDER: OnceLock<mpsc::Sender<OutboundMessage>> = OnceLock::new();
-
-/// Global API caller for request-response pattern.
-/// Set when the WebSocket client starts.
-static API_CALLER: OnceLock<mpsc::Sender<ApiCallRequest>> = OnceLock::new();
-
-/// Global stream chunk receiver.
-/// Set when the WebSocket client starts.
-static STREAM_CALLER: OnceLock<mpsc::Sender<StreamCallRequest>> = OnceLock::new();
-
-/// Internal message type for outbound queue.
-#[derive(Debug, Clone)]
-pub struct OutboundMessage {
-    /// The API request to send.
-    pub request: ApiRequest,
-    /// Optional self_id for server mode (to route to specific connection).
-    /// If None, the message will be sent to the first available connection.
-    pub self_id: Option<String>,
+tokio::task_local! {
+    pub(super) static SESSION: NapCatHandle;
 }
 
-/// API call request with response channel.
-#[derive(Debug)]
-pub struct ApiCallRequest {
-    /// The API request to send.
-    pub request: ApiRequest,
-    /// Response channel (sends ApiResponse on success, or error string on failure).
-    pub response_tx: oneshot::Sender<ApiResponse>,
+pub(crate) fn media_api() -> Result<NapCatHandle, String> {
+    SESSION
+        .try_with(Clone::clone)
+        .map_err(|_| "No active NapCat media session".into())
 }
 
-/// Stream call request for streaming API responses.
-#[derive(Debug)]
-pub struct StreamCallRequest {
-    /// The API request to send.
-    pub request: ApiRequest,
-    /// Response channel for each chunk.
-    pub chunk_tx: mpsc::Sender<StreamChunkData>,
-    /// Channel to signal completion or error.
-    pub done_tx: oneshot::Sender<Result<(), String>>,
+pub(super) async fn is_duplicate(cache: &Mutex<HashSet<String>>, id: &str) -> bool {
+    let mut seen = cache.lock().await;
+    if seen.contains(id) {
+        return true;
+    }
+    if seen.len() >= 10_000 {
+        for key in seen.iter().take(5_000).cloned().collect::<Vec<_>>() {
+            seen.remove(&key);
+        }
+    }
+    seen.insert(id.to_owned());
+    false
 }
 
-/// Initialize the global outbound sender.
-/// Returns the receiver that the WebSocket loop should use.
-pub fn init_sender() -> mpsc::Receiver<OutboundMessage> {
-    let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
-    // This should only be called once, but if called multiple times, we keep the first one
-    let _ = OUTBOUND_SENDER.set(tx);
-    rx
+pub(super) enum Command {
+    Send(ApiRequest),
+    Call(ApiRequest, oneshot::Sender<ApiResponse>),
+    Stream(ApiRequest, mpsc::Sender<StreamChunkData>),
 }
 
-/// Initialize the global API caller.
-/// Returns the receiver that the WebSocket loop should use.
-pub fn init_api_caller() -> mpsc::Receiver<ApiCallRequest> {
-    let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
-    let _ = API_CALLER.set(tx);
-    rx
+struct Sender(mpsc::Sender<Command>);
+
+pub(super) fn connection() -> (NapCatHandle, mpsc::Receiver<Command>) {
+    let (sender, receiver) = mpsc::channel(QUEUE_CAPACITY);
+    (std::sync::Arc::new(Sender(sender)), receiver)
 }
 
-/// Initialize the global stream caller.
-/// Returns the receiver that the WebSocket loop should use.
-pub fn init_stream_caller() -> mpsc::Receiver<StreamCallRequest> {
-    let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
-    let _ = STREAM_CALLER.set(tx);
-    rx
+impl Sender {
+    async fn enqueue(&self, command: Command) -> Result<(), String> {
+        self.0
+            .send(command)
+            .await
+            .map_err(|_| "NapCat connection closed".into())
+    }
 }
 
-/// Get the global outbound sender.
-/// Returns None if WebSocket mode hasn't been initialized.
-pub fn get_sender() -> Option<mpsc::Sender<OutboundMessage>> {
-    OUTBOUND_SENDER.get().cloned()
-}
+#[async_trait]
+impl NapCatApi for Sender {
+    async fn send(&self, request: ApiRequest) -> Result<(), String> {
+        self.enqueue(Command::Send(request)).await
+    }
 
-/// Check if WebSocket sender is available.
-pub fn is_ws_mode() -> bool {
-    OUTBOUND_SENDER.get().is_some()
-}
+    async fn call(&self, request: ApiRequest) -> Result<ApiResponse, String> {
+        let (sender, receiver) = oneshot::channel();
+        self.enqueue(Command::Call(request, sender)).await?;
+        timeout(Duration::from_secs(60), receiver)
+            .await
+            .map_err(|_| "API call timeout")?
+            .map_err(|_| "API response channel closed".into())
+    }
 
-/// Check if WebSocket API caller is available.
-pub fn is_ws_api_available() -> bool {
-    API_CALLER.get().is_some()
-}
-
-/// Check if WebSocket stream caller is available.
-pub fn is_ws_stream_available() -> bool {
-    STREAM_CALLER.get().is_some()
-}
-
-/// Send a message via WebSocket.
-/// Returns an error if WebSocket mode is not active.
-pub async fn send_via_ws(request: ApiRequest) -> Result<(), String> {
-    let sender = get_sender().ok_or("WebSocket not connected")?;
-    let msg = OutboundMessage {
-        request,
-        self_id: None, // For client mode, self_id is not needed
-    };
-    sender
-        .send(msg)
-        .await
-        .map_err(|e| format!("Failed to queue message: {}", e))
-}
-
-/// Send a message via WebSocket with a specific self_id (for server mode).
-/// Returns an error if WebSocket mode is not active.
-pub async fn send_via_ws_with_self_id(
-    request: ApiRequest,
-    self_id: Option<String>,
-) -> Result<(), String> {
-    let sender = get_sender().ok_or("WebSocket not connected")?;
-    let msg = OutboundMessage { request, self_id };
-    sender
-        .send(msg)
-        .await
-        .map_err(|e| format!("Failed to queue message: {}", e))
-}
-
-/// Call an API via WebSocket and wait for response.
-/// Returns the API response or an error.
-pub async fn call_api_via_ws(request: ApiRequest) -> Result<ApiResponse, String> {
-    let caller = API_CALLER
-        .get()
-        .cloned()
-        .ok_or("WebSocket API caller not available")?;
-
-    let (response_tx, response_rx) = oneshot::channel();
-
-    let call_request = ApiCallRequest {
-        request,
-        response_tx,
-    };
-
-    caller
-        .send(call_request)
-        .await
-        .map_err(|e| format!("Failed to queue API call: {}", e))?;
-
-    // Wait for response with timeout
-    let result = tokio::time::timeout(std::time::Duration::from_secs(60), response_rx)
-        .await
-        .map_err(|_| "API call timeout".to_string())?;
-
-    result.map_err(|_| "API response channel closed".to_string())
-}
-
-/// Call a streaming API via WebSocket and collect all chunks.
-/// Returns the combined file data or an error.
-///
-/// This function:
-/// 1. Sends the API request
-/// 2. Receives multiple chunk responses
-/// 3. Decodes Base64 chunk data
-/// 4. Combines all chunks in order
-/// 5. Returns the complete file data
-pub async fn call_stream_api_via_ws(request: ApiRequest) -> Result<Vec<u8>, String> {
-    call_stream_api_via_ws_limited(request, usize::MAX).await
-}
-
-pub async fn call_stream_api_via_ws_limited(
-    request: ApiRequest,
-    max_bytes: usize,
-) -> Result<Vec<u8>, String> {
-    let caller = STREAM_CALLER
-        .get()
-        .cloned()
-        .ok_or("WebSocket stream caller not available")?;
-
-    let (chunk_tx, mut chunk_rx) = mpsc::channel::<StreamChunkData>(64);
-    let (done_tx, mut done_rx) = oneshot::channel::<Result<(), String>>();
-
-    let call_request = StreamCallRequest {
-        request,
-        chunk_tx,
-        done_tx,
-    };
-
-    caller
-        .send(call_request)
-        .await
-        .map_err(|e| format!("Failed to queue stream call: {}", e))?;
-
-    // Collect chunks
-    let mut chunks: HashMap<i32, Vec<u8>> = HashMap::new();
-    let mut total_chunks: Option<i32> = None;
-    let mut stream_id: Option<String> = None;
-    let mut done_result: Option<Result<(), String>> = None;
-
-    loop {
-        // Check if we have all chunks
-        if let Some(total) = total_chunks {
+    async fn stream(&self, request: ApiRequest, max_bytes: usize) -> Result<Vec<u8>, String> {
+        let (sender, mut receiver) = mpsc::channel(64);
+        self.enqueue(Command::Stream(request, sender)).await?;
+        let mut chunks = HashMap::new();
+        let mut identity = None;
+        let mut size = 0usize;
+        loop {
+            let chunk = timeout(Duration::from_secs(120), receiver.recv())
+                .await
+                .map_err(|_| "Stream download timeout")?
+                .ok_or("Stream closed before completion")?;
+            let total = chunk.total_chunks;
+            let index = chunk.chunk_index;
+            let key = (chunk.stream_id.clone(), total);
+            if index < 0 || index >= total || identity.get_or_insert_with(|| key.clone()) != &key {
+                return Err("Invalid NapCat stream chunk".into());
+            }
+            let bytes = chunk.decode_data().map_err(|err| err.to_string())?;
+            size -= chunks
+                .remove(&index)
+                .map_or(0, |previous: Vec<u8>| previous.len());
+            if bytes.len() > max_bytes - size {
+                return Err(format!(
+                    "Stream download exceeds size limit of {max_bytes} bytes"
+                ));
+            }
+            size += bytes.len();
+            chunks.insert(index, bytes);
             if chunks.len() == total as usize {
-                // We have all chunks, combine and return
-                let mut combined = Vec::new();
-                for i in 0..total {
-                    if let Some(data) = chunks.remove(&i) {
-                        combined.extend_from_slice(&data);
-                    }
+                let mut data = Vec::with_capacity(size);
+                for position in 0..total {
+                    data.extend(chunks.remove(&position).unwrap());
                 }
-
-                tracing::info!(
-                    total_chunks = total,
-                    total_size = combined.len(),
-                    "Stream download completed"
-                );
-
-                return Ok(combined);
+                return Ok(data);
             }
         }
+    }
+}
 
-        tokio::select! {
-            // Receive chunk
-            chunk = chunk_rx.recv() => {
-                match chunk {
-                    Some(chunk_data) => {
-                        // Verify stream_id consistency
-                        if let Some(ref sid) = stream_id {
-                            if sid != &chunk_data.stream_id {
-                                return Err(format!(
-                                    "Stream ID mismatch: expected {}, got {}",
-                                    sid, chunk_data.stream_id
-                                ));
-                            }
-                        } else {
-                            stream_id = Some(chunk_data.stream_id.clone());
-                        }
+#[derive(Default)]
+pub(super) struct Responses {
+    sequence: u64,
+    calls: HashMap<String, oneshot::Sender<ApiResponse>>,
+    streams: HashMap<String, (Option<String>, mpsc::Sender<StreamChunkData>)>,
+}
 
-                        // Track total chunks
-                        if total_chunks.is_none() {
-                            total_chunks = Some(chunk_data.total_chunks);
-                        }
+impl Responses {
+    pub(super) fn encode(&mut self, command: Command) -> serde_json::Result<String> {
+        self.calls.retain(|_, sender| !sender.is_closed());
+        self.streams.retain(|_, (_, sender)| !sender.is_closed());
+        self.sequence += 1;
+        let echo = self.sequence.to_string();
+        let mut request = match command {
+            Command::Send(request) => request,
+            Command::Call(request, sender) => {
+                self.calls.insert(echo.clone(), sender);
+                request
+            }
+            Command::Stream(request, sender) => {
+                self.streams.insert(echo.clone(), (None, sender));
+                request
+            }
+        };
+        request.echo = Some(echo);
+        serde_json::to_string(&request)
+    }
 
-                        // Decode chunk data
-                        let decoded = chunk_data.decode_data()
-                            .map_err(|e| format!("Failed to decode chunk {}: {}", chunk_data.chunk_index, e))?;
-
-                        let existing_size = chunks
-                            .get(&chunk_data.chunk_index)
-                            .map(Vec::len)
-                            .unwrap_or(0);
-                        let current_size: usize = chunks.values().map(Vec::len).sum();
-                        if current_size - existing_size + decoded.len() > max_bytes {
-                            return Err(format!(
-                                "Stream download exceeds size limit of {} bytes",
-                                max_bytes
-                            ));
-                        }
-
-                        tracing::debug!(
-                            stream_id = %chunk_data.stream_id,
-                            chunk_index = chunk_data.chunk_index,
-                            total_chunks = chunk_data.total_chunks,
-                            chunk_size = decoded.len(),
-                            "Received stream chunk"
-                        );
-
-                        chunks.insert(chunk_data.chunk_index, decoded);
-                    }
-                    None => {
-                        // Channel closed - check if done signal was already received
-                        if let Some(ref result) = done_result {
-                            match result {
-                                Ok(()) => {
-                                    // Continue to combine chunks
-                                }
-                                Err(e) => {
-                                    return Err(e.clone());
-                                }
-                            }
-                        } else {
-                            return Err("Stream channel closed before completion".to_string());
-                        }
-                    }
+    pub(super) async fn dispatch(&mut self, event: Value) {
+        let echo = event.get("echo").and_then(|value| {
+            value
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| value.as_i64().map(|id| id.to_string()))
+        });
+        if let Some(chunk) = event
+            .get("data")
+            .and_then(|data| serde_json::from_value::<StreamChunkData>(data.clone()).ok())
+        {
+            let key = echo.or_else(|| {
+                let mut matches = self.streams.iter().filter(|(_, (id, sender))| {
+                    !sender.is_closed() && id.as_ref() == Some(&chunk.stream_id)
+                });
+                if let Some((key, _)) = matches.next() {
+                    return matches.next().is_none().then(|| key.clone());
+                }
+                let mut waiting = self
+                    .streams
+                    .iter()
+                    .filter(|(_, (id, sender))| !sender.is_closed() && id.is_none());
+                let (key, _) = waiting.next()?;
+                waiting.next().is_none().then(|| key.clone())
+            });
+            if let Some((id, sender)) = key.and_then(|key| self.streams.get_mut(&key)) {
+                if id.get_or_insert_with(|| chunk.stream_id.clone()) == &chunk.stream_id {
+                    let _ = sender.send(chunk).await;
                 }
             }
-
-            // Done signal - use fuse to prevent reuse
-            result = &mut done_rx => {
-                match result {
-                    Ok(Ok(())) => {
-                        done_result = Some(Ok(()));
-                        // Continue loop to collect remaining chunks
-                    }
-                    Ok(Err(e)) => {
-                        return Err(e);
-                    }
-                    Err(_) => {
-                        return Err("Stream done channel closed unexpectedly".to_string());
-                    }
+        } else if let Some(key) = echo {
+            if event["status"] == "failed" {
+                self.streams.remove(&key);
+            } else if let Some((id, _)) = self.streams.get_mut(&key) {
+                if let Some(stream_id) = event["data"]["stream_id"].as_str() {
+                    id.get_or_insert_with(|| stream_id.to_owned());
                 }
             }
-
-            // Timeout
-            _ = tokio::time::sleep(std::time::Duration::from_secs(120)) => {
-                return Err("Stream download timeout".to_string());
+            if let Some(sender) = self.calls.remove(&key) {
+                if let Ok(response) = serde_json::from_value(event) {
+                    let _ = sender.send(response);
+                }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blockcell_channel_api::napcat::NapCatRegistry;
+
+    #[tokio::test]
+    async fn reconnect_drops_pending_requests_and_does_not_retarget_old_handles() {
+        let registry = NapCatRegistry::default();
+        let registration = registry.register(None);
+        let (old, mut receiver) = connection();
+        let guard = registration.connect(old.clone()).unwrap();
+        let caller = old.clone();
+        let pending = tokio::spawn(async move { caller.call(ApiRequest::get_status(None)).await });
+        let mut responses = Responses::default();
+        responses.encode(receiver.recv().await.unwrap()).unwrap();
+        drop(guard);
+        drop(receiver);
+        drop(responses);
+        let (new, mut receiver) = connection();
+        let _connected = registration.connect(new).unwrap();
+        assert!(pending.await.unwrap().is_err());
+        assert!(old.send(ApiRequest::get_status(None)).await.is_err());
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn simultaneous_streams_match_echo_and_enforce_individual_limits() {
+        let (api, mut receiver) = connection();
+        let mut responses = Responses::default();
+        let mut calls = Vec::new();
+        for limit in [1, 0] {
+            let handle = api.clone();
+            let call = tokio::spawn(async move {
+                let request = ApiRequest::download_file_stream("url", None, None, None);
+                handle.stream(request, limit).await
+            });
+            let text = responses.encode(receiver.recv().await.unwrap()).unwrap();
+            let request: ApiRequest = serde_json::from_str(&text).unwrap();
+            calls.push((request.echo.unwrap(), call));
+        }
+        for (echo, _) in calls.iter().rev() {
+            responses
+                .dispatch(serde_json::json!({
+                    "echo": echo, "status": "ok", "retcode": 0, "data": {"stream_id": echo}
+                }))
+                .await;
+            responses.dispatch(serde_json::json!({
+                "data": {"stream_id": echo, "chunk_data": "YQ==", "chunk_index": 0, "total_chunks": 1}
+            })).await;
+        }
+        assert!(calls
+            .pop()
+            .unwrap()
+            .1
+            .await
+            .unwrap()
+            .unwrap_err()
+            .contains("size limit"));
+        assert_eq!(calls.pop().unwrap().1.await.unwrap().unwrap(), b"a");
+    }
+
+    #[tokio::test]
+    async fn workspace_is_part_of_identity_across_tasks() {
+        let mut config = blockcell_core::Config::default();
+        config.agents.defaults.workspace = "napcat-test-first".into();
+        let registry = NapCatRegistry::for_config(&config);
+        let registration = registry.register(Some("same".into()));
+        let (api, mut receiver) = connection();
+        let _guard = registration.connect(api).unwrap();
+        let mut second = config.clone();
+        second.agents.defaults.workspace = "napcat-test-second".into();
+        assert!(NapCatRegistry::for_config(&second)
+            .lookup(Some("same"))
+            .is_err());
+        tokio::spawn(async move {
+            let api = NapCatRegistry::for_config(&config)
+                .lookup(Some("same"))
+                .unwrap();
+            api.send(ApiRequest::get_status(None)).await.unwrap();
+        })
+        .await
+        .unwrap();
+        assert!(matches!(receiver.try_recv(), Ok(Command::Send(_))));
+    }
+
+    #[tokio::test]
+    async fn sessions_are_isolated_and_stale_drop_cannot_remove_replacement() {
+        let registry = NapCatRegistry::default();
+        let first = registry.register(Some("first".into()));
+        let second = registry.register(Some("second".into()));
+        let (old, mut old_rx) = connection();
+        let (other, mut other_rx) = connection();
+        let old_guard = first.connect(old.clone()).unwrap();
+        let _other_guard = second.connect(other).unwrap();
+        let replacement = registry.register(Some("first".into()));
+        let (new, mut new_rx) = connection();
+        let _new_guard = replacement.connect(new).unwrap();
+        assert!(first.connect(old).is_err());
+        drop(old_guard);
+        drop(first);
+        assert!(registry.lookup(None).is_err());
+        let api = registry.lookup(Some("first")).unwrap();
+        api.send(ApiRequest::get_status(None)).await.unwrap();
+        assert!(matches!(new_rx.try_recv(), Ok(Command::Send(_))));
+        assert!(other_rx.try_recv().is_err());
+        assert!(old_rx.try_recv().is_err());
+        drop(_new_guard);
+        assert!(registry.lookup(Some("first")).is_err());
+        assert!(registry.lookup(Some("second")).is_ok());
     }
 }

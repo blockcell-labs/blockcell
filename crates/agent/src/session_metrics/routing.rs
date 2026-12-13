@@ -1,3 +1,5 @@
+use blockcell_core::ToolOutcome;
+
 /// Per-turn routing observations. Execution success is not task correctness.
 #[derive(Debug, Default)]
 pub(crate) struct RoutingMetrics {
@@ -31,10 +33,16 @@ impl RoutingMetrics {
         self.scope_denied_calls += usize::from(!in_scope);
     }
 
-    pub fn record_outcome(&mut self, rejected: bool, succeeded: bool, failed: bool) {
-        self.rejected_calls += usize::from(rejected);
-        self.succeeded_calls += usize::from(succeeded);
-        self.failed_calls += usize::from(failed && !rejected);
+    pub fn record_outcome(&mut self, outcome: ToolOutcome) {
+        match outcome {
+            ToolOutcome::Rejected => self.rejected_calls += 1,
+            ToolOutcome::Succeeded => self.succeeded_calls += 1,
+            ToolOutcome::NotStarted => {}
+            ToolOutcome::Failed
+            | ToolOutcome::Cancelled
+            | ToolOutcome::TimedOut
+            | ToolOutcome::Unknown => self.failed_calls += 1,
+        }
     }
 }
 
@@ -47,11 +55,12 @@ mod tests {
         let mut metrics = RoutingMetrics::default();
         metrics.record_inventory(8, 6, 4, 1200);
         metrics.record_selection(false);
-        metrics.record_outcome(true, false, false);
+        metrics.record_outcome(ToolOutcome::Rejected);
         metrics.record_selection(true);
-        metrics.record_outcome(false, true, false);
+        metrics.record_outcome(ToolOutcome::Succeeded);
         metrics.record_selection(true);
-        metrics.record_outcome(false, false, true);
+        metrics.record_outcome(ToolOutcome::Failed);
+        metrics.record_outcome(ToolOutcome::NotStarted);
         assert_eq!(metrics.selected_calls, 3);
         assert_eq!(metrics.scope_denied_calls, 1);
         assert_eq!(metrics.succeeded_calls, 1);

@@ -14,6 +14,7 @@ export function MemoryPage() {
   const [scope, setScope] = useState('');
   const [loading, setLoading] = useState(true);
   const [showCreate, setShowCreate] = useState(false);
+  const [mutationError, setMutationError] = useState('');
   const [newMemory, setNewMemory] = useState({ title: '', content: '', scope: 'short_term', type: 'note', tags: '' });
   const [deleteConfirm, setDeleteConfirm] = useState<{ id: string; title: string } | null>(null);
   const selectedAgentRef = useRef(selectedAgentId);
@@ -21,6 +22,7 @@ export function MemoryPage() {
   selectedAgentRef.current = selectedAgentId;
 
   useEffect(() => {
+    setStats(null);
     fetchMemories();
     fetchStats();
   }, [selectedAgentId]);
@@ -61,20 +63,22 @@ export function MemoryPage() {
   }
 
   async function handleCreate() {
+    setMutationError('');
     try {
-      await createMemory({
+      const result = await createMemory({
         title: newMemory.title,
         content: newMemory.content,
         scope: newMemory.scope,
         type: newMemory.type,
         tags: newMemory.tags,
       }, selectedAgentId);
+      if (result.error) throw new Error(result.error);
       setShowCreate(false);
       setNewMemory({ title: '', content: '', scope: 'short_term', type: 'note', tags: '' });
       fetchMemories();
       fetchStats();
-    } catch {
-      // ignore
+    } catch (error) {
+      setMutationError(error instanceof Error ? error.message : String(error));
     }
   }
 
@@ -84,12 +88,14 @@ export function MemoryPage() {
 
   async function confirmDelete() {
     if (!deleteConfirm) return;
+    setMutationError('');
     try {
-      await deleteMemory(deleteConfirm.id, selectedAgentId);
+      const result = await deleteMemory(deleteConfirm.id, selectedAgentId);
+      if (result.error) throw new Error(result.error);
       setMemories((prev) => prev.filter((m) => m.id !== deleteConfirm.id));
       fetchStats();
-    } catch {
-      // ignore
+    } catch (error) {
+      setMutationError(error instanceof Error ? error.message : String(error));
     } finally {
       setDeleteConfirm(null);
     }
@@ -110,6 +116,17 @@ export function MemoryPage() {
             <p className="text-sm text-muted-foreground">
               {stats.total_active} active · {stats.long_term} long-term · {stats.short_term} short-term
             </p>
+          )}
+          {stats?.configuredBackends && (
+            <div className="mt-1 text-xs text-muted-foreground break-words">
+              <p>{t('memory.configured')}: {stats.configuredBackends.store}
+                {stats.configuredBackends.vector && ` · ${stats.configuredBackends.vector.index} · ${stats.configuredBackends.vector.embedding}`}
+              </p>
+              <p>{t('memory.sources')}: {stats.configuredBackends.sources.join(', ') || t('memory.noSources')}</p>
+              {stats.configuredBackends.vector && stats.vector?.enabled === false && (
+                <p className="text-amber-600">{t('memory.vectorUnavailable')}</p>
+              )}
+            </div>
           )}
         </div>
         <div className="flex items-center gap-2">
@@ -180,6 +197,7 @@ export function MemoryPage() {
         </div>
       )}
 
+      {mutationError && <p role="alert" className="px-6 py-2 text-sm text-destructive break-words">{mutationError}</p>}
       {/* Search bar */}
       <form onSubmit={handleSearch} className="px-6 py-3 flex items-center gap-2">
         <div className="flex-1 flex items-center gap-2 bg-card border border-border rounded-lg px-3 py-1.5">

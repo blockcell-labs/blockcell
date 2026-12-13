@@ -1,16 +1,18 @@
 use crate::job::{CronJob, JobStatus, ScheduleKind};
+use blockcell_core::cron::CronRepository;
+pub use blockcell_core::cron::JobStore;
 use blockcell_core::file_store::{atomic_write, ExclusiveFileLock};
 use blockcell_core::message_receipt::{
     cancel_message_receipt, register_message_receipt, MESSAGE_RECEIPT_ID,
 };
 use blockcell_core::system_event::{DeliveryPolicy, EventPriority, SystemEvent};
 use blockcell_core::{InboundMessage, Paths, Result};
-use blockcell_tools::EventEmitterHandle;
+use blockcell_runtime_api::EventEmitterHandle;
 use chrono_tz::Tz;
 use futures::{stream::FuturesUnordered, StreamExt};
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::SystemTime;
 use tokio::sync::{mpsc, Mutex, RwLock};
 use tracing::{debug, error, info};
 type Flights =
@@ -21,19 +23,58 @@ struct FlightLease {
     generation: String,
     receipt_id: Option<String>,
     settled: Arc<tokio::sync::Notify>,
+    observation: Option<blockcell_core::message_receipt::ReceiptObservation>,
+    acknowledged: bool,
+    unknown_snapshots: Arc<StdMutex<std::collections::HashMap<String, serde_json::Value>>>,
+    job_snapshot: serde_json::Value,
+    reservation: Option<(Paths, String)>,
+    execution_lock: Option<ExclusiveFileLock>,
+    pending_cleanup: Arc<AtomicUsize>,
 }
 impl Drop for FlightLease {
     fn drop(&mut self) {
-        // Revoke before returning from Drop, so queued work cannot be claimed.
+        // Revoke while holding the receipt registry lock before classifying
+        // ownership. No new claim may slip between a false observation and
+        // revocation. The retained observer remains readable after cleanup.
         let cancellation = self
             .receipt_id
             .as_deref()
             .and_then(blockcell_core::message_receipt::cancel_message_receipt_with_ack);
+        // A cancellation acknowledgement proves the old future stopped. It
+        // does not prove that no side effect preceded cancellation. The durable
+        // reservation already protects restart; this snapshot protects retries
+        // by the same live service, even after the receipt registry was cleared.
+        let claimed = self
+            .observation
+            .as_ref()
+            .is_some_and(|state| state.was_claimed());
+        if let Some((paths, token)) = self.reservation.take() {
+            if claimed || self.acknowledged {
+                self.unknown_snapshots
+                    .lock()
+                    .unwrap()
+                    .insert(self.id.clone(), self.job_snapshot.clone());
+            } else {
+                let id = self.id.clone();
+                let pending = self.pending_cleanup.clone();
+                let settled = self.settled.clone();
+                pending.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    if let Err(error) = clear_execution(paths, id, token).await {
+                        error!(%error, "Failed to release unclaimed cron reservation");
+                    }
+                    pending.fetch_sub(1, Ordering::SeqCst);
+                    settled.notify_waiters();
+                });
+            }
+        }
+        let execution_lock = self.execution_lock.take();
         let flights = self.flights.clone();
         let id = self.id.clone();
         let generation = self.generation.clone();
         let settled = self.settled.clone();
         let release = move || {
+            drop(execution_lock);
             let mut flights = flights.lock().unwrap();
             if flights.get(&id).is_some_and(|(g, _)| g == &generation) {
                 flights.remove(&id);
@@ -64,39 +105,58 @@ const CRON_EXECUTION_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 #[cfg(test)]
 mod lifecycle_tests;
 
-#[derive(Debug, Serialize, Deserialize)]
-pub struct JobStore {
-    pub version: u32,
-    pub jobs: Vec<CronJob>,
+type PendingJob = (CronJob, FlightLease, tokio::sync::watch::Receiver<bool>);
+
+#[derive(Serialize, Deserialize)]
+struct ExecutionReservation {
+    owner: String,
+    job: CronJob,
 }
 
-impl Default for JobStore {
-    fn default() -> Self {
-        Self {
-            version: 1,
-            jobs: Vec::new(),
-        }
+fn read_execution_reservations(
+    path: &std::path::Path,
+) -> Result<std::collections::HashMap<String, ExecutionReservation>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+        Err(error) => Err(error.into()),
     }
 }
 
+async fn clear_execution(paths: Paths, id: String, token: String) -> Result<()> {
+    crate::blocking::run_blocking(move || {
+        let _activity = blockcell_core::host_activity::HostActivityGuard::shared(&paths)?;
+        let path = paths.cron_dir().join("executions.json");
+        let _lock = ExclusiveFileLock::acquire(&paths.cron_dir().join("executions.json.lock"))?;
+        let mut executions = read_execution_reservations(&path)?;
+        if executions
+            .get(&id)
+            .is_some_and(|previous| previous.owner == token)
+        {
+            executions.remove(&id);
+            atomic_write(&path, &serde_json::to_vec(&executions)?)?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[derive(Clone)]
 pub struct CronService {
     paths: Paths,
     jobs: Arc<RwLock<Vec<CronJob>>>,
     inbound_tx: mpsc::Sender<InboundMessage>,
     agent_id: Option<String>,
     event_emitter: Arc<StdMutex<Option<EventEmitterHandle>>>,
-    /// Last known modification time of cron_jobs.json file.
-    /// Used to skip unnecessary disk reads when file hasn't changed.
-    last_file_mtime: Arc<RwLock<Option<SystemTime>>>,
-    /// Flag to track if in-memory state has changes that need to be saved.
-    has_unsaved_changes: Arc<RwLock<bool>>,
-    /// Membership changes that must be applied while holding the disk-store lock.
-    pending_added_ids: Arc<RwLock<std::collections::HashSet<String>>>,
-    pending_deleted_ids: Arc<RwLock<std::collections::HashSet<String>>>,
     /// Serializes each in-process read/modify/write transaction.
     operation_lock: Arc<Mutex<()>>,
     in_flight: Flights,
     flight_settled: Arc<tokio::sync::Notify>,
+    pending_cleanup: Arc<AtomicUsize>,
+    /// Independent of process IDs so a reconstructed service cannot silently
+    /// replay an execution whose runtime acknowledgement was lost.
+    execution_owner: String,
+    unknown_snapshots: Arc<StdMutex<std::collections::HashMap<String, serde_json::Value>>>,
     /// Tick interval in seconds for checking due jobs.
     tick_interval_secs: u64,
     /// Default timezone for jobs without a specified timezone or with invalid timezone.
@@ -173,13 +233,12 @@ impl CronService {
                 .map(|id| id.trim().to_string())
                 .filter(|id| !id.is_empty()),
             event_emitter: Arc::new(StdMutex::new(None)),
-            last_file_mtime: Arc::new(RwLock::new(None)),
-            has_unsaved_changes: Arc::new(RwLock::new(false)),
-            pending_added_ids: Arc::new(RwLock::new(std::collections::HashSet::new())),
-            pending_deleted_ids: Arc::new(RwLock::new(std::collections::HashSet::new())),
             operation_lock: Arc::new(Mutex::new(())),
             in_flight: Arc::new(StdMutex::new(std::collections::HashMap::new())),
             flight_settled: Arc::new(tokio::sync::Notify::new()),
+            pending_cleanup: Arc::new(AtomicUsize::new(0)),
+            execution_owner: uuid::Uuid::new_v4().to_string(),
+            unknown_snapshots: Arc::new(StdMutex::new(std::collections::HashMap::new())),
             tick_interval_secs: tick_interval_secs.unwrap_or(1),
             default_timezone: default_tz,
         }
@@ -195,278 +254,80 @@ impl CronService {
 
     pub async fn load(&self) -> Result<()> {
         let _operation_guard = self.operation_lock.lock().await;
-        self.load_unlocked().await
-    }
-
-    async fn load_unlocked(&self) -> Result<()> {
-        let path = self.paths.cron_jobs_file();
-        if !path.exists() {
-            return Ok(());
-        }
-
-        let content = tokio::fs::read_to_string(&path).await?;
-        let store: JobStore = serde_json::from_str(&content)?;
-
-        let mut jobs = self.jobs.write().await;
-        // Keep overdue one-time jobs in memory so the next tick can execute them.
-        // Dropping them here makes At jobs impossible to fire because every execution
-        // happens after crossing `at_ms`.
-        *jobs = store.jobs;
-
-        debug!(count = jobs.len(), "Loaded cron jobs");
+        let paths = self.paths.clone();
+        let store = crate::blocking::run_blocking(move || CronRepository::read(&paths)).await?;
+        *self.jobs.write().await = store.jobs;
         Ok(())
     }
 
-    pub async fn save(&self) -> Result<()> {
+    async fn mutate<Output: Send + 'static>(
+        &self,
+        change: impl FnOnce(&mut CronRepository) -> Result<(Output, Option<String>)> + Send + 'static,
+    ) -> Result<Output> {
         let _operation_guard = self.operation_lock.lock().await;
-        self.save_unlocked().await
-    }
-
-    async fn save_unlocked(&self) -> Result<()> {
-        // Check if there are unsaved changes
-        if !*self.has_unsaved_changes.read().await {
-            debug!("No unsaved changes, skipping cron save");
-            return Ok(());
-        }
-
-        let path = self.paths.cron_jobs_file();
-        let lock_path = self.paths.cron_jobs_lock_file();
-        let mut snapshot = self.jobs.read().await.clone();
-        let added_ids = self.pending_added_ids.read().await.clone();
-        let deleted_ids = self.pending_deleted_ids.read().await.clone();
-
-        let _store_lock =
-            tokio::task::spawn_blocking(move || ExclusiveFileLock::acquire(&lock_path))
-                .await
-                .map_err(|error| {
-                    blockcell_core::Error::Other(format!("cron lock task failed: {error}"))
-                })??;
-
-        let disk_existed = path.exists();
-        let disk_store = if disk_existed {
-            let content = tokio::fs::read_to_string(&path).await?;
-            serde_json::from_str::<JobStore>(&content)?
-        } else {
-            JobStore::default()
-        };
-        let memory_by_id: std::collections::HashMap<String, CronJob> = snapshot
-            .drain(..)
-            .map(|job| (job.id.clone(), job))
-            .collect();
-        let mut merged = Vec::new();
-        let mut persisted_ids = std::collections::HashSet::new();
-        for disk_job in disk_store.jobs {
-            if deleted_ids.contains(&disk_job.id) {
-                continue;
+        let paths = self.paths.clone();
+        let (output, changed, jobs) = crate::blocking::run_blocking(move || {
+            let mut repository = CronRepository::begin(&paths)?;
+            let (output, changed) = change(&mut repository)?;
+            if changed.is_some() {
+                repository.persist()?;
             }
-            let job = memory_by_id.get(&disk_job.id).cloned().unwrap_or(disk_job);
-            persisted_ids.insert(job.id.clone());
-            merged.push(job);
+            Ok((output, changed, repository.store.jobs))
+        })
+        .await?;
+        if let Some(id) = changed {
+            self.cancel_in_flight(&id);
+            self.unknown_snapshots.lock().unwrap().remove(&id);
         }
-        for (id, job) in memory_by_id {
-            if !persisted_ids.contains(&id)
-                && !deleted_ids.contains(&id)
-                && (!disk_existed || added_ids.contains(&id))
-            {
-                persisted_ids.insert(id);
-                merged.push(job);
-            }
-        }
-
-        let store = JobStore {
-            version: 1,
-            jobs: merged.clone(),
-        };
-        let content = serde_json::to_string_pretty(&store)?;
-        let write_path = path.clone();
-        tokio::task::spawn_blocking(move || atomic_write(&write_path, content.as_bytes()))
-            .await
-            .map_err(|error| {
-                blockcell_core::Error::Other(format!("cron write task failed: {error}"))
-            })??;
-
-        *self.jobs.write().await = merged;
-
-        // Update the recorded modification time (our own write)
-        let mtime = tokio::fs::metadata(&path)
-            .await
-            .ok()
-            .and_then(|m| m.modified().ok());
-        *self.last_file_mtime.write().await = mtime;
-
-        // Clear the unsaved changes flag
-        *self.has_unsaved_changes.write().await = false;
-        self.pending_added_ids.write().await.clear();
-        self.pending_deleted_ids.write().await.clear();
-
-        debug!("Cron jobs saved to disk");
-        Ok(())
+        *self.jobs.write().await = jobs;
+        Ok(output)
     }
 
     pub async fn add_job(&self, job: CronJob) -> Result<()> {
-        let _operation_guard = self.operation_lock.lock().await;
-        self.cancel_in_flight(&job.id);
-        let added_id = job.id.clone();
-        let mut jobs = self.jobs.write().await;
-        // Check for duplicate ID
-        if jobs.iter().any(|j| j.id == job.id) {
-            tracing::warn!(job_id = %job.id, "Duplicate job ID, replacing existing job");
-            jobs.retain(|j| j.id != job.id);
-        }
-        jobs.push(job);
-        drop(jobs);
-        self.pending_added_ids
-            .write()
-            .await
-            .insert(added_id.clone());
-        self.pending_deleted_ids.write().await.remove(&added_id);
-        *self.has_unsaved_changes.write().await = true;
-        self.save_unlocked().await
+        self.mutate(move |repository| {
+            let id = job.id.clone();
+            repository.upsert::<cron::Schedule>(job)?;
+            Ok(((), Some(id)))
+        })
+        .await
     }
 
     pub async fn remove_job(&self, id: &str) -> Result<bool> {
-        let _operation_guard = self.operation_lock.lock().await;
-        let mut jobs = self.jobs.write().await;
-        self.cancel_in_flight(id);
-        let len_before = jobs.len();
-        jobs.retain(|j| j.id != id);
-        let removed = jobs.len() < len_before;
-        drop(jobs);
-
-        if removed {
-            self.pending_deleted_ids
-                .write()
-                .await
-                .insert(id.to_string());
-            self.pending_added_ids.write().await.remove(id);
-            *self.has_unsaved_changes.write().await = true;
-            self.save_unlocked().await?;
-        }
-        Ok(removed)
+        let id = id.to_owned();
+        self.mutate(move |repository| {
+            let jobs = &mut repository.store.jobs;
+            let before = jobs.len();
+            jobs.retain(|job| job.id != id);
+            let removed = jobs.len() != before;
+            Ok((removed, removed.then_some(id)))
+        })
+        .await
     }
 
     pub async fn list_jobs(&self) -> Vec<CronJob> {
         self.jobs.read().await.clone()
     }
 
-    /// Update the enabled state of a job by ID prefix. Returns the job name if found.
     pub async fn update_job_enabled(
         &self,
         id_prefix: &str,
         enabled: bool,
     ) -> Result<Option<String>> {
-        let _operation_guard = self.operation_lock.lock().await;
-        let mut jobs = self.jobs.write().await;
-        let matching: Vec<usize> = jobs
-            .iter()
-            .enumerate()
-            .filter(|(_, j)| j.id.starts_with(id_prefix))
-            .map(|(i, _)| i)
-            .collect();
-
-        match matching.len() {
-            0 => Ok(None),
-            1 => {
-                let job = &mut jobs[matching[0]];
-                if !enabled {
-                    self.cancel_in_flight(&job.id);
-                }
-                job.enabled = enabled;
-                job.updated_at_ms = chrono::Utc::now().timestamp_millis();
-                let name = job.name.clone();
-                drop(jobs);
-                *self.has_unsaved_changes.write().await = true;
-                self.save_unlocked().await?;
-                Ok(Some(name))
+        let prefix = id_prefix.to_owned();
+        self.mutate(move |repository| {
+            let Some(index) = repository.resolve_prefix(&prefix)? else {
+                return Ok((None, None));
+            };
+            let job = &mut repository.store.jobs[index];
+            let now = chrono::Utc::now().timestamp_millis();
+            if enabled {
+                job.schedule.validate::<cron::Schedule>(now)?;
             }
-            _ => {
-                // Multiple matches — return Err with disambiguation hint
-                let names: Vec<String> = matching
-                    .iter()
-                    .map(|&i| {
-                        format!(
-                            "{} ({})",
-                            &jobs[i].id.chars().take(8).collect::<String>(),
-                            jobs[i].name
-                        )
-                    })
-                    .collect();
-                Err(blockcell_core::Error::Other(format!(
-                    "Multiple jobs match '{}': {}",
-                    id_prefix,
-                    names.join(", ")
-                )))
-            }
-        }
-    }
-
-    /// Reload from disk while preserving in-memory execution state (next_run_at_ms /
-    /// last_run_at_ms) for jobs that have already been initialized this session.
-    /// This avoids the old `load()` bug where a full replace would clobber in-memory
-    /// scheduling state and could cause jobs to re-fire or never fire.
-    ///
-    /// Returns `true` if the file was actually read (had changes), `false` if skipped.
-    async fn merge_load(&self) -> Result<bool> {
-        let path = self.paths.cron_jobs_file();
-        if !path.exists() {
-            return Ok(false);
-        }
-
-        // Check file modification time to skip unnecessary reads
-        let current_mtime = tokio::fs::metadata(&path)
-            .await
-            .ok()
-            .and_then(|m| m.modified().ok());
-
-        let last_mtime = *self.last_file_mtime.read().await;
-
-        // If file hasn't changed, skip the read
-        if let (Some(current), Some(last)) = (current_mtime, last_mtime) {
-            if current == last {
-                debug!("Cron jobs file unchanged, skipping reload");
-                return Ok(false);
-            }
-        }
-
-        // File has changed (or no previous mtime), read it
-        let content = tokio::fs::read_to_string(&path).await?;
-        let store: JobStore = serde_json::from_str(&content)?;
-
-        let mut mem_jobs = self.jobs.write().await;
-        // Capture execution state for existing jobs by ID.
-        let mem_state: std::collections::HashMap<String, (Option<i64>, Option<i64>)> = mem_jobs
-            .iter()
-            .map(|j| {
-                (
-                    j.id.clone(),
-                    (j.state.next_run_at_ms, j.state.last_run_at_ms),
-                )
-            })
-            .collect();
-
-        let mut new_jobs = store.jobs;
-
-        // Replace with disk state, restoring in-memory scheduling state where present.
-        for job in new_jobs.iter_mut() {
-            if let Some((next_run, last_run)) = mem_state.get(&job.id) {
-                if next_run.is_some() {
-                    job.state.next_run_at_ms = *next_run;
-                }
-                if last_run.is_some() {
-                    job.state.last_run_at_ms = *last_run;
-                }
-            }
-        }
-        *mem_jobs = new_jobs;
-
-        // Update the recorded modification time
-        *self.last_file_mtime.write().await = current_mtime;
-
-        debug!(
-            count = mem_jobs.len(),
-            "Loaded cron jobs (merged with in-memory state)"
-        );
-        Ok(true)
+            job.enabled = enabled;
+            job.updated_at_ms = now.max(job.updated_at_ms.saturating_add(1));
+            Ok((Some(job.name.clone()), Some(job.id.clone())))
+        })
+        .await
     }
 
     fn cancel_in_flight(&self, id: &str) {
@@ -475,26 +336,18 @@ impl CronService {
         }
     }
 
-    pub async fn run_tick(&self) -> Result<()> {
-        // The operation lock only guards the short schedule/commit critical sections
-        // below — NOT job delivery. `execute_job_internal` waits for the runtime
-        // receipt (production timeout 15 min), so holding the lock across it would
-        // stall `add_job`/`remove_job`/`save` (and the gateway write API) for the
-        // whole wait, and delay every other due job.
-        let operation_guard = self.operation_lock.lock().await;
-        // Reload from disk, merging in-memory execution state for already-initialized jobs.
-        // New jobs added by CronTool (disk-only) are picked up; existing job scheduling
-        // state (next_run_at_ms / last_run_at_ms) is preserved to avoid double-firing.
-        let _file_changed = match self.merge_load().await {
-            Ok(changed) => changed,
-            Err(e) => {
-                error!(error = %e.to_string(), "Failed to reload cron jobs from disk");
-                false
-            }
-        };
-
-        let now_ms = chrono::Utc::now().timestamp_millis();
-        let mut jobs = self.jobs.write().await;
+    fn prepare_tick(&self, now_ms: i64) -> Result<(Vec<CronJob>, Vec<PendingJob>)> {
+        let snapshot = CronRepository::read(&self.paths)?;
+        if snapshot
+            .jobs
+            .iter()
+            .all(|job| !job.enabled || job.state.next_run_at_ms.is_some_and(|next| next > now_ms))
+        {
+            return Ok((snapshot.jobs, Vec::new()));
+        }
+        let _activity = blockcell_core::host_activity::HostActivityGuard::shared(&self.paths)?;
+        let mut repository = CronRepository::begin(&self.paths)?;
+        let jobs = &mut repository.store.jobs;
         let mut jobs_to_run = Vec::new();
         let mut state_changed = false;
 
@@ -511,25 +364,19 @@ impl CronService {
                 continue;
             }
 
-            // Parse timezone for this job
-            let tz: Option<Tz> = job
+            if let Err(error) = job.schedule.validate::<cron::Schedule>(now_ms) {
+                job.enabled = false;
+                job.state.last_status = Some(JobStatus::Error);
+                job.state.last_error = Some(error.to_string());
+                state_changed = true;
+                continue;
+            }
+            let tz = job
                 .schedule
                 .tz
-                .as_ref()
-                .and_then(|tz_str| {
-                    let parsed = parse_timezone(tz_str);
-                    if parsed.is_none() {
-                        tracing::warn!(
-                            job_id = %job.id,
-                            tz = %tz_str,
-                            default_tz = ?self.default_timezone,
-                            "Invalid timezone string, falling back to default timezone or UTC"
-                        );
-                    }
-                    parsed
-                })
+                .as_deref()
+                .and_then(parse_timezone)
                 .or(self.default_timezone);
-
             let previous_next_run = job.state.next_run_at_ms;
             let should_run = match &job.state.next_run_at_ms {
                 Some(next) => *next <= now_ms,
@@ -539,36 +386,109 @@ impl CronService {
                 state_changed = true;
             }
 
-            if should_run {
-                let mut flights = self.in_flight.lock().unwrap();
-                if flights.len() < 8 && !flights.contains_key(&job.id) {
-                    let generation = uuid::Uuid::new_v4().to_string();
-                    let (cancel, receiver) = tokio::sync::watch::channel(false);
-                    flights.insert(job.id.clone(), (generation.clone(), cancel));
-                    jobs_to_run.push((
-                        job.clone(),
-                        FlightLease {
-                            flights: self.in_flight.clone(),
-                            id: job.id.clone(),
-                            generation,
-                            receipt_id: None,
-                            settled: self.flight_settled.clone(),
-                        },
-                        receiver,
-                    ));
+            if !should_run {
+                continue;
+            }
+            if previous_next_run.is_none() && job.schedule.kind == ScheduleKind::Every {
+                job.state.next_run_at_ms = Some(now_ms);
+            }
+            {
+                let flights = self.in_flight.lock().unwrap();
+                if flights.len() >= 8 || flights.contains_key(&job.id) {
+                    continue;
                 }
             }
+            use std::hash::{Hash, Hasher};
+            let mut hash = std::collections::hash_map::DefaultHasher::new();
+            job.id.hash(&mut hash);
+            let lock_path = self
+                .paths
+                .cron_dir()
+                .join(format!("flight-{:04x}.lock", hash.finish() % 4096));
+            let execution_lock = match ExclusiveFileLock::try_acquire(&lock_path) {
+                Ok(lock) => lock,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(error) => return Err(error.into()),
+            };
+            let generation = uuid::Uuid::new_v4().to_string();
+            let (cancel, receiver) = tokio::sync::watch::channel(false);
+            let lease = FlightLease {
+                flights: self.in_flight.clone(),
+                id: job.id.clone(),
+                generation: generation.clone(),
+                receipt_id: None,
+                settled: self.flight_settled.clone(),
+                observation: None,
+                acknowledged: false,
+                unknown_snapshots: self.unknown_snapshots.clone(),
+                job_snapshot: serde_json::to_value(&*job)?,
+                reservation: None,
+                execution_lock: Some(execution_lock),
+                pending_cleanup: self.pending_cleanup.clone(),
+            };
+            self.in_flight
+                .lock()
+                .unwrap()
+                .insert(job.id.clone(), (generation, cancel));
+            jobs_to_run.push((job.clone(), lease, receiver));
         }
-        drop(jobs);
-
-        // Persist schedule initialization before delivery. Completion is not
-        // persisted until the inbound channel acknowledges the message.
         if state_changed {
-            *self.has_unsaved_changes.write().await = true;
-            self.save_unlocked().await?;
+            repository.persist()?;
         }
+        if !jobs_to_run.is_empty() {
+            let path = self.paths.cron_dir().join("executions.json");
+            let _lock =
+                ExclusiveFileLock::acquire(&self.paths.cron_dir().join("executions.json.lock"))?;
+            let mut executions = read_execution_reservations(&path)?;
+            let mut quarantined = false;
+            jobs_to_run.retain_mut(|(original, lease, _)| {
+                let previous_unknown = executions.get(&original.id).is_some_and(|previous| {
+                    previous.job == *original && previous.owner.split(':').next() != Some(self.execution_owner.as_str())
+                });
+                if previous_unknown || self.unknown_snapshots.lock().unwrap().get(&original.id) == Some(&lease.job_snapshot) {
+                    if let Some(job) = repository.store.jobs.iter_mut().find(|job| job.id == original.id) {
+                        job.enabled = false;
+                        job.state.last_status = Some(JobStatus::Error);
+                        job.state.last_error = Some("Previous cron execution has an unknown outcome; explicitly modify or re-enable this job before retrying".into());
+                        quarantined = true;
+                    }
+                    return false;
+                }
+                let token = format!("{}:{}", self.execution_owner, lease.generation);
+                executions.insert(original.id.clone(), ExecutionReservation { owner: token.clone(), job: original.clone() });
+                lease.reservation = Some((self.paths.clone(), token));
+                true
+            });
+            if quarantined {
+                repository.persist()?;
+            }
+            if !jobs_to_run.is_empty() {
+                atomic_write(&path, &serde_json::to_vec(&executions)?)?;
+            }
+        }
+        Ok((repository.store.jobs, jobs_to_run))
+    }
 
-        // Deliver due jobs, then commit completion only for acknowledged sends.
+    pub async fn run_tick(&self) -> Result<()> {
+        let operation_guard = self.operation_lock.clone().lock_owned().await;
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let service = self.clone();
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        crate::blocking::run_blocking(move || {
+            let prepared = service.prepare_tick(now_ms)?;
+            let _ = sender.send((prepared, operation_guard));
+            Ok(())
+        })
+        .await?;
+        let ((jobs, jobs_to_run), operation_guard) = receiver
+            .await
+            .map_err(|_| blockcell_core::Error::Other("Cron preparation dropped".into()))?;
+        for (id, (_, cancel)) in self.in_flight.lock().unwrap().iter() {
+            if !jobs.iter().any(|job| job.enabled && job.id == *id) {
+                let _ = cancel.send(true);
+            }
+        }
+        *self.jobs.write().await = jobs;
         // Release the operation lock first: delivery can block for minutes.
         drop(operation_guard);
         let inbound_tx = self.inbound_tx.clone();
@@ -594,23 +514,35 @@ impl CronService {
         }
         // Commit each acknowledged job immediately; a slow sibling must not
         // retain completed leases or delay its persisted completion.
-        while let Some((original, delivery, _lease)) = pending.next().await {
+        while let Some((original, delivery, mut lease)) = pending.next().await {
+            let outcome_unknown = !lease.acknowledged
+                && lease
+                    .observation
+                    .as_ref()
+                    .is_some_and(|state| state.was_claimed());
             let _operation_guard = self.operation_lock.lock().await;
-            let mut jobs = self.jobs.write().await;
-            let mut delete_ids = Vec::new();
-            let Some(job) = jobs.iter_mut().find(|job| job.id == original.id) else {
-                continue;
+            let mut updated = original.clone();
+            let job = &mut updated;
+            let mut delete = false;
+            let execution = match delivery {
+                Ok(()) => Ok(None),
+                Err(error)
+                    if lease.acknowledged
+                        && error.starts_with(blockcell_core::message_receipt::DELIVERY_FAILED) =>
+                {
+                    Ok(Some(error))
+                }
+                Err(error) => Err(error),
             };
-            if !job.enabled
-                || serde_json::to_value(&*job).ok() != serde_json::to_value(&original).ok()
-            {
-                continue;
-            }
-            match delivery {
-                Ok(()) => {
+            match execution {
+                Ok(delivery_error) => {
                     job.state.last_run_at_ms = Some(now_ms);
-                    job.state.last_status = Some(JobStatus::Ok);
-                    job.state.last_error = None;
+                    job.state.last_status = Some(if delivery_error.is_some() {
+                        JobStatus::DeliveryFailed
+                    } else {
+                        JobStatus::Ok
+                    });
+                    job.state.last_error = delivery_error;
                     match job.schedule.kind {
                         ScheduleKind::At => {
                             job.state.next_run_at_ms = None;
@@ -635,12 +567,21 @@ impl CronService {
                         }
                     }
                     if job.delete_after_run {
-                        delete_ids.push(job.id.clone());
+                        delete = job.state.last_error.is_none();
+                        job.enabled = false;
+                        job.state.next_run_at_ms = None;
                     }
                 }
                 Err(error) => {
                     job.state.last_status = Some(JobStatus::Error);
-                    job.state.last_error = Some(error);
+                    job.state.last_error = Some(if outcome_unknown {
+                        format!("Cron execution has an unknown outcome: {error}; explicitly modify or re-enable before retrying")
+                    } else {
+                        error
+                    });
+                    if outcome_unknown {
+                        job.enabled = false;
+                    }
                     if job.schedule.kind != ScheduleKind::At {
                         match job.schedule.kind {
                             ScheduleKind::Every => {
@@ -666,14 +607,31 @@ impl CronService {
                     }
                 }
             }
-            if !delete_ids.is_empty() {
-                jobs.retain(|job| !delete_ids.contains(&job.id));
-                info!(count = delete_ids.len(), "Deleted completed cron jobs");
+            let paths = self.paths.clone();
+            let jobs = crate::blocking::run_blocking(move || {
+                let mut repository = CronRepository::begin(&paths)?;
+                if let Some(index) = repository
+                    .store
+                    .jobs
+                    .iter()
+                    .position(|job| *job == original)
+                {
+                    if delete {
+                        repository.store.jobs.remove(index);
+                    } else {
+                        repository.store.jobs[index] = updated;
+                    }
+                    repository.persist()?;
+                }
+                Ok(repository.store.jobs)
+            })
+            .await?;
+            *self.jobs.write().await = jobs;
+            if let Some((paths, token)) = lease.reservation.take() {
+                if !outcome_unknown {
+                    clear_execution(paths, lease.id.clone(), token).await?;
+                }
             }
-            drop(jobs);
-            self.pending_deleted_ids.write().await.extend(delete_ids);
-            *self.has_unsaved_changes.write().await = true;
-            self.save_unlocked().await?;
         }
         Ok(())
     }
@@ -694,7 +652,7 @@ impl CronService {
         event_emitter: Arc<StdMutex<Option<EventEmitterHandle>>>,
         agent_id: Option<String>,
         mut cancel: Option<tokio::sync::watch::Receiver<bool>>,
-        lease: Option<&mut FlightLease>,
+        mut lease: Option<&mut FlightLease>,
     ) -> std::result::Result<(), String> {
         debug!(job_id = %job.id, job_name = %job.name, kind = %job.payload.kind, "Executing cron job");
 
@@ -774,8 +732,10 @@ impl CronService {
         }
         apply_route_agent_id(&mut metadata, agent_id.as_deref());
         let (receipt_id, receipt_rx) = register_message_receipt();
-        if let Some(lease) = lease {
+        if let Some(lease) = lease.as_deref_mut() {
             lease.receipt_id = Some(receipt_id.clone());
+            lease.observation =
+                blockcell_core::message_receipt::observe_message_receipt(&receipt_id);
         }
         let _receipt_guard =
             blockcell_core::message_receipt::MessageReceiptGuard(receipt_id.clone());
@@ -797,7 +757,45 @@ impl CronService {
             timestamp_ms: chrono::Utc::now().timestamp_millis(),
         };
 
-        if let Err(e) = inbound_tx.send(msg).await {
+        let deadline = tokio::time::Instant::now() + CRON_EXECUTION_TIMEOUT;
+        let cancelled = async {
+            if let Some(cancel) = &mut cancel {
+                if !*cancel.borrow() {
+                    let _ = cancel.changed().await;
+                }
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::pin!(cancelled);
+        let snapshot = lease
+            .as_ref()
+            .and_then(|lease| lease.reservation.as_ref())
+            .map(|(paths, _)| (paths.clone(), job.clone()));
+        let enqueue = async {
+            let permit = inbound_tx
+                .reserve()
+                .await
+                .map_err(|error| error.to_string())?;
+            if let Some((paths, original)) = snapshot {
+                let current = crate::blocking::run_blocking(move || {
+                    Ok(CronRepository::read(&paths)?.jobs.contains(&original))
+                })
+                .await
+                .map_err(|error| error.to_string())?;
+                if !current {
+                    return Err("cron execution changed before enqueue".to_string());
+                }
+            }
+            Ok((permit, msg))
+        };
+        let queued = tokio::select! {
+            biased;
+            _ = &mut cancelled => Err("cron execution cancelled before enqueue".to_string()),
+            _ = tokio::time::sleep_until(deadline) => Err("cron enqueue timed out".to_string()),
+            result = enqueue => result.map(|(permit, msg)| permit.send(msg)),
+        };
+        if let Err(e) = queued {
             cancel_message_receipt(&receipt_id);
             error!(error = %e, "Failed to send cron job message");
 
@@ -822,19 +820,20 @@ impl CronService {
         }
 
         let completion = tokio::select! {
-            completion = tokio::time::timeout(CRON_EXECUTION_TIMEOUT, receipt_rx) => match completion {
-                Ok(Ok(result)) => result,
+            completion = tokio::time::timeout_at(deadline, receipt_rx) => match completion {
+                Ok(Ok(result)) => {
+                    // This is an explicit runtime result, including a known
+                    // failure. Revocation/drop/timeout must never set this bit.
+                    if let Some(lease) = lease.as_deref_mut() { lease.acknowledged = true; }
+                    result
+                },
                 Ok(Err(_)) => Err("agent runtime dropped the cron completion receipt".into()),
                 Err(_) => {
                     blockcell_core::message_receipt::cancel_message_receipt_and_wait(&receipt_id).await;
                     Err(format!("agent runtime did not complete cron job within {} seconds", CRON_EXECUTION_TIMEOUT.as_secs_f64()))
                 }
             },
-            _ = async {
-                if let Some(cancel) = &mut cancel {
-                    if !*cancel.borrow() { let _ = cancel.changed().await; }
-                } else { std::future::pending::<()>().await; }
-            } => {
+            _ = &mut cancelled => {
                 blockcell_core::message_receipt::cancel_message_receipt_and_wait(&receipt_id).await;
                 Err("cron execution cancelled".into())
             }
@@ -861,12 +860,22 @@ impl CronService {
             }
             Err(error) => {
                 if let Some(emitter) = event_emitter.lock().ok().and_then(|e| e.clone()) {
+                    let delivery_failed =
+                        error.starts_with(blockcell_core::message_receipt::DELIVERY_FAILED);
                     let mut event = SystemEvent::new_main_session(
-                        "cron.job_failed",
+                        if delivery_failed {
+                            "cron.delivery_failed"
+                        } else {
+                            "cron.job_failed"
+                        },
                         "cron",
                         EventPriority::Critical,
-                        "定时任务执行失败",
-                        format!("定时任务 {} 执行失败：{}", job.name, error),
+                        if delivery_failed {
+                            "定时任务投递失败"
+                        } else {
+                            "定时任务执行失败"
+                        },
+                        format!("定时任务 {}：{}", job.name, error),
                     );
                     event.delivery = DeliveryPolicy::critical();
                     event.details = serde_json::json!({
@@ -931,7 +940,7 @@ impl CronService {
                     // run_immediately controls whether THIS tick should trigger execution:
                     // - true: return true to trigger immediate execution, next_run_at_ms is already set for next cycle
                     // - false: return false, job will wait until next_run_at_ms
-                    job.state.next_run_at_ms = Some(now_ms + every_ms);
+                    job.state.next_run_at_ms = now_ms.checked_add(every_ms);
                     job.schedule.run_immediately
                 } else {
                     false
@@ -973,7 +982,13 @@ impl CronService {
         let mut ticks = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
-                _ = ticks.join_next(), if !ticks.is_empty() => {},
+                result = ticks.join_next(), if !ticks.is_empty() => {
+                    match result {
+                        Some(Ok(Err(error))) => error!(%error, "Cron tick failed"),
+                        Some(Err(error)) => error!(%error, "Cron tick task failed"),
+                        _ => {}
+                    }
+                },
                 _ = interval.tick() => {
                     let service = self.clone();
                     ticks.spawn(async move { service.run_tick().await });
@@ -982,20 +997,15 @@ impl CronService {
                     info!("CronService shutting down");
                     ticks.abort_all();
                     while ticks.join_next().await.is_some() {}
+                    drop(self.operation_lock.lock().await);
                     // Aborted ticks may have handed active receipts to lease
                     // cleanup tasks. Shutdown acknowledges their exit as well.
                     loop {
                         let settled = self.flight_settled.notified();
-                        if self.in_flight.lock().unwrap().is_empty() { break; }
+                        if self.in_flight.lock().unwrap().is_empty() && self.pending_cleanup.load(Ordering::SeqCst) == 0 { break; }
                         settled.await;
                     }
 
-                    // Save any unsaved state before shutting down
-                    if *self.has_unsaved_changes.read().await {
-                        if let Err(e) = self.save().await {
-                            error!(error = %e.to_string(), "Failed to save cron state on shutdown");
-                        }
-                    }
                     break;
                 }
             }
@@ -1103,7 +1113,7 @@ mod tests {
         }
     }
 
-    impl blockcell_tools::SystemEventEmitter for RecordingEmitter {
+    impl blockcell_runtime_api::SystemEventEmitter for RecordingEmitter {
         fn emit(&self, event: SystemEvent) {
             self.events
                 .lock()

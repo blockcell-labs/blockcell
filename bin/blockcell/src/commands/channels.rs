@@ -1,107 +1,35 @@
 use blockcell_channels::ChannelManager;
 use blockcell_core::{Config, Paths};
-use qrcode::render::unicode;
-use qrcode::QrCode;
+#[cfg(feature = "weixin")]
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
-const SUPPORTED_OWNER_CHANNELS: [&str; 11] = [
-    "telegram", "whatsapp", "feishu", "slack", "discord", "dingtalk", "wecom", "lark", "qq",
-    "napcat", "weixin",
-];
+const SUPPORTED_OWNER_CHANNELS: &[&str] = blockcell_channels::CHANNEL_NAMES;
 
-fn known_account_ids(config: &Config, channel: &str) -> Vec<String> {
-    let mut ids = match channel {
-        "telegram" => config
-            .channels
-            .telegram
-            .accounts
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>(),
-        "whatsapp" => config
-            .channels
-            .whatsapp
-            .accounts
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>(),
-        "feishu" => config
-            .channels
-            .feishu
-            .accounts
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>(),
-        "slack" => config
-            .channels
-            .slack
-            .accounts
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>(),
-        "discord" => config
-            .channels
-            .discord
-            .accounts
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>(),
-        "dingtalk" => config
-            .channels
-            .dingtalk
-            .accounts
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>(),
-        "wecom" => config
-            .channels
-            .wecom
-            .accounts
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>(),
-        "lark" => config
-            .channels
-            .lark
-            .accounts
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>(),
-        "qq" => config
-            .channels
-            .qq
-            .accounts
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>(),
-        "napcat" => config
-            .channels
-            .napcat
-            .accounts
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>(),
-        _ => Vec::new(),
-    };
-    ids.sort();
-    ids
-}
+use blockcell_channels::account::known_account_ids;
 
 pub async fn status() -> anyhow::Result<()> {
     let paths = Paths::new();
     let config = Config::load_or_default(&paths)?;
 
     let (tx, _rx) = mpsc::channel(1);
-    let manager = ChannelManager::new(config, paths, tx);
+    let selected = super::plugin_plan::HostPluginPlan::from_config(&config)?.selected_channels();
+    let manager = ChannelManager::assemble(config, paths, tx, &selected);
 
-    println!("Channel Status");
+    println!("Channel Status (configuration only, not connectivity)");
     println!("==============");
     println!();
 
-    for (name, enabled, info) in manager.get_status() {
-        let status = if enabled { "✓" } else { "✗" };
-        println!("{} {:<10} {}", status, name, info);
+    for plugin in blockcell_channels::channel_plugin_catalog() {
+        let health = manager.health(plugin.channel);
+        println!(
+            "{:<10} {:?} (compiled={}, selected={}, accounts={})",
+            plugin.channel,
+            health.state,
+            plugin.compiled,
+            manager.is_selected(plugin.channel),
+            health.planned
+        );
     }
 
     Ok(())
@@ -128,6 +56,12 @@ pub async fn login(channel: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(not(feature = "weixin"))]
+async fn login_weixin() -> anyhow::Result<()> {
+    anyhow::bail!("Weixin login is unavailable in this build")
+}
+
+#[cfg(feature = "weixin")]
 async fn login_weixin() -> anyhow::Result<()> {
     let paths = Paths::new();
     let mut config = Config::load_or_default(&paths)?;
@@ -180,7 +114,7 @@ async fn login_weixin() -> anyhow::Result<()> {
 
                     config.channels.weixin.enabled = true;
                     config.channels.weixin.token = bot_token;
-                    config.save(&paths.config_file())?;
+                    super::host_config::save(&config, &paths.config_file())?;
 
                     println!(
                         "\n✓ Weixin 登录成功，token 已保存到：{}",
@@ -221,7 +155,10 @@ async fn login_weixin() -> anyhow::Result<()> {
     }
 }
 
+#[cfg(feature = "weixin")]
 fn render_weixin_qr(content: &str) -> anyhow::Result<()> {
+    use qrcode::{render::unicode, QrCode};
+
     let code = QrCode::new(content.as_bytes())?;
     let rendered = code.render::<unicode::Dense1x2>().quiet_zone(true).build();
     println!("{}", rendered);
@@ -236,12 +173,12 @@ pub async fn owner_list() -> anyhow::Result<()> {
     println!("==============");
     println!();
 
-    for channel in SUPPORTED_OWNER_CHANNELS {
+    for &channel in SUPPORTED_OWNER_CHANNELS {
         let owner = config
             .resolve_channel_owner(channel)
             .map(|s| s.to_string())
             .unwrap_or_else(|| "-".to_string());
-        let enabled = config.is_external_channel_enabled(channel);
+        let enabled = blockcell_channels::account::channel_enabled(&config, channel);
         let mark = if enabled { "✓" } else { " " };
         println!("{} {:<10} {}", mark, channel, owner);
 
@@ -283,13 +220,13 @@ pub async fn owner_set(channel: &str, account: Option<&str>, agent: &str) -> any
             .entry(channel.to_string())
             .or_default()
             .insert(account_id.to_string(), agent.to_string());
-        config.save(&paths.config_file())?;
+        super::host_config::save(&config, &paths.config_file())?;
         println!("✓ owner set: {}:{} -> {}", channel, account_id, agent);
     } else {
         config
             .channel_owners
             .insert(channel.to_string(), agent.to_string());
-        config.save(&paths.config_file())?;
+        super::host_config::save(&config, &paths.config_file())?;
         println!("✓ owner set: {} -> {}", channel, agent);
     }
     Ok(())
@@ -305,11 +242,11 @@ pub async fn owner_clear(channel: &str, account: Option<&str>) -> anyhow::Result
                 config.channel_account_owners.remove(channel);
             }
         }
-        config.save(&paths.config_file())?;
+        super::host_config::save(&config, &paths.config_file())?;
         println!("✓ owner cleared: {}:{}", channel, account_id);
     } else {
         config.channel_owners.remove(channel);
-        config.save(&paths.config_file())?;
+        super::host_config::save(&config, &paths.config_file())?;
         println!("✓ owner cleared: {}", channel);
     }
     Ok(())

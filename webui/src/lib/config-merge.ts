@@ -1,3 +1,5 @@
+import { resolveApiType } from './provider';
+
 export interface LlmModelEntry {
   model: string;
   provider: string;
@@ -13,7 +15,7 @@ export interface LlmModelEntry {
 export function normalizeProviders(providers: Record<string, any>): Record<string, any> {
   return Object.fromEntries(Object.entries(providers).map(([key, value]) => {
     const proxy = value?.proxy;
-    if (proxy == null || (typeof proxy === 'string' && proxy.trim() === '')) {
+    if (proxy == null) {
       const { proxy: _proxy, ...rest } = value ?? {};
       return [key, rest];
     }
@@ -26,6 +28,7 @@ export function mergeLlmConfig(
   providers: Record<string, any>,
   modelPool: LlmModelEntry[],
 ): any {
+  for (const provider of Object.values(providers)) resolveApiType(provider?.apiType);
   const defaults: any = {
     ...(latest?.agents?.defaults || {}),
     modelPool: modelPool.map((entry) => ({

@@ -20,7 +20,7 @@ fn sync_config_to_file(
 
     // 加载现有配置
     let mut config =
-        Config::load(&config_path).map_err(|e| format!("Failed to load config: {}", e))?;
+        Config::load_or_default(&paths).map_err(|e| format!("Failed to load config: {}", e))?;
 
     // 更新日志配置
     if let Some(level) = level {
@@ -34,8 +34,7 @@ fn sync_config_to_file(
     }
 
     // 保存配置
-    config
-        .save(&config_path)
+    crate::commands::host_config::save(&config, &config_path)
         .map_err(|e| format!("Failed to save config: {}", e))?;
 
     Ok(())

@@ -1,6 +1,5 @@
 use blockcell_core::{Error, Result};
 use once_cell::sync::Lazy;
-use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -11,43 +10,7 @@ use tokio::process::Command;
 
 const APPROVAL_REQUIRED: &str = "{\"error\":\"native sandbox unavailable; approval required\",\"code\":\"SANDBOX_UNAVAILABLE\",\"alternative\":\"Only native shell isolation is unavailable; continue authorized work with filesystem tools and preserve existing results. On Linux install bubblewrap; on macOS check sandbox-exec availability and host restrictions. Full-access execution requires an explicit user-authorized tools.exec.sandboxPolicy=full-access configuration or the runtime approval flow; never downgrade automatically.\"}";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum SandboxPolicy {
-    ReadOnly,
-    WorkspaceWrite,
-    FullAccess,
-}
-
-impl SandboxPolicy {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::ReadOnly => "read-only",
-            Self::WorkspaceWrite => "workspace-write",
-            Self::FullAccess => "full-access",
-        }
-    }
-
-    pub fn parse(value: Option<&str>) -> Result<Self> {
-        match value.unwrap_or("workspace-write") {
-            "read-only" => Ok(Self::ReadOnly),
-            "workspace-write" => Ok(Self::WorkspaceWrite),
-            "full-access" => Ok(Self::FullAccess),
-            other => Err(Error::Validation(format!(
-                "Invalid sandbox_policy '{other}'; expected read-only, workspace-write, or full-access"
-            ))),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SandboxBackend {
-    FullAccess,
-    MacOsSeatbelt,
-    LinuxBubblewrap,
-    LinuxLandlockSeccomp,
-    ApprovalRequired,
-}
+pub use blockcell_tool_api::sandbox::{SandboxBackend, SandboxPolicy};
 
 pub fn select_backend(
     os: &str,
@@ -377,17 +340,6 @@ fn escape_seatbelt_path(path: &Path) -> Result<String> {
         }
     }
     Ok(escaped)
-}
-
-impl SandboxBackend {
-    /// 该后端是否真正执行了给定的策略。
-    pub fn enforces(self, policy: SandboxPolicy) -> bool {
-        match self {
-            Self::FullAccess => policy == SandboxPolicy::FullAccess,
-            Self::MacOsSeatbelt | Self::LinuxBubblewrap | Self::LinuxLandlockSeccomp => true,
-            Self::ApprovalRequired => false,
-        }
-    }
 }
 
 /// 一次沙箱化进程启动请求。`policy` 由上层安全 contract 决定，provider 只负责执行。

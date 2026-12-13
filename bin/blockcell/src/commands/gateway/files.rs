@@ -8,6 +8,42 @@ const MAX_FILE_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_FILE_UPLOAD_BYTES: usize = 10 * 1024 * 1024;
 pub(super) const MAX_FILE_UPLOAD_BODY_BYTES: usize = 16 * 1024 * 1024;
 
+pub(super) async fn validate_chat_media(
+    workspace: &std::path::Path,
+    media: &[String],
+) -> Result<(), String> {
+    if media.is_empty() {
+        return Ok(());
+    }
+    if media.len() > 8 {
+        return Err("每条消息最多 8 个附件".into());
+    }
+    let workspace = tokio::fs::canonicalize(workspace)
+        .await
+        .map_err(|_| "工作区不可用")?;
+    let mut total = 0;
+    for path in media {
+        let relative = validate_workspace_relative_path(path)?;
+        let target = tokio::fs::canonicalize(workspace.join(relative))
+            .await
+            .map_err(|_| "附件不存在")?;
+        if !target.starts_with(&workspace) {
+            return Err("附件不在当前智能体工作区".into());
+        }
+        let meta = tokio::fs::metadata(target)
+            .await
+            .map_err(|_| "无法读取附件")?;
+        if !meta.is_file() || meta.len() > MAX_FILE_CONTENT_BYTES {
+            return Err("附件必须是 10 MiB 以内的普通文件".into());
+        }
+        total += meta.len();
+        if total > 20 * 1024 * 1024 {
+            return Err("附件合计不能超过 20 MiB".into());
+        }
+    }
+    Ok(())
+}
+
 fn file_size_within_limit(size: u64, limit: u64) -> bool {
     size <= limit
 }
@@ -575,24 +611,43 @@ pub(super) async fn handle_files_upload(
         }
     };
     let path_echo = rel.to_string_lossy().to_string();
+    let create_only = req
+        .get("create_only")
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false);
     let content = content.to_string();
     let encoding = encoding.to_string();
 
-    let result = tokio::task::spawn_blocking(move || {
+    let result = blockcell_core::blocking::spawn_blocking(move || {
         if let Some(parent) = target.parent() {
             if let Err(e) = std::fs::create_dir_all(parent) {
                 return Err(format!("{}", e));
             }
         }
 
-        if encoding == "base64" {
+        let bytes = if encoding == "base64" {
             use base64::Engine;
-            let bytes = base64::engine::general_purpose::STANDARD
+            base64::engine::general_purpose::STANDARD
                 .decode(content.as_bytes())
-                .map_err(|e| format!("Base64 decode error: {}", e))?;
-            std::fs::write(&target, bytes).map_err(|e| format!("{}", e))?;
+                .map_err(|e| format!("Base64 decode error: {}", e))?
         } else {
-            std::fs::write(&target, content).map_err(|e| format!("{}", e))?;
+            content.into_bytes()
+        };
+        if create_only {
+            use std::io::Write;
+            let mut file = std::fs::File::create_new(&target).map_err(|error| {
+                if error.kind() == std::io::ErrorKind::AlreadyExists {
+                    "同名文件已存在，请改名后上传".to_string()
+                } else {
+                    error.to_string()
+                }
+            })?;
+            if let Err(error) = file.write_all(&bytes) {
+                let _ = std::fs::remove_file(&target);
+                return Err(error.to_string());
+            }
+        } else {
+            std::fs::write(&target, bytes).map_err(|e| e.to_string())?;
         }
         Ok(())
     })
@@ -618,6 +673,34 @@ pub(super) async fn handle_files_upload(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn gateway_chat_media_is_bounded_and_workspace_scoped() {
+        let root = std::env::temp_dir().join(format!("blockcell-media-{}", uuid::Uuid::new_v4()));
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("item.txt"), b"ok").unwrap();
+        std::fs::write(root.join("other.txt"), b"other").unwrap();
+        assert!(validate_chat_media(&workspace, &["item.txt".into()])
+            .await
+            .is_ok());
+        assert!(validate_chat_media(&workspace, &vec!["item.txt".into(); 9])
+            .await
+            .is_err());
+        for path in ["../other.txt", "/outside", "missing", "."] {
+            assert!(validate_chat_media(&workspace, &[path.into()])
+                .await
+                .is_err());
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("../other.txt", workspace.join("link")).unwrap();
+            assert!(validate_chat_media(&workspace, &["link".into()])
+                .await
+                .is_err());
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[cfg(unix)]
     #[test]

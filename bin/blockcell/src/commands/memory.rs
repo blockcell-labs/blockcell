@@ -2,7 +2,6 @@ use blockcell_core::{Config, Paths};
 use blockcell_storage::memory::QueryParams;
 use blockcell_storage::MemoryStore;
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use super::memory_store::open_memory_store;
 
@@ -25,6 +24,7 @@ fn normalize_migration_content(content: &str) -> String {
 pub(crate) fn migrate_canonical_at(
     paths: &Paths,
     store: &MemoryStore,
+    services: &blockcell_agent::AgentServices,
 ) -> anyhow::Result<CanonicalMigrationResult> {
     let rows = store.active_long_term_items()?;
     if rows.is_empty() {
@@ -38,18 +38,14 @@ pub(crate) fn migrate_canonical_at(
         unique.entry(hash).or_insert((content, row.id.as_str()));
     }
 
-    let index = Arc::new(blockcell_storage::KnowledgeIndex::open(
-        &paths.knowledge_index_db(),
-    )?);
-    index.rebuild_from_files(paths)?;
-    let mut file_store = blockcell_agent::MemoryFileStore::open(paths)?;
-    file_store.set_knowledge_index(index, "USER.md", "memory/MEMORY.md");
+    let guard = blockcell_runtime_api::write_guard::WriteGuard::new(paths.base.clone());
+    let file_store = services.canonical_memory_file_store(paths, std::sync::Arc::new(guard))?;
     let updated = chrono::Utc::now().format("%Y-%m-%d");
     for (hash, (content, legacy_id)) in &unique {
         let entry = format!(
             "- [id:migrated-{hash}] [scope:workspace] [source:verified] [updated:{updated}] {content} <!-- migrated-from:memory.db:{legacy_id} -->"
         );
-        file_store.add(blockcell_agent::MemoryFileTarget::Memory, &entry)?;
+        file_store.add_file_memory_json("memory", &entry)?;
     }
 
     let ids = rows.iter().map(|row| row.id.clone()).collect::<Vec<_>>();
@@ -69,7 +65,8 @@ pub async fn migrate_canonical() -> anyhow::Result<()> {
         return Ok(());
     }
     let store = open_cli_memory_store(&paths)?;
-    let result = migrate_canonical_at(&paths, &store)?;
+    let services = blockcell_host_services::local_filesystem_services();
+    let result = migrate_canonical_at(&paths, &store, &services)?;
     println!(
         "✅ 规范知识迁移完成：写入 {} 条，去重 {} 条，退役 {} 条。",
         result.migrated, result.deduplicated, result.retired
@@ -212,8 +209,28 @@ pub async fn delete(id: &str) -> anyhow::Result<()> {
 }
 
 /// Show memory statistics.
+pub(super) fn configured_backends(config: &Config) -> serde_json::Value {
+    let memory = &config.memory;
+    serde_json::json!({
+        "store": memory.store_backend,
+        "sources": memory.knowledge_system.source_ids(),
+        "vector": memory.vector.enabled.then(|| serde_json::json!({
+            "index": memory.vector.index_backend,
+            "embedding": memory.vector.embedding_backend,
+        })),
+        "learningEnabled": memory.learning_system.enabled(),
+        "dreamLayerEnabled": memory.memory_system.layer6.enabled,
+    })
+}
+
 pub async fn stats() -> anyhow::Result<()> {
     let paths = Paths::new_configured();
+    let config = Config::load_or_default(&paths)?;
+    super::plugin_plan::HostPluginPlan::from_config(&config)?;
+    println!(
+        "Configured memory backends: {}",
+        configured_backends(&config)
+    );
     let db_path = paths.workspace().join("memory").join("memory.db");
 
     if !db_path.exists() {
@@ -221,7 +238,7 @@ pub async fn stats() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let store = open_cli_memory_store(&paths)?;
+    let store = open_memory_store(&paths, &config)?;
 
     let stats = store
         .stats()
@@ -438,6 +455,19 @@ pub async fn clear(scope: Option<String>) -> anyhow::Result<()> {
 mod canonical_migration_tests {
     use super::*;
     use blockcell_storage::memory::UpsertParams;
+    use std::sync::Arc;
+
+    #[test]
+    fn diagnostics_only_export_backend_ids_and_gates() {
+        let mut config = Config::default();
+        config.memory.knowledge_system.sources = Some(vec![]);
+        config.memory.vector.uri = Some("private-location".into());
+        config.memory.vector.enabled = true;
+        let data = configured_backends(&config);
+        assert_eq!(data["sources"], serde_json::json!([]));
+        assert_eq!(data["vector"]["index"], "rabitq");
+        assert!(!data.to_string().contains("private-location"));
+    }
 
     fn test_paths() -> Paths {
         Paths::with_base(std::env::temp_dir().join(format!(
@@ -466,6 +496,33 @@ mod canonical_migration_tests {
     }
 
     #[test]
+    fn migration_does_not_retire_rows_when_index_is_unavailable_or_forbidden() {
+        let paths = test_paths();
+        paths.ensure_dirs().unwrap();
+        let store = MemoryStore::open(&paths.memory_dir().join("memory.db")).unwrap();
+        seed_memory(&store, "long_term", "Do not restore this.");
+        let services = blockcell_host_services::local_filesystem_services()
+            .with_knowledge_index_factory(Arc::new(|_| {
+                Err(blockcell_core::Error::Storage("index unavailable".into()))
+            }));
+        let error = migrate_canonical_at(&paths, &store, &services).unwrap_err();
+        assert!(error.to_string().contains("index unavailable"));
+        let index = Arc::new(
+            blockcell_storage::KnowledgeIndex::open(&paths.base.join("selected.db")).unwrap(),
+        );
+        index
+            .record_forgotten_content("Do not restore this.", "test")
+            .unwrap();
+        let services = services.with_knowledge_index_factory(Arc::new(move |_| Ok(index.clone())));
+        assert!(migrate_canonical_at(&paths, &store, &services).is_err());
+        assert_eq!(store.active_long_term_items().unwrap().len(), 1);
+        assert!(!paths.knowledge_index_db().exists());
+        assert!(!std::fs::read_to_string(paths.memory_md())
+            .unwrap_or_default()
+            .contains("Do not restore"));
+    }
+
+    #[test]
     fn migrate_canonical_deduplicates_retires_and_reindexes() {
         let paths = test_paths();
         paths.ensure_dirs().expect("ensure paths");
@@ -475,7 +532,14 @@ mod canonical_migration_tests {
         seed_memory(&store, "long_term", "  User prefers concise replies.  ");
         seed_memory(&store, "short_term", "Temporary task state.");
 
-        let result = migrate_canonical_at(&paths, &store).expect("migrate canonical memory");
+        let index = Arc::new(
+            blockcell_storage::KnowledgeIndex::open(&paths.base.join("selected.db")).unwrap(),
+        );
+        let selected = index.clone();
+        let services = blockcell_host_services::local_filesystem_services()
+            .with_knowledge_index_factory(Arc::new(move |_| Ok(selected.clone())));
+        let result =
+            migrate_canonical_at(&paths, &store, &services).expect("migrate canonical memory");
 
         assert_eq!(result.migrated, 1);
         assert_eq!(result.deduplicated, 1);
@@ -501,8 +565,7 @@ mod canonical_migration_tests {
             .expect("query short-term");
         assert_eq!(short_term.len(), 1);
 
-        let index = blockcell_storage::KnowledgeIndex::open(&paths.knowledge_index_db())
-            .expect("open knowledge index");
+        assert!(!paths.knowledge_index_db().exists());
         assert_eq!(
             index
                 .search("concise", 10)
@@ -511,7 +574,9 @@ mod canonical_migration_tests {
             1
         );
 
-        let rerun = migrate_canonical_at(&paths, &store).expect("rerun migration");
+        let services = services
+            .with_knowledge_index_factory(Arc::new(|_| panic!("empty migration opened index")));
+        let rerun = migrate_canonical_at(&paths, &store, &services).expect("rerun migration");
         assert_eq!(rerun.migrated, 0);
         assert_eq!(rerun.deduplicated, 0);
         assert_eq!(rerun.retired, 0);

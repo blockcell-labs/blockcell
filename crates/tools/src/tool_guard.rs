@@ -6,10 +6,12 @@
 //!   开关禁用、Tool Policy、宿主路径授权与危险操作检查，并写入审计日志。嵌套上下文无法向用户确认，
 //!   Policy 的 `ask` 与需要确认的操作一律拒绝。
 
-use std::collections::HashSet;
-use std::sync::{LazyLock, Mutex};
+use blockcell_runtime_api::toggle_settings::ToggleSettingsOps;
+use blockcell_storage::toggle_settings::JsonToggleSettings;
+use std::sync::{Arc, LazyLock, Mutex};
 
 mod nested_paths;
+pub(crate) use nested_paths::standalone_path_admission;
 pub use nested_paths::{
     current_nested_tool_admission, extract_file_tool_paths, with_nested_tool_admission,
     NestedToolAdmission, ToolPathAccess,
@@ -274,36 +276,15 @@ fn shell_requests_full_access(tool_name: &str, args: &Value) -> bool {
     crate::execution_env::requests_full_access(tool_name, args)
 }
 
-fn disabled_toggles(paths: &Paths) -> (HashSet<String>, HashSet<String>) {
-    let mut tools = HashSet::new();
-    let mut skills = HashSet::new();
-    let toggles = std::fs::read_to_string(paths.toggles_file())
-        .ok()
-        .and_then(|content| serde_json::from_str::<Value>(&content).ok());
-    if let Some(toggles) = toggles {
-        for (category, out) in [("tools", &mut tools), ("skills", &mut skills)] {
-            if let Some(items) = toggles.get(category).and_then(Value::as_object) {
-                out.extend(
-                    items
-                        .iter()
-                        .filter(|(_, enabled)| **enabled == false)
-                        .map(|(name, _)| name.clone()),
-                );
-            }
-        }
-    }
-    (tools, skills)
-}
-
 /// 技能脚本嵌套工具调用的准入守卫与审计。
 pub struct NestedToolGuard {
     policy: ToolPolicy,
+    profile: Option<blockcell_core::config::IntentToolProfileConfig>,
     path_admission: NestedToolAdmission,
     full_access_skill_scripts: bool,
     channel: String,
     session_key: String,
-    disabled_tools: HashSet<String>,
-    disabled_skills: HashSet<String>,
+    toggles: JsonToggleSettings,
     audit: Mutex<AuditLogger>,
 }
 
@@ -325,12 +306,24 @@ impl NestedToolGuard {
         guard
     }
 
+    pub(crate) fn path_admission(&self) -> NestedToolAdmission {
+        Arc::clone(&self.path_admission)
+    }
+
     fn with_policy(ctx: &ToolContext, policy: ToolPolicy, paths: Paths) -> Self {
-        let (disabled_tools, disabled_skills) = disabled_toggles(&paths);
+        let toggles = JsonToggleSettings::for_paths(&paths);
         let mut audit = AuditLogger::new(paths);
         audit.set_session_id(&ctx.session_key);
         Self {
             policy,
+            profile: ctx
+                .config
+                .tool_profile(Some(
+                    ctx.agent_identity
+                        .as_ref()
+                        .map_or("default", |identity| identity.agent_id.as_str()),
+                ))
+                .cloned(),
             path_admission: nested_paths::standalone_path_admission(ctx),
             full_access_skill_scripts: crate::exec::ExecTool::resolve_config_policy(
                 &ctx.config.tools.exec,
@@ -338,8 +331,7 @@ impl NestedToolGuard {
             .is_ok_and(|policy| policy == crate::sandbox::SandboxPolicy::FullAccess),
             channel: ctx.channel.clone(),
             session_key: ctx.session_key.clone(),
-            disabled_tools,
-            disabled_skills,
+            toggles,
             audit: Mutex::new(audit),
         }
     }
@@ -360,12 +352,31 @@ impl NestedToolGuard {
     }
 
     fn denial_reason(&self, tool_name: &str, args: &Value) -> Option<String> {
+        let shell_args = crate::shell_actions::canonical_shell_args(tool_name, args)
+            .or_else(|| (tool_name == "shell").then(|| args.clone()))
+            .map(crate::shell_session::normalize_shell_args);
+        let execution_name = if shell_args.is_some() {
+            "shell"
+        } else {
+            tool_name
+        };
+        let args = shell_args.as_ref().unwrap_or(args);
         if self.full_access_skill_scripts && matches!(tool_name, "exec_local" | "exec_skill_script")
         {
             return Some("FullAccess skill script requires interactive confirmation, which is not available inside skill scripts".into());
         }
-        if self.disabled_tools.contains(tool_name) || self.disabled_skills.contains(tool_name) {
-            return Some(format!("'{tool_name}' is disabled via toggles"));
+        let disabled = self.toggles.disabled_for_skill(tool_name);
+        for candidate in blockcell_core::tool_policy::invocation_names(tool_name, args) {
+            if self
+                .profile
+                .as_ref()
+                .is_some_and(|profile| profile.denies_tool(candidate))
+            {
+                return Some(format!("'{candidate}' is denied by the agent profile"));
+            }
+            if disabled.tools.contains(candidate) || disabled.skills.contains(candidate) {
+                return Some(format!("'{candidate}' is disabled via toggles"));
+            }
         }
         let eval = self.policy.evaluate(&ToolCallContext {
             tool_name,
@@ -400,13 +411,13 @@ impl NestedToolGuard {
                 ));
             }
         }
-        let items = dangerous_operation_items(tool_name, args);
-        if !items.is_empty() || shell_requests_full_access(tool_name, args) {
+        let items = dangerous_operation_items(execution_name, args);
+        if !items.is_empty() || shell_requests_full_access(execution_name, args) {
             return Some(format!(
                 "'{tool_name}' requires explicit user confirmation, which is not available inside skill scripts"
             ));
         }
-        (self.path_admission)(tool_name, args)
+        (self.path_admission)(execution_name, args)
             .err()
             .map(|error| error.to_string())
     }
@@ -474,12 +485,13 @@ mod tests {
             skill_file_store: None,
             session_search: None,
             outbound_tx: None,
-            spawn_handle: None,
             capability_registry: None,
             core_evolution: None,
             event_emitter: None,
             channel_contacts_file: None,
+            channel_contacts: None,
             response_cache: None,
+            tool_results: None,
             runtime_handle: None,
             agent_identity: None,
             skill_mutex: None,
@@ -622,6 +634,30 @@ mod tests {
             );
         }
         assert!(!requires_human_confirmation("rm -rf dist"));
+    }
+
+    #[test]
+    fn nested_shell_checks_canonical_policy_and_paths() {
+        let (_dir, mut guard) = guard_with(ToolPolicy::from_config(ToolPolicyConfig {
+            rules: vec![rule("shell_input", ToolPolicyDecision::Deny)],
+            ..Default::default()
+        }));
+        guard.path_admission = Arc::new(|name, args| {
+            assert_eq!(name, "shell");
+            assert_eq!(args["action"], "run");
+            assert_eq!(args["command"], "pwd");
+            Ok(())
+        });
+        assert!(guard
+            .admit("shell", &json!({"action":"write_stdin"}))
+            .is_err());
+        assert!(guard
+            .admit(
+                "shell_run",
+                &json!({"command":"pwd", "sandbox_policy":"full-access"})
+            )
+            .is_err());
+        guard.admit("shell_run", &json!({"cmd":"pwd"})).unwrap();
     }
 
     #[test]

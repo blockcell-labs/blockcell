@@ -77,6 +77,8 @@ The self-evolution pipeline is fixed to the full validation flow:
 #[derive(Debug, Clone)]
 pub struct Paths {
     pub base: PathBuf,
+    activity_lock: PathBuf,
+    agent_namespace: Option<String>,
     /// Override for workspace directory, sourced from config `agents.defaults.workspace`.
     /// When set, `workspace()` returns this path instead of `base/workspace`.
     workspace_override: Option<PathBuf>,
@@ -88,6 +90,8 @@ impl Paths {
             .map(|h| h.join(".blockcell"))
             .unwrap_or_else(|| PathBuf::from(".blockcell"));
         Self {
+            activity_lock: base.join(".host-activity.lock"),
+            agent_namespace: None,
             base,
             workspace_override: None,
         }
@@ -95,6 +99,8 @@ impl Paths {
 
     pub fn with_base(base: PathBuf) -> Self {
         Self {
+            activity_lock: base.join(".host-activity.lock"),
+            agent_namespace: None,
             base,
             workspace_override: None,
         }
@@ -104,6 +110,8 @@ impl Paths {
     /// 适用于工具执行上下文，其中 base 和 workspace 可能因配置而不同。
     pub fn with_base_and_workspace(base: PathBuf, workspace: PathBuf) -> Self {
         Self {
+            activity_lock: base.join(".host-activity.lock"),
+            agent_namespace: None,
             base,
             workspace_override: Some(workspace),
         }
@@ -169,15 +177,25 @@ impl Paths {
         }
         // 命名 agent 使用独立的工作空间（base/agents/<id>/workspace），
         // 不继承根级别的 workspace_override。
-        let directory_name = if is_safe_agent_directory_name(agent_id) {
-            agent_id.to_string()
-        } else {
-            format!("agent-{}", stable_hash_session_key(agent_id))
-        };
         Self {
-            base: self.base.join("agents").join(directory_name),
+            base: self
+                .base
+                .join("agents")
+                .join(agent_directory_name(agent_id)),
+            activity_lock: self.activity_lock.clone(),
+            agent_namespace: Some(stable_hash_session_key(agent_id)),
             workspace_override: None,
         }
+    }
+
+    pub fn agent_namespace(&self) -> Option<&str> {
+        self.agent_namespace.as_deref()
+    }
+
+    /// Process activity and binary transitions share the root lock, including
+    /// named agents whose data and workspace directories are separate.
+    pub fn activity_lock_file(&self) -> PathBuf {
+        self.activity_lock.clone()
     }
 
     pub fn workspace(&self) -> PathBuf {
@@ -476,6 +494,14 @@ impl Paths {
             }
         }
         Ok(())
+    }
+}
+
+pub(crate) fn agent_directory_name(agent_id: &str) -> String {
+    if is_safe_agent_directory_name(agent_id) {
+        agent_id.to_string()
+    } else {
+        format!("agent-{}", stable_hash_session_key(agent_id))
     }
 }
 

@@ -71,12 +71,6 @@ impl Tool for SpawnTool {
     }
 
     async fn execute(&self, ctx: ToolContext, params: Value) -> Result<Value> {
-        let spawn_handle = ctx.spawn_handle.as_ref().ok_or_else(|| {
-            Error::Tool(
-                "No spawn handle available. Subagent spawning is not configured.".to_string(),
-            )
-        })?;
-
         // ===== 检查 spawn 权限（防御性检查，与 AgentTool 保持一致） =====
         if !ctx.can_spawn_subagent() {
             return Ok(json!({
@@ -91,7 +85,7 @@ impl Tool for SpawnTool {
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty());
 
-        if let Some(skill) = skill_name {
+        let (task, label) = if let Some(skill) = skill_name {
             // Skill-based spawn: pass only the skill name plus user-facing query text.
             // The subagent runtime then routes through the normal unified skill kernel.
             let skill_params = params.get("params").cloned().unwrap_or(json!({}));
@@ -113,42 +107,84 @@ impl Tool for SpawnTool {
             {
                 task = format!("{}\n[additional context]: {}", task, extra);
             }
-            spawn_handle.spawn(&task, label, &ctx.channel, &ctx.chat_id, None)
+            (task, label)
         } else {
             let task = params["task"].as_str().unwrap_or("");
             let label = params
                 .get("label")
                 .and_then(|v| v.as_str())
                 .unwrap_or("subagent");
-            spawn_handle.spawn(task, label, &ctx.channel, &ctx.chat_id, None)
-        }
+            (task.to_owned(), label)
+        };
+        let runtime = ctx
+            .runtime_handle
+            .as_ref()
+            .ok_or_else(|| Error::Tool("Subagent provider unavailable".into()))?;
+        let handle = runtime
+            .subagents()
+            .spawn(
+                blockcell_runtime_api::subagent::SubagentRequest::independent(task, label.into()),
+            )
+            .await?;
+        Ok(json!({"task_id": handle.id(), "label": label, "status": "running"}))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::SpawnHandle;
     use blockcell_core::Config;
+    use blockcell_runtime_api::subagent::*;
     use serde_json::json;
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
 
-    struct CaptureSpawnHandle {
+    #[derive(Clone)]
+    struct CaptureProvider {
         captured_task: Arc<Mutex<Option<String>>>,
     }
 
-    impl SpawnHandle for CaptureSpawnHandle {
-        fn spawn(
-            &self,
-            task: &str,
-            _label: &str,
-            _origin_channel: &str,
-            _origin_chat_id: &str,
-            _agent_type: Option<&str>,
-        ) -> Result<Value> {
-            *self.captured_task.lock().expect("capture lock") = Some(task.to_string());
-            Ok(json!({ "ok": true }))
+    impl blockcell_runtime_api::RuntimeHandle for CaptureProvider {
+        fn subagents(&self) -> Arc<dyn SubagentProvider> {
+            Arc::new(self.clone())
+        }
+        fn context_window_snapshot(&self, _: &str) -> blockcell_core::ContextWindowSnapshot {
+            unreachable!()
+        }
+    }
+
+    #[async_trait]
+    impl SubagentProvider for CaptureProvider {
+        fn name(&self) -> &'static str {
+            "capture"
+        }
+        async fn spawn(&self, request: SubagentRequest) -> Result<Box<dyn SubagentHandle>> {
+            assert_eq!(request.kind, SubagentKind::Independent);
+            assert_eq!(request.permissions.tools, ToolGrant::Independent);
+            *self.captured_task.lock().unwrap() = Some(request.prompt);
+            Ok(Box::new(Captured(SubagentLineage {
+                agent_id: "task".into(),
+                parent_session_id: "session".into(),
+                parent_agent_id: None,
+            })))
+        }
+    }
+
+    struct Captured(SubagentLineage);
+    #[async_trait]
+    impl SubagentHandle for Captured {
+        fn id(&self) -> &str {
+            &self.0.agent_id
+        }
+        fn lineage(&self) -> &SubagentLineage {
+            &self.0
+        }
+        async fn status(&self) -> SubagentStatus {
+            SubagentStatus::Running
+        }
+        async fn cancel(&self) {}
+        async fn result(&self) -> Result<String> {
+            unreachable!()
         }
     }
 
@@ -205,15 +241,16 @@ mod tests {
             skill_file_store: None,
             session_search: None,
             outbound_tx: None,
-            spawn_handle: Some(Arc::new(CaptureSpawnHandle {
+            runtime_handle: Some(Arc::new(CaptureProvider {
                 captured_task: Arc::clone(&captured_task),
             })),
             capability_registry: None,
             core_evolution: None,
             event_emitter: None,
             channel_contacts_file: None,
+            channel_contacts: None,
             response_cache: None,
-            runtime_handle: None,
+            tool_results: None,
             agent_identity: Some(blockcell_core::AgentIdentity::lead(
                 "test-agent".to_string(),
                 "lead".to_string(),
@@ -266,15 +303,16 @@ mod tests {
             skill_file_store: None,
             session_search: None,
             outbound_tx: None,
-            spawn_handle: Some(Arc::new(CaptureSpawnHandle {
+            runtime_handle: Some(Arc::new(CaptureProvider {
                 captured_task: Arc::clone(&captured_task),
             })),
             capability_registry: None,
             core_evolution: None,
             event_emitter: None,
             channel_contacts_file: None,
+            channel_contacts: None,
             response_cache: None,
-            runtime_handle: None,
+            tool_results: None,
             agent_identity: Some(blockcell_core::AgentIdentity::fork_child(
                 "fork-1".to_string(),
                 "parent-session".to_string(),

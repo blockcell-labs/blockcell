@@ -1,166 +1,11 @@
 use blockcell_agent::intent::IntentToolResolver;
 use blockcell_channels::account::{channel_configured, listener_labels};
 use blockcell_core::{Config, Paths};
-use std::sync::Arc;
 
-use blockcell_tools::build_tool_registry_with_all_mcp;
-use blockcell_tools::mcp::manager::McpManager;
+use super::{agent_catalog::load_host_tools, plugin_plan::HostPluginPlan};
 use std::process::Command;
 
-const EXTERNAL_CHANNELS: [&str; 9] = [
-    "telegram", "whatsapp", "feishu", "slack", "discord", "dingtalk", "wecom", "lark", "qq",
-];
-
-fn known_account_ids(config: &Config, channel: &str) -> Vec<String> {
-    let mut ids = match channel {
-        "telegram" => config
-            .channels
-            .telegram
-            .accounts
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>(),
-        "whatsapp" => config
-            .channels
-            .whatsapp
-            .accounts
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>(),
-        "feishu" => config
-            .channels
-            .feishu
-            .accounts
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>(),
-        "slack" => config
-            .channels
-            .slack
-            .accounts
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>(),
-        "discord" => config
-            .channels
-            .discord
-            .accounts
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>(),
-        "dingtalk" => config
-            .channels
-            .dingtalk
-            .accounts
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>(),
-        "wecom" => config
-            .channels
-            .wecom
-            .accounts
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>(),
-        "lark" => config
-            .channels
-            .lark
-            .accounts
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>(),
-        "qq" => config
-            .channels
-            .qq
-            .accounts
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>(),
-        _ => Vec::new(),
-    };
-    ids.sort();
-    ids
-}
-
-fn enabled_account_ids(config: &Config, channel: &str) -> Vec<String> {
-    let mut ids = match channel {
-        "telegram" => config
-            .channels
-            .telegram
-            .accounts
-            .iter()
-            .filter(|(_, account)| account.enabled && !account.token.trim().is_empty())
-            .map(|(id, _)| id.clone())
-            .collect::<Vec<_>>(),
-        "whatsapp" => config
-            .channels
-            .whatsapp
-            .accounts
-            .iter()
-            .filter(|(_, account)| account.enabled && !account.bridge_url.trim().is_empty())
-            .map(|(id, _)| id.clone())
-            .collect::<Vec<_>>(),
-        "feishu" => config
-            .channels
-            .feishu
-            .accounts
-            .iter()
-            .filter(|(_, account)| account.enabled && !account.app_id.trim().is_empty())
-            .map(|(id, _)| id.clone())
-            .collect::<Vec<_>>(),
-        "slack" => config
-            .channels
-            .slack
-            .accounts
-            .iter()
-            .filter(|(_, account)| account.enabled && !account.bot_token.trim().is_empty())
-            .map(|(id, _)| id.clone())
-            .collect::<Vec<_>>(),
-        "discord" => config
-            .channels
-            .discord
-            .accounts
-            .iter()
-            .filter(|(_, account)| account.enabled && !account.bot_token.trim().is_empty())
-            .map(|(id, _)| id.clone())
-            .collect::<Vec<_>>(),
-        "dingtalk" => config
-            .channels
-            .dingtalk
-            .accounts
-            .iter()
-            .filter(|(_, account)| account.enabled && !account.app_key.trim().is_empty())
-            .map(|(id, _)| id.clone())
-            .collect::<Vec<_>>(),
-        "wecom" => config
-            .channels
-            .wecom
-            .accounts
-            .iter()
-            .filter(|(_, account)| account.enabled && !account.corp_id.trim().is_empty())
-            .map(|(id, _)| id.clone())
-            .collect::<Vec<_>>(),
-        "lark" => config
-            .channels
-            .lark
-            .accounts
-            .iter()
-            .filter(|(_, account)| account.enabled && !account.app_id.trim().is_empty())
-            .map(|(id, _)| id.clone())
-            .collect::<Vec<_>>(),
-        "qq" => config
-            .channels
-            .qq
-            .accounts
-            .iter()
-            .filter(|(_, account)| account.enabled && !account.app_id.trim().is_empty())
-            .map(|(id, _)| id.clone())
-            .collect::<Vec<_>>(),
-        _ => Vec::new(),
-    };
-    ids.sort();
-    ids
-}
+use blockcell_channels::account::{enabled_account_ids, known_account_ids};
 
 fn agent_owner_bindings(config: &Config, agent_id: &str) -> Vec<String> {
     let mut owners: Vec<String> = config
@@ -244,32 +89,19 @@ pub async fn run() -> anyhow::Result<()> {
 
     let config = Config::load_or_default(&paths)?;
 
-    if let Some((provider, model, source)) = active_provider_and_model(&config) {
-        let ready = provider_ready(&config, &provider);
-        if ready {
+    match provider_diagnostics(&config) {
+        Ok(entries) => {
             print_ok(
-                "API key configured",
-                &format!("Active provider: {} ({})", provider, source),
+                "Provider configuration",
+                "Usable entries (connectivity not tested)",
             );
+            print_provider_entries(&entries, "  ");
             ok_count += 1;
-        } else {
-            print_err(
-                "Active provider credentials incomplete",
-                &format!(
-                    "Provider '{}' selected by {} has no valid API key",
-                    provider, source
-                ),
-            );
+        }
+        Err(error) => {
+            print_err("No usable provider", &error.to_string());
             err_count += 1;
         }
-        println!("  Model: {} ({})", model, source);
-    } else {
-        print_err(
-            "No API key configured",
-            "Edit config.json5 to add a provider API key",
-        );
-        err_count += 1;
-        println!("  Model: {}", config.agents.defaults.model);
     }
     println!();
 
@@ -321,8 +153,8 @@ pub async fn run() -> anyhow::Result<()> {
 
     // --- 3. Tools ---
     println!("🔧 Tools");
-    let mcp_manager = Arc::new(McpManager::load(&paths).await?);
-    let registry = build_tool_registry_with_all_mcp(&config, Some(&mcp_manager)).await?;
+    let host_plan = HostPluginPlan::from_config(&config)?;
+    let (_mcp_manager, registry) = load_host_tools(&paths, &host_plan, &config).await?;
     let tool_count = registry.tool_names().len();
     print_ok(&format!("{} tools registered", tool_count), "");
     ok_count += 1;
@@ -432,7 +264,8 @@ pub async fn run() -> anyhow::Result<()> {
     ok_count += 1;
     for agent in resolved_agents {
         let agent_paths = paths.for_agent(&agent.id);
-        let (provider, model, source) = resolved_agent_active_provider_and_model(&config, &agent);
+        let mut agent_config = config.clone();
+        agent_config.agents.defaults = agent.defaults.clone();
         let mut owners = agent_owner_bindings(&config, &agent.id);
         if agent.id == "default" {
             owners.insert(
@@ -446,8 +279,16 @@ pub async fn run() -> anyhow::Result<()> {
             "    profile: {}",
             agent.intent_profile.as_deref().unwrap_or("-")
         );
-        println!("    model: {} ({})", model, source);
-        println!("    provider: {}", provider);
+        match provider_diagnostics(&agent_config) {
+            Ok(entries) => print_provider_entries(&entries, "    "),
+            Err(error) => {
+                print_err(
+                    &format!("Agent {} has no usable provider", agent.id),
+                    &error.to_string(),
+                );
+                err_count += 1;
+            }
+        }
         println!(
             "    owners: {}",
             if owners.is_empty() {
@@ -569,56 +410,13 @@ pub async fn run() -> anyhow::Result<()> {
 
     // --- 6. Channels ---
     println!("📡 Channels");
-    let ch = &config.channels;
-    check_channel(
-        &config,
-        "telegram",
-        ch.telegram.enabled,
-        channel_configured(&config, "telegram"),
-    );
-    check_channel(
-        &config,
-        "whatsapp",
-        ch.whatsapp.enabled,
-        channel_configured(&config, "whatsapp"),
-    );
-    check_channel(
-        &config,
-        "feishu",
-        ch.feishu.enabled,
-        channel_configured(&config, "feishu"),
-    );
-    check_channel(
-        &config,
-        "slack",
-        ch.slack.enabled,
-        channel_configured(&config, "slack"),
-    );
-    check_channel(
-        &config,
-        "discord",
-        ch.discord.enabled,
-        channel_configured(&config, "discord"),
-    );
-    check_channel(
-        &config,
-        "dingtalk",
-        ch.dingtalk.enabled,
-        channel_configured(&config, "dingtalk"),
-    );
-    check_channel(
-        &config,
-        "wecom",
-        ch.wecom.enabled,
-        channel_configured(&config, "wecom"),
-    );
-    check_channel(
-        &config,
-        "lark",
-        ch.lark.enabled,
-        channel_configured(&config, "lark"),
-    );
-    for channel in EXTERNAL_CHANNELS {
+    for channel in host_plan.selected_channels() {
+        check_channel(
+            &config,
+            channel,
+            blockcell_channels::account::channel_enabled(&config, channel),
+            channel_configured(&config, channel),
+        );
         if let Some(bindings) = config.channel_account_owners.get(channel) {
             let known_accounts = known_account_ids(&config, channel);
             for (account_id, owner) in bindings {
@@ -644,7 +442,7 @@ pub async fn run() -> anyhow::Result<()> {
             }
         }
 
-        if config.is_external_channel_enabled(channel) {
+        if blockcell_channels::account::channel_enabled(&config, channel) {
             match config.resolve_channel_owner(channel) {
                 Some(owner) => {
                     print_ok(
@@ -800,69 +598,38 @@ fn check_channel(config: &Config, name: &str, enabled: bool, configured: bool) {
     }
 }
 
-fn provider_ready(config: &Config, provider: &str) -> bool {
-    if provider == "ollama" {
-        return true;
+#[cfg(test)]
+mod provider_diagnostics_tests {
+    use super::*;
+
+    #[test]
+    fn diagnostics_only_report_constructible_pool_entries() {
+        let mut config = Config::default();
+        config.agents.defaults.model_pool = serde_json::from_value(serde_json::json!([
+            {"provider":"missing", "model":"invalid", "priority":1, "weight":1},
+            {"provider":"", "model":"ollama/local-model", "priority":2, "weight":1}
+        ]))
+        .unwrap();
+        let entries = provider_diagnostics(&config).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].provider, "ollama");
+        assert_eq!(entries[0].model, "ollama/local-model");
+        config.agents.defaults.model_pool.truncate(1);
+        assert!(provider_diagnostics(&config).is_err());
     }
-    config
-        .providers
-        .get(provider)
-        .map(|p| !blockcell_core::config::is_placeholder_api_key(&p.api_key))
-        .unwrap_or(false)
 }
 
-fn resolved_agent_active_provider_and_model(
+fn provider_diagnostics(
     config: &Config,
-    agent: &blockcell_core::config::ResolvedAgentConfig,
-) -> (String, String, &'static str) {
-    if let Some(entry) = agent
-        .defaults
-        .model_pool
-        .iter()
-        .min_by(|a, b| a.priority.cmp(&b.priority).then(b.weight.cmp(&a.weight)))
-    {
-        return (entry.provider.clone(), entry.model.clone(), "modelPool");
-    }
+) -> anyhow::Result<Vec<blockcell_providers::PoolEntryStatus>> {
+    Ok(blockcell_providers::create_provider_pool(config)?.status_summary())
+}
 
-    if let Some(provider) = agent.defaults.provider.clone() {
-        return (provider, agent.defaults.model.clone(), "agent/defaults");
-    }
-
-    if let Some((provider, _)) = config.get_api_key() {
-        return (
-            provider.to_string(),
-            agent.defaults.model.clone(),
-            "auto-selected",
+fn print_provider_entries(entries: &[blockcell_providers::PoolEntryStatus], indent: &str) {
+    for entry in entries {
+        println!(
+            "{indent}model: {} / provider: {} (priority: {}, weight: {})",
+            entry.model, entry.provider, entry.priority, entry.weight
         );
     }
-
-    ("-".to_string(), agent.defaults.model.clone(), "unresolved")
-}
-
-fn active_provider_and_model(config: &Config) -> Option<(String, String, &'static str)> {
-    if let Some(entry) = config
-        .agents
-        .defaults
-        .model_pool
-        .iter()
-        .min_by(|a, b| a.priority.cmp(&b.priority).then(b.weight.cmp(&a.weight)))
-    {
-        return Some((entry.provider.clone(), entry.model.clone(), "modelPool"));
-    }
-
-    if let Some(provider) = config.agents.defaults.provider.as_ref() {
-        return Some((
-            provider.clone(),
-            config.agents.defaults.model.clone(),
-            "agents.defaults",
-        ));
-    }
-
-    config.get_api_key().map(|(name, _)| {
-        (
-            name.to_string(),
-            config.agents.defaults.model.clone(),
-            "auto-selected",
-        )
-    })
 }

@@ -1,4 +1,7 @@
 use super::*;
+use blockcell_runtime_api::audit::{AuditEvent, ToolCallAudit};
+use blockcell_runtime_api::session_event::{NewSessionEvent, SessionEventKind};
+use std::path::Path;
 
 /// 运行 Forked Agent
 ///
@@ -68,6 +71,30 @@ pub async fn run_forked_agent(
         ));
     }
 
+    // Observed invocations must retain their host-selected backends. Missing
+    // inputs cannot authorize constructing a local filesystem implementation.
+    let audit_sink = if let Some(observation) = params.observation.as_ref() {
+        let sink = params.audit_sink.clone().ok_or_else(|| {
+            ForkedAgentError::ToolError("Observed fork requires a host-supplied audit sink".into())
+        })?;
+        sink.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .set_session_id(&observation.session_key);
+        Some(sink)
+    } else {
+        None
+    };
+
+    let session_event_log = if params.observation.is_some() {
+        Some(params.session_event_log.clone().ok_or_else(|| {
+            ForkedAgentError::ToolError(
+                "Observed fork requires a host-supplied session event log".into(),
+            )
+        })?)
+    } else {
+        None
+    };
+
     // 构建初始消息（父消息前缀 + 子代理增量输入，避免重复插入 system message）
     let mut messages = build_initial_forked_messages(
         &params.cache_safe_params,
@@ -75,7 +102,8 @@ pub async fn run_forked_agent(
         params.system_prompt.as_deref(),
     );
 
-    inject_preloaded_skills(
+    inject_preloaded_skills_with_executor(
+        params.tool_executor.as_ref(),
         &mut messages,
         &params.skills,
         params.skills_dir.as_deref(),
@@ -241,19 +269,31 @@ pub async fn run_forked_agent(
             let _ = event_tx.send(event.to_string());
         }
 
-        if let Some(observation) = params.observation.as_ref() {
-            if let Err(error) = observation.budget.check_budget() {
-                let mut logger = blockcell_storage::AuditLogger::new(observation.paths.clone());
-                let _ = logger.log_budget_event(
-                    &observation.session_key,
-                    "exhausted",
-                    error.snapshot.usage_ratio,
-                    error.snapshot.total_tokens_used,
-                    error.snapshot.cost_used_micro_usd / 10_000,
-                );
-                return Err(ForkedAgentError::ToolError(error.message));
+        let reservation = if let (Some(observation), Some(sink)) =
+            (params.observation.as_ref(), audit_sink.as_ref())
+        {
+            match observation.budget.try_reserve_request() {
+                Ok(reservation) => Some(reservation),
+                Err(error) => {
+                    let mut logger = sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    logger.set_session_id(&observation.session_key);
+                    let _ = logger.log_budget_event(
+                        &observation.session_key,
+                        if observation.budget.is_exhausted() {
+                            "exhausted"
+                        } else {
+                            "reserved"
+                        },
+                        error.snapshot.usage_ratio,
+                        error.snapshot.total_tokens_used,
+                        error.snapshot.cost_used_micro_usd / 10_000,
+                    );
+                    return Err(ForkedAgentError::ToolError(error.message));
+                }
             }
-        }
+        } else {
+            None
+        };
         // 调用 LLM（传入过滤后的工具 schema，让 LLM 知道可以调用哪些工具）
         let provider_started = Instant::now();
         let provider_result = tokio::select! {
@@ -265,7 +305,8 @@ pub async fn run_forked_agent(
             }
             result = provider.chat(&current_messages, &filtered_tool_schemas) => result,
         };
-        if let Some(observation) = params.observation.as_ref() {
+        if let (Some(observation), Some(sink)) = (params.observation.as_ref(), audit_sink.as_ref())
+        {
             let (input, output, _, _) = provider_result
                 .as_ref()
                 .ok()
@@ -291,7 +332,7 @@ pub async fn run_forked_agent(
                     + output as f64 * entry.output_price.unwrap_or_default())
                 .ceil() as u64
             });
-            let event = blockcell_storage::AuditEvent::ProviderCall {
+            let event = AuditEvent::ProviderCall {
                 provider: served
                     .as_ref()
                     .map(|s| s.provider.clone())
@@ -317,13 +358,15 @@ pub async fn run_forked_agent(
                     .map(|error| error.provider_failure_kind().as_str().to_string()),
                 cost_known: Some(cost_known && provider_result.is_ok()),
             };
-            let mut logger = blockcell_storage::AuditLogger::new(observation.paths.clone());
+            let mut logger = sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            logger.set_session_id(&observation.session_key);
             if let Err(error) = logger.log_observed_event(&observation.session_key, event) {
                 tracing::warn!(%error, "Subagent provider audit failed");
             }
             let snapshot = observation
                 .budget
                 .record_usage(input, output, cost_micro_usd);
+            drop(reservation);
             if observation.budget.should_warn() {
                 let _ = logger.log_budget_event(
                     &observation.session_key,
@@ -496,24 +539,24 @@ pub async fn run_forked_agent(
                 }
 
                 let tool_started = Instant::now();
-                let policy_denied = params.disallowed_tools.iter().any(|name| name == tool_name)
-                    || matches!(
-                        (params.can_use_tool)(tool_name, tool_input),
-                        ToolPermission::Deny { .. }
-                    );
+                let policy_denied =
+                    !tool_in_scope(tool_name, params.tools.as_deref(), &params.disallowed_tools)
+                        || matches!(
+                            (params.can_use_tool)(tool_name, tool_input),
+                            ToolPermission::Deny { .. }
+                        );
                 // Persist attempts before execution, including rejected calls.
-                if let Some(observation) = params.observation.as_ref() {
+                if let (Some(observation), Some(writer)) =
+                    (params.observation.as_ref(), session_event_log.as_ref())
+                {
                     let mut masked = tool_input.clone();
                     blockcell_core::config::mask_secret_values(&mut masked);
-                    let writer =
-                        blockcell_storage::JsonlSessionEventLog::new(observation.paths.clone());
-                    let _ = blockcell_storage::SessionEventWriter::append(
-                        &writer,
+                    let _ = writer.append(
                         &observation.session_key,
-                        blockcell_storage::NewSessionEvent {
+                        NewSessionEvent {
                             turn_id: None,
                             step: None,
-                            kind: blockcell_storage::SessionEventKind::ToolCall,
+                            kind: SessionEventKind::ToolCall,
                             payload: json!({"tool": tool_name, "call_id": tool_call.id,
                                 "arguments": masked, "environment": "in-process", "task_id": params.task_id}),
                         },
@@ -532,23 +575,34 @@ pub async fn run_forked_agent(
                                 format!("Cancelled while executing tool '{}'", tool_name),
                             ));
                         }
-                        result = execute_forked_tool(
-                            tool_name,
-                            tool_input,
-                            &params.can_use_tool,
-                            &params.disallowed_tools,
-                            &params.memory_store,
-                            &params.memory_file_store,
-                            &params.skill_file_store,
-                            &params.skills_dir,
-                            &params.external_skills_dirs,
-                            &params.skill_mutex,
-                            &params.working_dir,
-                            &params.workspace_scope,
-                        ) => result,
+                        result = async {
+                            params.tool_executor.validate_inputs(
+                                tool_name,
+                                tool_input,
+                                &params.working_dir,
+                                &params.workspace_scope,
+                            )?;
+                            execute_forked_tool_with_executor(
+                                &params.tool_executor,
+                                tool_name,
+                                tool_input,
+                                &params.can_use_tool,
+                                &params.disallowed_tools,
+                                &params.memory_store,
+                                &params.memory_file_store,
+                                &params.skill_file_store,
+                                &params.skills_dir,
+                                &params.external_skills_dirs,
+                                &params.skill_mutex,
+                                &params.working_dir,
+                                &params.workspace_scope,
+                            ).await
+                        } => result,
                     }
                 };
-                if let Some(observation) = params.observation.as_ref() {
+                if let (Some(observation), Some(sink)) =
+                    (params.observation.as_ref(), audit_sink.as_ref())
+                {
                     let outcome = if policy_denied {
                         "rejected"
                     } else if tool_result.is_ok() {
@@ -562,43 +616,47 @@ pub async fn run_forked_agent(
                     };
                     blockcell_core::config::mask_secret_values(&mut result);
                     let duration_ms = tool_started.elapsed().as_millis() as u64;
-                    let mut logger = blockcell_storage::AuditLogger::new(observation.paths.clone());
-                    logger.set_session_id(&observation.session_key);
-                    if policy_denied {
-                        let _ = logger.log_permission_decision(
+                    // Release the audit lock before appending to the independently
+                    // supplied session event backend. Neither lock crosses await.
+                    {
+                        let mut logger =
+                            sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                        logger.set_session_id(&observation.session_key);
+                        if policy_denied {
+                            let _ = logger.log_permission_decision(
+                                tool_name,
+                                "Deny".into(),
+                                Some("subagent_permissions".into()),
+                                Some("Tool unavailable in this subagent permission scope".into()),
+                                false,
+                                &observation.session_key,
+                            );
+                        }
+                        let _ = logger.log_tool_call_audit(ToolCallAudit {
                             tool_name,
-                            "Deny".into(),
-                            Some("subagent_permissions".into()),
-                            Some("Tool unavailable in this subagent permission scope".into()),
-                            false,
-                            &observation.session_key,
-                        );
+                            params: tool_input.clone(),
+                            result: result.clone(),
+                            session_key: &observation.session_key,
+                            trace_id: params.task_id.clone(),
+                            duration_ms: Some(duration_ms),
+                            call_id: Some(tool_call.id.clone()),
+                            outcome: Some(outcome),
+                            environment: Some("in-process"),
+                        });
                     }
-                    let _ = logger.log_tool_call_audit(blockcell_storage::ToolCallAudit {
-                        tool_name,
-                        params: tool_input.clone(),
-                        result: result.clone(),
-                        session_key: &observation.session_key,
-                        trace_id: params.task_id.clone(),
-                        duration_ms: Some(duration_ms),
-                        call_id: Some(tool_call.id.clone()),
-                        outcome: Some(outcome),
-                        environment: Some("in-process"),
-                    });
-                    let writer =
-                        blockcell_storage::JsonlSessionEventLog::new(observation.paths.clone());
-                    let _ = blockcell_storage::SessionEventWriter::append(
-                        &writer,
+                    if let Some(writer) = session_event_log.as_ref() {
+                        let _ = writer.append(
                         &observation.session_key,
-                        blockcell_storage::NewSessionEvent {
+                        NewSessionEvent {
                             turn_id: None,
                             step: None,
-                            kind: blockcell_storage::SessionEventKind::ToolResult,
+                            kind: SessionEventKind::ToolResult,
                             payload: json!({"tool": tool_name, "call_id": tool_call.id, "task_id": params.task_id,
                                 "outcome": outcome, "is_error": tool_result.is_err(),
                                 "result": result, "duration_ms": duration_ms}),
                         },
                     );
+                    }
                 }
                 // 跟踪修改的文件
                 if tool_result.is_ok() {
@@ -795,7 +853,7 @@ pub async fn run_forked_agent(
         .working_dir
         .as_deref()
         .or(params.skills_dir.as_deref());
-    crate::ghost_metrics::record_fork_prompt_cache_usage_from_fork(
+    blockcell_learning::ghost_metrics::record_fork_prompt_cache_usage_from_fork(
         path_hint,
         params.fork_label,
         total_usage.input_tokens,
@@ -867,26 +925,23 @@ pub(crate) fn tool_schema_name(schema: &serde_json::Value) -> Option<&str> {
         .or_else(|| schema.get("name").and_then(|name| name.as_str()))
 }
 
+pub(super) fn tool_in_scope(name: &str, allowed: Option<&[String]>, disallowed: &[String]) -> bool {
+    allowed.is_none_or(|tools| tools.iter().any(|tool| tool == "*" || tool == name))
+        && !disallowed.iter().any(|tool| tool == name)
+}
+
 pub(crate) fn filter_tool_schemas(
     tool_schemas: &[serde_json::Value],
     allowed_tools: Option<&[String]>,
     disallowed_tools: &[String],
 ) -> Vec<serde_json::Value> {
-    let allows_all = allowed_tools
-        .map(|tools| tools.iter().any(|tool| tool == "*"))
-        .unwrap_or(true);
-
     tool_schemas
         .iter()
         .filter(|schema| {
             let Some(name) = tool_schema_name(schema) else {
                 return false;
             };
-            let allowed = allowed_tools
-                .map(|tools| allows_all || tools.iter().any(|tool| tool == name))
-                .unwrap_or(true);
-            let disallowed = disallowed_tools.iter().any(|tool| tool == name);
-            allowed && !disallowed
+            tool_in_scope(name, allowed_tools, disallowed_tools)
         })
         .cloned()
         .collect()
@@ -901,7 +956,8 @@ pub(crate) fn append_to_system_prompt(messages: &mut Vec<ChatMessage>, section: 
     }
 }
 
-pub(crate) fn inject_preloaded_skills(
+pub(crate) fn inject_preloaded_skills_with_executor(
+    executor: &dyn blockcell_runtime_api::fork_tools::ForkToolExecutor,
     messages: &mut Vec<ChatMessage>,
     skill_names: &[String],
     skills_dir: Option<&Path>,
@@ -925,21 +981,14 @@ pub(crate) fn inject_preloaded_skills(
     let mut loaded = 0usize;
 
     for skill_name in skill_names {
-        let Some(skill_dir) =
-            find_skill_dir_forked(skill_name, None, skills_dir, external_skills_dirs)
-        else {
-            tracing::warn!(skill = %skill_name, "[forked_agent] Preloaded skill not found");
-            continue;
-        };
-
-        match std::fs::read_to_string(skill_dir.join("SKILL.md")) {
-            Ok(content) => {
+        match executor.preloaded_skill_document(skill_name, skills_dir, external_skills_dirs) {
+            Ok(None) => {
+                tracing::warn!(skill = %skill_name, "[forked_agent] Preloaded skill not found");
+                continue;
+            }
+            Ok(Some(content)) => {
                 loaded += 1;
-                section.push_str(&format!(
-                    "\n### {}\n{}\n",
-                    skill_name,
-                    truncate_output(content, 8_000)
-                ));
+                section.push_str(&format!("\n### {}\n{}\n", skill_name, content));
             }
             Err(error) => {
                 tracing::warn!(
@@ -973,7 +1022,7 @@ pub(crate) async fn acquire_provider_with_retry(
     initial_delay_ms: u64,
     max_delay_ms: u64,
     abort_token: &blockcell_core::AbortToken,
-) -> Result<Arc<dyn blockcell_providers::Provider>, ForkedAgentError> {
+) -> Result<Arc<dyn blockcell_model_api::Provider>, ForkedAgentError> {
     let mut delay_ms = initial_delay_ms;
 
     for attempt in 0..max_attempts {
@@ -989,7 +1038,7 @@ pub(crate) async fn acquire_provider_with_retry(
         } else if let Some(cache_model) = preferred_cache_model {
             provider_pool.acquire_by_model(cache_model).or_else(|| {
                 if attempt == 0 {
-                    crate::ghost_metrics::record_fork_alignment_miss_from_fork(
+                    blockcell_learning::ghost_metrics::record_fork_alignment_miss_from_fork(
                         path_hint,
                         fork_label,
                         "preferred_cache_model_unavailable",
@@ -1144,4 +1193,20 @@ mod usage_tests {
             Some("Review the conversation above")
         );
     }
+}
+
+#[cfg(test)]
+pub(crate) fn inject_preloaded_skills(
+    messages: &mut Vec<ChatMessage>,
+    skill_names: &[String],
+    skills_dir: Option<&Path>,
+    external_skills_dirs: &[PathBuf],
+) {
+    inject_preloaded_skills_with_executor(
+        &blockcell_tools::fork_executor::LocalForkToolExecutor,
+        messages,
+        skill_names,
+        skills_dir,
+        external_skills_dirs,
+    )
 }

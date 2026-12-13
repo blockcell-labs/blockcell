@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use blockcell_runtime_api::summary_queue::SummaryQueuePersistenceHandle;
 use std::sync::{Arc, Mutex};
 
 use blockcell_core::system_event::{
@@ -31,7 +31,7 @@ pub struct MainSessionSummaryQueue {
     items: Arc<Mutex<Vec<SummaryItem>>>,
     max_items_before_flush: usize,
     max_age_ms: i64,
-    persistence_path: Option<Arc<PathBuf>>,
+    persistence: Option<SummaryQueuePersistenceHandle>,
 }
 
 impl MainSessionSummaryQueue {
@@ -40,41 +40,32 @@ impl MainSessionSummaryQueue {
             items: Arc::new(Mutex::new(Vec::new())),
             max_items_before_flush,
             max_age_ms,
-            persistence_path: None,
+            persistence: None,
         }
     }
 
-    pub fn with_persistence(
+    pub fn with_backend(
         max_items_before_flush: usize,
         max_age_ms: i64,
-        path: PathBuf,
+        persistence: SummaryQueuePersistenceHandle,
     ) -> std::io::Result<Self> {
-        let items = if path.exists() {
-            let content = std::fs::read(&path)?;
-            serde_json::from_slice(&content).map_err(|error| {
-                std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
-            })?
-        } else {
-            Vec::new()
-        };
+        let items = persistence.load()?;
         Ok(Self {
             items: Arc::new(Mutex::new(items)),
             max_items_before_flush,
             max_age_ms,
-            persistence_path: Some(Arc::new(path)),
+            persistence: Some(persistence),
         })
     }
 
     fn persist_locked(&self, items: &[SummaryItem]) {
-        let Some(path) = self.persistence_path.as_deref() else {
+        let Some(persistence) = self.persistence.as_deref() else {
             return;
         };
-        let persistent: Vec<&SummaryItem> = items.iter().filter(|item| item.persist).collect();
-        let result = serde_json::to_vec_pretty(&persistent)
-            .map_err(std::io::Error::other)
-            .and_then(|bytes| blockcell_core::file_store::atomic_write(path, &bytes));
-        if let Err(error) = result {
-            tracing::warn!(path = %path.display(), error = %error, "Failed to persist summary queue");
+        let persistent: Vec<SummaryItem> =
+            items.iter().filter(|item| item.persist).cloned().collect();
+        if let Err(error) = persistence.save(&persistent) {
+            tracing::warn!(error = %error, "Failed to persist summary queue");
         }
     }
 

@@ -71,18 +71,112 @@ impl AgentRuntime {
                     }
                 }
             };
-            if let Err(error) = self
-                .channel_contacts
-                .upsert(blockcell_storage::ChannelContact {
-                    channel: msg.channel.clone(),
-                    chat_id: msg.chat_id.clone(),
-                    sender_id: msg.sender_id.clone(),
-                    name: sender_name,
-                    chat_type: chat_type.to_string(),
-                    last_active: chrono::Utc::now().to_rfc3339(),
-                })
+            if let Err(error) =
+                self.channel_contacts
+                    .upsert(blockcell_runtime_api::contacts::ChannelContact {
+                        channel: msg.channel.clone(),
+                        chat_id: msg.chat_id.clone(),
+                        sender_id: msg.sender_id.clone(),
+                        name: sender_name,
+                        chat_type: chat_type.to_string(),
+                        last_active: chrono::Utc::now().to_rfc3339(),
+                    })
             {
                 tracing::warn!(error = %error, "Failed to persist channel contact");
+            }
+        }
+    }
+
+    /// Record session lifecycle and feedback before preparing its history.
+    pub(super) async fn prepare_loaded_session(
+        &mut self,
+        msg: &InboundMessage,
+        persist_session_key: &str,
+        session_metadata: &mut serde_json::Value,
+    ) {
+        // Dream session count：使用独立 marker 文件 + create_new 实现原子计数
+        // 解决 metadata save 的 TOCTOU 竞态：两个 runtime 可能同时读到 dream_counted=false，
+        // 都执行 save_with_metadata（File::create 覆盖写），导致重复递增。
+        // mark_dream_counted 使用 create_new(true) 创建独立 marker 文件，只有一个调用者能成功。
+        if self.session_store.mark_dream_counted(persist_session_key) {
+            if let Err(e) = self
+                .services
+                .dream_state(&self.paths)
+                .increment_session_count()
+                .await
+            {
+                warn!(
+                    error = %e,
+                    session_key = %persist_session_key,
+                    "[dream] 会话计数递增失败，清除 marker 以便重试"
+                );
+                self.session_store
+                    .clear_dream_counted_marker(persist_session_key);
+            }
+        }
+        if let Err(err) = self.apply_learned_skill_negative_feedback(session_metadata, msg) {
+            warn!(
+                error = %err,
+                session_key = %persist_session_key,
+                "Learned skill negative feedback handling failed"
+            );
+        }
+    }
+
+    /// Prepare loaded history before selecting tools and building the model context.
+    pub(super) fn prepare_session_history(
+        &self,
+        msg: &InboundMessage,
+        persist_session_key: &str,
+        history: &mut Vec<ChatMessage>,
+    ) {
+        // Layer 2: 时间触发的轻量压缩
+        // 检查会话最后更新时间，如果超过阈值则清理旧工具结果
+        // 注意：updated_at 存储在 session 文件外层 metadata 行中，不在 metadata 子对象内，
+        // 必须使用 load_timestamps() 而非从 session_metadata 读取
+        let time_config = TimeBasedMCConfig::from(self.config.memory.memory_system.layer2.clone());
+        if let Ok((_, Some(updated_at_str))) =
+            self.session_store.load_timestamps(persist_session_key)
+        {
+            if let Ok(updated_at) = chrono::DateTime::parse_from_rfc3339(&updated_at_str) {
+                let last_assistant_timestamp = Some(updated_at.with_timezone(&chrono::Utc));
+                let projector = HistoryProjector::new(history);
+
+                // 应用时间触发的轻量压缩
+                if let Some(compacted) = projector.time_based_microcompact(
+                    last_assistant_timestamp,
+                    None, // 主线程来源
+                    &time_config,
+                ) {
+                    tracing::info!(
+                        original_count = history.len(),
+                        compacted_count = compacted.len(),
+                        gap_threshold_minutes = time_config.gap_threshold_minutes,
+                        "[layer2] time-based microcompact applied"
+                    );
+                    *history = compacted;
+                }
+            }
+        }
+
+        // Auto-set session display name from first user message
+        if history.is_empty() {
+            if let Some(new_name) = self
+                .session_store
+                .set_session_name_if_new(persist_session_key, &msg.content)
+            {
+                if msg.channel == "ws" {
+                    if let Some(ref event_tx) = self.event_tx {
+                        let event = serde_json::json!({
+                            "type": "session_renamed",
+                            "channel": msg.channel,
+                            "agent_id": self.agent_id.clone().unwrap_or_else(|| "default".to_string()),
+                            "chat_id": msg.chat_id,
+                            "name": new_name,
+                        });
+                        let _ = event_tx.send(event.to_string());
+                    }
+                }
             }
         }
     }
@@ -122,37 +216,17 @@ impl AgentRuntime {
             let _ = tx.send(outbound).await;
         }
 
-        // Deliver to external channel if configured
-        if let Some(true) = msg.metadata.get("deliver").and_then(|v| v.as_bool()) {
-            if let (Some(channel), Some(to)) = (
-                msg.metadata.get("deliver_channel").and_then(|v| v.as_str()),
-                msg.metadata.get("deliver_to").and_then(|v| v.as_str()),
-            ) {
-                if channel == "ws" {
-                    if let Some(ref event_tx) = self.event_tx {
-                        let event = serde_json::json!({
-                            "type": "message_done",
-                            "channel": "ws",
-                            "agent_id": self.agent_id.clone().unwrap_or_else(|| "default".to_string()),
-                            "chat_id": to,
-                            "task_id": "",
-                            "content": final_response,
-                            "tool_calls": 0,
-                            "duration_ms": 0,
-                            "media": [],
-                            "background_delivery": true,
-                            "delivery_kind": "cron",
-                            "cron_kind": "reminder",
-                        });
-                        let _ = event_tx.send(event.to_string());
-                    }
-                }
-                if let Some(tx) = &self.outbound_tx {
-                    let mut outbound = OutboundMessage::new(channel, to, &final_response);
-                    outbound.account_id = msg.account_id.clone();
-                    let _ = tx.send(outbound).await;
-                }
-            }
+        if let Some((channel, to)) = resolve_cron_deliver_target(msg) {
+            self.deliver_cron_response(
+                msg,
+                &channel,
+                &to,
+                &final_response,
+                Some("reminder"),
+                None,
+                &[],
+            )
+            .await;
         }
 
         Some(final_response)

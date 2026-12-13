@@ -287,6 +287,7 @@ impl AgentRuntime {
                             HashMap::new();
                         let mut emitted_text_delta = false;
                         let mut stream_error: Option<blockcell_core::Error> = None;
+                        let mut failed_usage = None;
 
                         let first_event_timeout = std::time::Duration::from_secs(
                             self.config
@@ -325,6 +326,7 @@ impl AgentRuntime {
                                         );
                                     }
                                     match chunk {
+                                        StreamChunk::Activity => received_event = true,
                                         StreamChunk::TextDelta { delta } => {
                                             received_event = true;
                                             accumulated_content.push_str(&delta);
@@ -398,11 +400,14 @@ impl AgentRuntime {
                                                 response.tool_calls.clone(),
                                             );
 
-                                            let final_content = if !accumulated_content.is_empty() {
-                                                Some(accumulated_content.clone())
-                                            } else {
-                                                response.content.clone()
-                                            };
+                                            let final_content = response
+                                                .content
+                                                .filter(|content| !content.is_empty())
+                                                .or_else(|| {
+                                                    (!accumulated_content.is_empty()).then(|| {
+                                                        std::mem::take(&mut accumulated_content)
+                                                    })
+                                                });
 
                                             let final_reasoning =
                                                 if !accumulated_reasoning.is_empty() {
@@ -445,6 +450,18 @@ impl AgentRuntime {
                                             warn!(error = %message, "Stream error");
                                             stream_error =
                                                 Some(blockcell_core::Error::Provider(message));
+                                            break;
+                                        }
+                                        StreamChunk::RequestFailed { mut failure, usage } => {
+                                            if failure.code.as_deref() == Some("content_filter")
+                                                && !retry_policy.retry_content_filter
+                                            {
+                                                failure.kind = FailureKind::InvalidRequest;
+                                            }
+                                            failed_usage = (!usage.is_null()).then_some(usage);
+                                            stream_error = Some(
+                                                blockcell_core::Error::ProviderFailure(failure),
+                                            );
                                             break;
                                         }
                                     }
@@ -507,10 +524,15 @@ impl AgentRuntime {
                             )
                             .await;
                         }
+                        let session_key = persist_session_key_for(msg);
+                        let served = self.served_by(pool_idx);
+                        let budget_result = failed_usage.as_ref().map(|usage| {
+                            self.record_served_llm_usage(&session_key, usage, Some(&served))
+                        });
                         self.audit_provider_attempt(
-                            &persist_session_key_for(msg),
-                            &self.served_by(pool_idx),
-                            None,
+                            &session_key,
+                            &served,
+                            failed_usage.as_ref(),
                             stream_started.elapsed().as_millis() as u64,
                             Some(err.provider_failure_kind()),
                         )
@@ -520,6 +542,9 @@ impl AgentRuntime {
                             *saw_rate_limit_this_turn = true;
                         }
                         self.provider_pool.report(pool_idx, call_result);
+                        if let Some(Err(exhausted)) = budget_result {
+                            return Err(blockcell_core::Error::Provider(exhausted.message));
+                        }
                         let failure = err.provider_failure_kind();
                         last_failure = Some(failure);
                         last_error = Some(err);
@@ -589,6 +614,7 @@ impl AgentRuntime {
     }
 
     pub async fn process_message(&mut self, msg: InboundMessage) -> Result<String> {
+        self.turn = TurnState::default();
         // Wrap execution in AbortToken + AgentIdentity context so:
         // - forked sub-agents inherit cancellation via current_abort_token().child()
         // - the agent tool can check can_spawn_subagent() via current_agent_context()
@@ -601,9 +627,13 @@ impl AgentRuntime {
         let agent_loop = Arc::clone(&self.agent_loop);
         scope_agent_context(identity, async move {
             let turn_msg = msg.clone();
-            let result = scope_abort_token(abort_token, agent_loop.run(self, msg)).await;
+            let result = scope_abort_token(
+                abort_token,
+                agent_loop.run(agent_loop::TurnContext::new(self, msg)),
+            )
+            .await;
             // 无论 loop 实现如何退出（含错误提前返回），已开始的回合都必须以 turn/end 关闭。
-            if self.current_turn_id.is_some() {
+            if self.turn.id.is_some() {
                 let (final_response, error) = match &result {
                     Ok(reply) => (reply.clone(), None),
                     Err(error) => (String::new(), Some(error.to_string())),
@@ -628,7 +658,7 @@ impl AgentRuntime {
         active_msg: &InboundMessage,
     ) -> usize {
         let mut injected = 0;
-        for steer_msg in self.steering.drain() {
+        for steer_msg in self.steering.drain_for(active_msg) {
             if steer_msg.content.trim().is_empty() {
                 continue;
             }
@@ -647,6 +677,7 @@ impl AgentRuntime {
                     serde_json::json!({
                         "type": "steering_received",
                         "channel": active_msg.channel,
+                        "ws_connection_id": active_msg.metadata.get("ws_connection_id"),
                         "agent_id": self.agent_id.clone().unwrap_or_else(|| "default".to_string()),
                         "chat_id": active_msg.chat_id,
                     })

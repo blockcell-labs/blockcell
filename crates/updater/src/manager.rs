@@ -1,6 +1,7 @@
 use crate::atomic::{AtomicSwitcher, MaintenanceWindow};
 use crate::manifest::Manifest;
 use crate::verification::{HealthChecker, Sha256Verifier, SignatureVerifier};
+use blockcell_core::host_activity::HostActivityGuard;
 use blockcell_core::{Config, Error, Paths, Result};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -16,11 +17,48 @@ const MAX_MANIFEST_SIZE: usize = 1024 * 1024;
 const STAGING_METADATA_FILE: &str = "current.json";
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+#[path = "downgrade_guard.rs"]
+mod downgrade_guard;
+
+#[cfg(test)]
+#[path = "downgrade_entry_tests.rs"]
+mod downgrade_entry_tests;
+
 pub struct UpdateManager {
     config: Config,
     paths: Paths,
     client: Client,
     switcher: AtomicSwitcher,
+}
+
+struct Recovery<'a> {
+    manager: &'a UpdateManager,
+    pending: Option<crate::atomic::PendingSwitch<'a>>,
+    _activity: HostActivityGuard,
+}
+
+impl Recovery<'_> {
+    fn restore(&mut self) -> Result<()> {
+        let Some(switch) = self.pending.take() else {
+            return Ok(());
+        };
+        downgrade_guard::check(&self.manager.config, &self.manager.paths)?;
+        switch.restore()
+    }
+
+    fn commit(mut self) {
+        if let Some(switch) = self.pending.take() {
+            switch.commit();
+        }
+    }
+}
+
+impl Drop for Recovery<'_> {
+    fn drop(&mut self) {
+        if let Err(error) = self.restore() {
+            error!(%error, "Interrupted update could not be restored; backup retained");
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -173,14 +211,9 @@ impl UpdateManager {
         let staging_dir = self.staging_dir();
         std::fs::create_dir_all(&staging_dir)?;
         let staging_path = staging_dir.join(&version_file_name);
-        let temp_path = unique_temp_path(&staging_dir, "artifact");
 
-        let result: Result<PathBuf> = async {
-            let mut file = tokio::fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&temp_path)
-                .await?;
+        {
+            let (temporary, mut file) = DownloadArtifact::create(&staging_dir)?;
             let mut hasher = Sha256::new();
             let mut downloaded = 0u64;
 
@@ -227,12 +260,13 @@ impl UpdateManager {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let mut perms = std::fs::metadata(&temp_path)?.permissions();
+                let mut perms = std::fs::metadata(&temporary.path)?.permissions();
                 perms.set_mode(0o755);
-                std::fs::set_permissions(&temp_path, perms)?;
+                std::fs::set_permissions(&temporary.path, perms)?;
             }
 
-            replace_staging_file(&temp_path, &staging_path)?;
+            let _staging = self.lock_staging()?;
+            temporary.publish(&staging_path)?;
             self.persist_staged_update(&StagedUpdateMetadata {
                 version: manifest.version.clone(),
                 file_name: version_file_name,
@@ -244,15 +278,7 @@ impl UpdateManager {
                 sig: artifact.sig.clone(),
                 min_host_version: manifest.min_host_version.clone(),
             })?;
-
-            Ok(staging_path.clone())
         }
-        .await;
-
-        if result.is_err() {
-            let _ = std::fs::remove_file(&temp_path);
-        }
-        let staging_path = result?;
 
         info!(path = %staging_path.display(), "Update downloaded and verified");
 
@@ -301,6 +327,12 @@ impl UpdateManager {
             )));
         }
         Ok(format!("blockcell-{}", version))
+    }
+
+    fn lock_staging(&self) -> Result<blockcell_core::file_store::ExclusiveFileLock> {
+        Ok(blockcell_core::file_store::ExclusiveFileLock::try_acquire(
+            &self.staging_dir().join(".publish.lock"),
+        )?)
     }
 
     fn persist_staged_update(&self, metadata: &StagedUpdateMetadata) -> Result<()> {
@@ -382,6 +414,7 @@ impl UpdateManager {
 
         // 暂存文件可能在 download 与 apply 之间被破坏或替换；安装前必须重新建立
         // 文件、元数据和发布签名之间的完整信任链。
+        let _staging = self.lock_staging()?;
         let metadata = self.load_staged_update_metadata()?;
         let expected_path = self.staging_dir().join(&metadata.file_name);
         if staging_path != expected_path || version != metadata.version {
@@ -412,6 +445,11 @@ impl UpdateManager {
             self.verify_signature(&manifest, &manifest.artifacts[0])?;
         }
 
+        // Keep the exclusive lease through health checks and the entire switch
+        // or restore. Participating hosts, config writers and Cron dispatchers
+        // cannot change the safety state between its final check and replacement.
+        let activity = self.authorize_restore()?;
+
         // 1. 检查维护窗口
         let window = MaintenanceWindow::new(self.config.auto_upgrade.maintenance_window.clone());
         if !window.is_in_window() {
@@ -435,22 +473,40 @@ impl UpdateManager {
         }
         info!("Pre-switch healthcheck passed");
 
+        // Healthcheck awaits an external process. An API config save or a Cron
+        // dispatch may have occurred while it ran; re-read state at the switch.
+        downgrade_guard::check(&self.config, &self.paths)?;
+
         // 3. 原子切换
-        self.switcher.switch_to_new(staging_path, version).await?;
+        let pending = self
+            .switcher
+            .begin_switch(staging_path, version, Some(&metadata.sha256))?;
+        let mut recovery = Recovery {
+            manager: self,
+            _activity: activity,
+            pending: Some(pending),
+        };
 
         // 4. 对实际替换后的路径再次检查；若复制/权限/替换结果不可运行，立即恢复备份。
         let post_switch = HealthChecker::new(self.switcher.current_binary_path().to_path_buf())
             .check_expected_version(30, version)
-            .await?;
-        if !post_switch.passed {
+            .await;
+        if !post_switch.is_ok_and(|result| result.passed) {
             error!("Healthcheck failed after switch; rolling back");
-            self.switcher.rollback(None).await?;
+            recovery.restore().map_err(|error| {
+                Error::Validation(format!(
+                    "Post-switch healthcheck failed; rollback was not performed: {error}"
+                ))
+            })?;
             return Err(Error::Validation(
                 "Post-switch healthcheck failed; previous version restored".to_string(),
             ));
         }
 
-        self.clear_staged_update_metadata()?;
+        recovery.commit();
+        if let Err(error) = self.clear_staged_update_metadata() {
+            warn!(%error, "Update installed; staging metadata cleanup failed");
+        }
         info!("Update applied successfully. Restart required.");
 
         Ok(())
@@ -459,10 +515,17 @@ impl UpdateManager {
     pub async fn rollback(&self, version: Option<&str>) -> Result<()> {
         warn!("Rolling back to previous version");
 
+        let _activity = self.authorize_restore()?;
         self.switcher.rollback(version).await?;
 
         info!("Rollback completed. Restart required.");
         Ok(())
+    }
+
+    fn authorize_restore(&self) -> Result<HostActivityGuard> {
+        let activity = HostActivityGuard::exclusive(&self.paths)?;
+        downgrade_guard::check(&self.config, &self.paths)?;
+        Ok(activity)
     }
 
     /// 验证签名
@@ -673,6 +736,45 @@ async fn read_response_limited(
     Ok(bytes)
 }
 
+struct DownloadArtifact {
+    path: PathBuf,
+    published: bool,
+}
+
+impl DownloadArtifact {
+    fn create(directory: &Path) -> Result<(Self, tokio::fs::File)> {
+        let path = unique_temp_path(directory, "artifact");
+        let file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&path)?;
+        let temporary = Self {
+            path,
+            published: false,
+        };
+        Ok((temporary, tokio::fs::File::from_std(file)))
+    }
+
+    fn publish(mut self, destination: &Path) -> Result<()> {
+        replace_staging_file(&self.path, destination)?;
+        self.published = true;
+        Ok(())
+    }
+}
+
+impl Drop for DownloadArtifact {
+    fn drop(&mut self) {
+        if self.published {
+            return;
+        }
+        if let Err(error) = std::fs::remove_file(&self.path) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                warn!(%error, path = %self.path.display(), "Failed to remove partial download");
+            }
+        }
+    }
+}
+
 fn unique_temp_path(directory: &Path, label: &str) -> PathBuf {
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -762,6 +864,59 @@ mod tests {
             }],
             min_host_version: None,
             notes: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_partial_download_removes_only_its_own_temp_file() {
+        let temp = TempDir::new().unwrap();
+        let updater = manager(&temp);
+        let directory = updater.staging_dir();
+        std::fs::create_dir_all(&directory).unwrap();
+        let metadata = directory.join(STAGING_METADATA_FILE);
+        let staged = directory.join("blockcell-9.9.9");
+        let other = directory.join(".blockcell-artifact-other.tmp");
+        for path in [&metadata, &staged, &other] {
+            std::fs::write(path, b"existing").unwrap();
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/artifact", listener.local_addr().unwrap());
+        let update = manifest(url, b"partial download");
+        let download = tokio::spawn(async move { updater.download(&update).await });
+        let _socket = tokio::time::timeout(Duration::from_secs(5), async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            socket.read(&mut request).await.unwrap();
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\n\r\npartial")
+                .await
+                .unwrap();
+            loop {
+                if std::fs::read_dir(&directory)
+                    .unwrap()
+                    .flatten()
+                    .any(|entry| {
+                        entry
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with(".blockcell-artifact-")
+                            && entry.path() != other
+                            && entry.metadata().is_ok_and(|metadata| metadata.len() > 0)
+                    })
+                {
+                    break socket;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        download.abort();
+        assert!(download.await.unwrap_err().is_cancelled());
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 3);
+        for path in [metadata, staged, other] {
+            assert_eq!(std::fs::read(path).unwrap(), b"existing");
         }
     }
 

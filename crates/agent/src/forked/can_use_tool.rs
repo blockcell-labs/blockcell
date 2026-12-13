@@ -6,19 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// 工具权限决策
-#[derive(Debug, Clone)]
-pub enum ToolPermission {
-    /// 允许执行
-    Allow,
-    /// 拒绝执行，附带原因
-    Deny { message: String },
-}
-
-/// 工具权限检查函数类型
-///
-/// 接收工具名称和输入参数，返回权限决策。
-pub type CanUseToolFn = Arc<dyn Fn(&str, &serde_json::Value) -> ToolPermission + Send + Sync>;
+pub use blockcell_runtime_api::fork_tools::{CanUseToolFn, ToolPermission};
 
 /// 允许名单策略：只有名单内的工具可执行，其余一律拒绝。
 ///

@@ -38,62 +38,6 @@ pub enum SingleEvolutionResult {
     NotRunnable(EvolutionStatus),
 }
 
-/// Built-in tool names that should NOT trigger skill evolution.
-/// These are internal system tools — their failures are transient errors,
-/// not missing skills that can be "learned".
-const BUILTIN_TOOLS: &[&str] = &[
-    "__llm_provider__",
-    "read_file",
-    "write_file",
-    "edit_file",
-    "list_dir",
-    "exec",
-    "web_search",
-    "web_fetch",
-    "browse",
-    "message",
-    "spawn",
-    "list_tasks",
-    "cron",
-    "memory_query",
-    "memory_upsert",
-    "memory_forget",
-    "list_skills",
-    "system_info",
-    "agent_status",
-    "capability_evolve",
-    "camera_capture",
-    "app_control",
-    "file_ops",
-    "data_process",
-    "http_request",
-    "email",
-    "audio_transcribe",
-    "chart_generate",
-    "office_write",
-    "tts",
-    "ocr",
-    "image_understand",
-    "video_process",
-    "encrypt",
-    "network_monitor",
-    "knowledge_graph",
-    "stream_subscribe",
-    "alert_rule",
-    "community_hub",
-    "memory_maintenance",
-    "toggle_manage",
-    "termux_api",
-    "session_recall",
-    "exec_local",
-    "exec_skill_script",
-];
-
-/// Check if a skill name is a built-in tool (should not trigger evolution).
-pub fn is_builtin_tool(name: &str) -> bool {
-    BUILTIN_TOOLS.contains(&name)
-}
-
 /// 技能记录摘要（用于 CLI 展示）
 #[derive(Debug, Clone)]
 pub struct SkillRecordSummary {
@@ -182,6 +126,7 @@ type DeployCallback = Arc<dyn Fn(&str) + Send + Sync>;
 /// - `set_llm_provider()`: 设置 LLM provider，使 tick() 能自动驱动完整 pipeline
 #[derive(Clone)]
 pub struct EvolutionService {
+    tool_names: Arc<std::sync::RwLock<HashSet<String>>>,
     evolution: SkillEvolution,
     error_tracker: Arc<Mutex<ErrorTracker>>,
     observation_stats: Arc<Mutex<ObservationStats>>,
@@ -202,6 +147,16 @@ pub struct EvolutionService {
 }
 
 impl EvolutionService {
+    pub fn sync_tool_names(&self, snapshot: &blockcell_runtime_api::skills::SkillToolSnapshot) {
+        let mut names = self
+            .tool_names
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        names.clone_from(&snapshot.known);
+        names.extend(snapshot.available.iter().cloned());
+        names.extend(snapshot.disabled.iter().cloned());
+    }
+
     fn is_in_progress_status(status: &EvolutionStatus) -> bool {
         Self::is_pipeline_runnable_status(status)
             || matches!(*status.normalize(), EvolutionStatus::Observing)
@@ -276,7 +231,7 @@ impl EvolutionService {
         let disk_id = {
             let records_dir = self.records_dir();
             let skill_name_owned = skill_name.to_string();
-            tokio::task::spawn_blocking(move || {
+            blockcell_core::blocking::spawn_blocking(move || {
                 Self::find_in_progress_record_in_dir(&records_dir, &skill_name_owned)
             })
             .await
@@ -432,6 +387,7 @@ impl EvolutionService {
             config,
             llm_provider: None,
             deploy_callback: None,
+            tool_names: Arc::default(),
         }
     }
 
@@ -472,7 +428,13 @@ impl EvolutionService {
         }
 
         // Skip built-in tools — their failures are transient, not learnable skills
-        if is_builtin_tool(skill_name) {
+        if skill_name.contains("__")
+            || self
+                .tool_names
+                .read()
+                .unwrap_or_else(|error| error.into_inner())
+                .contains(skill_name)
+        {
             debug!(
                 skill = %skill_name,
                 "Skipping evolution for built-in tool `{}`",
@@ -703,7 +665,7 @@ impl EvolutionService {
         let _file_guard = {
             let evolution_id_owned = evolution_id.to_string();
             let root = records_root.clone();
-            match tokio::task::spawn_blocking(move || {
+            match blockcell_core::blocking::spawn_blocking(move || {
                 crate::file_owner_lock::FileOwnerLock::acquire(
                     &root,
                     "pipeline",
@@ -1334,7 +1296,7 @@ impl EvolutionService {
                 // 磁盘全量扫描属同步 IO，移出 async executor
                 let records_dir = self.records_dir();
                 let skill_name_owned = skill_name.to_string();
-                tokio::task::spawn_blocking(move || {
+                blockcell_core::blocking::spawn_blocking(move || {
                     Self::find_in_progress_record_in_dir(&records_dir, &skill_name_owned)
                 })
                 .await
@@ -1357,7 +1319,7 @@ impl EvolutionService {
             // record_observation_call 是同步 fs 读-改-写（含文件锁），不能阻塞 worker
             let evolution = self.evolution.clone();
             let evolution_id_owned = evolution_id.clone();
-            let persist_result = tokio::task::spawn_blocking(move || {
+            let persist_result = blockcell_core::blocking::spawn_blocking(move || {
                 evolution.record_observation_call(&evolution_id_owned, is_error)
             })
             .await;
@@ -1827,7 +1789,7 @@ impl EvolutionService {
     ) -> Result<crate::file_owner_lock::FileOwnerLock> {
         let records_root = self.evolution.records_dir();
         let skill_owned = skill_name.to_string();
-        tokio::task::spawn_blocking(move || {
+        blockcell_core::blocking::spawn_blocking(move || {
             crate::file_owner_lock::FileOwnerLock::acquire(&records_root, "trigger", &skill_owned)
         })
         .await

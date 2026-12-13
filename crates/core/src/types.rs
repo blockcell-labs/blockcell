@@ -18,7 +18,8 @@ impl Serialize for ToolCallRequest {
         serializer: S,
     ) -> std::result::Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
-        let mut map = serializer.serialize_map(Some(3))?;
+        let mut map =
+            serializer.serialize_map(Some(3 + usize::from(self.thought_signature.is_some())))?;
         map.serialize_entry("id", &self.id)?;
         map.serialize_entry("type", "function")?;
         map.serialize_entry(
@@ -28,6 +29,12 @@ impl Serialize for ToolCallRequest {
                 "arguments": self.arguments.to_string()
             }),
         )?;
+        if let Some(signature) = &self.thought_signature {
+            map.serialize_entry(
+                "extra_content",
+                &serde_json::json!({"google": {"thought_signature": signature}}),
+            )?;
+        }
         map.end()
     }
 }
@@ -67,8 +74,9 @@ impl<'de> Deserialize<'de> for ToolCallRequest {
                 Some(v) => v.clone(),
                 None => serde_json::Value::Object(serde_json::Map::new()),
             };
-            let thought_signature = obj
-                .get("thought_signature")
+            let thought_signature = value
+                .pointer("/extra_content/google/thought_signature")
+                .or_else(|| obj.get("thought_signature"))
                 .or_else(|| obj.get("thoughtSignature"))
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
@@ -269,10 +277,15 @@ impl ChatMessage {
 /// 流式响应的单个块
 #[derive(Debug, Clone)]
 pub enum StreamChunk {
+    Activity,
     /// 文本内容增量
-    TextDelta { delta: String },
+    TextDelta {
+        delta: String,
+    },
     /// 推理内容增量 (思考过程，如 DeepSeek reasoning)
-    ReasoningDelta { delta: String },
+    ReasoningDelta {
+        delta: String,
+    },
     /// 工具调用开始
     ToolCallStart {
         index: usize,
@@ -286,9 +299,17 @@ pub enum StreamChunk {
         delta: String,
     },
     /// 流结束，包含完整响应
-    Done { response: LLMResponse },
+    Done {
+        response: LLMResponse,
+    },
     /// 错误
-    Error { message: String },
+    Error {
+        message: String,
+    },
+    RequestFailed {
+        failure: crate::ProviderFailure,
+        usage: serde_json::Value,
+    },
 }
 
 /// 用于累积工具调用参数的辅助结构

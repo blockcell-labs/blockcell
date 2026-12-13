@@ -28,6 +28,12 @@ const PREFETCHABLE_TOOLS: &[&str] = &[
 /// 单批最多并发预取的调用数，避免一次性打出过多并发请求。
 const MAX_PREFETCH: usize = 8;
 
+#[derive(Default)]
+pub(super) struct PrefetchBatch {
+    pub(super) ends_at: usize,
+    pub(super) results: HashMap<String, PrefetchedToolResult>,
+}
+
 /// 预取结果：主循环命中后直接使用，跳过工具体的实际执行。
 pub(crate) struct PrefetchedToolResult {
     pub(crate) result: blockcell_core::Result<serde_json::Value>,
@@ -54,29 +60,29 @@ impl AgentRuntime {
         loop_guard: &ToolLoopGuard,
         disabled_tools: &HashSet<String>,
         disabled_skills: &HashSet<String>,
-    ) -> HashMap<String, PrefetchedToolResult> {
+    ) -> PrefetchBatch {
         // 先用廉价同步条件筛选候选；少于两个可预取调用时不预取（单个调用没有
         // 重叠收益）。门控必须在 hook 触发之前：pre-execute 事件每次调用只应
         // 出现一次，若候选不足就直接返回，避免"预取探一次、管线拒一次"的双发。
         let mut pending_by_tool = HashMap::new();
-        let mut pending_total = 0_u32;
         let mut candidates = Vec::new();
-        for call in calls {
-            // Respect the per-step tool scope and the iteration budget: the
-            // main loop would skip/reject such calls, so prefetching them
-            // would perform real I/O whose result is thrown away.
-            let admitted = tool_names.iter().any(|name| name == &call.name)
-                && self.tool_within_capability(&call.name, &call.arguments)
-                && loop_guard.would_admit_batch(&call.name, &pending_by_tool, pending_total)
-                && self.prefetch_candidate(call, disabled_tools, disabled_skills);
-            if admitted {
-                *pending_by_tool.entry(call.name.clone()).or_insert(0) += 1;
-                pending_total = pending_total.saturating_add(1);
-                candidates.push(call);
+        for (offset, call) in calls.iter().take(MAX_PREFETCH).enumerate() {
+            if !self.prefetch_candidate(call, disabled_tools, disabled_skills)
+                || !tool_names.iter().any(|name| name == &call.name)
+                || !self.tool_within_capability(&call.name, &call.arguments)
+                || !loop_guard.would_admit_batch(&call.name, &pending_by_tool, offset as u32)
+            {
+                break;
             }
+            *pending_by_tool.entry(call.name.clone()).or_insert(0) += 1;
+            candidates.push(call);
         }
+        let mut batch = PrefetchBatch {
+            ends_at: candidates.len().max(1).min(calls.len()),
+            results: HashMap::new(),
+        };
         if candidates.len() < 2 {
-            return HashMap::new();
+            return batch;
         }
 
         let session_key = persist_session_key_for(msg);
@@ -100,12 +106,9 @@ impl AgentRuntime {
                 continue;
             }
             eligible.push((call.id.clone(), call.name.clone(), args));
-            if eligible.len() >= MAX_PREFETCH {
-                break;
-            }
         }
         if eligible.is_empty() {
-            return HashMap::new();
+            return batch;
         }
 
         let futures = eligible.into_iter().map(|(id, name, args)| {
@@ -128,10 +131,11 @@ impl AgentRuntime {
             }
         });
 
-        futures::future::join_all(futures)
+        batch.results = futures::future::join_all(futures)
             .await
             .into_iter()
-            .collect()
+            .collect();
+        batch
     }
 
     /// 廉价同步前置：白名单 + 未被禁用。

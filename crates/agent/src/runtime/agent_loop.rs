@@ -11,12 +11,58 @@ use blockcell_core::{InboundMessage, Result};
 
 use super::AgentRuntime;
 
+pub struct TurnContext<'runtime> {
+    runtime: &'runtime mut AgentRuntime,
+    message: InboundMessage,
+}
+
+impl<'runtime> TurnContext<'runtime> {
+    pub(super) fn new(runtime: &'runtime mut AgentRuntime, message: InboundMessage) -> Self {
+        Self { runtime, message }
+    }
+
+    pub fn message(&self) -> &InboundMessage {
+        &self.message
+    }
+
+    pub fn loop_name(&self) -> &'static str {
+        self.runtime.agent_loop_name()
+    }
+
+    pub fn cancelled(&self) -> bool {
+        self.runtime.abort_token.is_cancelled()
+    }
+
+    pub fn drain_steering(
+        &mut self,
+        messages: &mut Vec<blockcell_core::types::ChatMessage>,
+        history: &mut Vec<blockcell_core::types::ChatMessage>,
+    ) -> usize {
+        self.runtime
+            .drain_steering_messages(messages, history, &self.message)
+    }
+
+    pub fn budget(&self) -> blockcell_core::budget::BudgetSnapshot {
+        self.runtime
+            .budget_tracker_for_session(&super::persist_session_key_for(&self.message))
+            .snapshot()
+    }
+
+    pub fn track_background(&mut self, task: tokio::task::JoinHandle<()>) {
+        self.runtime.background_task_handles.push(task);
+    }
+
+    pub async fn run_default(self) -> Result<String> {
+        self.runtime.process_message_inner(self.message).await
+    }
+}
+
 #[async_trait]
 pub trait AgentLoop: Send + Sync {
     fn name(&self) -> &'static str;
 
     /// 处理一条入站消息并返回最终回复。调用前 runtime 已建立 AbortToken 与 AgentIdentity 上下文。
-    async fn run(&self, runtime: &mut AgentRuntime, msg: InboundMessage) -> Result<String>;
+    async fn run(&self, turn: TurnContext<'_>) -> Result<String>;
 }
 
 /// 默认 loop：Input Claim → Context Build → (PreStep → Model Request → Tool Dispatch → Result Commit)* → Turn Close。
@@ -28,7 +74,7 @@ impl AgentLoop for DefaultLoop {
         "default"
     }
 
-    async fn run(&self, runtime: &mut AgentRuntime, msg: InboundMessage) -> Result<String> {
-        runtime.process_message_inner(msg).await
+    async fn run(&self, turn: TurnContext<'_>) -> Result<String> {
+        turn.run_default().await
     }
 }

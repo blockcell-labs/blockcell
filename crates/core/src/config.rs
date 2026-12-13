@@ -18,7 +18,11 @@ pub use memory::*;
 
 pub mod agent;
 pub use agent::*;
+pub mod plugins;
+pub use plugins::PluginSelection;
 pub mod gateway;
+#[cfg(test)]
+mod plugin_selection_tests;
 pub use gateway::*;
 pub mod ghost;
 pub use ghost::*;
@@ -42,6 +46,8 @@ fn default_memory_vector_table() -> String {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Config {
+    #[serde(default, skip_serializing_if = "PluginSelection::is_default")]
+    pub plugins: PluginSelection,
     #[serde(default)]
     pub providers: HashMap<String, ProviderConfig>,
     #[serde(default)]
@@ -121,124 +127,14 @@ const MAX_CRON_TICK_INTERVAL_SECS: u64 = 3600;
 
 impl Default for Config {
     fn default() -> Self {
-        let mut providers = HashMap::new();
-        providers.insert(
-            "openrouter".to_string(),
-            ProviderConfig {
-                api_key: String::new(),
-                api_base: Some("https://openrouter.ai/api/v1".to_string()),
-                proxy: None,
-                api_type: "openai".to_string(),
-            },
-        );
-        providers.insert("anthropic".to_string(), ProviderConfig::default());
-        providers.insert("openai".to_string(), ProviderConfig::default());
-        providers.insert("deepseek".to_string(), ProviderConfig::default());
-        providers.insert(
-            "groq".to_string(),
-            ProviderConfig {
-                api_key: String::new(),
-                api_base: Some("https://api.groq.com/openai/v1".to_string()),
-                proxy: None,
-                api_type: "openai".to_string(),
-            },
-        );
-        providers.insert("zhipu".to_string(), ProviderConfig::default());
-        providers.insert(
-            "vllm".to_string(),
-            ProviderConfig {
-                api_key: PLACEHOLDER_API_KEY.to_string(),
-                api_base: Some("http://localhost:8000/v1".to_string()),
-                proxy: None,
-                api_type: "openai".to_string(),
-            },
-        );
-        providers.insert(
-            "gemini".to_string(),
-            ProviderConfig {
-                api_key: String::new(),
-                api_base: Some(
-                    "https://generativelanguage.googleapis.com/v1beta/openai".to_string(),
-                ),
-                proxy: None,
-                api_type: "openai".to_string(),
-            },
-        );
-        providers.insert(
-            "kimi".to_string(),
-            ProviderConfig {
-                api_key: String::new(),
-                api_base: Some("https://api.moonshot.cn/v1".to_string()),
-                proxy: None,
-                api_type: "openai".to_string(),
-            },
-        );
-        providers.insert(
-            "xai".to_string(),
-            ProviderConfig {
-                api_key: String::new(),
-                api_base: Some("https://api.x.ai/v1".to_string()),
-                proxy: None,
-                api_type: "openai".to_string(),
-            },
-        );
-        providers.insert(
-            "mistral".to_string(),
-            ProviderConfig {
-                api_key: String::new(),
-                api_base: Some("https://api.mistral.ai/v1".to_string()),
-                proxy: None,
-                api_type: "openai".to_string(),
-            },
-        );
-        providers.insert(
-            "minimax".to_string(),
-            ProviderConfig {
-                api_key: String::new(),
-                api_base: Some("https://api.minimaxi.com/anthropic".to_string()),
-                proxy: None,
-                api_type: "anthropic".to_string(),
-            },
-        );
-        providers.insert(
-            "qwen".to_string(),
-            ProviderConfig {
-                api_key: String::new(),
-                api_base: Some("https://dashscope.aliyuncs.com/compatible-mode/v1".to_string()),
-                proxy: None,
-                api_type: "openai".to_string(),
-            },
-        );
-        providers.insert(
-            "glm".to_string(),
-            ProviderConfig {
-                api_key: String::new(),
-                api_base: Some("https://api.z.ai/api/paas/v4".to_string()),
-                proxy: None,
-                api_type: "openai".to_string(),
-            },
-        );
-        providers.insert(
-            "siliconflow".to_string(),
-            ProviderConfig {
-                api_key: String::new(),
-                api_base: Some("https://api.siliconflow.cn/v1".to_string()),
-                proxy: None,
-                api_type: "openai".to_string(),
-            },
-        );
-        providers.insert(
-            "ollama".to_string(),
-            ProviderConfig {
-                api_key: "ollama".to_string(),
-                api_base: Some("http://localhost:11434".to_string()),
-                proxy: None,
-                api_type: "ollama".to_string(),
-            },
-        );
+        let providers = PROVIDER_PRESETS
+            .iter()
+            .map(|preset| (preset.name.to_owned(), ProviderConfig::from(preset)))
+            .collect();
 
         Self {
             providers,
+            plugins: PluginSelection::default(),
             budget: BudgetConfig::default(),
             memory: MemoryConfig::default(),
             network: NetworkConfig::default(),
@@ -851,8 +747,19 @@ fn parse_config_with_legacy_channels(content: &str, path: Option<&Path>) -> Resu
     serde_json::from_value(value).map_err(Into::into)
 }
 
-pub fn write_raw_validated_config_json5(path: &Path, content: &str) -> Result<Config> {
+pub fn write_raw_validated_config_json5(
+    path: &Path,
+    content: &str,
+    validate_host: impl FnOnce(&Config) -> Result<()>,
+) -> Result<Config> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let _activity =
+        crate::host_activity::HostActivityGuard::shared(&Paths::with_base(parent.to_owned()))?;
     let config = validate_config_json5_file(path, content)?;
+    validate_host(&config)?;
     write_text_atomic_durable(path, content)?;
     Ok(config)
 }
@@ -860,26 +767,9 @@ pub fn write_raw_validated_config_json5(path: &Path, content: &str) -> Result<Co
 /// Detect system timezone using iana-time-zone crate.
 /// Returns None if detection fails (will fall back to UTC in calling code).
 fn detect_system_timezone() -> Option<String> {
-    match iana_time_zone::get_timezone() {
-        Ok(tz) if !tz.is_empty() => {
-            // Validate the detected timezone is a valid IANA timezone
-            if tz.parse::<chrono_tz::Tz>().is_ok() {
-                tracing::info!(timezone = %tz, "Detected system timezone");
-                Some(tz)
-            } else {
-                tracing::warn!(timezone = %tz, "Detected timezone is not a valid IANA timezone, falling back to UTC");
-                None
-            }
-        }
-        Ok(_) => {
-            tracing::debug!("System timezone detection returned empty string, using UTC");
-            None
-        }
-        Err(e) => {
-            tracing::debug!(error = %e, "Failed to detect system timezone, using UTC");
-            None
-        }
-    }
+    iana_time_zone::get_timezone()
+        .ok()
+        .filter(|timezone| timezone.parse::<chrono_tz::Tz>().is_ok())
 }
 
 impl Config {
@@ -888,96 +778,15 @@ impl Config {
         validate_config_json5_file(path, &content)
     }
 
-    /// Load config from file, or create default if not exists.
-    /// Also ensures default_timezone and cron_tick_interval_secs are set,
-    /// updating the config file if necessary.
     pub fn load_or_default(paths: &Paths) -> Result<Self> {
-        let config_path = paths.config_file();
-
-        let config = if config_path.exists() {
-            Self::load(&config_path)?
-        } else {
-            // New config: detect system timezone once
-            let detected_tz = detect_system_timezone();
-            if let Some(ref tz) = detected_tz {
-                tracing::info!(timezone = %tz, "Detected system timezone for new config");
-            }
-            Self {
-                default_timezone: detected_tz,
-                ..Default::default()
-            }
+        let path = paths.config_file();
+        let mut config = match std::fs::read_to_string(&path) {
+            Ok(content) => validate_config_json5_file(&path, &content)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(error) => return Err(error.into()),
         };
-
-        // Check if we need to update the config file with missing fields
-        let mut needs_save = config.default_timezone.is_none() && config_path.exists();
-
-        // Ensure openclawSkillEnabled field exists in config file
-        if config_path.exists() {
-            if let Ok(raw) = std::fs::read_to_string(&config_path) {
-                if !raw.contains("openclawSkillEnabled") {
-                    tracing::info!("Adding missing openclawSkillEnabled field to config");
-                    needs_save = true;
-                }
-                // Ensure loadAllTools field exists in intentRouter (if present)
-                if raw.contains("intentRouter") && !raw.contains("loadAllTools") {
-                    tracing::info!("Adding missing loadAllTools field to intentRouter config");
-                    needs_save = true;
-                }
-                // Ensure log config section exists
-                if !raw.contains("\"log\"") && !raw.contains("log:") {
-                    tracing::info!("Adding missing log config section to config");
-                    needs_save = true;
-                } else {
-                    // log section exists, check for missing fields
-                    if !raw.contains("consoleEnabled") {
-                        tracing::info!(
-                            "Adding missing consoleEnabled field to log config (default: true)"
-                        );
-                        needs_save = true;
-                    }
-                    if !raw.contains("fileEnabled") {
-                        tracing::info!(
-                            "Adding missing fileEnabled field to log config (default: false)"
-                        );
-                        needs_save = true;
-                    }
-                    if !raw.contains("level") {
-                        tracing::info!("Adding missing level field to log config (default: info)");
-                        needs_save = true;
-                    }
-                }
-                // Ensure memorySystem config section exists
-                if !raw.contains("memorySystem") {
-                    tracing::info!(
-                        "Adding missing memorySystem config section to config (7-layer memory thresholds)"
-                    );
-                    needs_save = true;
-                }
-            }
-        }
-
-        // Detect timezone if not set (only for existing configs with missing field)
-        let config = if config.default_timezone.is_none() {
-            // Only reached for existing configs with missing default_timezone
-            let detected_tz = detect_system_timezone();
-            if let Some(ref tz) = detected_tz {
-                tracing::info!(timezone = %tz, "Setting detected timezone in config");
-            }
-            Config {
-                default_timezone: detected_tz,
-                ..config
-            }
-        } else {
-            config
-        };
-
-        // Save if we added missing fields
-        if needs_save || !config_path.exists() {
-            if let Err(e) = config.save(&config_path) {
-                tracing::warn!(error = %e, "Failed to save updated config file");
-            } else {
-                tracing::info!(path = %config_path.display(), "Config file updated with missing fields");
-            }
+        if config.default_timezone.is_none() {
+            config.default_timezone = detect_system_timezone();
         }
 
         // Validate memorySystem config and log warnings (non-fatal)
@@ -991,7 +800,24 @@ impl Config {
 
     /// Apply the same semantic checks to startup and every configuration write.
     pub fn validate(&self) -> Result<()> {
+        plugins::validate(self)?;
+        let mut directories = std::collections::HashMap::new();
+        for id in self
+            .known_agent_ids()
+            .into_iter()
+            .filter(|id| id != "default")
+        {
+            let directory = crate::paths::agent_directory_name(&id);
+            #[cfg(any(target_os = "macos", windows))]
+            let directory = directory.to_ascii_lowercase();
+            if let Some(other) = directories.insert(directory, id.clone()) {
+                return Err(crate::Error::Config(format!(
+                    "Agents {other:?} and {id:?} resolve to the same data directory"
+                )));
+            }
+        }
         tools::ApprovalPolicy::parse(self.tools.exec.approval_policy.as_deref())?;
+        self.tools.exec.shell_policy()?;
 
         for (scope, pool) in std::iter::once(("defaults", &self.agents.defaults.model_pool)).chain(
             self.agents
@@ -1047,6 +873,20 @@ impl Config {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
+        self.save_checked(path, |_| Ok(()))
+    }
+
+    pub fn save_checked(
+        &self,
+        path: &Path,
+        validate_host: impl FnOnce(&Config) -> Result<()>,
+    ) -> Result<()> {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let _activity =
+            crate::host_activity::HostActivityGuard::shared(&Paths::with_base(parent.to_owned()))?;
         self.validate()?;
         let mut next = serde_json::to_value(self)?;
         let mut comments = String::new();
@@ -1058,7 +898,8 @@ impl Config {
             }
         }
         comments.push_str(&stringify_json5_pretty(&next)?);
-        validate_config_json5_file(path, &comments)?;
+        let candidate = validate_config_json5_file(path, &comments)?;
+        validate_host(&candidate)?;
         write_text_atomic_durable(path, &comments)
     }
 
@@ -1068,27 +909,21 @@ impl Config {
     /// configured" so that a fresh install does not report the local `vllm`
     /// preset as an active provider. This matches the CLI's `has_key` checks.
     pub fn get_api_key(&self) -> Option<(&str, &ProviderConfig)> {
-        let priority = [
-            "openrouter",
-            "deepseek",
-            "anthropic",
-            "openai",
-            "kimi",
-            "gemini",
-            "zhipu",
-            "groq",
-            "vllm",
-            "ollama",
-        ];
-
-        for name in priority {
-            if let Some(provider) = self.providers.get(name) {
-                if !is_placeholder_api_key(&provider.api_key) {
-                    return Some((name, provider));
+        let usable = |provider: &ProviderConfig| {
+            provider.api_type != ApiType::Ollama && !is_placeholder_api_key(&provider.api_key)
+        };
+        for preset in PROVIDER_PRESETS {
+            if let Some(provider) = self.providers.get(preset.name) {
+                if usable(provider) {
+                    return Some((preset.name, provider));
                 }
             }
         }
-        None
+        self.providers
+            .iter()
+            .filter(|(_, provider)| usable(provider))
+            .min_by_key(|(name, _)| *name)
+            .map(|(name, provider)| (name.as_str(), provider))
     }
 
     pub fn get_provider(&self, name: &str) -> Option<&ProviderConfig> {
@@ -1145,23 +980,6 @@ impl Config {
             .or_else(|| self.resolve_channel_owner(channel))
     }
 
-    pub fn is_external_channel_enabled(&self, channel: &str) -> bool {
-        match channel {
-            "telegram" => self.channels.telegram.enabled,
-            "whatsapp" => self.channels.whatsapp.enabled,
-            "feishu" => self.channels.feishu.enabled,
-            "slack" => self.channels.slack.enabled,
-            "discord" => self.channels.discord.enabled,
-            "dingtalk" => self.channels.dingtalk.enabled,
-            "wecom" => self.channels.wecom.enabled,
-            "lark" => self.channels.lark.enabled,
-            "qq" => self.channels.qq.enabled,
-            "napcat" => self.channels.napcat.enabled,
-            "weixin" => self.channels.weixin.enabled,
-            _ => false,
-        }
-    }
-
     pub fn known_agent_ids(&self) -> Vec<String> {
         let mut ids = vec!["default".to_string()];
         for agent in self.agents.list.iter().filter(|agent| agent.enabled) {
@@ -1199,6 +1017,7 @@ impl Config {
 
         let mut defaults = self.agents.defaults.clone();
         if let Some(agent) = agent {
+            defaults.plugins = defaults.plugins.intersect(&agent.plugins);
             let explicit_model = agent
                 .model
                 .as_deref()
@@ -1308,6 +1127,12 @@ impl Config {
         Some(config)
     }
 
+    pub fn tool_profile(&self, agent_id: Option<&str>) -> Option<&IntentToolProfileConfig> {
+        let router = self.intent_router.as_ref()?;
+        let id = self.resolve_intent_profile_id(agent_id)?;
+        router.profiles.get(&id)
+    }
+
     pub fn resolve_intent_profile_id(&self, agent_id: Option<&str>) -> Option<String> {
         let router = self.intent_router.clone().unwrap_or_default();
 
@@ -1352,6 +1177,161 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn invalid_sandbox_policy_fails_config_validation() {
+        let mut config = Config::default();
+        config.tools.exec.sandbox_policy = Some("invalid".into());
+        assert!(config
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("sandbox_policy"));
+    }
+
+    #[test]
+    fn agent_directory_aliases_are_rejected_only_when_active() {
+        let alias = format!("agent-{}", crate::stable_hash_session_key("a/b"));
+        let mut config: Config = serde_json::from_value(serde_json::json!({"agents":{"list":[
+            {"id":"a/b", "enabled":true}, {"id":alias, "enabled":true}
+        ]}}))
+        .unwrap();
+        assert!(config
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("same data directory"));
+        config.agents.list[1].enabled = false;
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn provider_key_prefers_presets_then_custom_names_without_ollama() {
+        let mut config: Config = serde_json::from_value(serde_json::json!({"providers": {
+            "ollama": {"apiType": "openai", "apiKey": "real-key"},
+            "a-local": {"apiType": "ollama", "apiKey": "local-key"},
+            "b-empty": {"apiKey": " dummy "},
+            "z-custom": {"apiKey": "last"},
+            "c-custom": {"apiKey": "first"},
+            "openai": {"apiKey": "second"},
+            "anthropic": {"apiKey": "preferred"}
+        }}))
+        .unwrap();
+        for expected in ["anthropic", "openai", "ollama", "c-custom", "z-custom"] {
+            assert_eq!(config.get_api_key().unwrap().0, expected);
+            config.providers.remove(expected);
+        }
+        assert!(config.get_api_key().is_none());
+    }
+
+    #[test]
+    fn provider_presets_match_defaults_and_fallback_order() {
+        let config = Config::default();
+        assert_eq!(
+            PROVIDER_PRESETS
+                .iter()
+                .map(|preset| preset.name)
+                .collect::<Vec<_>>(),
+            [
+                "anthropic",
+                "openai",
+                "openrouter",
+                "deepseek",
+                "kimi",
+                "gemini",
+                "zhipu",
+                "glm",
+                "qwen",
+                "xai",
+                "mistral",
+                "minimax",
+                "groq",
+                "siliconflow",
+                "vllm",
+                "ollama"
+            ]
+        );
+        for preset in PROVIDER_PRESETS {
+            let entry = &config.providers[preset.name];
+            assert_eq!(entry.api_type, preset.api_type);
+            assert_eq!(entry.api_base.as_deref(), Some(preset.api_base));
+            assert_eq!(entry.reasoning_style, None);
+            assert_eq!(
+                preset.reasoning_style,
+                match preset.name {
+                    "deepseek" | "openrouter" => ReasoningStyle::Thinking,
+                    _ => ReasoningStyle::Disabled,
+                }
+            );
+        }
+        assert_eq!(config.providers["openai"].api_type, ApiType::OpenAI);
+        assert_eq!(
+            config.providers["gemini"].api_base.as_deref(),
+            Some("https://generativelanguage.googleapis.com/v1beta/openai")
+        );
+        assert!(provider_preset("siliconflow")
+            .unwrap()
+            .model_prefixes
+            .contains(&"moonshotai/"));
+    }
+
+    #[test]
+    fn provider_protocol_rejects_unknown_values() {
+        for value in ["gemini", "", "OpenAI", "invalid"] {
+            let raw = serde_json::json!({"providers": {"custom": {"apiType": value}}});
+            assert!(serde_json::from_value::<Config>(raw).is_err(), "{value}");
+        }
+    }
+
+    #[test]
+    fn provider_protocol_roundtrip_preserves_overrides() {
+        let path = temp_config_path("provider-protocol.json5");
+        fs::write(
+            &path,
+            r#"{providers: {
+            custom: {}, anthropic: {apiType: 'openai', apiBase: 'https://custom'},
+            openai: {apiType: 'openai_responses'}, other: {apiType: 'anthropic'},
+            local: {apiType: 'ollama', reasoningStyle: 'nvidia_nim'},
+            deepseek: {reasoningStyle: 'disabled'}, proxy: {reasoningStyle: 'thinking'}
+        }}"#,
+        )
+        .unwrap();
+        let config = Config::load(&path).unwrap();
+        config.save(&path).unwrap();
+        let loaded = Config::load(&path).unwrap();
+        assert_eq!(
+            loaded.providers["local"].reasoning_style,
+            Some(ReasoningStyle::NvidiaNim)
+        );
+        assert_eq!(
+            loaded.providers["deepseek"].reasoning_style,
+            Some(ReasoningStyle::Disabled)
+        );
+        assert_eq!(
+            loaded.providers["proxy"].reasoning_style,
+            Some(ReasoningStyle::Thinking)
+        );
+        assert!(serde_json::to_value(&loaded.providers["custom"])
+            .unwrap()
+            .get("reasoningStyle")
+            .is_none());
+        for (name, protocol) in [
+            ("custom", "openai"),
+            ("anthropic", "openai"),
+            ("openai", "openai_responses"),
+            ("other", "anthropic"),
+            ("local", "ollama"),
+        ] {
+            assert_eq!(
+                serde_json::to_value(&loaded.providers[name].api_type).unwrap(),
+                protocol
+            );
+        }
+        assert_eq!(
+            loaded.providers["anthropic"].api_base.as_deref(),
+            Some("https://custom")
+        );
+    }
+
+    #[test]
     fn validate_rejects_invalid_approval_policy() {
         let config = Config {
             tools: ToolsConfig {
@@ -1370,31 +1350,72 @@ mod tests {
     }
 
     #[test]
+    fn memory_contract_rejects_removed_keys_even_with_new_settings() {
+        for (old, mut memory) in [
+            (
+                "promptBudget",
+                serde_json::json!({"promptBudget": {"total": 50}}),
+            ),
+            (
+                "memoryRecall",
+                serde_json::json!({"memoryRecall": {"chat": false}}),
+            ),
+            (
+                "layer7",
+                serde_json::json!({"memorySystem": {"layer7": {"enabled": false}}}),
+            ),
+        ] {
+            let raw = serde_json::json!({"memory": memory});
+            let error = serde_json::from_value::<Config>(raw).unwrap_err();
+            assert!(error.to_string().contains(old), "{error}");
+            memory["knowledgeSystem"] = serde_json::json!({"memoryRecall":{"chat":true}});
+            memory["contextManagement"] = serde_json::json!({"forkedAgent":{"enabled":true}});
+            assert!(
+                validate_config_json5_str(&serde_json::json!({"memory":memory}).to_string())
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn memory_contract_defaults_have_only_canonical_paths() {
+        let memory = serde_json::to_value(Config::default().memory).unwrap();
+        assert!(memory.get("promptBudget").is_none());
+        assert!(memory.get("memoryRecall").is_none());
+        assert!(memory["memorySystem"].get("layer7").is_none());
+        assert_eq!(memory["knowledgeSystem"]["promptBudget"]["total"], 12000);
+        assert_eq!(memory["knowledgeSystem"]["memoryRecall"]["internal"], false);
+        assert_eq!(memory["contextManagement"]["forkedAgent"]["maxTurns"], 10);
+    }
+
+    #[test]
     fn memory_recall_policy_deserializes_per_mode_and_internal_channel() {
         let cfg: Config = json5::from_str(
             r#"{
                 memory: {
-                    memoryRecall: {
+                    knowledgeSystem: { memoryRecall: {
                         chat: true,
                         general: true,
                         skill: true,
                         internal: false,
-                    },
+                    }},
                 },
             }"#,
         )
         .expect("parse memory recall policy");
 
-        assert!(cfg.memory.memory_recall.chat);
-        assert!(cfg.memory.memory_recall.general);
-        assert!(cfg.memory.memory_recall.skill);
-        assert!(!cfg.memory.memory_recall.internal);
+        assert!(cfg.memory.knowledge_system.memory_recall.chat);
+        assert!(cfg.memory.knowledge_system.memory_recall.general);
+        assert!(cfg.memory.knowledge_system.memory_recall.skill);
+        assert!(!cfg.memory.knowledge_system.memory_recall.internal);
         assert!(cfg
             .memory
+            .knowledge_system
             .memory_recall
             .allows(MemoryRecallMode::Chat, "cli"));
         assert!(!cfg
             .memory
+            .knowledge_system
             .memory_recall
             .allows(MemoryRecallMode::General, "system"));
     }
@@ -1440,28 +1461,10 @@ mod tests {
     }
 
     #[test]
-    fn three_subsystem_config_prefers_new_forked_agent_over_legacy_layer7() {
-        let legacy: Config = json5::from_str(
-            r#"{
-                memory: {
-                    memorySystem: {
-                        layer7: { enabled: false, maxTurns: 6, timeoutSecs: 90 }
-                    }
-                }
-            }"#,
-        )
-        .expect("parse legacy layer7 config");
-        let legacy_effective = legacy.memory.effective_forked_agent();
-        assert!(!legacy_effective.enabled);
-        assert_eq!(legacy_effective.max_turns, 6);
-        assert_eq!(legacy_effective.timeout_secs, 90);
-
+    fn memory_subsystems_roundtrip_with_independent_defaults() {
         let modern: Config = json5::from_str(
             r#"{
                 memory: {
-                    memorySystem: {
-                        layer7: { enabled: false, maxTurns: 6, timeoutSecs: 90 }
-                    },
                     contextManagement: {
                         forkedAgent: { enabled: true, maxTurns: 12, timeoutSecs: 150 }
                     },
@@ -1474,12 +1477,13 @@ mod tests {
             }"#,
         )
         .expect("parse three subsystem config");
-        let modern_effective = modern.memory.effective_forked_agent();
+        let modern: Config = serde_json::from_value(serde_json::to_value(modern).unwrap()).unwrap();
+        let modern_effective = &modern.memory.context_management.forked_agent;
         assert!(modern_effective.enabled);
         assert_eq!(modern_effective.max_turns, 12);
         assert_eq!(modern_effective.timeout_secs, 150);
-        assert_eq!(modern.memory.effective_prompt_budget().total, 8000);
-        assert!(!modern.memory.effective_memory_recall().chat);
+        assert_eq!(modern.memory.knowledge_system.prompt_budget.total, 8000);
+        assert!(!modern.memory.knowledge_system.memory_recall.chat);
         assert!(!modern.memory.learning_system.enabled());
     }
 
@@ -1488,6 +1492,19 @@ mod tests {
             std::env::temp_dir().join(format!("blockcell-config-tests-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("create temp test dir");
         dir.join(name)
+    }
+
+    #[test]
+    fn loading_defaults_never_creates_or_reformats_the_config_file() {
+        let path = temp_config_path("config.json5");
+        let paths = Paths::with_base(path.parent().unwrap().to_owned());
+        Config::load_or_default(&paths).unwrap();
+        assert!(!path.exists());
+        let original = "{ // minimal\n plugins: { only: [] } }";
+        fs::write(&path, original).unwrap();
+        let config = Config::load_or_default(&paths).unwrap();
+        assert_eq!(config.plugins.only, Some(vec![]));
+        assert_eq!(fs::read_to_string(path).unwrap(), original);
     }
 
     #[test]
@@ -1699,12 +1716,12 @@ mod tests {
         let path = temp_config_path("r4-default-reset.json5");
         fs::write(&path, r#"{providers: {p: {apiType: 'anthropic'}}, tools: {exec: {approvalPolicy: 'workspace-auto', sandboxPolicy: 'workspace-write'}}}"#).unwrap();
         let mut config = Config::load(&path).unwrap();
-        config.providers.get_mut("p").unwrap().api_type = "openai".into();
+        config.providers.get_mut("p").unwrap().api_type = ApiType::OpenAI;
         config.tools.exec.approval_policy = None;
         config.tools.exec.sandbox_policy = None;
         config.save(&path).unwrap();
         let loaded = Config::load(&path).unwrap();
-        assert_eq!(loaded.providers["p"].api_type, "openai");
+        assert_eq!(loaded.providers["p"].api_type, ApiType::OpenAI);
         assert!(loaded.tools.exec.approval_policy.is_none());
         assert!(loaded.tools.exec.sandbox_policy.is_none());
     }
@@ -1723,7 +1740,7 @@ mod tests {
         .unwrap();
         Config::load(&path).unwrap().save(&path).unwrap();
         let raw = parse_json5_value_preserving_env(&fs::read_to_string(path).unwrap()).unwrap();
-        assert!(raw["providers"]["p"].get("apiType").is_none());
+        assert_eq!(raw["providers"]["p"]["apiType"], "openai");
         assert!(raw["agents"]["defaults"].get("routingStrategy").is_none());
         assert!(raw["agents"]["defaults"].get("reasoningEffort").is_none());
         assert!(raw["tools"]["exec"].get("approvalPolicy").is_none());
@@ -1757,7 +1774,7 @@ mod tests {
             assert!(config.save(&path).is_err(), "typed save accepted {invalid}");
             assert_eq!(fs::read(&path).unwrap(), sentinel);
             assert!(
-                write_raw_validated_config_json5(&path, invalid).is_err(),
+                write_raw_validated_config_json5(&path, invalid, |_| Ok(())).is_err(),
                 "raw save accepted {invalid}"
             );
             assert_eq!(fs::read(&path).unwrap(), sentinel);
@@ -1983,7 +2000,7 @@ mod tests {
 }"#;
         let cfg: Config = serde_json::from_str(raw).unwrap();
         assert_eq!(cfg.resolve_channel_owner("telegram"), Some("chat"));
-        assert!(cfg.is_external_channel_enabled("telegram"));
+        assert!(cfg.channels.telegram.enabled);
         assert_eq!(
             cfg.channels.telegram.default_account_id.as_deref(),
             Some("default")

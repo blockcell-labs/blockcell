@@ -1,12 +1,12 @@
+#[cfg(test)]
 use std::path::Path;
-use std::time::Duration;
 
 use async_trait::async_trait;
+use blockcell_runtime_api::audit::{AuditEvent, AuditSinkFactory};
 use glob::Pattern;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::process::Command;
-use tracing::{info, warn};
+use tracing::warn;
 
 use crate::runtime_kernel::{
     AgentEvent, AgentEventContext, AgentEventListener, EventDecision, ListenerSpec,
@@ -65,12 +65,8 @@ pub struct HookContext {
     pub cwd: String,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct HookResult {
-    pub success: bool,
-    pub output: String,
-    pub error: Option<String>,
-}
+use blockcell_runtime_api::host_resources::HookExecutorHandle;
+pub use blockcell_runtime_api::host_resources::HookResult;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HooksFileConfig {
@@ -84,48 +80,72 @@ fn default_version() -> u32 {
     1
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct HookManager {
     hooks: Vec<HookConfig>,
-    audit_paths: Option<blockcell_core::Paths>,
+    executor: Option<HookExecutorHandle>,
+    audit: Option<(blockcell_core::Paths, AuditSinkFactory)>,
+}
+
+impl std::fmt::Debug for HookManager {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("HookManager")
+            .field("hooks", &self.hooks)
+            .field("audit_paths", &self.audit.as_ref().map(|(paths, _)| paths))
+            .finish_non_exhaustive()
+    }
 }
 
 impl HookManager {
-    pub fn new(hooks: Vec<HookConfig>) -> Self {
+    pub fn with_executor(hooks: Vec<HookConfig>, executor: HookExecutorHandle) -> Self {
         Self {
             hooks,
-            audit_paths: None,
+            executor: Some(executor),
+            audit: None,
         }
     }
 
+    #[cfg(test)]
+    pub fn new(hooks: Vec<HookConfig>) -> Self {
+        Self::with_executor(
+            hooks,
+            std::sync::Arc::new(blockcell_host_services::resources::LocalHookExecutor),
+        )
+    }
+
+    #[cfg(test)]
     pub fn load(config_file: &Path) -> Self {
-        if !config_file.exists() {
-            return Self::default();
-        }
-
-        match std::fs::read_to_string(config_file) {
-            Ok(content) => match serde_yaml::from_str::<HooksFileConfig>(&content) {
-                Ok(config) => {
-                    info!(hooks = config.hooks.len(), "Loaded hook configuration");
-                    Self {
-                        hooks: config.hooks,
-                        audit_paths: None,
-                    }
-                }
-                Err(error) => {
-                    warn!(path = %config_file.display(), error = %error, "Failed to parse hook configuration");
-                    Self::default()
-                }
-            },
-            Err(error) => {
-                warn!(path = %config_file.display(), error = %error, "Failed to read hook configuration");
-                Self::default()
-            }
-        }
+        let hooks = std::fs::read_to_string(config_file)
+            .ok()
+            .and_then(|text| serde_yaml::from_str::<HooksFileConfig>(&text).ok())
+            .map(|config| config.hooks)
+            .unwrap_or_default();
+        Self::new(hooks)
     }
 
-    pub fn with_audit_paths(mut self, paths: blockcell_core::Paths) -> Self {
-        self.audit_paths = Some(paths);
+    /// Unit-test local backend; production callers provide an audit factory.
+    #[cfg(test)]
+    #[cfg(test)]
+    pub fn with_audit_paths(self, paths: blockcell_core::Paths) -> Self {
+        self.with_audit_sink_factory(
+            paths,
+            std::sync::Arc::new(|paths| {
+                std::sync::Arc::new(std::sync::Mutex::new(Box::new(
+                    blockcell_storage::AuditLogger::new(paths.clone()),
+                )))
+            }),
+        )
+    }
+
+    /// Retain the host factory without constructing a sink until a hook matches.
+    /// The factory must return an independent mutable sink on each call.
+    pub fn with_audit_sink_factory(
+        mut self,
+        paths: blockcell_core::Paths,
+        factory: AuditSinkFactory,
+    ) -> Self {
+        self.audit = Some((paths, factory));
         self
     }
 
@@ -164,10 +184,11 @@ impl HookManager {
                     warn!(event = hook.event.as_str(), session_id = %ctx.session_id,
                         tool = ?ctx.tool_name, duration_ms, timed_out, "Hook execution failed");
                 }
-                if let Some(paths) = self.audit_paths.as_ref() {
+                if let Some((paths, factory)) = self.audit.as_ref() {
                     let paths = paths.clone();
+                    let factory = factory.clone();
                     let session_key = ctx.session_id.clone();
-                    let event = blockcell_storage::AuditEvent::HookExecution {
+                    let event = AuditEvent::HookExecution {
                         session_key: session_key.clone(),
                         hook_event: hook.event.as_str().to_string(),
                         tool_name: ctx.tool_name.clone(),
@@ -176,9 +197,13 @@ impl HookManager {
                         duration_ms,
                         timestamp_ms: chrono::Utc::now().timestamp_millis(),
                     };
-                    match tokio::task::spawn_blocking(move || {
-                        blockcell_storage::AuditLogger::new(paths)
-                            .log_observed_event(&session_key, event)
+                    match blockcell_core::blocking::spawn_blocking(move || {
+                        let sink = factory(&paths);
+                        let mut sink = sink.lock().map_err(|_| {
+                            blockcell_core::Error::Storage("Hook audit sink lock poisoned".into())
+                        })?;
+                        sink.set_session_id(&session_key);
+                        sink.log_observed_event(&session_key, event)
                     })
                     .await
                     {
@@ -268,49 +293,14 @@ impl HookManager {
 
     async fn execute(&self, hook: &HookConfig, ctx: &HookContext) -> HookResult {
         let command = self.expand_command(&hook.command, ctx);
-        let timeout = Duration::from_secs_f64(hook.timeout.max(0.001));
-
-        let mut process = if cfg!(windows) {
-            let mut cmd = Command::new("cmd");
-            cmd.arg("/C").arg(&command);
-            cmd
-        } else {
-            let mut cmd = Command::new("sh");
-            cmd.arg("-c").arg(&command);
-            cmd
+        let Some(executor) = self.executor.as_ref() else {
+            return HookResult {
+                success: false,
+                output: String::new(),
+                error: Some("Hook executor is not configured".into()),
+            };
         };
-        // On timeout the future is dropped; without this the child (and any
-        // grandchildren) would keep running in the background.
-        process.kill_on_drop(true);
-
-        if !ctx.cwd.trim().is_empty() {
-            process.current_dir(&ctx.cwd);
-        }
-
-        match tokio::time::timeout(timeout, process.output()).await {
-            Ok(Ok(output)) => {
-                let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                let success = output.status.success();
-                HookResult {
-                    success,
-                    output: stdout,
-                    error: (!success)
-                        .then_some(stderr)
-                        .filter(|value| !value.is_empty()),
-                }
-            }
-            Ok(Err(error)) => HookResult {
-                success: false,
-                output: String::new(),
-                error: Some(format!("Hook exec failed: {}", error)),
-            },
-            Err(_) => HookResult {
-                success: false,
-                output: String::new(),
-                error: Some(format!("Hook timed out after {:.3}s", hook.timeout)),
-            },
-        }
+        executor.execute(&command, &ctx.cwd, hook.timeout).await
     }
 }
 
@@ -448,6 +438,67 @@ fn shell_quote(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Default)]
+    struct SelectedExecutor(std::sync::Mutex<Vec<(String, String, f64)>>);
+    #[async_trait]
+    impl blockcell_runtime_api::host_resources::HookExecutorOps for SelectedExecutor {
+        async fn execute(&self, command: &str, cwd: &str, timeout: f64) -> HookResult {
+            self.0
+                .lock()
+                .unwrap()
+                .push((command.into(), cwd.into(), timeout));
+            HookResult {
+                success: false,
+                output: String::new(),
+                error: Some("selected-executor-failure".into()),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn matched_hooks_use_selected_executor_and_keep_failure_result() {
+        let executor = std::sync::Arc::new(SelectedExecutor::default());
+        let manager = HookManager::with_executor(
+            vec![HookConfig {
+                event: HookEvent::PreToolUse,
+                command: "check {tool_name}".into(),
+                matcher: Some("write_*".into()),
+                timeout: 1.25,
+            }],
+            executor.clone(),
+        );
+        let skipped = manager
+            .fire(&HookContext {
+                event: HookEvent::PreToolUse,
+                tool_name: Some("read_file".into()),
+                ..Default::default()
+            })
+            .await;
+        assert!(skipped.is_empty());
+        assert!(executor.0.lock().unwrap().is_empty());
+        let result = manager
+            .fire(&HookContext {
+                event: HookEvent::PreToolUse,
+                tool_name: Some("write_file".into()),
+                cwd: "/selected-workspace".into(),
+                ..Default::default()
+            })
+            .await;
+        assert_eq!(result.len(), 1);
+        assert_eq!(
+            result[0].error.as_deref(),
+            Some("selected-executor-failure")
+        );
+        assert_eq!(
+            *executor.0.lock().unwrap(),
+            vec![(
+                "check write_file".into(),
+                "/selected-workspace".into(),
+                1.25
+            )]
+        );
+    }
     use serde_json::json;
     use std::fs;
     use std::time::Instant;

@@ -29,7 +29,7 @@ impl AgentRuntime {
                 / 10_000.0)
                 .ceil() as u64
         });
-        let event = blockcell_storage::AuditEvent::ProviderCall {
+        let event = blockcell_runtime_api::audit::AuditEvent::ProviderCall {
             provider: served.provider.clone(),
             model: served.model.clone(),
             input_tokens,
@@ -51,7 +51,7 @@ impl AgentRuntime {
         };
         let logger = Arc::clone(&self.audit_logger);
         let key = session_key.to_string();
-        match tokio::task::spawn_blocking(move || {
+        match blockcell_core::blocking::spawn_blocking(move || {
             logger
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -116,19 +116,11 @@ impl AgentRuntime {
     /// in the shared registry preserves both cumulative spend and the identity
     /// held by in-flight calls or child budgets; it is not an evictable cache.
     pub(crate) fn budget_tracker_for_session(&self, session_key: &str) -> BudgetTrackerHandle {
-        let mut trackers = self.budget_trackers.lock().unwrap_or_else(|poisoned| {
-            warn!("Budget tracker map mutex poisoned, recovering");
-            poisoned.into_inner()
-        });
-        trackers
-            .entry(session_key.to_string())
-            .or_insert_with(|| {
-                Arc::new(BudgetTracker::with_parent(
-                    &self.config.budget,
-                    self.parent_budget.clone(),
-                ))
-            })
-            .clone()
+        self.session_state.budget_trackers.tracker(
+            session_key,
+            &self.config.budget,
+            &self.parent_budget,
+        )
     }
 
     pub(crate) fn record_context_window_estimate(
@@ -148,27 +140,25 @@ impl AgentRuntime {
             );
     }
 
-    pub(crate) fn record_llm_budget(
-        &self,
-        session_key: &str,
-        response: &LLMResponse,
-    ) -> std::result::Result<(), BudgetExhaustedError> {
-        self.record_served_llm_budget(session_key, response, None)
-    }
-
     pub(crate) fn record_served_llm_budget(
         &self,
         session_key: &str,
         response: &LLMResponse,
         served: Option<&ServedBy>,
     ) -> std::result::Result<(), BudgetExhaustedError> {
-        let (input_tokens, output_tokens) = extract_llm_usage_tokens(&response.usage);
-        let (cache_read_tokens, cache_creation_tokens) = extract_llm_cache_tokens(&response.usage);
-        crate::ghost_metrics::get_ghost_metrics(&self.paths).record_prompt_cache_usage(
-            input_tokens,
-            cache_read_tokens,
-            cache_creation_tokens,
-        );
+        self.record_served_llm_usage(session_key, &response.usage, served)
+    }
+
+    pub(crate) fn record_served_llm_usage(
+        &self,
+        session_key: &str,
+        usage: &serde_json::Value,
+        served: Option<&ServedBy>,
+    ) -> std::result::Result<(), BudgetExhaustedError> {
+        let (input_tokens, output_tokens) = extract_llm_usage_tokens(usage);
+        let (cache_read_tokens, cache_creation_tokens) = extract_llm_cache_tokens(usage);
+        blockcell_learning::ghost_metrics::get_ghost_metrics(&self.paths)
+            .record_prompt_cache_usage(input_tokens, cache_read_tokens, cache_creation_tokens);
         if input_tokens == 0 && output_tokens == 0 {
             return Ok(());
         }
@@ -266,10 +256,13 @@ impl AgentRuntime {
             },
         )
         .await;
-        if let Err(error) = self.budget_tracker_for_session(session_id).check_budget() {
-            self.audit_budget_snapshot(session_id, "exhausted", &error.snapshot);
-            return Err(blockcell_core::Error::Other(error.message));
-        }
+        let _reservation = self
+            .budget_tracker_for_session(session_id)
+            .try_reserve_request()
+            .map_err(|error| {
+                self.audit_budget_snapshot(session_id, "admission_denied", &error.snapshot);
+                blockcell_core::Error::Other(error.message)
+            })?;
         let result = if let Some((index, provider)) = self.provider_pool.acquire() {
             let served = self.served_by(index);
             let started = std::time::Instant::now();
@@ -355,7 +348,7 @@ impl AgentRuntime {
         active_skill_dir: Option<PathBuf>,
     ) -> Result<PromptSkillLoopOutput> {
         // 技能循环与主循环共用 turn 内单调递增的 step 编号；结束后恢复外层 step 为当前 step。
-        let outer_step = self.current_step;
+        let outer_step = self.turn.current_step;
         let result = Box::pin(self.run_prompt_skill_steps(
             msg,
             messages,
@@ -364,7 +357,7 @@ impl AgentRuntime {
             active_skill_dir,
         ))
         .await;
-        self.current_step = outer_step;
+        self.turn.current_step = outer_step;
         result
     }
 
@@ -486,6 +479,7 @@ impl AgentRuntime {
             current_messages.push(assistant_tool_call.clone());
             trace_messages.push(assistant_tool_call);
 
+            let mut verification_feedback = Vec::new();
             for tool_call in response.tool_calls {
                 if self
                     .tool_registry
@@ -493,7 +487,9 @@ impl AgentRuntime {
                     .is_some_and(|tool| tool.accepts_execution_annotations())
                 {
                     if let Ok(annotations) =
-                        blockcell_tools::evidence::ExecutionAnnotations::parse(&tool_call.arguments)
+                        blockcell_tool_api::evidence::ExecutionAnnotations::parse(
+                            &tool_call.arguments,
+                        )
                     {
                         if let Some(contract) = annotations.task_contract {
                             task_progress.register_contract(&contract, &self.paths.workspace());
@@ -554,12 +550,12 @@ impl AgentRuntime {
                     &tool_output.evidence,
                     matches!(tool_output.outcome, ToolOutcome::Succeeded),
                 );
-                self.last_verification_command = task_progress
+                self.turn.verification_command = task_progress
                     .last_verification
                     .as_ref()
                     .filter(|_| !task_progress.needs_verification())
                     .map(|(_, command)| command.clone());
-                self.last_verification_reason =
+                self.turn.verification_reason =
                     Some(task_progress.verification_reason().to_string());
                 tool_outcomes.push((tool_call.name.clone(), format!("{:?}", tool_output.outcome)));
                 if loop_guard.record(&tool_call, tool_call_failed(&tool_output)) {
@@ -573,7 +569,11 @@ impl AgentRuntime {
                 tool_message.name = Some(tool_call.name.clone());
                 current_messages.push(tool_message.clone());
                 trace_messages.push(tool_message);
+                if let Some(feedback) = task_progress.take_failure_feedback() {
+                    verification_feedback.push(ChatMessage::user(&feedback));
+                }
             }
+            current_messages.extend(verification_feedback);
             self.dispatch_event(
                 msg,
                 &session_id,
@@ -611,7 +611,7 @@ impl AgentRuntime {
                 super::process_message_inner::merge_verification_answer(
                     &original,
                     &final_response,
-                    revision == task_progress.revision() && !task_progress.verification_failed(),
+                    task_progress.can_reuse_answer(revision),
                     &reason,
                 )
             }
@@ -651,8 +651,7 @@ impl AgentRuntime {
         msg: &InboundMessage,
         disabled_skills: &HashSet<String>,
         classifier: &crate::intent::IntentClassifier,
-        history: &[ChatMessage],
-        session_metadata: &serde_json::Value,
+        recent_skill_name: Option<&str>,
     ) -> Result<InteractionDecision> {
         let forced_skill_name = msg
             .metadata
@@ -670,22 +669,12 @@ impl AgentRuntime {
         } else {
             vec![IntentCategory::Unknown]
         };
-        let session_skill_name = continued_skill_name(session_metadata, history);
-
         if !forced_skill_name.is_empty() {
-            let active_skill = self
-                .context_builder
-                .resolve_active_skill_by_name(
-                    forced_skill_name,
-                    disabled_skills,
-                    SkillInvocationSource::Scheduled,
-                )
-                .map(|skill| {
-                    suppress_prompt_reinjection_for_continued_skill(
-                        skill,
-                        session_skill_name.as_deref(),
-                    )
-                })?;
+            let active_skill = self.context_builder.resolve_active_skill_by_name(
+                forced_skill_name,
+                disabled_skills,
+                SkillInvocationSource::Scheduled,
+            )?;
 
             info!(
                 mode = ?InteractionMode::Skill,
@@ -716,7 +705,7 @@ impl AgentRuntime {
         info!(
             mode = ?mode,
             intents = ?chat_intents,
-            recent_skill = session_skill_name.as_deref(),
+            recent_skill = recent_skill_name,
             "Interaction mode resolved from unified entry"
         );
         Ok(InteractionDecision {
@@ -731,33 +720,43 @@ impl AgentRuntime {
         decision: &InteractionDecision,
         msg: &InboundMessage,
         persist_session_key: &str,
+        recent_skill_name: Option<&str>,
     ) -> Option<Result<String>> {
         if !matches!(decision.mode, InteractionMode::Skill) {
             return None;
         }
 
-        let skill_ctx = decision.active_skill.as_ref()?.clone();
+        let skill_ctx = decision.active_skill.as_ref()?;
         info!(
             skill = %skill_ctx.name,
             "Skill matched — entering unified skill executor"
         );
         Some(
-            self.execute_skill_for_user(&skill_ctx, msg, persist_session_key)
+            self.execute_skill_for_user(skill_ctx, msg, persist_session_key, recent_skill_name)
                 .await
                 .map(|result| result.final_response),
         )
     }
 
-    /// `skill/load` 事件，携带技能版本管理中的当前版本，便于按版本比较技能效果。
-    pub(super) fn skill_activated_event(&self, name: &str) -> AgentEvent {
-        AgentEvent::SkillActivated {
-            name: name.to_string(),
+    pub(super) async fn record_skill_activation(
+        &mut self,
+        skill: &ActiveSkillContext,
+        msg: &InboundMessage,
+        session_key: &str,
+    ) {
+        if let Some(memory_system) = self.memory_system.as_mut() {
+            memory_system.record_skill_load(&skill.name, &skill.prompt_md);
+            debug!(skill_name = %skill.name, "[layer4] Tracked skill activation for recovery");
+        }
+        let mut event = AgentEvent::SkillActivated {
+            name: skill.name.clone(),
             version: self
                 .context_builder
                 .skill_manager()
-                .and_then(|manager| manager.get(name))
+                .and_then(|manager| manager.get(&skill.name))
                 .and_then(|skill| skill.current_version.clone()),
-        }
+        };
+        self.dispatch_event(msg, session_key, &mut event).await;
     }
 
     pub(crate) async fn execute_skill_for_user(
@@ -765,20 +764,21 @@ impl AgentRuntime {
         active_skill: &ActiveSkillContext,
         msg: &InboundMessage,
         persist_session_key: &str,
+        recent_skill_name: Option<&str>,
     ) -> Result<SkillExecutionResult> {
-        // Layer 4: Track skill activation for Post-Compact recovery
-        // 在技能执行入口处追踪，覆盖手动激活和意图路由自动加载
-        if let Some(memory_system) = self.memory_system.as_mut() {
-            memory_system.record_skill_load(&active_skill.name, &active_skill.prompt_md);
-            debug!(skill_name = %active_skill.name, "[layer4] Tracked skill activation for recovery (auto-routed or manual)");
-        }
-        let mut skill_event = self.skill_activated_event(&active_skill.name);
-        self.dispatch_event(msg, persist_session_key, &mut skill_event)
+        self.ensure_session_memory_system(persist_session_key).await;
+        self.record_skill_activation(active_skill, msg, persist_session_key)
             .await;
 
         let history = self.session_store.load(persist_session_key)?;
         let (result, mut session_metadata, allowed_tools) = self
-            .run_skill_for_turn(active_skill, msg, &history, persist_session_key)
+            .run_skill_for_turn(
+                active_skill,
+                msg,
+                &history,
+                persist_session_key,
+                recent_skill_name,
+            )
             .await?;
         record_active_skill_name(&mut session_metadata, &active_skill.name);
         let mut updated_history = history;
@@ -837,7 +837,7 @@ impl AgentRuntime {
             .context_builder
             .skill_manager()
             .and_then(|manager| manager.get(&active_skill.name))
-            .map(blockcell_skills::SkillManager::build_skill_card)
+            .map(|skill| skill.card)
             .is_some_and(|card| card.supports_local_exec)
         {
             declared_tools.push("exec_skill_script".to_string());
@@ -858,6 +858,7 @@ impl AgentRuntime {
         msg: &InboundMessage,
         history: &[ChatMessage],
         session_key: &str,
+        recent_skill_name: Option<&str>,
     ) -> Result<(SkillExecutionResult, serde_json::Value, Vec<String>)> {
         let manual_mode = determine_manual_load_mode(&active_skill.name, history);
         info!(
@@ -867,8 +868,7 @@ impl AgentRuntime {
         );
 
         let mut prompt_skill = active_skill.clone();
-        prompt_skill.inject_prompt_md =
-            prompt_skill.inject_prompt_md && manual_mode.should_load_manual();
+        prompt_skill.inject_prompt_md = manual_mode.should_inject(active_skill, recent_skill_name);
 
         let allowed_tools = self.resolved_skill_tool_names(&prompt_skill);
         let (final_response, trace_messages, session_metadata) = self
@@ -951,35 +951,16 @@ impl AgentRuntime {
             }
 
             if let Some((channel, to)) = cron_deliver_target {
-                if channel == "ws" {
-                    if let Some(ref event_tx) = self.event_tx {
-                        let mut event = serde_json::json!({
-                            "type": "message_done",
-                            "channel": "ws",
-                            "agent_id": self.agent_id.clone().unwrap_or_else(|| "default".to_string()),
-                            "chat_id": to,
-                            "task_id": "",
-                            "content": final_response,
-                            "tool_calls": 0,
-                            "duration_ms": 0,
-                            "media": collected_media,
-                            "background_delivery": true,
-                            "delivery_kind": "cron",
-                            "cron_kind": "agent",
-                        });
-                        if let Some(ref rc) = reasoning_content {
-                            event["reasoning_content"] = serde_json::Value::String(rc.clone());
-                        }
-                        let _ = event_tx.send(event.to_string());
-                    }
-                }
-                if let Some(tx) = &self.outbound_tx {
-                    let mut outbound = OutboundMessage::new(&channel, &to, &final_response);
-                    outbound.account_id = msg.account_id.clone();
-                    outbound.reasoning_content = reasoning_content.clone();
-                    outbound.media = collected_media.clone();
-                    let _ = tx.send(outbound).await;
-                }
+                self.deliver_cron_response(
+                    msg,
+                    &channel,
+                    &to,
+                    &final_response,
+                    Some("agent"),
+                    reasoning_content.as_deref(),
+                    &collected_media,
+                )
+                .await;
             }
 
             return Ok(final_response.to_string());
@@ -1020,22 +1001,17 @@ impl AgentRuntime {
             }
         }
 
-        if msg.channel == "cron" {
-            if let Some(deliver) = msg.metadata.get("deliver").and_then(|v| v.as_bool()) {
-                if deliver {
-                    if let (Some(channel), Some(to)) = (
-                        msg.metadata.get("deliver_channel").and_then(|v| v.as_str()),
-                        msg.metadata.get("deliver_to").and_then(|v| v.as_str()),
-                    ) {
-                        if let Some(tx) = &self.outbound_tx {
-                            let mut outbound = OutboundMessage::new(channel, to, &final_response);
-                            outbound.account_id = msg.account_id.clone();
-                            outbound.reasoning_content = reasoning_content.clone();
-                            let _ = tx.send(outbound).await;
-                        }
-                    }
-                }
-            }
+        if let Some((channel, to)) = cron_deliver_target {
+            self.deliver_cron_response(
+                msg,
+                &channel,
+                &to,
+                &final_response,
+                None,
+                reasoning_content.as_deref(),
+                &collected_media,
+            )
+            .await;
         }
 
         Ok(final_response.to_string())

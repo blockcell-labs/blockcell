@@ -1,3 +1,4 @@
+pub mod adapter;
 pub mod audit;
 pub mod capability_provider;
 pub mod capability_versioning;
@@ -8,6 +9,7 @@ pub mod evolution;
 mod file_owner_lock;
 pub mod manager;
 pub mod openclaw_parser;
+mod progressive_index;
 pub mod service;
 pub mod versioning;
 
@@ -25,12 +27,13 @@ pub use evolution::{
     EvolutionContext, LLMProvider, SkillEvolution, SkillLayout, SkillType, TriggerReason,
 };
 pub use manager::{
-    Skill, SkillCard, SkillCommandSpec, SkillInstallSpec, SkillManager, SkillMeta, SkillSource,
-    SkillTestFixture,
+    discover_skills, load_skill_meta, Skill, SkillCard, SkillCommandSpec, SkillInstallSpec,
+    SkillManager, SkillMeta, SkillResource, SkillSource, SkillTestFixture,
 };
 pub use openclaw_parser::read_skill_description;
 pub use service::{
-    is_builtin_tool, CapabilityErrorReport, ErrorReport, EvolutionService, EvolutionServiceConfig,
+    CapabilityErrorReport, ErrorReport, EvolutionService, EvolutionServiceConfig,
     SingleEvolutionResult, SkillRecordSummary,
 };
 pub use versioning::{SkillVersion, VersionHistory, VersionManager, VersionSource};
+pub mod agent_catalog;

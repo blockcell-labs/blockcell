@@ -1,7 +1,5 @@
 use crate::factory::create_provider_with_tool_mode;
-use crate::{
-    create_evolution_provider, create_main_provider, create_provider, Provider, ProviderPool,
-};
+use crate::{create_evolution_provider, create_main_provider, create_provider, Provider};
 use blockcell_core::config::{RoutingStrategy, ToolCallMode};
 use blockcell_core::types::{ChatMessage, StreamChunk};
 use blockcell_core::Config;
@@ -37,14 +35,6 @@ fn response(api_type: &str, stream: bool) -> String {
             "anthropic" => {
                 return include_str!("../../../tests/fixtures/anthropic-native-usage.sse").into()
             }
-            "gemini" => {
-                return format!(
-                    "data: {}\n\n",
-                    json!({
-                        "candidates": [{"content": {"parts": [{"text": "ok"}]}, "finishReason": "STOP"}]
-                    })
-                )
-            }
             "ollama" => {
                 return format!(
                     "{}\n",
@@ -56,7 +46,6 @@ fn response(api_type: &str, stream: bool) -> String {
     }
     match api_type {
         "anthropic" => json!({"id": "msg_test", "content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn"}),
-        "gemini" => json!({"candidates": [{"content": {"parts": [{"text": "ok"}]}, "finishReason": "STOP"}]}),
         "ollama" => json!({"message": {"role": "assistant", "content": "ok"}, "done": true}),
         "openai_responses" => json!({"output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}], "status": "completed"}),
         _ => json!({"choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]}),
@@ -100,15 +89,11 @@ async fn r4_model_tokens_reach_every_protocol_in_chat_and_stream() {
     let cases = [
         ("openai", "openai", "/max_tokens"),
         ("anthropic", "anthropic", "/max_tokens"),
-        ("gemini", "gemini", "/generationConfig/maxOutputTokens"),
+        ("gemini", "openai", "/max_tokens"),
         ("ollama", "ollama", "/options/num_predict"),
         ("custom-openai", "openai", "/max_tokens"),
         ("custom-anthropic", "anthropic", "/max_tokens"),
-        (
-            "custom-gemini",
-            "gemini",
-            "/generationConfig/maxOutputTokens",
-        ),
+        ("custom-gemini", "openai", "/max_tokens"),
         ("custom-ollama", "ollama", "/options/num_predict"),
         ("custom-responses", "openai_responses", "/max_output_tokens"),
     ];
@@ -171,7 +156,7 @@ async fn r4_model_tokens_survive_save_reload_and_pool_build_for_two_models() {
             serialized["agents"]["defaults"]["modelPool"][1]["maxTokens"],
             2222
         );
-        let pool = ProviderPool::from_config(&loaded).unwrap();
+        let pool = crate::create_provider_pool(&loaded).unwrap();
         let (_, provider) = pool.acquire_by_model(model).unwrap();
         call(provider.as_ref(), false).await;
         servers.push((request, model, limit));
@@ -264,7 +249,7 @@ async fn r4_model_tokens_match_effective_provider_and_use_first_duplicate_only_f
                 {"model": "primary", "provider": "service", "maxTokens": 6000},
             ]),
         );
-        let pool = ProviderPool::from_config(&config).unwrap();
+        let pool = crate::create_provider_pool(&config).unwrap();
         let excluded: Vec<usize> = (0..3).filter(|candidate| *candidate != idx).collect();
         let (selected, provider) = pool
             .acquire_with_strategy_excluding(
@@ -297,7 +282,7 @@ async fn r4_model_tokens_fall_back_to_resolved_agent_then_global_default() {
             config.agents.list =
                 serde_json::from_value(json!([{"id": "ops", "maxTokens": 7777}])).unwrap();
             let resolved = config.config_for_agent(agent).unwrap();
-            let pool = ProviderPool::from_config(&resolved).unwrap();
+            let pool = crate::create_provider_pool(&resolved).unwrap();
             let (_, provider) = pool.acquire().unwrap();
             call(provider.as_ref(), false).await;
             assert_eq!(request.await.unwrap()["max_tokens"], expected);
@@ -321,12 +306,16 @@ fn r4_model_tokens_reject_zero_when_constructed_without_config_validation() {
         "zero model limit must fail before any request"
     );
     assert!(result.err().unwrap().to_string().contains("maxTokens"));
-    assert!(ProviderPool::from_config(&config).is_err());
+    assert!(crate::create_provider_pool(&config).is_err());
 }
 
 #[tokio::test]
 async fn streaming_utf8_byte_chunks_preserve_unicode_in_all_adapters() {
-    for protocol in ["openai", "anthropic", "gemini", "ollama"] {
+    for provider_name in ["openai", "anthropic", "gemini", "ollama"] {
+        let protocol = match provider_name {
+            "gemini" => "openai",
+            other => other,
+        };
         let body = match protocol {
             "openai" => format!(
                 "data: {}\n\ndata: [DONE]\n\n",
@@ -337,17 +326,13 @@ async fn streaming_utf8_byte_chunks_preserve_unicode_in_all_adapters() {
                 json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"中文🙂"}}),
                 json!({"type":"message_stop"})
             ),
-            "gemini" => format!(
-                "data: {}\n\n",
-                json!({"candidates":[{"content":{"parts":[{"text":"中文🙂"}]},"finishReason":"STOP"}]})
-            ),
             _ => format!(
                 "{}\n",
                 json!({"message":{"role":"assistant","content":"中文🙂"},"done":true})
             ),
         };
         let (url, request) = crate::test_http::serve_capture(body).await;
-        let cfg = config(protocol, protocol, &url, json!([]));
+        let cfg = config(provider_name, protocol, &url, json!([]));
         let provider = create_main_provider(&cfg).unwrap();
         let mut stream = provider
             .chat_stream(&[ChatMessage::user("hi")], &[])
@@ -357,15 +342,19 @@ async fn streaming_utf8_byte_chunks_preserve_unicode_in_all_adapters() {
         while let Some(chunk) = stream.recv().await {
             match chunk {
                 StreamChunk::Done { response } => {
-                    assert_eq!(response.content.as_deref(), Some("中文🙂"), "{protocol}");
+                    assert_eq!(
+                        response.content.as_deref(),
+                        Some("中文🙂"),
+                        "{provider_name}"
+                    );
                     done = true;
                     break;
                 }
-                StreamChunk::Error { message } => panic!("{protocol}: {message}"),
+                StreamChunk::Error { message } => panic!("{provider_name}: {message}"),
                 _ => {}
             }
         }
-        assert!(done, "{protocol}");
+        assert!(done, "{provider_name}");
         request.await.unwrap();
     }
 }

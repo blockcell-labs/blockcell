@@ -67,6 +67,14 @@ pub struct IntentToolProfileConfig {
     pub deny_tools: Vec<String>,
 }
 
+impl IntentToolProfileConfig {
+    pub fn denies_tool(&self, name: &str) -> bool {
+        self.deny_tools
+            .iter()
+            .any(|denied| denied == name || (denied == "shell" && name.starts_with("shell_")))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolBasePack {

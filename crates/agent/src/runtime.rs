@@ -2,7 +2,7 @@ use blockcell_core::config::ApprovalPolicy;
 use blockcell_core::path_policy::{resolve_for_policy, PathPolicy};
 use blockcell_core::system_event::{EventPriority, EventScope, SessionSummary, SystemEvent};
 use blockcell_core::tool_policy::{
-    PolicyEvalResult, ToolCallContext, ToolPolicy, ToolPolicyDecision,
+    effective_tool_name, PolicyEvalResult, ToolCallContext, ToolPolicy, ToolPolicyDecision,
 };
 use blockcell_core::types::{
     ChatMessage, LLMResponse, StreamChunk, ToolCallAccumulator, ToolCallRequest,
@@ -12,60 +12,66 @@ use blockcell_core::{
     BudgetTracker, BudgetTrackerHandle, Config, FailureKind, Idempotency, InboundMessage,
     OutboundMessage, Paths, RequestRetry, Result, ToolOutcome,
 };
-use blockcell_providers::{CallResult, Provider, ProviderPool, RoutingContext, ServedBy};
-use blockcell_skills::SkillCard;
-use blockcell_storage::ghost_ledger::{GhostEpisodeSource, NewGhostEpisode};
-use blockcell_storage::{AuditLogger, GhostLedger, SessionStore};
-use blockcell_tools::sandbox::{native_backend, SandboxBackend, SandboxPolicy};
-use blockcell_tools::tool_guard::{dangerous_operation_items, is_dangerous_exec_command};
-use blockcell_tools::{
+use blockcell_model_api::{CallResult, Provider, ProviderPool, RoutingContext, ServedBy};
+use blockcell_runtime_api::audit::AuditSinkHandle;
+use blockcell_runtime_api::ghost_ledger::{GhostEpisodeSource, NewGhostEpisode};
+use blockcell_runtime_api::session::{SessionStoreHandle, SessionStoreOps};
+use blockcell_runtime_api::skills::SkillCard;
+use blockcell_runtime_api::{
     CapabilityRegistryHandle, CoreEvolutionHandle, EventEmitterHandle, MemoryStoreHandle,
-    SessionSearchOps, SpawnHandle, SystemEventEmitter, TaskManagerHandle, ToolRegistry,
+    SessionSearchOps, SystemEventEmitter, TaskManagerHandle,
 };
+#[cfg(test)]
+use blockcell_storage::GhostLedger;
+#[cfg(test)]
+use blockcell_storage::SessionStore;
+use blockcell_tool_api::sandbox::{SandboxBackend, SandboxPolicy};
+use blockcell_tool_api::ToolRegistry;
 use regex::Regex;
+use services::AgentServices;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::SystemTime;
 use tokio::sync::{broadcast, mpsc};
 use tracing::{debug, error, info, warn};
 
-use crate::capability_adapter::EvolutionWorkflowStoreAdapter;
 use crate::context::{ActiveSkillContext, ContextBuilder, InteractionMode, SkillInvocationSource};
 use crate::error::{
     classify_tool_failure, dangerous_exec_denied, dangerous_file_ops_denied, disabled_skill_result,
     disabled_tool_result, is_policy_rejection, llm_exhausted_error, scoped_tool_denied_result,
     ToolFailureKind, POLICY_REJECTION_WRAP_UP_THRESHOLD,
 };
-use crate::ghost_learning::{
-    estimate_turn_complexity_score, GhostEpisodeSnapshot, GhostLearningBoundary,
-    GhostLearningBoundaryKind, GhostLearningPolicy, LearningDecision,
-};
-use crate::ghost_recall::should_inject_ghost_recall;
 use crate::history_projector::{HistoryProjector, TimeBasedMCConfig};
-use crate::hooks::{HookAdapter, HookManager};
+use crate::hooks::HookAdapter;
 use crate::intent::{IntentCategory, IntentToolResolver};
-use crate::learning_coordinator::LearningReviewReservationGuard;
-use crate::memory_event;
-use crate::memory_file_store::MemoryFileStore;
-use crate::response_cache::{cleanup_tool_results, sanitize_session_key, sanitize_tool_use_id};
 use crate::runtime_kernel::{AgentEvent, AgentEventContext, EventBus, EventDecision};
 use crate::session_metrics::{ProcessingMetrics, ScopedTimer};
 use crate::skill_executor::{determine_manual_load_mode, SkillExecutionResult};
-use crate::skill_file_store::SkillFileStore;
 use crate::skill_kernel::SkillRunMode;
-use crate::steering::{
-    ActiveConversationKey, SteeringChannel, SteeringMessage, SteeringRegistry,
-    SteeringRouteOutcome, SteeringSender,
-};
+#[cfg(test)]
+use crate::steering::SteeringMessage;
+use crate::steering::{ActiveConversationKey, SteeringChannel, SteeringRegistry, SteeringSender};
 use crate::summary_queue::MainSessionSummaryQueue;
 use crate::system_event_orchestrator::{
     HeartbeatDecision, NotificationRequest, SystemEventOrchestrator,
 };
-use crate::system_event_store::{InMemorySystemEventStore, SystemEventStoreOps};
 use crate::task_manager::{OriginScopedTaskManager, TaskManager, TaskOrigin, TaskStatus};
-use crate::token::estimate_messages_tokens;
+use blockcell_learning::ghost_learning::{
+    estimate_turn_complexity_score, GhostEpisodeSnapshot, GhostLearningBoundary,
+    GhostLearningBoundaryKind, LearningDecision,
+};
+use blockcell_learning::learning_coordinator::{LearningCoordinator, ReviewMode};
+use blockcell_memory::ghost_memory_provider::GhostMemoryProviderManager;
+use blockcell_memory::ghost_recall::should_inject_ghost_recall;
+use blockcell_memory::memory_event;
+use blockcell_memory::response_cache::{
+    cleanup_tool_results, sanitize_session_key, sanitize_tool_use_id, ResponseCache,
+};
+use blockcell_memory::token::estimate_messages_tokens;
+use blockcell_runtime_api::system_event_store::SystemEventStoreHandle;
+#[cfg(test)]
+use blockcell_storage::memory_file_store::MemoryFileStore;
 use pre_step::PreStepDecision;
 
 // 学习与记忆协调方法 — 已移至 runtime/learning.rs
@@ -75,23 +81,48 @@ pub mod path_security;
 
 // --- submodules extracted from the original monolithic runtime.rs ---
 pub mod agent_loop;
+mod background_tasks;
 mod compaction;
+#[cfg(test)]
+mod contact_query_services_tests;
+#[cfg(test)]
+mod contacts_services_tests;
 mod event_listeners;
+mod evolution;
+#[cfg(test)]
+mod file_backend_services_tests;
+#[cfg(test)]
+mod fork_audit_tests;
 mod fork_spawn;
 mod ghost_boundary;
+#[cfg(test)]
+mod ghost_execution_tests;
+#[cfg(test)]
+mod ghost_services_tests;
+#[cfg(test)]
+mod hook_audit_tests;
 mod lightweight_handle;
 mod message_dispatch;
 mod message_task;
+mod post_sampling;
 pub mod pre_step;
 mod prefetch;
 mod process_message_inner;
 mod process_message_phases;
 mod run_loop;
+pub mod services;
+#[cfg(test)]
+mod services_tests;
+#[cfg(test)]
+mod session_event_services_tests;
+mod session_state;
 mod skill_session;
 mod subagent;
 mod subagent_provider;
 mod task_progress;
 mod tool_exec;
+#[cfg(test)]
+mod tool_execution_tests;
 mod tool_pipeline;
 mod turn_flow;
 mod wiring;
@@ -100,6 +131,7 @@ pub(crate) use fork_spawn::{normalize_typed_agent_result, resolve_typed_workspac
 pub(crate) use ghost_boundary::*;
 pub use lightweight_handle::*;
 pub(crate) use message_task::*;
+use session_state::SessionState;
 pub(crate) use subagent::*;
 pub use subagent_provider::InProcessSubagentProvider;
 
@@ -179,31 +211,22 @@ impl ToolLoopGuard {
         }
         if *count > limit {
             return Err(serde_json::json!({
-                "error": format!("Tool '{}' execeeded max call limit ({}).", tool_name, limit),
+                "code": "TOOL_CALL_LIMIT_EXCEEDED",
+                "error": format!("Tool '{}' exceeded max call limit ({}).", tool_name, limit),
                 "tool": tool_name,
+                "limit": limit,
                 "hint": "Reduce repeated tool calls or adjust maxToolIterationsByTool."
             })
             .to_string());
         }
         Err(serde_json::json!({
+            "code": "TOOL_TOTAL_CALL_LIMIT_EXCEEDED",
             "error": format!("Exceeded max total tool iterations ({}).", self.global_limit),
             "tool": tool_name,
+            "limit": self.global_limit,
             "hint": "Reduce total tool calls in one turn or raise maxToolIterations."
         })
         .to_string())
-    }
-
-    /// Non-mutating counterpart of [`Self::admit`], used by the read-only
-    /// prefetch gate: a call that the loop guard would reject must not be
-    /// executed eagerly (its result would be discarded).
-    fn would_admit(&self, tool_name: &str) -> bool {
-        let limit = self
-            .limits_by_tool
-            .get(tool_name)
-            .copied()
-            .unwrap_or(self.default_limit);
-        let count = self.call_counts.get(tool_name).copied().unwrap_or(0);
-        count < limit && self.total_calls < self.global_limit
     }
 
     /// Check a candidate against the guard plus calls already reserved by a
@@ -216,9 +239,7 @@ impl ToolLoopGuard {
         pending: &HashMap<String, u32>,
         pending_total: u32,
     ) -> bool {
-        if !self.would_admit(tool_name)
-            || self.total_calls.saturating_add(pending_total) >= self.global_limit
-        {
+        if self.total_calls.saturating_add(pending_total) >= self.global_limit {
             return false;
         }
         let limit = self
@@ -276,7 +297,7 @@ pub(crate) const CORE_EXPOSURE_TOOL_NAMES: &[&str] = &[
     "shell_close",
     "tool_search",
     // MCP 渐进发现的入口：藏掉它，用户配好的 MCP 工具就没有可发现路径了。
-    blockcell_tools::mcp::search::MCP_SEARCH_TOOL_NAME,
+    blockcell_tool_api::MCP_SEARCH_TOOL_NAME,
     "activate_skill",
     "list_skills",
     "skill_view",
@@ -339,22 +360,6 @@ pub(crate) fn request_part_bytes(messages: &[ChatMessage]) -> (usize, usize, usi
     (system, user, history)
 }
 
-/// Review 模式枚举
-///
-/// 用于 NudgeEngine 触发后台 Review 时决定审查范围：
-/// - Skill: 仅审查 Skill 库
-/// - Memory: 仅审查用户记忆
-/// - Combined: 同时审查 Skill 库和用户记忆
-#[derive(Debug, Clone)]
-enum ReviewMode {
-    /// 审查 Skill 库，判断是否需要创建/修补 Skill
-    Skill,
-    /// 审查对话历史，保存用户偏好和重要信息
-    Memory,
-    /// 同时审查 Skill 库和用户记忆
-    Combined,
-}
-
 pub(crate) enum PolicyOutcome {
     Proceed,
     ProceedConfirmed,
@@ -407,145 +412,6 @@ pub struct CompactContext<'a> {
     pub chat_id: &'a str,
     /// Account ID for multi-tenant scenarios.
     pub account_id: Option<&'a str>,
-}
-
-/// Adapter that wraps a Provider to implement the skills::LLMProvider trait.
-/// This allows EvolutionService to call the LLM for code generation without
-/// depending on the full provider stack.
-struct ProviderLLMAdapter {
-    provider: Arc<dyn blockcell_providers::Provider>,
-}
-
-#[async_trait::async_trait]
-impl blockcell_skills::LLMProvider for ProviderLLMAdapter {
-    async fn generate(&self, prompt: &str) -> blockcell_core::Result<String> {
-        let messages = vec![
-            ChatMessage::system(
-                "You are a skill evolution assistant. Follow instructions precisely.",
-            ),
-            ChatMessage::user(prompt),
-        ];
-        let response = self.provider.chat(&messages, &[]).await?;
-        Ok(response.content.unwrap_or_default())
-    }
-}
-
-/// A SpawnHandle implementation that captures everything needed to spawn
-/// subagents, without requiring a reference to AgentRuntime.
-#[derive(Clone)]
-pub struct RuntimeSpawnHandle {
-    memory_file_store: Option<blockcell_tools::MemoryFileStoreHandle>,
-    config: Config,
-    paths: Paths,
-    task_manager: TaskManager,
-    outbound_tx: Option<mpsc::Sender<OutboundMessage>>,
-    provider_pool: Arc<ProviderPool>,
-    agent_id: Option<String>,
-    event_tx: Option<broadcast::Sender<String>>,
-    origin_account_id: Option<String>,
-    origin_session_key: String,
-    response_cache: crate::response_cache::ResponseCache,
-    event_emitter: EventEmitterHandle,
-    abort_token: Option<AbortToken>,
-    completion_reporter: subagent::SubagentCompletionReporter,
-    /// 发起会话的预算 tracker；子 Agent 的消耗归并到它。
-    parent_budget: Option<BudgetTrackerHandle>,
-}
-
-impl SpawnHandle for RuntimeSpawnHandle {
-    fn spawn(
-        &self,
-        task: &str,
-        label: &str,
-        origin_channel: &str,
-        origin_chat_id: &str,
-        agent_type: Option<&str>,
-    ) -> Result<serde_json::Value> {
-        let task_id = uuid::Uuid::new_v4().to_string();
-
-        info!(
-            task_id = %task_id,
-            label = %label,
-            "Spawning subagent via SpawnHandle"
-        );
-
-        // Reuse the shared pool for the subagent (pool is Arc, cheap to clone)
-        let provider_pool = Arc::clone(&self.provider_pool);
-
-        // Gather everything the background task needs
-        let config = self.config.clone();
-        let paths = self.paths.clone();
-        let task_manager = self.task_manager.clone();
-        let outbound_tx = self.outbound_tx.clone();
-        let normalized_task = normalize_spawn_task(task);
-        let task_id_clone = task_id.clone();
-        let label_clone = label.to_string();
-        let origin_channel = origin_channel.to_string();
-        let origin_chat_id = origin_chat_id.to_string();
-        let agent_id = self.agent_id.clone();
-        let event_tx = self.event_tx.clone();
-        let session_store = SessionStore::new(self.paths.clone());
-        let origin_history = session_store
-            .load(&self.origin_session_key)
-            .unwrap_or_default();
-        let origin_history_seed = expand_history_stubs_with_cache(
-            &self.response_cache,
-            &self.origin_session_key,
-            &origin_history,
-        );
-
-        // Spawn the background task. Task registration (create_task) happens inside
-        // run_subagent_task before set_running(), eliminating the race condition.
-        let agent_type_str = agent_type.map(|s| s.to_string());
-        // Create child abort token for the subagent (chain propagation)
-        let child_abort_token = self.abort_token.as_ref().map(|t| t.child());
-        let join_handle = tokio::spawn(run_subagent_task(
-            self.memory_file_store.clone(),
-            config,
-            paths,
-            provider_pool,
-            task_manager.clone(),
-            outbound_tx,
-            normalized_task,
-            task_id_clone,
-            label_clone,
-            origin_channel,
-            origin_chat_id,
-            self.origin_account_id.clone(),
-            agent_id,
-            event_tx,
-            origin_history_seed,
-            self.origin_session_key.clone(),
-            self.event_emitter.clone(),
-            agent_type_str,
-            child_abort_token,
-            Some(self.completion_reporter.clone()),
-            self.parent_budget.clone(),
-        ));
-
-        // Guard: if tokio::spawn fails or task panics, mark as Failed to prevent stuck Running
-        let guard_tm = task_manager;
-        let guard_id = task_id.clone();
-        tokio::spawn(async move {
-            if let Err(e) = join_handle.await {
-                if e.is_panic() {
-                    tracing::error!(task_id = %guard_id, "Subagent task panicked");
-                    guard_tm
-                        .set_failed(&guard_id, "Subagent task panicked")
-                        .await;
-                } else {
-                    tracing::warn!(task_id = %guard_id, "Subagent task was cancelled/aborted");
-                }
-            }
-        });
-
-        Ok(serde_json::json!({
-            "task_id": task_id,
-            "label": label,
-            "status": "running",
-            "note": "Subagent is now processing this task in the background. Use list_tasks to check progress."
-        }))
-    }
 }
 
 /// A request sent from the runtime to the UI layer asking the user to confirm
@@ -677,7 +543,8 @@ impl SkillCatalogBudget {
         let wrapped = format!("<runtime-context>\n{}\n</runtime-context>", text.trim());
         match self {
             Self::Tokens(limit) => {
-                wrapped.chars().count() <= 1_000 || crate::token::estimate_tokens(&wrapped) <= limit
+                wrapped.chars().count() <= 1_000
+                    || blockcell_memory::token::estimate_tokens(&wrapped) <= limit
             }
             Self::Characters(limit) => wrapped.chars().count() <= limit.max(1_000),
         }
@@ -750,7 +617,7 @@ fn inject_skill_cards_into_system_prompt(
             outputs_note,
             when_to_use,
         );
-        let card_text = crate::retrieval::truncate_to_token_budget(&card_text, 300);
+        let card_text = blockcell_memory::prompt::truncate_to_token_budget(&card_text, 300);
         let remaining = cards.len() - carded - 1;
         let note = if remaining == 0 {
             String::new()
@@ -1323,38 +1190,11 @@ fn record_active_skill_name(metadata: &mut serde_json::Value, skill_name: &str) 
     }
 }
 
-fn disable_skill_toggle(paths: &Paths, skill_name: &str) -> Result<()> {
-    let path = paths.toggles_file();
-    let mut store = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|content| serde_json::from_str::<serde_json::Value>(&content).ok())
-        .unwrap_or_else(|| serde_json::json!({"skills": {}, "tools": {}}));
-    if !store.is_object() {
-        store = serde_json::json!({"skills": {}, "tools": {}});
-    }
-    if store
-        .get("skills")
-        .and_then(|value| value.as_object())
-        .is_none()
-    {
-        store["skills"] = serde_json::json!({});
-    }
-    store["skills"][skill_name] = serde_json::json!(false);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(path, serde_json::to_string_pretty(&store)?)?;
-    Ok(())
-}
-
-fn suppress_prompt_reinjection_for_continued_skill(
-    mut active_skill: ActiveSkillContext,
-    continued_skill_name: Option<&str>,
-) -> ActiveSkillContext {
-    if continued_skill_name == Some(active_skill.name.as_str()) {
-        active_skill.inject_prompt_md = false;
-    }
-    active_skill
+fn disable_skill_toggle(
+    settings: &blockcell_runtime_api::toggle_settings::ToggleSettingsHandle,
+    skill_name: &str,
+) -> Result<()> {
+    settings.disable_skill(skill_name)
 }
 
 fn apply_skill_fallback_response(final_response: String, fallback_message: Option<&str>) -> String {
@@ -1430,7 +1270,7 @@ fn resolve_cron_deliver_target(msg: &InboundMessage) -> Option<(String, String)>
 }
 
 fn expand_history_stubs_with_cache(
-    response_cache: &crate::response_cache::ResponseCache,
+    response_cache: &ResponseCache,
     session_key: &str,
     history: &[ChatMessage],
 ) -> Vec<ChatMessage> {
@@ -1597,7 +1437,7 @@ pub(super) struct MainSessionTarget {
 
 #[derive(Clone)]
 struct RuntimeSystemEventEmitter {
-    store: InMemorySystemEventStore,
+    store: SystemEventStoreHandle,
 }
 
 impl SystemEventEmitter for RuntimeSystemEventEmitter {
@@ -1722,17 +1562,18 @@ fn build_subagent_inbound_message(
 }
 
 fn global_core_tool_names() -> Vec<String> {
-    blockcell_tools::registry::GLOBAL_CORE_TOOL_NAMES
+    blockcell_tool_api::registry::GLOBAL_CORE_TOOL_NAMES
         .iter()
         .map(|name| (*name).to_string())
         .chain(std::iter::once(
-            blockcell_tools::mcp::search::MCP_SEARCH_TOOL_NAME.to_string(),
+            blockcell_tool_api::MCP_SEARCH_TOOL_NAME.to_string(),
         ))
         .chain(std::iter::once("tool_search".to_string()))
         .collect()
 }
 
-const CODING_DEFAULT_TOOL_NAMES: &[&str] = blockcell_tools::base_packs::CODING_DEFAULT_TOOL_NAMES;
+const CODING_DEFAULT_TOOL_NAMES: &[&str] =
+    blockcell_tool_api::base_packs::CODING_DEFAULT_TOOL_NAMES;
 
 /// 与主流任务无关、schema 又偏大的工具：默认不曝光，由 `tool_search` 按需发现，
 /// 或在用户消息直接点名时恢复。静态能力集与 mode 无关，所以这份收敛不能只挂在
@@ -1822,25 +1663,15 @@ fn lexical_routing_hint(config: &Config, intents: &[IntentCategory]) -> Option<S
 
 fn profile_denies_tool(config: &Config, agent_id: Option<&str>, name: &str) -> bool {
     config
-        .intent_router
-        .as_ref()
-        .and_then(|router| {
-            config
-                .resolve_intent_profile_id(agent_id)
-                .and_then(|id| router.profiles.get(&id))
-        })
-        .is_some_and(|profile| {
-            profile
-                .deny_tools
-                .iter()
-                .any(|denied| denied == name || (denied == "shell" && name.starts_with("shell_")))
-        })
+        .tool_profile(agent_id)
+        .is_some_and(|profile| profile.denies_tool(name))
 }
 
 /// Static ceiling: profile union + existing runtime foundation + host-registered
 /// runtime tools + MCP tools authorized when building the agent registry.
 /// No message, skill or mode input.
 fn resolve_static_tool_names(
+    tool_runtime: &dyn blockcell_tool_api::ToolRuntime,
     config: &Config,
     agent_id: Option<&str>,
     available: &HashSet<String>,
@@ -1868,7 +1699,7 @@ fn resolve_static_tool_names(
                 .unwrap_or(blockcell_core::config::ToolBasePack::LEGACY);
             for pack in packs {
                 tools.extend(
-                    blockcell_tools::base_packs::tool_names(*pack)
+                    blockcell_tool_api::base_packs::tool_names(*pack)
                         .into_iter()
                         .map(str::to_string),
                 );
@@ -1891,7 +1722,7 @@ fn resolve_static_tool_names(
     // 沙箱，其危险命令由 workspace-auto 与路径策略治理，故保留。
     // 该规则原在 `apply_coding_tool_defaults` 内且只对 Coding 生效；静态能力集
     // 与 mode 无关，所以在这里无条件生效，否则 rank 模式会静默失去这层保护。
-    if exec_bypasses_sandbox(config) {
+    if exec_bypasses_sandbox(tool_runtime, config) {
         tools.retain(|name| name != "exec");
     }
     replace_legacy_shell_tool(&mut tools, available);
@@ -1930,15 +1761,18 @@ fn shell_runs_unattended_for_backend(
     }
 }
 
-fn shell_runs_unattended(config: &Config) -> bool {
-    let Ok(policy) = SandboxPolicy::parse(config.tools.exec.sandbox_policy.as_deref()) else {
+fn shell_runs_unattended(
+    tool_runtime: &dyn blockcell_tool_api::ToolRuntime,
+    config: &Config,
+) -> bool {
+    let Ok(policy) = config.tools.exec.shell_policy() else {
         return false;
     };
     let Ok(approval_policy) = ApprovalPolicy::parse(config.tools.exec.approval_policy.as_deref())
     else {
         return false;
     };
-    shell_runs_unattended_for_backend(native_backend(policy), approval_policy)
+    shell_runs_unattended_for_backend(tool_runtime.native_backend(policy), approval_policy)
 }
 
 /// `exec` 是否绕过了当前配置下真实生效的沙箱。
@@ -1955,14 +1789,18 @@ fn exec_bypasses_sandbox_for_backend(backend: SandboxBackend) -> bool {
     )
 }
 
-fn exec_bypasses_sandbox(config: &Config) -> bool {
-    let Ok(policy) = SandboxPolicy::parse(config.tools.exec.sandbox_policy.as_deref()) else {
-        return false;
+fn exec_bypasses_sandbox(
+    tool_runtime: &dyn blockcell_tool_api::ToolRuntime,
+    config: &Config,
+) -> bool {
+    let Ok(policy) = config.tools.exec.shell_policy() else {
+        return true;
     };
-    exec_bypasses_sandbox_for_backend(native_backend(policy))
+    exec_bypasses_sandbox_for_backend(tool_runtime.native_backend(policy))
 }
 
-fn apply_coding_tool_defaults(
+fn apply_coding_tool_defaults_with_runtime(
+    tool_runtime: &dyn blockcell_tool_api::ToolRuntime,
     config: &Config,
     mode: InteractionMode,
     agent_id: Option<&str>,
@@ -1973,7 +1811,7 @@ fn apply_coding_tool_defaults(
     if !matches!(mode, InteractionMode::Coding) {
         return;
     }
-    if shell_runs_unattended(config) {
+    if shell_runs_unattended(tool_runtime, config) {
         tool_names.retain(|name| name != "exec");
     }
     let denied = config
@@ -2040,7 +1878,7 @@ fn normalize_ghost_memory_provider_tool_schema(
 }
 
 fn ghost_memory_provider_tool_schemas(
-    manager: Option<&crate::ghost_memory_provider::GhostMemoryProviderManager>,
+    manager: Option<&GhostMemoryProviderManager>,
     disabled_tools: &HashSet<String>,
 ) -> Vec<serde_json::Value> {
     manager
@@ -2064,6 +1902,7 @@ fn ghost_memory_provider_tool_schemas(
 
 /// 生产入口：静态模式下把宿主运行时授权的工具并入能力集。
 fn resolve_effective_tool_names_with_grants(
+    tool_runtime: &dyn blockcell_tool_api::ToolRuntime,
     config: &Config,
     mode: InteractionMode,
     agent_id: Option<&str>,
@@ -2074,7 +1913,13 @@ fn resolve_effective_tool_names_with_grants(
     runtime_granted: &HashSet<String>,
 ) -> Vec<String> {
     if uses_static_tool_scope(config) {
-        return resolve_static_tool_names(config, agent_id, available_tools, runtime_granted);
+        return resolve_static_tool_names(
+            tool_runtime,
+            config,
+            agent_id,
+            available_tools,
+            runtime_granted,
+        );
     }
     // 1. 先检查 intent_router.enabled
     let router_enabled = config
@@ -2118,7 +1963,8 @@ fn resolve_effective_tool_names_with_grants(
             if let Some(skill) = active_skill {
                 tool_names.extend(skill.tools.iter().cloned());
             }
-            apply_coding_tool_defaults(
+            apply_coding_tool_defaults_with_runtime(
+                tool_runtime,
                 config,
                 mode,
                 agent_id,
@@ -2160,7 +2006,8 @@ fn resolve_effective_tool_names_with_grants(
         tool_names.retain(|name| !name.starts_with("napcat_"));
     }
 
-    apply_coding_tool_defaults(
+    apply_coding_tool_defaults_with_runtime(
+        tool_runtime,
         config,
         mode,
         agent_id,
@@ -2192,6 +2039,7 @@ fn resolve_effective_tool_names(
     user_message: &str,
 ) -> Vec<String> {
     resolve_effective_tool_names_with_grants(
+        &blockcell_tools::runtime_adapter::LocalToolRuntime,
         config,
         mode,
         agent_id,
@@ -2424,14 +2272,14 @@ fn chat_message_text(msg: &ChatMessage) -> String {
 
 #[derive(Clone)]
 struct RuntimeSessionSearch {
-    paths: Paths,
+    store: SessionStoreHandle,
     current_session_key: Option<String>,
 }
 
 impl RuntimeSessionSearch {
-    fn new(paths: Paths, current_session_key: Option<String>) -> Self {
+    fn new(store: SessionStoreHandle, current_session_key: Option<String>) -> Self {
         Self {
-            paths,
+            store,
             current_session_key,
         }
     }
@@ -2440,7 +2288,7 @@ impl RuntimeSessionSearch {
 impl SessionSearchOps for RuntimeSessionSearch {
     fn search_session_json(&self, query: &str, limit: usize) -> Result<serde_json::Value> {
         let tokens = normalize_runtime_session_search_tokens(query);
-        if tokens.is_empty() {
+        if limit == 0 || tokens.is_empty() {
             return Ok(serde_json::json!({
                 "query": query,
                 "count": 0,
@@ -2449,31 +2297,11 @@ impl SessionSearchOps for RuntimeSessionSearch {
         }
 
         let mut results = Vec::new();
-        let Ok(entries) = std::fs::read_dir(self.paths.sessions_dir()) else {
-            return Ok(serde_json::json!({
-                "query": query,
-                "count": 0,
-                "results": []
-            }));
-        };
-
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|value| value.to_str()) != Some("jsonl") {
-                continue;
-            }
-            let session_key = path
-                .file_stem()
-                .and_then(|value| value.to_str())
-                .map(|stem| stem.replace('_', ":"))
-                .unwrap_or_else(|| "unknown".to_string());
-            let Ok(file) = std::fs::File::open(&path) else {
+        for session_key in self.store.list_session_keys()? {
+            let Ok(messages) = self.store.load(&session_key) else {
                 continue;
             };
-            for line in BufReader::new(file).lines().map_while(|line| line.ok()) {
-                let Ok(message) = serde_json::from_str::<ChatMessage>(&line) else {
-                    continue;
-                };
+            for message in messages {
                 if !matches!(message.role.as_str(), "user" | "assistant") {
                     continue;
                 }
@@ -2550,67 +2378,6 @@ fn truncate_runtime_session_search_text(text: &str, max_chars: usize) -> String 
     } else {
         truncated
     }
-}
-
-static IMAGE_ABS_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(/[^\s`"']+\.(?i:jpg|jpeg|png|gif|webp|bmp))"#)
-        .expect("image abs path regex is valid")
-});
-static IMAGE_NAME_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"([A-Za-z0-9._-]+\.(?i:jpg|jpeg|png|gif|webp|bmp))"#)
-        .expect("image name regex is valid")
-});
-
-async fn pick_image_path(paths: &Paths, history: &[ChatMessage]) -> Option<String> {
-    let re_abs = &*IMAGE_ABS_PATH_RE;
-    let re_name = &*IMAGE_NAME_RE;
-
-    let media_dir = paths.media_dir();
-
-    for msg in history.iter().rev() {
-        let text = chat_message_text(msg);
-
-        for cap in re_abs.captures_iter(&text) {
-            let p = cap.get(1)?.as_str().to_string();
-            if tokio::fs::metadata(&p).await.is_ok() {
-                // 使用异步 canonicalize 避免阻塞 tokio runtime
-                let cp = tokio::fs::canonicalize(&p).await.ok()?;
-                let md = tokio::fs::canonicalize(&media_dir).await.ok()?;
-                if cp.starts_with(md) {
-                    return Some(p);
-                }
-            }
-        }
-
-        for cap in re_name.captures_iter(&text) {
-            let file_name = cap.get(1)?.as_str();
-            let p = media_dir.join(file_name);
-            if tokio::fs::metadata(&p).await.is_ok() {
-                return Some(p.display().to_string());
-            }
-        }
-    }
-
-    let mut rd = tokio::fs::read_dir(&media_dir).await.ok()?;
-    while let Ok(Some(entry)) = rd.next_entry().await {
-        let p = entry.path();
-        if !p.is_file() {
-            continue;
-        }
-        let ext = p
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_lowercase();
-        if matches!(
-            ext.as_str(),
-            "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp"
-        ) {
-            return Some(p.display().to_string());
-        }
-    }
-
-    None
 }
 
 /// Strip fake tool call blocks from LLM responses.
@@ -2713,44 +2480,7 @@ fn overwrite_last_assistant_message(history: &mut [ChatMessage], new_text: &str)
     }
 }
 
-/// Load (or initialise) the path-access policy from the location specified
-/// in `config.security.path_access`.
-///
-/// Side-effect: writes the default template to disk if the file doesn't exist
-/// and the configured path matches the standard `~/.blockcell/path_access.json5`
-/// location, so first-time users get a ready-to-edit example.
-fn load_path_policy(config: &Config, paths: &Paths) -> PathPolicy {
-    use blockcell_core::path_policy::{default_policy_template, expand_tilde};
-
-    let pa = &config.security.path_access;
-    if !pa.enabled {
-        return PathPolicy::safe_default();
-    }
-
-    // Resolve the configured policy-file path (supports ~/ expansion)
-    let policy_path = if pa.policy_file.trim().is_empty() {
-        paths.path_access_file()
-    } else {
-        expand_tilde(pa.policy_file.trim())
-    };
-
-    // Bootstrap: if the file doesn't exist, write the starter template
-    if !policy_path.exists() {
-        if let Some(parent) = policy_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Err(e) = std::fs::write(&policy_path, default_policy_template()) {
-            warn!(path = %policy_path.display(), error = %e, "Failed to write default path_access.json5 template");
-        } else {
-            info!(path = %policy_path.display(), "Wrote default path_access.json5 template");
-        }
-    }
-
-    PathPolicy::load(&policy_path)
-}
-
-type TogglesCache = HashMap<PathBuf, (std::time::SystemTime, u64, serde_json::Value)>;
-
+/// Session-scoped observations used by the final file-write admission checks.
 #[derive(Default)]
 struct FileObservationState {
     entries: HashMap<(String, PathBuf), FileVersion>,
@@ -2763,64 +2493,60 @@ struct FileVersion {
     modified: SystemTime,
 }
 
-/// Cached parsed toggles.json keyed by file mtime+len: per-call sites on the tool
-/// hot path only pay a `stat` syscall unless the file actually changed.
-fn cached_toggles_json(path: &Path) -> Option<serde_json::Value> {
-    static CACHE: LazyLock<Mutex<TogglesCache>> = LazyLock::new(|| Mutex::new(HashMap::new()));
-    let meta = std::fs::metadata(path).ok()?;
-    let mtime = meta.modified().ok()?;
-    let len = meta.len();
-    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((t, l, v)) = cache.get(path) {
-        if *t == mtime && *l == len {
-            return Some(v.clone());
-        }
-    }
-    let val =
-        serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(path).ok()?).ok()?;
-    if cache.len() >= 16 {
-        cache.clear();
-    }
-    cache.insert(path.to_path_buf(), (mtime, len, val.clone()));
-    Some(val)
-}
-
-/// Read toggles.json and return the set of disabled item names for a category.
-/// Returns an empty set if the file doesn't exist or can't be parsed.
-#[cfg(test)]
-fn load_disabled_toggles(paths: &Paths, category: &str) -> HashSet<String> {
-    let mut disabled = HashSet::new();
-    if let Some(val) = cached_toggles_json(&paths.toggles_file()) {
-        collect_disabled(&val, category, &mut disabled);
-    }
-    disabled
-}
-
-/// Collect the names disabled under `category` from a parsed toggles document.
-fn collect_disabled(val: &serde_json::Value, category: &str, out: &mut HashSet<String>) {
-    if let Some(obj) = val.get(category).and_then(|v| v.as_object()) {
-        for (name, enabled) in obj {
-            if enabled == false {
-                out.insert(name.clone());
-            }
-        }
-    }
-}
-
-/// Read toggles.json once and return the disabled item sets for two categories.
-/// Avoids reading and parsing the same file twice back-to-back on the message hot path.
+/// Read selected tool/skill settings once. The backend owns file/cache semantics.
 pub(crate) fn load_disabled_toggles_pair(
-    paths: &Paths,
+    settings: &blockcell_runtime_api::toggle_settings::ToggleSettingsHandle,
     category_a: &str,
     category_b: &str,
 ) -> (HashSet<String>, HashSet<String>) {
-    let mut a = HashSet::new();
-    let mut b = HashSet::new();
-    if let Some(val) = cached_toggles_json(&paths.toggles_file()) {
-        collect_disabled(&val, category_a, &mut a);
-        collect_disabled(&val, category_b, &mut b);
+    let disabled = settings.disabled();
+    let category = |name| match name {
+        "tools" => disabled.tools.clone(),
+        "skills" => disabled.skills.clone(),
+        _ => HashSet::new(),
+    };
+    (category(category_a), category(category_b))
+}
+
+#[cfg(test)]
+fn load_disabled_toggles(paths: &Paths, category: &str) -> HashSet<String> {
+    let settings: blockcell_runtime_api::toggle_settings::ToggleSettingsHandle =
+        std::sync::Arc::new(blockcell_storage::toggle_settings::JsonToggleSettings::new(
+            paths.toggles_file(),
+        ));
+    load_disabled_toggles_pair(&settings, category, category).0
+}
+
+#[derive(Default, Clone)]
+struct DelegationGroup(Arc<Mutex<HashSet<String>>>);
+
+impl DelegationGroup {
+    fn insert(&self, id: &str) {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(id.into());
     }
-    (a, b)
+
+    fn snapshot(&self) -> HashSet<String> {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+}
+
+#[derive(Default)]
+struct TurnState {
+    delivery_error: std::sync::OnceLock<String>,
+    delegations: DelegationGroup,
+    id: Option<String>,
+    tool_search_calls: u32,
+    current_step: Option<u32>,
+    step_counter: u32,
+    verification_command: Option<String>,
+    verification_reason: Option<String>,
+    llm_failure: Option<String>,
 }
 
 pub struct AgentRuntime {
@@ -2833,31 +2559,23 @@ pub struct AgentRuntime {
     /// agent/pre-step 中内置策略之后运行的可注册策略链。
     pre_step_policies: crate::runtime_kernel::WaterfallChain<pre_step::PreStepState>,
     tool_registry: ToolRegistry,
-    session_store: SessionStore,
-    audit_logger: Arc<Mutex<AuditLogger>>,
+    services: AgentServices,
+    session_store: SessionStoreHandle,
+    session_event_log: blockcell_runtime_api::session_event::SessionEventLogHandle,
+    audit_logger: AuditSinkHandle,
     outbound_tx: Option<mpsc::Sender<OutboundMessage>>,
     inbound_tx: Option<mpsc::Sender<InboundMessage>>,
     confirm_tx: Option<mpsc::Sender<ConfirmRequest>>,
-    /// Directories that the user has already authorized access to.
-    /// Files within these directories will not require separate confirmation.
-    /// Entries are keyed by session key so an authorization granted in one
-    /// session cannot leak into another session/user on a shared runtime.
-    authorized_dirs: Arc<Mutex<HashSet<(String, PathBuf, blockcell_core::path_policy::PathOp)>>>,
-    file_observations: Arc<Mutex<FileObservationState>>,
-    /// 非交互通道的文本确认消费记录：用户原文的"确认执行"只允许放行**一个**
-    /// 危险操作，而非本回合所有危险操作（逐操作确认在无交互通道的最强近似）。
-    /// 键 = channel + sender + timestamp_ms，按消息去重；跨 clone 共享。
-    consumed_text_confirmations: Arc<Mutex<HashSet<String>>>,
-    skill_script_approvals: Arc<Mutex<HashSet<(String, String, PathBuf, String)>>>,
+    session_state: Arc<SessionState>,
     /// Shared task manager for tracking background subagent tasks.
     task_manager: TaskManager,
     /// Agent id bound to this runtime.
     agent_id: Option<String>,
     /// Shared memory store handle for tools.
     memory_store: Option<MemoryStoreHandle>,
-    memory_file_store: Option<blockcell_tools::MemoryFileStoreHandle>,
-    ghost_memory_lifecycle: Option<Arc<crate::ghost_memory_provider::GhostMemoryProviderManager>>,
-    skill_file_store: Option<blockcell_tools::SkillFileStoreHandle>,
+    memory_file_store: Option<blockcell_runtime_api::MemoryFileStoreHandle>,
+    ghost_memory_lifecycle: Option<Arc<GhostMemoryProviderManager>>,
+    skill_file_store: Option<blockcell_runtime_api::SkillFileStoreHandle>,
     /// Capability registry handle for tools.
     capability_registry: Option<CapabilityRegistryHandle>,
     /// Core evolution engine handle for tools.
@@ -2867,11 +2585,14 @@ pub struct AgentRuntime {
     /// Skill evolution worker — runtime only triggers and notifies it.
     skill_evolution_worker: Option<Arc<dyn crate::capability_adapter::EvolutionNotifier>>,
     /// 核心进化工作流存储 — 快速入队，不拿 engine mutex
-    evolution_workflow_store: Option<Arc<blockcell_storage::EvolutionWorkflowStore>>,
+    evolution_workflow_store:
+        Option<blockcell_runtime_api::evolution::EvolutionWorkflowRuntimeHandle>,
     /// Broadcast sender for streaming events to WebSocket clients (gateway mode).
     event_tx: Option<broadcast::Sender<String>>,
-    /// In-memory store for structured system events emitted by runtime producers.
-    system_event_store: InMemorySystemEventStore,
+    /// Host-selected stores; message forks share these exact handles.
+    checkpoint_store: blockcell_runtime_api::checkpoint::CheckpointStoreHandle,
+    tool_results: blockcell_runtime_api::tool_results::ToolResultStoreHandle,
+    system_event_store: SystemEventStoreHandle,
     /// Tick orchestrator for system event delivery.
     system_event_orchestrator: SystemEventOrchestrator,
     /// Shared emitter handle used by tools, task manager, and schedulers.
@@ -2886,8 +2607,9 @@ pub struct AgentRuntime {
     /// Prevents repeated auto-triggering of the same capability within 24h.
     cap_request_cooldown: HashMap<String, i64>,
     /// Persistent registry of known channel contacts for cross-channel messaging.
-    channel_contacts: blockcell_storage::ChannelContacts,
+    channel_contacts: blockcell_runtime_api::contacts::ChannelContactsHandle,
     /// Loaded path-access policy engine (from `~/.blockcell/path_access.json5`).
+    host_resources: blockcell_runtime_api::host_resources::HostResourcesHandle,
     path_policy: PathPolicy,
     /// Loaded tool-call policy engine (from `~/.blockcell/tool_policy.yaml`).
     tool_policy: ToolPolicy,
@@ -2895,21 +2617,15 @@ pub struct AgentRuntime {
     event_bus: EventBus,
     /// Shared WebSocket sender slot read by the WS tool event listener.
     event_tx_slot: event_listeners::EventTxSlot,
-    /// Current turn / step identity attached to every dispatched runtime event.
-    current_turn_id: Option<String>,
-    /// Shared by the main and nested skill loops; reset only for a new inbound turn.
-    tool_search_calls_this_turn: u32,
-    current_step: Option<u32>,
-    /// Steps already started in the current turn; nested skill loops share it so step ids stay unique.
-    turn_step_counter: u32,
+    turn: TurnState,
     /// Evolution candidate scope this runtime is evaluating (`None` in production).
     candidate_scope: Option<String>,
     /// Loop driver for each turn; defaults to the built-in loop.
     agent_loop: Arc<dyn agent_loop::AgentLoop>,
     /// Per-session cache for large list/table responses (prevents history token explosion).
-    response_cache: crate::response_cache::ResponseCache,
+    response_cache: ResponseCache,
     /// 7-Layer Memory System integration.
-    memory_system: Option<crate::memory_system::MemorySystem>,
+    memory_system: Option<blockcell_memory::memory_system::MemorySystem>,
     /// Shared session-indexed MemorySystem pool so per-message forked runtimes
     /// preserve Layer 4 trackers (FileTracker/SkillTracker) and avoid re-running init_memory_system I/O.
     session_memory_systems: Arc<Mutex<MemorySystemPool>>,
@@ -2923,23 +2639,16 @@ pub struct AgentRuntime {
     abort_token: AbortToken,
     /// Self-referential handle for the agent tool (RuntimeHandle trait object).
     /// Set via `set_runtime_handle()` after construction.
-    runtime_handle: Option<blockcell_tools::AgentRuntimeHandle>,
+    runtime_handle: Option<blockcell_runtime_api::AgentRuntimeHandle>,
     /// Skill Nudge 引擎 — 跟踪工具使用次数并在阈值到达时触发 Skill Review
     /// Unified learning coordinator — replaces scattered skill_nudge_engine + ghost_policy calls
-    learning_coordinator: Arc<crate::learning_coordinator::LearningCoordinator>,
+    learning_coordinator: Arc<LearningCoordinator>,
     /// Skill 操作互斥锁 — 通过 WriteGuard 提供，防止 Skill 并发修改冲突
-    skill_mutex: blockcell_tools::SkillMutexHandle,
+    skill_mutex: blockcell_runtime_api::SkillMutexHandle,
     /// Agent type registry — 共享的 agent 类型定义，避免每次调用重建
     agent_type_registry: crate::agent_types::AgentTypeRegistry,
     /// Unified write guard for coordinated write protection across memory + skill files
     write_guard: Arc<crate::write_guard::WriteGuard>,
-    /// Authoritative token/cost ledger keyed by canonical persisted history
-    /// session key, including channel/account and cron delivery target.
-    /// Message forks and tool handles share one tracker Arc per key until the
-    /// final registry owner drops; compaction/history clearing never resets it.
-    /// Retention costs one small tracker plus map/key allocations per historical
-    /// session. Rebuilding the runtime starts a new, non-persistent budget period.
-    budget_trackers: Arc<Mutex<HashMap<String, BudgetTrackerHandle>>>,
     /// 子 Agent 运行时挂载的父会话预算；`None` 表示顶层会话。挂载后子消耗归并到父。
     parent_budget: Option<BudgetTrackerHandle>,
     /// Receives real-time user interjections for the currently running message task.
@@ -2950,11 +2659,50 @@ pub struct AgentRuntime {
     active_steering_registry: Option<SteeringRegistry>,
     background_tasks_enabled: bool,
     background_task_handles: Vec<tokio::task::JoinHandle<()>>,
-    last_verification_command: Option<String>,
-    last_verification_reason: Option<String>,
-    last_turn_llm_failed: Option<String>,
+    children: Arc<background_tasks::LoopTasks>,
     forced_interaction_mode: Option<InteractionMode>,
     one_shot_cli_auto_coding: bool,
+}
+
+pub fn skill_tool_snapshot(
+    runtime: &dyn blockcell_tool_api::ToolRuntime,
+    config: &Config,
+    agent_id: Option<&str>,
+    registry: &dyn blockcell_tool_api::ToolRegistryOps,
+    disabled: HashSet<String>,
+) -> blockcell_runtime_api::skills::SkillToolSnapshot {
+    let mut known: HashSet<_> = registry.known_tool_names().into_iter().collect();
+    let installed: HashSet<_> = registry.tool_names().into_iter().collect();
+    known.extend(installed.iter().cloned());
+    let origins = registry.capability_grants();
+    let permitted = |name: &str| {
+        origins.get(name) != Some(&blockcell_tool_api::ToolCapabilityOrigin::McpAllowlist)
+            || blockcell_tool_api::mcp::mcp_access_allows(
+                &config.agents.defaults.allowed_mcp_servers,
+                &config.agents.defaults.allowed_mcp_tools,
+                name,
+            )
+    };
+    let mut available = if uses_static_tool_scope(config) {
+        let granted = origins
+            .keys()
+            .filter(|name| permitted(name))
+            .cloned()
+            .collect();
+        resolve_static_tool_names(runtime, config, agent_id, &installed, &granted)
+            .into_iter()
+            .collect()
+    } else {
+        installed
+    };
+    available.retain(|name| {
+        permitted(name) && !profile_denies_tool(config, agent_id, name) && !disabled.contains(name)
+    });
+    blockcell_runtime_api::skills::SkillToolSnapshot {
+        known,
+        available,
+        disabled,
+    }
 }
 
 impl AgentRuntime {
@@ -2963,14 +2711,37 @@ impl AgentRuntime {
     ///
     /// 这些名字由宿主代码产生，不是模型可控输入，因此可以作为能力来源；skill 声明、
     /// `tool_search` 结果与 MCP 搜索仍然只能改变曝光。`denyTools` 依旧最后生效。
+    fn sync_skill_tools(&self, disabled: &HashSet<String>) {
+        let mut snapshot = skill_tool_snapshot(
+            self.services.tool_runtime().as_ref(),
+            &self.config,
+            self.agent_id.as_deref(),
+            &self.tool_registry,
+            disabled.clone(),
+        );
+        let mut available: Vec<_> = self
+            .available_capability_tools()
+            .into_iter()
+            .filter(|name| !snapshot.known.contains(name))
+            .collect();
+        snapshot.known.extend(available.iter().cloned());
+        self.filter_capability_tools(&mut available);
+        snapshot.available.extend(
+            available
+                .into_iter()
+                .filter(|name| !disabled.contains(name)),
+        );
+        self.context_builder.sync_skill_tools(snapshot);
+    }
+
     fn runtime_granted_tools(&self) -> HashSet<String> {
         let mut granted: HashSet<String> = self
             .tool_registry
             .capability_grants()
             .into_iter()
             .filter(|(name, origin)| {
-                *origin != blockcell_tools::ToolCapabilityOrigin::McpAllowlist
-                    || blockcell_tools::mcp::manager::mcp_access_allows(
+                *origin != blockcell_tool_api::ToolCapabilityOrigin::McpAllowlist
+                    || blockcell_tool_api::mcp::mcp_access_allows(
                         &self.config.agents.defaults.allowed_mcp_servers,
                         &self.config.agents.defaults.allowed_mcp_tools,
                         name,
@@ -3007,20 +2778,8 @@ impl AgentRuntime {
     /// Unknown but configured tools still reach normal validation/Unknown-tool
     /// errors; the registry remains the authority on whether they can execute.
     fn tool_within_capability(&self, name: &str, args: &serde_json::Value) -> bool {
-        let effective = if name == "shell" {
-            match args
-                .get("action")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("run")
-            {
-                "run" => "shell_run",
-                "poll" => "shell_poll",
-                "write_stdin" => "shell_input",
-                "close" => "shell_close",
-                _ => return false,
-            }
-        } else {
-            name
+        let Some(effective) = effective_tool_name(name, args) else {
+            return false;
         };
         if !self.mcp_registration_allows(effective) {
             return false;
@@ -3036,6 +2795,7 @@ impl AgentRuntime {
         let mut available = self.available_capability_tools();
         available.insert(effective.to_string());
         resolve_static_tool_names(
+            self.services.tool_runtime().as_ref(),
             &self.config,
             self.agent_id.as_deref(),
             &available,
@@ -3047,6 +2807,7 @@ impl AgentRuntime {
 
     fn filter_capability_tools(&self, names: &mut Vec<String>) {
         let scope: HashSet<_> = resolve_static_tool_names(
+            self.services.tool_runtime().as_ref(),
             &self.config,
             self.agent_id.as_deref(),
             &self.available_capability_tools(),
@@ -3064,8 +2825,8 @@ impl AgentRuntime {
     /// A profile grant or load-all request never overrides a revoked MCP allowlist.
     fn mcp_registration_allows(&self, name: &str) -> bool {
         self.tool_registry.capability_grants().get(name)
-            != Some(&blockcell_tools::ToolCapabilityOrigin::McpAllowlist)
-            || blockcell_tools::mcp::manager::mcp_access_allows(
+            != Some(&blockcell_tool_api::ToolCapabilityOrigin::McpAllowlist)
+            || blockcell_tool_api::mcp::mcp_access_allows(
                 &self.config.agents.defaults.allowed_mcp_servers,
                 &self.config.agents.defaults.allowed_mcp_tools,
                 name,
@@ -3083,7 +2844,7 @@ impl AgentRuntime {
     pub fn set_background_tasks_enabled(&mut self, enabled: bool) {
         self.background_tasks_enabled = enabled;
         self.context_builder.set_ghost_learning_enabled(
-            enabled && crate::ghost_learning::ghost_capture_enabled(&self.config),
+            enabled && blockcell_learning::ghost_learning::ghost_capture_enabled(&self.config),
         );
     }
 
@@ -3093,121 +2854,137 @@ impl AgentRuntime {
     }
 
     pub fn last_verification_command(&self) -> Option<&str> {
-        self.last_verification_command.as_deref()
+        self.turn.verification_command.as_deref()
     }
 
     pub fn last_verification_reason(&self) -> Option<&str> {
-        self.last_verification_reason.as_deref()
+        self.turn.verification_reason.as_deref()
     }
 
     pub fn take_last_turn_llm_failure(&mut self) -> Option<String> {
-        self.last_turn_llm_failed.take()
+        self.turn.llm_failure.take()
     }
 
     pub async fn wait_for_background_tasks(&mut self) {
+        self.children.finish().await;
         let handles = std::mem::take(&mut self.background_task_handles);
-        let wait = async move {
-            for handle in handles {
-                let _ = handle.await;
-            }
-        };
-        if tokio::time::timeout(std::time::Duration::from_secs(30), wait)
-            .await
-            .is_err()
-        {
-            warn!("Timed out waiting for background tasks after 30 seconds");
-        }
+        background_tasks::drain(handles, std::time::Duration::from_secs(30)).await;
     }
 
+    #[cfg(test)]
     pub fn new(
         config: Config,
         paths: Paths,
         provider_pool: Arc<ProviderPool>,
-        tool_registry: ToolRegistry,
+        tool_registry: impl Into<ToolRegistry>,
     ) -> Result<Self> {
-        let mut context_builder = ContextBuilder::new(paths.clone(), config.clone());
+        Self::with_services(
+            config,
+            paths,
+            provider_pool,
+            tool_registry,
+            AgentServices::local_filesystem(),
+        )
+    }
+
+    /// Construct using host-supplied factories, retained across forks and children.
+    pub fn with_services(
+        config: Config,
+        paths: Paths,
+        provider_pool: Arc<ProviderPool>,
+        tool_registry: impl Into<ToolRegistry>,
+        services: AgentServices,
+    ) -> Result<Self> {
+        let tool_registry = tool_registry.into();
+        let allow_graph = !tool_registry.is_excluded_builtin("knowledge_graph")
+            && tool_registry.get("knowledge_graph").is_some();
+        let context_builder = services.context_builder(&paths, &config, allow_graph)?;
 
         // 默认使用 pool 中第一个可用 provider 作为 evolution provider
         // 可以通过 set_evolution_provider() 方法覆盖
         if let Some((_, p)) = provider_pool.acquire() {
-            let llm_adapter = Arc::new(ProviderLLMAdapter { provider: p });
-            context_builder.set_evolution_llm_provider(llm_adapter);
+            context_builder.set_evolution_provider(p);
             info!("🧠 [自进化] Evolution LLM provider wired from provider pool");
         } else {
             warn!("🧠 [自进化] Failed to acquire provider from pool for evolution — evolution pipeline will not auto-drive");
         }
 
-        let session_store = SessionStore::new(paths.clone());
-        let audit_logger = Arc::new(Mutex::new(AuditLogger::new(paths.clone())));
-        let channel_contacts = blockcell_storage::ChannelContacts::new(paths.clone());
-        let path_policy = load_path_policy(&config, &paths);
-        let tool_policy = ToolPolicy::load(&paths.base.join("tool_policy.yaml"));
+        let session_store = services.session_store(&paths);
+        let audit_logger = services.audit_sink(&paths);
+        let channel_contacts = services.channel_contacts(&paths);
+        let host_resources = services.host_resources(&paths, &config);
+        let path_policy = host_resources.path_policy();
+        let tool_policy = host_resources.tool_policy();
         let event_bus = EventBus::new();
-        let hook_manager =
-            HookManager::load(&paths.base.join("hooks.yaml")).with_audit_paths(paths.clone());
+        let hook_manager = services
+            .hook_manager(&paths)
+            .with_audit_sink_factory(paths.clone(), services.audit_sink_factory());
         if !hook_manager.is_empty() {
             event_bus.register(Arc::new(HookAdapter::new(
                 hook_manager,
                 paths.workspace().display().to_string(),
             )));
         }
-        event_bus.register(Arc::new(event_listeners::SessionEventRecorder::new(
-            Arc::new(blockcell_storage::JsonlSessionEventLog::new(paths.clone())),
-        )));
+        let session_event_log = services.session_event_log(&paths);
+        event_bus.register_observer(
+            blockcell_kernel::ListenerSpec::new("session_event_log").priority(i32::MAX - 1),
+            Arc::new(event_listeners::SessionEventRecorder::new(
+                session_event_log.clone(),
+            )),
+        );
         let event_tx_slot: event_listeners::EventTxSlot = Arc::default();
-        event_bus.register(Arc::new(event_listeners::WsToolEventListener::new(
-            event_tx_slot.clone(),
-        )));
-        let system_event_store = InMemorySystemEventStore::with_persistence(
-            paths.workspace().join(".system_events.json"),
-        )?;
-        let summary_queue = MainSessionSummaryQueue::with_persistence(
+        event_bus.register_observer(
+            blockcell_kernel::ListenerSpec::new("ws_tool_events").priority(i32::MAX),
+            Arc::new(event_listeners::WsToolEventListener::new(
+                event_tx_slot.clone(),
+            )),
+        );
+        let checkpoint_store = services.checkpoint_store(&paths)?;
+        let tool_results = services.tool_results(&paths)?;
+        let system_event_store = services.system_event_store(&paths)?;
+        let summary_queue = MainSessionSummaryQueue::with_backend(
             5,
             config.tools.tick_interval_secs.clamp(10, 300) as i64 * 1000,
-            paths.workspace().join(".system_summary_queue.json"),
+            services.summary_queue_persistence(&paths)?,
         )?;
         let system_event_orchestrator =
             SystemEventOrchestrator::new(system_event_store.clone(), summary_queue.clone());
         let system_event_emitter: EventEmitterHandle = Arc::new(RuntimeSystemEventEmitter {
             store: system_event_store.clone(),
         });
-        let ghost_memory_lifecycle = Arc::new(
-            crate::ghost_memory_provider::GhostMemoryProviderManager::with_local_file(
-                paths.clone(),
-            ),
-        );
-        ghost_memory_lifecycle.initialize_all("runtime", "primary");
+        let ghost_memory_lifecycle = services.ghost_memory_provider(&paths, &config)?;
 
         // 构建 Skill 索引摘要并注入到系统提示词
         context_builder.refresh_skill_index_summary();
 
-        // 从 config 中提取 nudge 配置 (在 config 被 move 之前)
-        let nudge_config = crate::skill_nudge::NudgeConfig::from_config(&config.self_improve.nudge);
+        let response_cache_config = blockcell_memory::response_cache::ResponseCacheConfig::from(
+            &config.memory.memory_system.layer1,
+        );
 
-        let response_cache_config =
-            crate::response_cache::ResponseCacheConfig::from(&config.memory.memory_system.layer1);
-
-        // Extract config values before config is moved into Self
-        let ghost_learning_enabled = crate::ghost_learning::ghost_capture_enabled(&config);
-        let self_improve_review_enabled = config.self_improve.review.enabled;
-        let ghost_learning_config = config.agents.ghost.learning.clone();
+        // Learning owns policy selection and its disabled-state construction.
+        let learning_coordinator = Arc::new(LearningCoordinator::with_policy(
+            &config,
+            services.learning_policy.clone(),
+        ));
 
         // Create unified write guard for coordinated write protection
         let write_guard = Arc::new(crate::write_guard::WriteGuard::new(paths.base.clone()));
 
         // 加载 Agent 类型注册表 (从多种来源: Built-in → User-level → Project-level)
         let agent_type_registry = {
-            let workspace = paths.workspace();
             let loader = crate::agent_loader::AgentDefinitionLoader::new(
-                &paths.base,
-                Some(&workspace),
-                Some(&workspace),
+                services.agent_definition_catalog(&paths)?,
             );
             loader.load_all()
         };
 
-        let budget_trackers = Arc::new(Mutex::new(HashMap::new()));
         let (steering, steering_sender) = SteeringChannel::new(16);
+        let task_manager = TaskManager::with_record_store(services.task_record_store(&paths)?);
+
+        // Initialize only after every fallible required backend has been assembled.
+        if let Some(manager) = ghost_memory_lifecycle.as_ref() {
+            manager.initialize_all("runtime", "primary");
+        }
 
         let mut runtime = Self {
             config,
@@ -3217,20 +2994,19 @@ impl AgentRuntime {
             context_compactor: Arc::new(crate::compact::ModelSummaryCompactor),
             pre_step_policies: crate::runtime_kernel::WaterfallChain::new(),
             tool_registry,
+            services,
             session_store,
+            session_event_log,
             audit_logger,
             outbound_tx: None,
             inbound_tx: None,
             confirm_tx: None,
-            authorized_dirs: Arc::new(Mutex::new(HashSet::new())),
-            file_observations: Arc::new(Mutex::new(FileObservationState::default())),
-            consumed_text_confirmations: Arc::new(Mutex::new(HashSet::new())),
-            skill_script_approvals: Arc::new(Mutex::new(HashSet::new())),
-            task_manager: TaskManager::new(),
+            session_state: Arc::new(SessionState::default()),
+            task_manager,
             agent_id: None,
             memory_store: None,
             memory_file_store: None,
-            ghost_memory_lifecycle: Some(ghost_memory_lifecycle),
+            ghost_memory_lifecycle,
             skill_file_store: None,
             capability_registry: None,
             core_evolution: None,
@@ -3238,6 +3014,8 @@ impl AgentRuntime {
             skill_evolution_worker: None,
             evolution_workflow_store: None,
             event_tx: None,
+            checkpoint_store,
+            tool_results,
             system_event_store,
             system_event_orchestrator,
             system_event_emitter,
@@ -3245,19 +3023,15 @@ impl AgentRuntime {
             shared_session_target: Arc::new(std::sync::RwLock::new(None)),
             cap_request_cooldown: HashMap::new(),
             channel_contacts,
+            host_resources,
             path_policy,
             tool_policy,
             event_bus,
             event_tx_slot,
-            current_turn_id: None,
-            tool_search_calls_this_turn: 0,
-            current_step: None,
-            turn_step_counter: 0,
+            turn: TurnState::default(),
             candidate_scope: None,
             agent_loop: Arc::new(agent_loop::DefaultLoop),
-            response_cache: crate::response_cache::ResponseCache::with_config(
-                response_cache_config,
-            ),
+            response_cache: ResponseCache::with_config(response_cache_config),
             memory_system: None,
             session_memory_systems: Arc::new(Mutex::new(MemorySystemPool::new())),
             memory_injector_needs_reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -3265,48 +3039,38 @@ impl AgentRuntime {
             abort_token: AbortToken::new(),
             runtime_handle: None,
             agent_type_registry,
-            learning_coordinator: Arc::new({
-                let nudge_engine = crate::skill_nudge::SkillNudgeEngine::new(nudge_config);
-                let ghost_policy =
-                    crate::ghost_learning::GhostLearningPolicy::from_config(&ghost_learning_config);
-                let throttle = crate::learning_throttle::LearningThrottle::new(2, 300);
-                let dedup = crate::learning_dedup::LearningDedup::new(600);
-                crate::learning_coordinator::LearningCoordinator::new(
-                    nudge_engine,
-                    ghost_policy,
-                    throttle,
-                    dedup,
-                    ghost_learning_enabled,
-                    self_improve_review_enabled,
-                )
-            }),
+            learning_coordinator,
             // 使用 WriteGuard 作为 SkillMutexHandle，替换已废弃的 SkillMutex
-            skill_mutex: write_guard.clone() as blockcell_tools::SkillMutexHandle,
+            skill_mutex: write_guard.clone() as blockcell_runtime_api::SkillMutexHandle,
             write_guard,
-            budget_trackers,
             parent_budget: None,
             steering,
             steering_sender,
             active_steering_registry: None,
             background_tasks_enabled: true,
             background_task_handles: Vec::new(),
-            last_verification_command: None,
-            last_verification_reason: None,
-            last_turn_llm_failed: None,
+            children: Arc::default(),
             forced_interaction_mode: None,
             one_shot_cli_auto_coding: false,
         };
         runtime.sync_tool_scope_view("");
+        runtime.sync_skill_tools(
+            &runtime
+                .services
+                .toggle_settings(&runtime.paths)
+                .disabled()
+                .tools,
+        );
         Ok(runtime)
     }
 
     /// 从长生命周期父 `AgentRuntime` 派生每消息执行器。
     ///
     /// 共享所有昂贵构造产物、有状态缓存（`SessionContextCache`、`ResponseCache`、
-    /// `skill_index_summary`、`authorized_dirs`、`budget_trackers`）与已装配能力
+    /// `skill_index_summary`、`SessionState`）与已装配能力
     /// （`skill_evolution_worker`、`evolution_workflow_store`、`evolution_provider`、
     /// `memory_file_store`、`skill_file_store`、`memory_injector`），
-    /// 同时保持单消息执行状态（`abort_token`、`steering`、`current_turn_id`/`current_step`）严格隔离。
+    /// 同时保持单消息执行状态（`abort_token`、`steering`、`turn`）严格隔离。
     pub(crate) fn fork_for_message_task(
         &self,
         steering: SteeringChannel,
@@ -3321,15 +3085,14 @@ impl AgentRuntime {
             context_compactor: Arc::clone(&self.context_compactor),
             pre_step_policies: self.pre_step_policies.clone(),
             tool_registry: self.tool_registry.clone(),
-            session_store: SessionStore::new(self.paths.clone()),
-            audit_logger: Arc::new(Mutex::new(AuditLogger::new(self.paths.clone()))),
+            services: self.services.clone(),
+            session_store: self.services.session_store(&self.paths),
+            session_event_log: self.session_event_log.clone(),
+            audit_logger: self.services.audit_sink(&self.paths),
             outbound_tx: self.outbound_tx.clone(),
             inbound_tx: self.inbound_tx.clone(),
             confirm_tx: self.confirm_tx.clone(),
-            authorized_dirs: Arc::clone(&self.authorized_dirs),
-            file_observations: Arc::clone(&self.file_observations),
-            consumed_text_confirmations: Arc::clone(&self.consumed_text_confirmations),
-            skill_script_approvals: Arc::clone(&self.skill_script_approvals),
+            session_state: Arc::clone(&self.session_state),
             task_manager: self.task_manager.clone(),
             agent_id: self.agent_id.clone(),
             memory_store: self.memory_store.clone(),
@@ -3342,6 +3105,8 @@ impl AgentRuntime {
             skill_evolution_worker: self.skill_evolution_worker.clone(),
             evolution_workflow_store: self.evolution_workflow_store.clone(),
             event_tx: self.event_tx.clone(),
+            checkpoint_store: self.checkpoint_store.clone(),
+            tool_results: self.tool_results.clone(),
             system_event_store: self.system_event_store.clone(),
             system_event_orchestrator: self.system_event_orchestrator.clone(),
             system_event_emitter: self.system_event_emitter.clone(),
@@ -3349,14 +3114,12 @@ impl AgentRuntime {
             shared_session_target: Arc::clone(&self.shared_session_target),
             cap_request_cooldown: HashMap::new(),
             channel_contacts: self.channel_contacts.clone(),
+            host_resources: self.host_resources.clone(),
             path_policy: self.path_policy.clone(),
             tool_policy: self.tool_policy.clone(),
             event_bus: self.event_bus.clone(),
             event_tx_slot: self.event_tx_slot.clone(),
-            current_turn_id: None,
-            tool_search_calls_this_turn: 0,
-            current_step: None,
-            turn_step_counter: 0,
+            turn: TurnState::default(),
             candidate_scope: None,
             agent_loop: Arc::clone(&self.agent_loop),
             response_cache: self.response_cache.clone(),
@@ -3370,16 +3133,13 @@ impl AgentRuntime {
             skill_mutex: self.skill_mutex.clone(),
             agent_type_registry: self.agent_type_registry.clone(),
             write_guard: Arc::clone(&self.write_guard),
-            budget_trackers: Arc::clone(&self.budget_trackers),
             parent_budget: self.parent_budget.clone(),
             steering,
             steering_sender,
             active_steering_registry: None,
             background_tasks_enabled: self.background_tasks_enabled,
             background_task_handles: Vec::new(),
-            last_verification_command: None,
-            last_verification_reason: None,
-            last_turn_llm_failed: None,
+            children: self.children.clone(),
             forced_interaction_mode: self.forced_interaction_mode,
             one_shot_cli_auto_coding: self.one_shot_cli_auto_coding,
         };
@@ -3402,7 +3162,7 @@ impl AgentRuntime {
     /// Creates a `LightweightRuntimeHandle` from current runtime state.
     pub fn init_runtime_handle(&mut self) {
         let handle = Arc::new(LightweightRuntimeHandle::from_runtime(self))
-            as blockcell_tools::AgentRuntimeHandle;
+            as blockcell_runtime_api::AgentRuntimeHandle;
         self.runtime_handle = Some(handle);
     }
 
@@ -3412,7 +3172,7 @@ impl AgentRuntime {
     #[cfg(test)]
     pub(crate) fn install_shared_learning_coordinator(
         &mut self,
-        coordinator: Arc<crate::learning_coordinator::LearningCoordinator>,
+        coordinator: Arc<LearningCoordinator>,
     ) {
         self.learning_coordinator = coordinator;
     }
@@ -3426,6 +3186,7 @@ impl AgentRuntime {
 pub fn create_evolution_deploy_callback(
     config: &Config,
     paths: &Paths,
+    services: AgentServices,
 ) -> Option<Arc<dyn Fn(&str) + Send + Sync>> {
     if !config.agents.ghost.learning.capture_enabled() {
         return None;
@@ -3434,34 +3195,13 @@ pub fn create_evolution_deploy_callback(
     let config = config.clone();
     let paths = paths.clone();
 
+    let ledger_factory = services.ghost_ledger_factory().clone();
+    let policy = services.learning_policy.clone();
     Some(Arc::new(move |skill_name: &str| {
-        // 失效 prompt snapshot 文件，确保下一轮 reload_skills() 重新生成
-        if let Err(e) = blockcell_skills::SkillManager::invalidate_prompt_snapshot(&paths) {
-            tracing::warn!(
-                skill = %skill_name,
-                error = %e,
-                "[evolution] Failed to invalidate prompt snapshot after deploy"
-            );
-        }
+        let boundary = GhostLearningBoundary::evolution_success(skill_name);
 
-        let boundary = GhostLearningBoundary {
-            kind: GhostLearningBoundaryKind::EvolutionSuccess,
-            session_key: None,
-            subject_key: Some(format!("skill:{}", skill_name)),
-            user_intent_summary: format!("Skill '{}' evolution deployed successfully", skill_name),
-            assistant_outcome_summary: String::new(),
-            tool_call_count: 0,
-            memory_write_count: 0,
-            correction_count: 0,
-            preference_correction_count: 0,
-            success: true,
-            complexity_score: 0,
-            reusable_lesson: None,
-            turn_facts: None,
-        };
-
-        let policy = GhostLearningPolicy::from_config(&config.agents.ghost.learning);
-        let decision = policy.decide(&boundary);
+        let decision =
+            LearningCoordinator::ghost_decide_with_policy(&config, &boundary, policy.as_ref());
 
         if let Err(e) = persist_ghost_learning_boundary_with_decision(
             &config,
@@ -3469,6 +3209,7 @@ pub fn create_evolution_deploy_callback(
             boundary,
             vec![],
             decision,
+            &ledger_factory,
         ) {
             tracing::warn!(
                 skill = %skill_name,
@@ -3485,8 +3226,8 @@ impl AgentRuntime {
         GhostLedger::open(&self.paths.ghost_ledger_db()).expect("open ghost ledger")
     }
 
-    fn test_ghost_metrics(&self) -> crate::GhostMetricsSnapshot {
-        crate::ghost_metrics_summary(&self.paths)
+    fn test_ghost_metrics(&self) -> blockcell_learning::GhostMetricsSnapshot {
+        blockcell_learning::ghost_metrics_summary(&self.paths)
     }
 
     async fn test_trigger_pre_compress(&mut self) -> Result<()> {
@@ -3512,6 +3253,7 @@ impl AgentRuntime {
         child_summary: &str,
     ) -> Result<Option<String>> {
         capture_delegation_end_learning_boundary_with_config(
+            self.services.learning_policy.as_ref(),
             &self.config,
             &self.paths,
             &blockcell_core::build_session_key("cli", "ghost-delegation"),
@@ -3520,6 +3262,7 @@ impl AgentRuntime {
             task_goal,
             child_summary,
             true,
+            self.services.ghost_ledger_factory(),
         )
     }
 }
@@ -3527,8 +3270,8 @@ impl AgentRuntime {
 /// RuntimeHandle trait implementation for AgentRuntime
 ///
 /// Allows tools to spawn subagents and read context-window estimates.
-impl blockcell_tools::RuntimeHandle for AgentRuntime {
-    fn subagents(&self) -> Arc<dyn blockcell_tools::subagent::SubagentProvider> {
+impl blockcell_runtime_api::RuntimeHandle for AgentRuntime {
+    fn subagents(&self) -> Arc<dyn blockcell_runtime_api::subagent::SubagentProvider> {
         Arc::new(InProcessSubagentProvider::from_runtime(self))
     }
 
@@ -3589,12 +3332,12 @@ impl<T> IdlePool<T> {
     }
 }
 
-type MemorySystemPool = IdlePool<crate::memory_system::MemorySystem>;
+type MemorySystemPool = IdlePool<blockcell_memory::memory_system::MemorySystem>;
 
 impl AgentRuntime {
     /// Return a MemorySystem to the shared pool, evicting the least recently
     /// returned session when full.
-    fn return_memory_system_to_pool(&self, ms: crate::memory_system::MemorySystem) {
+    fn return_memory_system_to_pool(&self, ms: blockcell_memory::memory_system::MemorySystem) {
         // Pooled systems are idle until reused; do not leave their `.active`
         // marker behind and prevent Dream pruning from reclaiming the session.
         ms.clear_session_active_sync();
@@ -3616,3 +3359,23 @@ impl Drop for AgentRuntime {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+fn apply_coding_tool_defaults(
+    config: &Config,
+    mode: InteractionMode,
+    agent_id: Option<&str>,
+    available_tools: &HashSet<String>,
+    tool_names: &mut Vec<String>,
+    user_message: &str,
+) {
+    apply_coding_tool_defaults_with_runtime(
+        &blockcell_tools::runtime_adapter::LocalToolRuntime,
+        config,
+        mode,
+        agent_id,
+        available_tools,
+        tool_names,
+        user_message,
+    )
+}

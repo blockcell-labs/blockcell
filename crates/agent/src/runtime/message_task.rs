@@ -7,25 +7,45 @@ pub(crate) async fn supervise_message_task(
     completion_receipt_id: Option<String>,
     task_done_tx: mpsc::UnboundedSender<(String, ActiveConversationKey)>,
     conversation_key: ActiveConversationKey,
+    route: Option<(SteeringRegistry, SteeringSender)>,
 ) {
     match handle.await {
         Ok(()) => {}
         Err(error) if error.is_panic() => {
             let message = format!("message task panicked: {error}");
             error!(task_id = %task_id, error = %error, "Message task panicked");
-            task_manager.set_failed(&task_id, &message).await;
+            let failed = task_manager.try_fail(&task_id, &message).await;
             if let Some(receipt_id) = completion_receipt_id.as_deref() {
-                blockcell_core::message_receipt::complete_message_receipt(receipt_id, Err(message));
+                if failed {
+                    blockcell_core::message_receipt::complete_message_receipt(
+                        receipt_id,
+                        Err(message),
+                    );
+                } else {
+                    blockcell_core::message_receipt::cancel_message_receipt(receipt_id);
+                }
             }
         }
         Err(error) => {
             debug!(task_id = %task_id, error = %error, "Message task was cancelled");
+            let _ = task_manager
+                .set_cancelled(&task_id, "Message task cancelled")
+                .await;
             if let Some(receipt_id) = completion_receipt_id.as_deref() {
                 blockcell_core::message_receipt::cancel_message_receipt(receipt_id);
             }
         }
     }
 
+    if let Some((registry, sender)) = route {
+        let mut routes = registry.lock().await;
+        if routes
+            .get(&conversation_key)
+            .is_some_and(|active| active.same_channel(&sender))
+        {
+            routes.remove(&conversation_key);
+        }
+    }
     let _ = task_done_tx.send((task_id, conversation_key));
 }
 
@@ -108,12 +128,11 @@ pub(crate) fn build_script_skill_summary_prompt(
 /// Uses a lightweight message-scoped runtime forked from the parent AgentRuntime
 /// so shared caches and wired capabilities are preserved without per-message disk rebuilds.
 pub(crate) async fn run_message_task(
-    mut runtime: AgentRuntime,
+    runtime: &mut AgentRuntime,
     msg: InboundMessage,
     task_id: String,
 ) {
-    // 注意：任务已通过 create_and_start_task 标记为 Running，无需再调用 set_running
-    let checkpoint_manager = crate::checkpoint::CheckpointManager::new(&runtime.paths.workspace());
+    let checkpoint_manager = runtime.checkpoint_store.clone();
     let task_manager = runtime.task_manager.clone();
     let agent_id = runtime.agent_id.clone();
     let task_origin = TaskOrigin::new(msg.session_key(), agent_id.as_deref());
@@ -130,47 +149,78 @@ pub(crate) async fn run_message_task(
         .and_then(|value| value.as_str())
         .map(str::to_string);
 
-    // 发送开始进度
-    task_manager
-        .send_progress(crate::agent_progress::AgentProgress::Delta {
-            task_id: task_id.clone(),
-            tokens_added: 0,
-            tools_added: 0,
-            total_tokens: 0,
-            total_tools: 0,
-        })
-        .await;
-
-    let error_msg = msg.clone();
-
     let claim = if let Some(id) = completion_receipt_id.as_deref() {
         match blockcell_core::message_receipt::claim_message_receipt(id) {
             Some(claim) => Some(claim),
-            None => {
-                task_manager.remove_task(&task_id).await;
-                return;
-            }
+            None => return,
         }
     } else {
         None
     };
-    let receipt_abort = runtime.abort_token.clone();
+    let token = runtime.abort_token.clone();
+    let label = if msg.content.chars().count() > 40 {
+        format!("{}...", truncate_str(&msg.content, 40))
+    } else {
+        msg.content.clone()
+    };
+    task_manager
+        .create_and_start_task_with_token(
+            &task_id,
+            &label,
+            &msg.content,
+            &msg.channel,
+            &msg.chat_id,
+            msg.account_id.as_deref(),
+            Some(&msg.session_key()),
+            agent_id.as_deref(),
+            false,
+            None,
+            false,
+            token.clone(),
+        )
+        .await;
+    let error_msg = msg.clone();
     let result = tokio::select! {
-        result = runtime.process_message(msg) => result,
+        biased;
+        _ = token.cancelled() => None,
         _ = async {
             match &claim {
                 Some(claim) => claim.cancelled().await,
                 None => std::future::pending::<()>().await,
             }
-        } => { receipt_abort.cancel(); task_manager.remove_task(&task_id).await; return; }
+        } => None,
+        result = async {
+            task_manager
+                .send_progress(crate::agent_progress::AgentProgress::Delta {
+                    task_id: task_id.clone(),
+                    tokens_added: 0,
+                    tools_added: 0,
+                    total_tokens: 0,
+                    total_tools: 0,
+                })
+                .await;
+            runtime.process_message(msg).await
+        } => Some(result),
+    };
+    let Some(result) = result.filter(|_| !token.is_cancelled()) else {
+        token.cancel();
+        let _ = task_manager
+            .set_cancelled(&task_id, "Message task cancelled")
+            .await;
+        if let Some(id) = completion_receipt_id.as_deref() {
+            blockcell_core::message_receipt::cancel_message_receipt(id);
+        }
+        return;
     };
     match result {
         Ok(response) => {
+            if !task_manager.try_complete(&task_id, &response).await {
+                if let Some(id) = completion_receipt_id.as_deref() {
+                    blockcell_core::message_receipt::cancel_message_receipt(id);
+                }
+                return;
+            }
             debug!(task_id = %task_id, response_len = response.len(), "Message task completed");
-            // Mark message tasks as completed so they appear in /tasks.
-            // The periodic cleanup loop will evict them after the grace period.
-            // This way users can see recently completed tasks via /tasks.
-            task_manager.set_completed(&task_id, &response).await;
             if let Err(e) = checkpoint_manager.mark_completed_for_origin(&task_id, &task_origin) {
                 warn!(task_id = %task_id, error = %e, "Failed to mark message checkpoint completed");
             }
@@ -182,11 +232,24 @@ pub(crate) async fn run_message_task(
                 }
             }
             if let Some(receipt_id) = completion_receipt_id.as_deref() {
-                blockcell_core::message_receipt::complete_message_receipt(receipt_id, Ok(()));
+                let outcome = match runtime.turn.delivery_error.take() {
+                    Some(error) => Err(format!(
+                        "{}{error}",
+                        blockcell_core::message_receipt::DELIVERY_FAILED
+                    )),
+                    None => Ok(()),
+                };
+                blockcell_core::message_receipt::complete_message_receipt(receipt_id, outcome);
             }
         }
         Err(e) => {
             let err_msg = format!("{}", e);
+            if !task_manager.try_fail(&task_id, &err_msg).await {
+                if let Some(id) = completion_receipt_id.as_deref() {
+                    blockcell_core::message_receipt::cancel_message_receipt(id);
+                }
+                return;
+            }
             error!(task_id = %task_id, error = %e, "Message task failed");
             deliver_message_task_failure(
                 &error_msg,
@@ -197,8 +260,6 @@ pub(crate) async fn run_message_task(
                 outbound_tx.as_ref(),
             )
             .await;
-            // Keep failed tasks briefly for visibility, then let tick cleanup handle them
-            task_manager.set_failed(&task_id, &err_msg).await;
             if let Some(receipt_id) = completion_receipt_id.as_deref() {
                 blockcell_core::message_receipt::complete_message_receipt(receipt_id, Err(err_msg));
             }
@@ -221,6 +282,7 @@ pub(super) async fn deliver_message_task_failure(
                 "channel": msg.channel,
                 "agent_id": agent_id.unwrap_or("default"),
                 "chat_id": msg.chat_id,
+                "ws_connection_id": msg.metadata.get("ws_connection_id"),
                 "task_id": task_id,
                 "message": err_msg,
             })
@@ -233,7 +295,9 @@ pub(super) async fn deliver_message_task_failure(
             let mut outbound =
                 OutboundMessage::new(&msg.channel, &msg.chat_id, &format!("❌ {}", err_msg));
             outbound.account_id = msg.account_id.clone();
-            let _ = outbound_tx.send(outbound).await;
+            if let Err(error) = outbound_tx.try_send(outbound) {
+                warn!(channel = %msg.channel, %error, "Message failure notification was not delivered");
+            }
         }
     }
 }

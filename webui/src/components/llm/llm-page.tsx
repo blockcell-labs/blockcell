@@ -4,39 +4,11 @@ import {
   Eye, EyeOff, RefreshCw, Zap, AlertTriangle, ChevronRight,
   ToggleLeft, ToggleRight,
 } from 'lucide-react';
-import { getConfig, updateConfig, testProvider, reloadConfig } from '@/lib/api';
+import { getConfig, getProviderPresets, patchConfig, testProvider, reloadConfig } from '@/lib/api';
 import { useT } from '@/lib/i18n';
 import { mergeLlmConfig, normalizeProviders } from '@/lib/config-merge';
 
-// ── Provider metadata ────────────────────────────────────────────────────────
-
-interface KnownProvider {
-  id: string;
-  label: string;
-  defaultBase: string;
-  models: string[];
-  keyHint: string;
-}
-
-const KNOWN_PROVIDERS: KnownProvider[] = [
-  { id: 'openai',       label: 'OpenAI',              defaultBase: 'https://api.openai.com/v1',                          models: ['gpt-6-astra', 'gpt-6.1-sol', 'gpt-6-luna'],                                   keyHint: 'sk-proj-...' },
-  { id: 'anthropic',    label: 'Anthropic',            defaultBase: 'https://api.anthropic.com/v1',                       models: ['claude-fable-5-1', 'claude-opus-5-5', 'claude-sonnet-5-5'],               keyHint: 'sk-ant-...' },
-  { id: 'gemini',       label: 'Google Gemini',        defaultBase: 'https://generativelanguage.googleapis.com/v1beta/openai', models: ['gemini-4-argon', 'gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite'],                               keyHint: 'AIza...' },
-  { id: 'kimi',         label: 'Moonshot AI (Kimi)',   defaultBase: 'https://api.moonshot.cn/v1',                         models: ['kimi-k3.1-pro', 'kimi-k3.1-pro-highspeed', 'kimi-k3'],                                   keyHint: 'sk-...' },
-  { id: 'deepseek',     label: 'DeepSeek',             defaultBase: 'https://api.deepseek.com/v1',                        models: ['deepseek-flash', 'deepseek-v4-pro'],                                     keyHint: 'sk-...' },
-  { id: 'xai',          label: 'xAI (Grok)',           defaultBase: 'https://api.x.ai/v1',                                models: ['grok-4.7'],              keyHint: 'xai-...' },
-  { id: 'mistral',      label: 'Mistral',              defaultBase: 'https://api.mistral.ai/v1',                          models: ['mistral-large-4', 'mistral-medium-2604', 'mistral-small-2603'],              keyHint: '...' },
-  { id: 'minimax',      label: 'MiniMax',              defaultBase: 'https://api.minimaxi.com/v1',                        models: ['MiniMax-M3.1-Flash', 'MiniMax-M3'],              keyHint: '...' },
-  { id: 'qwen',         label: 'Qwen (千问)',          defaultBase: 'https://dashscope.aliyuncs.com/compatible-mode/v1',   models: ['qwen3.8-max', 'qwen3.8-flash'],              keyHint: 'sk-...' },
-  { id: 'glm',          label: 'Z.AI (GLM)',           defaultBase: 'https://api.z.ai/api/paas/v4',                       models: ['glm-5.3', 'glm-5.3-flash', 'glm-5.2'],              keyHint: '...' },
-  { id: 'groq',         label: 'Groq',                 defaultBase: 'https://api.groq.com/openai/v1',                     models: ['openai/gpt-oss-120b', 'llama-3.3-70b-versatile', 'qwen/qwen3.8-27b'],              keyHint: 'gsk_...' },
-  { id: 'siliconflow',  label: 'SiliconFlow (硅基流动)', defaultBase: 'https://api.siliconflow.cn/v1',                      models: ['deepseek-ai/DeepSeek-V4.1-Flash', 'deepseek-ai/DeepSeek-V4-Pro', 'zai-org/GLM-5.3', 'Qwen/Qwen3.8-27B'],              keyHint: 'sk-...' },
-  { id: 'openrouter',   label: 'OpenRouter',           defaultBase: 'https://openrouter.ai/api/v1',                       models: ['openai/gpt-6.1-sol', 'anthropic/claude-opus-5-5', 'deepseek/deepseek-v4-pro'], keyHint: 'sk-or-...' },
-  { id: 'ollama',       label: 'Ollama (本地)',         defaultBase: 'http://localhost:11434/v1',                          models: ['qwen3.8', 'deepseek-v4-pro', 'glm-5.3'],              keyHint: '(无需 Key)' },
-  { id: 'vllm',         label: 'vLLM (本地)',           defaultBase: 'http://localhost:8000/v1',                           models: ['custom-model'],              keyHint: 'dummy' },
-];
-
-function knownFor(id: string) { return KNOWN_PROVIDERS.find(p => p.id === id); }
+import { apiTypes, canTestProvider, isApiType, newProviderConfig, resolveApiType, type ApiType, type ProviderPreset } from '@/lib/provider';
 
 // ── Model Entry Interface ────────────────────────────────────────────────────
 
@@ -58,6 +30,7 @@ export function LLMPage() {
   const t = useT();
   const [providers, setProviders] = useState<Record<string, { apiKey?: string; apiBase?: string; apiType?: string; proxy?: string }>>({})
   const [modelPool, setModelPool] = useState<ModelEntry[]>([]);
+  const [snapshot, setSnapshot] = useState<{ _revision: string; agents?: { defaults?: { model?: string; provider?: string } } }>();
   const [selectedProvider, setSelectedProvider] = useState<string>('');
   const [prevSelectedProvider, setPrevSelectedProvider] = useState<string>('');
   const [loading, setLoading] = useState(true);
@@ -66,7 +39,11 @@ export function LLMPage() {
   const [saveMsg, setSaveMsg] = useState('');
   const [showAddProvider, setShowAddProvider] = useState(false);
   const [newProviderId, setNewProviderId] = useState('');
-  const [newProviderApiType, setNewProviderApiType] = useState('openai');
+  const [presets, setPresets] = useState<ProviderPreset[]>([]);
+  const knownFor = (id: string) => presets.find(preset => preset.name === id.trim().toLowerCase());
+  const [newProviderApiType, setNewProviderApiType] = useState<ApiType>();
+  const newPreset = knownFor(newProviderId);
+  const newProtocol = newProviderApiType ?? newPreset?.apiType ?? 'openai';
   const [showKeyFor, setShowKeyFor] = useState<string>('');
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<{ ok: boolean; msg: string } | null>(null);
@@ -74,7 +51,12 @@ export function LLMPage() {
   const fetchAll = useCallback(async () => {
     setLoading(true);
     try {
-      const cfg = await getConfig();
+      const [cfg, available] = await Promise.all([getConfig(), getProviderPresets().catch(() => [])]);
+      setSaveStatus('idle');
+      setSaveMsg('');
+      setTestResult(null);
+      setPresets(available);
+      setSnapshot({ _revision: cfg._revision, agents: { defaults: { model: cfg.agents?.defaults?.model, provider: cfg.agents?.defaults?.provider } } });
       const providersNormalized = normalizeProviders(cfg.providers || {});
       setProviders(providersNormalized as any);
       const defaults = cfg.agents?.defaults || {};
@@ -109,10 +91,12 @@ export function LLMPage() {
   const handleSave = useCallback(async () => {
     setSaving(true); setSaveStatus('idle');
     try {
-      const latestConfig = await getConfig();
+      if (!snapshot?._revision) throw new Error('Reload configuration before saving.');
       const providersNormalized = normalizeProviders(providers || {});
-      const newConfig = mergeLlmConfig(latestConfig, providersNormalized, modelPool);
-      const res = await updateConfig(newConfig);
+      const newConfig = mergeLlmConfig(snapshot, providersNormalized, modelPool);
+      const { model, provider, modelPool: entries } = newConfig.agents.defaults;
+      const res = await patchConfig({ domain: 'models', revision: snapshot._revision, providers: newConfig.providers, model, provider, modelPool: entries });
+      setSnapshot({ _revision: res.revision, agents: { defaults: { model, provider } } });
       setSaveStatus(res.status === 'ok' ? 'saved' : 'error');
       setSaveMsg(res.status === 'ok' ? t('settings.proxySaved') : res.message || '');
       if (res.status === 'ok') {
@@ -134,16 +118,22 @@ export function LLMPage() {
     } finally {
       setSaving(false);
     }
-  }, [providers, modelPool, t]);
+  }, [providers, modelPool, snapshot, t]);
+
+  const updateProtocol = (apiType: string) => {
+    if (!isApiType(apiType)) return;
+    setProviders(prev => ({ ...prev, [selectedProvider]: { ...prev[selectedProvider], apiType } }));
+    setTestResult(null);
+  };
 
   const addProvider = () => {
     const id = newProviderId.trim().toLowerCase();
-    if (!id || providers[id]) return;
-    const kp = knownFor(id);
-    setProviders(prev => ({ ...prev, [id]: { apiBase: kp?.defaultBase || '', apiKey: '', apiType: newProviderApiType } }));
+    if (!id || providers[id] || !isApiType(newProtocol)) return;
+    const config = newProviderConfig(newPreset, newProviderApiType);
+    setProviders(prev => ({ ...prev, [id]: config }));
     setSelectedProvider(id);
     setNewProviderId('');
-    setNewProviderApiType('openai');
+    setNewProviderApiType(undefined);
     setShowAddProvider(false);
   };
 
@@ -158,9 +148,8 @@ export function LLMPage() {
   };
 
   const addModel = (providerId: string) => {
-    const kp = knownFor(providerId);
     const newModel: ModelEntry = {
-      model: kp?.models[0] || '',
+      model: '',
       provider: providerId,
       weight: 1,
       priority: 1,
@@ -194,12 +183,13 @@ export function LLMPage() {
 
     setTesting(true); setTestResult(null);
     try {
-      const kp = knownFor(selectedProvider);
       const res = await testProvider({
+        provider: selectedProvider,
+        api_type: resolveApiType(cfg.apiType),
         model: firstModelEntry.model.trim(),
         api_key: cfg.apiKey || '',
-        api_base: cfg.apiBase || kp?.defaultBase,
-        proxy: cfg.proxy || undefined,
+        api_base: cfg.apiBase || undefined,
+        proxy: cfg.proxy,
       });
       setTestResult({ ok: res.status === 'ok', msg: res.message });
     } catch (e: any) {
@@ -219,7 +209,7 @@ export function LLMPage() {
   const selectedProviderModels = modelPool.filter(m => m.provider === selectedProvider);
   const selectedProviderConfig = providers[selectedProvider];
   const kp = selectedProvider ? knownFor(selectedProvider) : null;
-  const apiType = selectedProviderConfig?.apiType || 'openai';
+  const apiType = selectedProviderConfig?.apiType === undefined ? 'openai' : selectedProviderConfig.apiType;
 
   if (loading) {
     return (
@@ -279,7 +269,6 @@ export function LLMPage() {
             </div>
           ) : (
             Object.keys(providers).map(id => {
-              const kp = knownFor(id);
               const modelCount = modelPool.filter(m => m.provider === id).length;
               const isActive = selectedProvider === id;
               return (
@@ -291,7 +280,7 @@ export function LLMPage() {
                   }`}
                 >
                   <div className="flex items-center justify-between">
-                    <span className="text-sm font-medium truncate">{kp?.label || id}</span>
+                    <span className="text-sm font-medium truncate">{id}</span>
                     {isActive && <ChevronRight size={12} className="text-rust shrink-0" />}
                   </div>
                   <p className="text-[10px] text-muted-foreground mt-0.5">
@@ -325,10 +314,14 @@ export function LLMPage() {
               <section className="border border-border rounded-xl overflow-hidden">
                 <div className="px-5 py-3 bg-muted/20 border-b border-border flex items-center justify-between">
                   <div>
-                    <h2 className="text-sm font-semibold">{kp?.label || selectedProvider} {t('llm.providerConfig')}</h2>
-                    <p className="text-[10px] text-muted-foreground mt-0.5">
-                      {t('llm.apiType')}: {apiType}
-                    </p>
+                    <h2 className="text-sm font-semibold">{selectedProvider} {t('llm.providerConfig')}</h2>
+                    <label className="text-xs text-muted-foreground">
+                      {t('llm.apiType')}: <select value={isApiType(apiType) ? apiType : ''}
+                        onChange={event => updateProtocol(event.target.value)}>
+                        {!isApiType(apiType) && <option value="" disabled>⚠ {String(apiType)}</option>}
+                        {apiTypes.map(type => <option key={type} value={type}>{type}</option>)}
+                      </select>
+                    </label>
                   </div>
                   <button
                     onClick={() => removeProvider(selectedProvider)}
@@ -347,7 +340,7 @@ export function LLMPage() {
                         type={showKeyFor === selectedProvider ? 'text' : 'password'}
                         value={selectedProviderConfig?.apiKey || ''}
                         onChange={e => setProviders(prev => ({ ...prev, [selectedProvider]: { ...prev[selectedProvider], apiKey: e.target.value } }))}
-                        placeholder={kp?.keyHint || 'API Key'}
+                        placeholder={canTestProvider(apiType, '', selectedProviderConfig?.apiBase) ? t('llm.optionalKey') : 'API Key'}
                         // Try best-effort to prevent Chrome from autofilling random saved credentials.
                         autoComplete="new-password"
                         autoCorrect="off"
@@ -374,9 +367,9 @@ export function LLMPage() {
                     <label className="block text-xs font-medium text-muted-foreground mb-1.5">API Base URL</label>
                     <input
                       type="text"
-                      value={selectedProviderConfig?.apiBase || kp?.defaultBase || ''}
+                      value={selectedProviderConfig?.apiBase ?? ''}
                       onChange={e => setProviders(prev => ({ ...prev, [selectedProvider]: { ...prev[selectedProvider], apiBase: e.target.value } }))}
-                      placeholder={kp?.defaultBase || 'https://...'}
+                      placeholder={kp?.apiBase || 'https://...'}
                       className="w-full px-3 py-2 text-sm bg-muted/30 border border-border rounded-lg focus:outline-none focus:ring-1 focus:ring-rust/40"
                     />
                   </div>
@@ -440,7 +433,7 @@ export function LLMPage() {
                   <div className="flex items-center gap-2">
                     <button
                       onClick={testProviderConnection}
-                      disabled={testing || (!selectedProviderConfig?.apiKey && selectedProvider !== 'ollama')}
+                      disabled={testing || !canTestProvider(apiType, selectedProviderConfig?.apiKey, selectedProviderConfig?.apiBase)}
                       className="flex items-center gap-1.5 px-3 py-1.5 text-xs rounded-lg bg-muted/50 border border-border hover:bg-accent disabled:opacity-40 transition-colors"
                     >
                       {testing ? <Loader2 size={11} className="animate-spin" /> : <Zap size={11} />}
@@ -500,19 +493,9 @@ export function LLMPage() {
                                     type="text"
                                     value={model.model}
                                     onChange={e => updateModel(index, { model: e.target.value })}
-                                    placeholder={kp?.models[0] || 'model-name'}
+                                    placeholder={kp?.modelPrefixes[0] ? `${kp.modelPrefixes[0]}…` : 'model-name'}
                                     className="flex-1 px-3 py-1.5 text-sm bg-muted/30 border border-border rounded-lg focus:outline-none focus:ring-1 focus:ring-rust/40"
                                   />
-                                  {kp && kp.models.length > 0 && (
-                                    <select
-                                      value=""
-                                      onChange={e => e.target.value && updateModel(index, { model: e.target.value })}
-                                      className="px-2 py-1.5 text-xs bg-muted/30 border border-border rounded-lg"
-                                    >
-                                      <option value="">{t('common.search')}</option>
-                                      {kp.models.map(m => <option key={m} value={m}>{m}</option>)}
-                                    </select>
-                                  )}
                                 </div>
                               </div>
                               <button
@@ -657,15 +640,15 @@ export function LLMPage() {
             <h3 className="text-sm font-semibold">{t('llm.addProvider')}</h3>
             
             <div className="flex flex-wrap gap-1.5">
-              {KNOWN_PROVIDERS.filter(p => !providers[p.id]).map(p => (
+              {presets.filter(p => !providers[p.name]).map(p => (
                 <button
-                  key={p.id}
-                  onClick={() => setNewProviderId(p.id)}
+                  key={p.name}
+                  onClick={() => { setNewProviderId(p.name); setNewProviderApiType(undefined); }}
                   className={`px-2.5 py-1.5 text-xs rounded-lg border transition-colors ${
-                    newProviderId === p.id ? 'bg-rust/15 border-rust/50 text-rust' : 'bg-muted/30 border-border hover:bg-accent text-muted-foreground'
+                    newPreset === p ? 'bg-rust/15 border-rust/50 text-rust' : 'bg-muted/30 border-border hover:bg-accent text-muted-foreground'
                   }`}
                 >
-                  {p.label}
+                  {p.name}
                 </button>
               ))}
             </div>
@@ -675,9 +658,9 @@ export function LLMPage() {
               <input
                 type="text"
                 value={newProviderId}
-                onChange={e => setNewProviderId(e.target.value)}
+                onChange={e => { setNewProviderId(e.target.value); setNewProviderApiType(undefined); }}
                 onKeyDown={e => e.key === 'Enter' && addProvider()}
-                placeholder="例：zhipu, groq, vllm"
+                placeholder="my-provider"
                 className="w-full px-3 py-2 text-sm bg-muted/30 border border-border rounded-lg focus:outline-none focus:ring-1 focus:ring-rust/40"
               />
             </div>
@@ -685,23 +668,17 @@ export function LLMPage() {
             <div>
               <label className="block text-xs font-medium text-muted-foreground mb-2">{t('llm.apiType')}</label>
               <div className="grid grid-cols-2 gap-2">
-                {[
-                  { value: 'openai', label: 'OpenAI Compatible', desc: 'OpenAI, DeepSeek, Kimi, vLLM...' },
-                  { value: 'anthropic', label: 'Anthropic Native', desc: 'Claude series' },
-                  { value: 'gemini', label: 'Gemini Native', desc: 'Google Gemini' },
-                  { value: 'ollama', label: 'Ollama Local', desc: 'Local models' },
-                ].map(type => (
+                {apiTypes.map(type => (
                   <button
-                    key={type.value}
-                    onClick={() => setNewProviderApiType(type.value)}
+                    key={type}
+                    onClick={() => setNewProviderApiType(type)}
                     className={`p-2.5 text-left rounded-lg border transition-all ${
-                      newProviderApiType === type.value
+                      newProtocol === type
                         ? 'bg-rust/10 border-rust/50 ring-1 ring-rust/30'
                         : 'bg-muted/20 border-border hover:bg-muted/40'
                     }`}
                   >
-                    <div className="text-xs font-medium">{type.label}</div>
-                    <div className="text-[10px] text-muted-foreground mt-0.5">{type.desc}</div>
+                    <div className="text-xs font-medium">{type}</div>
                   </button>
                 ))}
               </div>
@@ -709,7 +686,7 @@ export function LLMPage() {
 
             <div className="flex gap-2 justify-end">
               <button
-                onClick={() => { setShowAddProvider(false); setNewProviderId(''); }}
+                onClick={() => { setShowAddProvider(false); setNewProviderId(''); setNewProviderApiType(undefined); }}
                 className="px-3 py-1.5 text-xs rounded-lg border border-border hover:bg-accent transition-colors"
               >
                 {t('common.cancel')}

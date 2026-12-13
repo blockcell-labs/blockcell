@@ -70,11 +70,10 @@ impl Tool for NapcatGetForwardMsgTool {
         check_channel(&ctx)?;
 
         let message_id = params.get("message_id").and_then(|v| v.as_str()).unwrap();
-        let account_id = resolve_account_id(&ctx, &params);
+        let account_id = resolve_account_id(&ctx, &params)?;
 
         let request = ApiRequest::get_forward_msg(message_id, None);
-        let response =
-            call_api(&ctx.config.channels.napcat, account_id.as_deref(), request).await?;
+        let response = call_api(&ctx.config, account_id.as_deref(), request).await?;
 
         if !response.is_success() {
             return Err(Error::Tool(format!(
@@ -158,11 +157,10 @@ impl Tool for NapcatSetMsgEmojiLikeTool {
         let message_id = params.get("message_id").and_then(|v| v.as_i64()).unwrap();
         let emoji_id = params.get("emoji_id").and_then(|v| v.as_str()).unwrap();
         let set = params.get("set").and_then(|v| v.as_bool());
-        let account_id = resolve_account_id(&ctx, &params);
+        let account_id = resolve_account_id(&ctx, &params)?;
 
         let request = ApiRequest::set_msg_emoji_like(message_id, emoji_id, set, None);
-        let response =
-            call_api(&ctx.config.channels.napcat, account_id.as_deref(), request).await?;
+        let response = call_api(&ctx.config, account_id.as_deref(), request).await?;
 
         if !response.is_success() {
             return Err(Error::Tool(format!(
@@ -235,11 +233,10 @@ impl Tool for NapcatMarkMsgAsReadTool {
         check_channel(&ctx)?;
 
         let message_id = params.get("message_id").and_then(|v| v.as_i64()).unwrap();
-        let account_id = resolve_account_id(&ctx, &params);
+        let account_id = resolve_account_id(&ctx, &params)?;
 
         let request = ApiRequest::mark_msg_as_read(message_id, None);
-        let response =
-            call_api(&ctx.config.channels.napcat, account_id.as_deref(), request).await?;
+        let response = call_api(&ctx.config, account_id.as_deref(), request).await?;
 
         if !response.is_success() {
             return Err(Error::Tool(format!(
@@ -307,11 +304,10 @@ impl Tool for NapcatSetEssenceMsgTool {
         check_channel(&ctx)?;
 
         let message_id = params.get("message_id").and_then(|v| v.as_i64()).unwrap();
-        let account_id = resolve_account_id(&ctx, &params);
+        let account_id = resolve_account_id(&ctx, &params)?;
 
         let request = ApiRequest::set_essence_msg(message_id, None);
-        let response =
-            call_api(&ctx.config.channels.napcat, account_id.as_deref(), request).await?;
+        let response = call_api(&ctx.config, account_id.as_deref(), request).await?;
 
         if !response.is_success() {
             return Err(Error::Tool(format!(
@@ -375,11 +371,10 @@ impl Tool for NapcatDeleteEssenceMsgTool {
         check_channel(&ctx)?;
 
         let message_id = params.get("message_id").and_then(|v| v.as_i64()).unwrap();
-        let account_id = resolve_account_id(&ctx, &params);
+        let account_id = resolve_account_id(&ctx, &params)?;
 
         let request = ApiRequest::delete_essence_msg(message_id, None);
-        let response =
-            call_api(&ctx.config.channels.napcat, account_id.as_deref(), request).await?;
+        let response = call_api(&ctx.config, account_id.as_deref(), request).await?;
 
         if !response.is_success() {
             return Err(Error::Tool(format!(
@@ -443,11 +438,10 @@ impl Tool for NapcatGetEssenceMsgListTool {
         check_channel(&ctx)?;
 
         let group_id = params.get("group_id").and_then(|v| v.as_str()).unwrap();
-        let account_id = resolve_account_id(&ctx, &params);
+        let account_id = resolve_account_id(&ctx, &params)?;
 
         let request = ApiRequest::get_essence_msg_list(group_id, None);
-        let response =
-            call_api(&ctx.config.channels.napcat, account_id.as_deref(), request).await?;
+        let response = call_api(&ctx.config, account_id.as_deref(), request).await?;
 
         if !response.is_success() {
             return Err(Error::Tool(format!(
@@ -524,11 +518,10 @@ impl Tool for NapcatGetGroupAtAllRemainTool {
         check_channel(&ctx)?;
 
         let group_id = params.get("group_id").and_then(|v| v.as_str()).unwrap();
-        let account_id = resolve_account_id(&ctx, &params);
+        let account_id = resolve_account_id(&ctx, &params)?;
 
         let request = ApiRequest::get_group_at_all_remain(group_id, None);
-        let response =
-            call_api(&ctx.config.channels.napcat, account_id.as_deref(), request).await?;
+        let response = call_api(&ctx.config, account_id.as_deref(), request).await?;
 
         if !response.is_success() {
             return Err(Error::Tool(format!(
@@ -599,7 +592,7 @@ impl Tool for NapcatGetImageTool {
 
         let file = params.get("file").and_then(|v| v.as_str());
         let file_id = params.get("file_id").and_then(|v| v.as_str());
-        let account_id = resolve_account_id(&ctx, &params);
+        let account_id = resolve_account_id(&ctx, &params)?;
 
         if file.is_none() && file_id.is_none() {
             return Err(Error::Validation(
@@ -608,8 +601,7 @@ impl Tool for NapcatGetImageTool {
         }
 
         let request = ApiRequest::get_image(file, file_id, None);
-        let response =
-            call_api(&ctx.config.channels.napcat, account_id.as_deref(), request).await?;
+        let response = call_api(&ctx.config, account_id.as_deref(), request).await?;
 
         if !response.is_success() {
             return Err(Error::Tool(format!(
@@ -624,7 +616,7 @@ impl Tool for NapcatGetImageTool {
         let url = response.data.get("url").and_then(|v| v.as_str());
         let local_path = if let Some(url) = url {
             match download_media_if_needed(
-                &ctx.config.channels.napcat,
+                &ctx.config,
                 account_id.as_deref(),
                 url,
                 None,
@@ -720,7 +712,7 @@ impl Tool for NapcatGetRecordTool {
         let file = params.get("file").and_then(|v| v.as_str());
         let file_id = params.get("file_id").and_then(|v| v.as_str());
         let out_format = params.get("out_format").and_then(|v| v.as_str()).unwrap();
-        let account_id = resolve_account_id(&ctx, &params);
+        let account_id = resolve_account_id(&ctx, &params)?;
 
         if file.is_none() && file_id.is_none() {
             return Err(Error::Validation(
@@ -729,8 +721,7 @@ impl Tool for NapcatGetRecordTool {
         }
 
         let request = ApiRequest::get_record(file, file_id, out_format, None);
-        let response =
-            call_api(&ctx.config.channels.napcat, account_id.as_deref(), request).await?;
+        let response = call_api(&ctx.config, account_id.as_deref(), request).await?;
 
         if !response.is_success() {
             return Err(Error::Tool(format!(
@@ -745,7 +736,7 @@ impl Tool for NapcatGetRecordTool {
         let url = response.data.get("url").and_then(|v| v.as_str());
         let local_path = if let Some(url) = url {
             match download_media_if_needed(
-                &ctx.config.channels.napcat,
+                &ctx.config,
                 account_id.as_deref(),
                 url,
                 None,
@@ -830,11 +821,10 @@ impl Tool for NapcatGetVideoTool {
         check_channel(&ctx)?;
 
         let file = params.get("file").and_then(|v| v.as_str()).unwrap();
-        let account_id = resolve_account_id(&ctx, &params);
+        let account_id = resolve_account_id(&ctx, &params)?;
 
         let request = ApiRequest::get_video(file, None);
-        let response =
-            call_api(&ctx.config.channels.napcat, account_id.as_deref(), request).await?;
+        let response = call_api(&ctx.config, account_id.as_deref(), request).await?;
 
         if !response.is_success() {
             return Err(Error::Tool(format!(
@@ -849,7 +839,7 @@ impl Tool for NapcatGetVideoTool {
         let url = response.data.get("url").and_then(|v| v.as_str());
         let local_path = if let Some(url) = url {
             match download_media_if_needed(
-                &ctx.config.channels.napcat,
+                &ctx.config,
                 account_id.as_deref(),
                 url,
                 None,
@@ -946,13 +936,13 @@ impl Tool for NapcatDownloadFileTool {
         let url = params.get("url").and_then(|v| v.as_str()).unwrap();
         let filename = params.get("filename").and_then(|v| v.as_str());
         let chat_id = params.get("chat_id").and_then(|v| v.as_str());
-        let account_id = resolve_account_id(&ctx, &params);
+        let account_id = resolve_account_id(&ctx, &params)?;
 
         // Use the unified download function that checks for existing file first
         tracing::info!(url = url, chat_id = ?chat_id, "Starting streaming download via NapCat");
 
         let local_path = download_media_if_needed(
-            &ctx.config.channels.napcat,
+            &ctx.config,
             account_id.as_deref(),
             url,
             filename,
@@ -987,26 +977,23 @@ impl Tool for NapcatDownloadFileTool {
 
 /// Register all extended tools into the registry.
 pub fn register_extend_tools(registry: &mut crate::ToolRegistry) {
-    // Forward message
-    registry.register(std::sync::Arc::new(NapcatGetForwardMsgTool));
+    for tool in builtin_tools() {
+        registry.register(tool);
+    }
+}
 
-    // Emoji reaction
-    registry.register(std::sync::Arc::new(NapcatSetMsgEmojiLikeTool));
-
-    // Mark as read
-    registry.register(std::sync::Arc::new(NapcatMarkMsgAsReadTool));
-
-    // Essence message
-    registry.register(std::sync::Arc::new(NapcatSetEssenceMsgTool));
-    registry.register(std::sync::Arc::new(NapcatDeleteEssenceMsgTool));
-    registry.register(std::sync::Arc::new(NapcatGetEssenceMsgListTool));
-
-    // Group extended
-    registry.register(std::sync::Arc::new(NapcatGetGroupAtAllRemainTool));
-
-    // Media resources
-    registry.register(std::sync::Arc::new(NapcatGetImageTool));
-    registry.register(std::sync::Arc::new(NapcatGetRecordTool));
-    registry.register(std::sync::Arc::new(NapcatGetVideoTool));
-    registry.register(std::sync::Arc::new(NapcatDownloadFileTool));
+pub(crate) fn builtin_tools() -> Vec<std::sync::Arc<dyn crate::Tool>> {
+    vec![
+        std::sync::Arc::new(NapcatGetForwardMsgTool),
+        std::sync::Arc::new(NapcatSetMsgEmojiLikeTool),
+        std::sync::Arc::new(NapcatMarkMsgAsReadTool),
+        std::sync::Arc::new(NapcatSetEssenceMsgTool),
+        std::sync::Arc::new(NapcatDeleteEssenceMsgTool),
+        std::sync::Arc::new(NapcatGetEssenceMsgListTool),
+        std::sync::Arc::new(NapcatGetGroupAtAllRemainTool),
+        std::sync::Arc::new(NapcatGetImageTool),
+        std::sync::Arc::new(NapcatGetRecordTool),
+        std::sync::Arc::new(NapcatGetVideoTool),
+        std::sync::Arc::new(NapcatDownloadFileTool),
+    ]
 }

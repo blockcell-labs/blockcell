@@ -1,5 +1,7 @@
 use anyhow::{anyhow, bail, Context};
-use blockcell_core::config::{ModelEntry, ToolCallMode};
+use blockcell_core::config::{
+    provider_preset, ApiType, ModelEntry, ProviderConfig, ToolCallMode, PROVIDER_PRESETS,
+};
 use blockcell_core::{Config, Paths};
 use std::io::{self, Write};
 
@@ -37,7 +39,7 @@ pub async fn run(
     println!("Config file: {}", config_path.display());
     println!();
 
-    let selected_provider = resolve_provider(provider.as_deref())?;
+    let selected_provider = resolve_provider(&config, provider.as_deref())?;
     let provider_name = if let Some(name) = selected_provider {
         name.to_string()
     } else {
@@ -69,8 +71,7 @@ pub async fn run(
         println!("Skipped channel setup (WebUI only).");
     }
 
-    config
-        .save(&config_path)
+    crate::commands::host_config::save(&config, &config_path)
         .with_context(|| format!("Failed to save {}", config_path.display()))?;
 
     println!();
@@ -119,24 +120,20 @@ fn configure_provider(
     api_key_flag: Option<&str>,
     model_flag: Option<&str>,
 ) -> anyhow::Result<()> {
-    let entry = config.providers.entry(provider.to_string()).or_default();
-
-    if entry.api_base.is_none() {
-        entry.api_base = default_api_base_for_provider(provider).map(|s| s.to_string());
+    let preset = provider_preset(provider);
+    let entry = config
+        .providers
+        .entry(provider.to_string())
+        .or_insert_with(|| preset.map(ProviderConfig::from).unwrap_or_default());
+    if let Some(preset) = preset.filter(|preset| preset.api_type == entry.api_type) {
+        entry
+            .api_base
+            .get_or_insert_with(|| preset.api_base.to_owned());
     }
-    if entry.api_type.is_empty() {
-        entry.api_type = default_api_type_for_provider(provider).to_string();
-    }
 
-    if provider == "ollama" {
-        if entry.api_key.trim().is_empty() {
-            entry.api_key = "ollama".to_string();
-        }
-        if entry.api_base.is_none() {
-            entry.api_base = Some("http://localhost:11434".to_string());
-        }
-    } else {
-        let has_existing = !blockcell_core::config::is_placeholder_api_key(&entry.api_key);
+    let has_existing = !blockcell_core::config::is_placeholder_api_key(&entry.api_key);
+    let anonymous = !has_existing && blockcell_providers::provider_has_credentials(entry);
+    if entry.api_type != ApiType::Ollama && (!anonymous || api_key_flag.is_some()) {
         let final_key = if let Some(flag) = api_key_flag {
             flag.trim().to_string()
         } else if has_existing {
@@ -149,7 +146,7 @@ fn configure_provider(
             entry.api_key = final_key;
         }
 
-        if blockcell_core::config::is_placeholder_api_key(&entry.api_key) {
+        if !blockcell_providers::provider_has_credentials(entry) {
             bail!("Provider '{}' requires a valid API key.", provider);
         }
     }
@@ -453,42 +450,22 @@ fn prompt_provider(config: &Config) -> anyhow::Result<String> {
         .unwrap_or_else(|| "none".to_string());
 
     println!("Configure LLM provider (current: {})", current);
-    let options = [
-        "deepseek (recommended)",
-        "openai",
-        "kimi",
-        "anthropic",
-        "gemini",
-        "zhipu",
-        "qwen",
-        "xai",
-        "mistral",
-        "minimax",
-        "groq",
-        "siliconflow",
-        "openrouter",
-        "ollama (local)",
-        "skip",
-    ];
-    let idx = prompt_select("Choose provider", &options, 0)?;
-    let mapped = match idx {
-        0 => "deepseek",
-        1 => "openai",
-        2 => "kimi",
-        3 => "anthropic",
-        4 => "gemini",
-        5 => "zhipu",
-        6 => "qwen",
-        7 => "xai",
-        8 => "mistral",
-        9 => "minimax",
-        10 => "groq",
-        11 => "siliconflow",
-        12 => "openrouter",
-        13 => "ollama",
-        _ => "skip",
-    };
-    Ok(mapped.to_string())
+    let mut options: Vec<_> = PROVIDER_PRESETS.iter().map(|preset| preset.name).collect();
+    let mut custom: Vec<_> = config
+        .providers
+        .keys()
+        .map(String::as_str)
+        .filter(|name| !options.contains(name))
+        .collect();
+    custom.sort_unstable();
+    options.extend(custom);
+    options.push("skip");
+    let default = options
+        .iter()
+        .position(|name| *name == "deepseek")
+        .unwrap_or(0);
+    let idx = prompt_select("Choose provider", &options, default)?;
+    Ok(options[idx].to_owned())
 }
 
 fn primary_pool_entry(config: &Config) -> Option<&ModelEntry> {
@@ -525,8 +502,12 @@ fn prompt_channel() -> anyhow::Result<String> {
     Ok(mapped.to_string())
 }
 
-fn resolve_provider(input: Option<&str>) -> anyhow::Result<Option<&'static str>> {
+fn resolve_provider<'a>(
+    config: &Config,
+    input: Option<&'a str>,
+) -> anyhow::Result<Option<&'a str>> {
     match input {
+        Some(name) if config.providers.contains_key(name) => Ok(Some(name)),
         Some(v) => normalize_provider(v)
             .ok_or_else(|| anyhow!("Unsupported provider '{}'", v))
             .map(Some),
@@ -545,22 +526,12 @@ fn resolve_channel(input: Option<&str>) -> anyhow::Result<Option<&'static str>> 
 
 fn normalize_provider(input: &str) -> Option<&'static str> {
     match input.trim().to_lowercase().as_str() {
-        "deepseek" => Some("deepseek"),
-        "openai" => Some("openai"),
-        "kimi" | "moonshot" => Some("kimi"),
-        "anthropic" | "claude" => Some("anthropic"),
-        "gemini" => Some("gemini"),
-        "zhipu" | "glm" | "zai" | "z.ai" => Some("zhipu"),
-        "qwen" | "tongyi" | "dashscope" => Some("qwen"),
-        "xai" | "grok" => Some("xai"),
-        "mistral" => Some("mistral"),
-        "minimax" => Some("minimax"),
-        "groq" => Some("groq"),
-        "siliconflow" => Some("siliconflow"),
-        "openrouter" => Some("openrouter"),
-        "ollama" => Some("ollama"),
+        "claude" => Some("anthropic"),
+        "zai" | "z.ai" => Some("glm"),
+        "tongyi" | "dashscope" => Some("qwen"),
+        "grok" => Some("xai"),
         "none" | "skip" => Some("skip"),
-        _ => None,
+        name => provider_preset(name).map(|preset| preset.name),
     }
 }
 
@@ -575,37 +546,6 @@ fn normalize_channel(input: &str) -> Option<&'static str> {
         "napcat" | "napcatqq" => Some("napcat"),
         "none" | "skip" => Some("skip"),
         _ => None,
-    }
-}
-
-fn default_api_base_for_provider(provider: &str) -> Option<&'static str> {
-    match provider {
-        "deepseek" => Some("https://api.deepseek.com/v1"),
-        "openai" => Some("https://api.openai.com/v1"),
-        "anthropic" => Some("https://api.anthropic.com"),
-        "kimi" => Some("https://api.moonshot.cn/v1"),
-        "gemini" => Some("https://generativelanguage.googleapis.com/v1beta/openai"),
-        "zhipu" | "glm" => Some("https://open.bigmodel.cn/api/paas/v4"),
-        // MiniMax 的 Anthropic 兼容端点（本 provider 的 api_type 默认是 anthropic）
-        "minimax" => Some("https://api.minimaxi.com/anthropic"),
-        "groq" => Some("https://api.groq.com/openai/v1"),
-        "siliconflow" => Some("https://api.siliconflow.cn/v1"),
-        "openrouter" => Some("https://openrouter.ai/api/v1"),
-        // 百炼 DashScope 的 OpenAI 兼容端点；api.qwen.ai 不是可用的 OpenAI 兼容入口
-        "qwen" => Some("https://dashscope.aliyuncs.com/compatible-mode/v1"),
-        "xai" => Some("https://api.x.ai/v1"),
-        "mistral" => Some("https://api.mistral.ai/v1"),
-        "ollama" => Some("http://localhost:11434"),
-        _ => None,
-    }
-}
-
-fn default_api_type_for_provider(provider: &str) -> &'static str {
-    match provider {
-        "anthropic" | "minimax" => "anthropic",
-        "gemini" => "openai",
-        "ollama" => "ollama",
-        _ => "openai",
     }
 }
 
@@ -671,7 +611,7 @@ mod tests {
         assert_eq!(normalize_provider("moonshot"), Some("kimi"));
         assert_eq!(normalize_provider("claude"), Some("anthropic"));
         assert_eq!(normalize_provider("zhipu"), Some("zhipu"));
-        assert_eq!(normalize_provider("glm"), Some("zhipu"));
+        assert_eq!(normalize_provider("glm"), Some("glm"));
         assert_eq!(normalize_provider("qwen"), Some("qwen"));
         assert_eq!(normalize_provider("grok"), Some("xai"));
         assert_eq!(normalize_provider("mistral"), Some("mistral"));
@@ -723,7 +663,27 @@ mod tests {
     }
 
     #[test]
+    fn configure_provider_uses_preset_without_overwriting_protocol() {
+        let mut config = Config::default();
+        config.providers.clear();
+        configure_provider(&mut config, "minimax", Some("key"), Some("model")).unwrap();
+        assert_eq!(
+            config.providers["minimax"].api_type,
+            blockcell_core::config::ApiType::Anthropic
+        );
+        config.providers.get_mut("minimax").unwrap().api_type =
+            blockcell_core::config::ApiType::OpenAI;
+        configure_provider(&mut config, "minimax", Some("key"), Some("model")).unwrap();
+        assert_eq!(
+            config.providers["minimax"].api_type,
+            blockcell_core::config::ApiType::OpenAI
+        );
+    }
+
+    #[test]
     fn test_default_api_base_for_provider() {
+        let default_api_base_for_provider =
+            |name: &str| provider_preset(name).map(|preset| preset.api_base);
         assert_eq!(
             default_api_base_for_provider("qwen"),
             Some("https://dashscope.aliyuncs.com/compatible-mode/v1")

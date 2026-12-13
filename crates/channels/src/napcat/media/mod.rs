@@ -79,7 +79,7 @@ use tracing::{info, warn};
 
 use crate::napcat::message::MessageSegment;
 use crate::napcat::types::{ApiRequest, ApiResponse};
-use crate::napcat::websocket::{call_api_via_ws, is_ws_api_available};
+use crate::napcat::websocket::sender::media_api;
 
 /// Download result containing local path and metadata.
 #[derive(Debug, Clone)]
@@ -330,12 +330,7 @@ async fn get_media_url_from_api(
 ) -> Option<(String, Option<String>)> {
     let action = request.action.clone();
 
-    let response: std::result::Result<ApiResponse, String> = if is_ws_api_available() {
-        call_api_via_ws(request).await
-    } else {
-        warn!(action = %action, "WebSocket API not available for getting media URL");
-        return None;
-    };
+    let response: std::result::Result<ApiResponse, String> = media_api().ok()?.call(request).await;
 
     match response {
         Ok(resp) if resp.is_success() => {

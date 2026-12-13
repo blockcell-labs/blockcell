@@ -1,5 +1,6 @@
 use async_trait::async_trait;
 use blockcell_core::Result;
+use blockcell_storage::toggle_settings::JsonToggleSettings;
 use serde_json::{json, Value};
 
 use crate::{Tool, ToolContext, ToolSchema};
@@ -56,9 +57,9 @@ impl Tool for ToggleManageTool {
         match action {
             "list" => Ok(()),
             "set" => {
-                if params.get("category").and_then(|v| v.as_str()).is_none() {
+                if !matches!(params["category"].as_str(), Some("skills" | "tools")) {
                     return Err(blockcell_core::Error::Config(
-                        "'category' is required for 'set' action".into(),
+                        "category must be 'skills' or 'tools'".into(),
                     ));
                 }
                 if params.get("name").and_then(|v| v.as_str()).is_none() {
@@ -90,58 +91,18 @@ impl Tool for ToggleManageTool {
         } else {
             action
         };
-        let toggles_path = ctx.workspace.join("toggles.json");
+        let paths =
+            blockcell_core::Paths::with_base_and_workspace(ctx.base.clone(), ctx.workspace.clone());
+        let settings = JsonToggleSettings::for_paths(&paths);
 
         match action {
-            "list" => {
-                let store = load_toggles(&toggles_path);
-                Ok(store)
-            }
+            "list" => settings.try_effective_store(),
             "set" => {
-                let category = params
-                    .get("category")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                let enabled = params
-                    .get("enabled")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true);
-
-                if category != "skills" && category != "tools" {
-                    return Ok(json!({ "error": "category must be 'skills' or 'tools'" }));
-                }
-
-                let lock_path = toggles_path.with_extension("lock");
-                let _guard = tokio::task::spawn_blocking(move || {
-                    blockcell_core::file_store::ExclusiveFileLock::acquire(&lock_path)
-                })
-                .await
-                .map_err(|e| blockcell_core::Error::Tool(e.to_string()))??;
-                let mut store = load_toggles(&toggles_path);
-
-                // Ensure category object exists
-                if store.get(category).is_none() {
-                    store[category] = json!({});
-                }
-
-                // If enabled=true, remove the entry (default is enabled).
-                // If enabled=false, store false explicitly.
-                if enabled {
-                    if let Some(obj) = store[category].as_object_mut() {
-                        obj.remove(name);
-                    }
-                } else {
-                    store[category][name] = json!(false);
-                }
-
-                // Write back
-                let content = serde_json::to_string_pretty(&store).unwrap_or_default();
-                blockcell_core::file_store::atomic_write(&toggles_path, content.as_bytes())
-                    .map_err(|e| {
-                        blockcell_core::Error::Config(format!("Failed to write toggles: {}", e))
-                    })?;
-
+                self.validate(&params)?;
+                let category = params["category"].as_str().unwrap_or_default();
+                let name = params["name"].as_str().unwrap_or_default();
+                let enabled = params["enabled"] == true;
+                settings.set_enabled(category, name, enabled).await?;
                 let status_str = if enabled { "enabled" } else { "disabled" };
                 Ok(json!({
                     "status": "ok",
@@ -154,15 +115,6 @@ impl Tool for ToggleManageTool {
             _ => Ok(json!({ "error": format!("Unknown action: {}", action) })),
         }
     }
-}
-
-fn load_toggles(path: &std::path::Path) -> Value {
-    if let Ok(content) = std::fs::read_to_string(path) {
-        if let Ok(val) = serde_json::from_str::<Value>(&content) {
-            return val;
-        }
-    }
-    json!({ "skills": {}, "tools": {} })
 }
 
 #[cfg(test)]
@@ -226,7 +178,9 @@ mod tests {
 
     #[test]
     fn test_load_toggles_missing_file() {
-        let val = load_toggles(std::path::Path::new("/nonexistent/toggles.json"));
+        let val = JsonToggleSettings::new("/nonexistent/toggles.json".into())
+            .try_effective_store()
+            .unwrap();
         assert_eq!(val, json!({"skills": {}, "tools": {}}));
     }
 }

@@ -18,45 +18,5 @@
 //! | 用途 | Post-Compact 恢复 | 跨会话 FTS5 检索 |
 
 mod extractor;
-pub mod recovery;
-mod template;
 
-pub use extractor::{
-    count_tool_calls_since, extract_session_memory, setup_session_memory_file,
-    should_extract_memory, ExtractionError, SessionMemoryConfig, SessionMemoryState,
-};
-pub use recovery::{
-    get_session_memory_content_for_compact, get_session_memory_dir, get_session_memory_path,
-    wait_for_session_memory_extraction, wait_for_session_memory_extraction_with_timeout,
-};
-pub use template::{
-    validate_session_memory, Section, SectionPriority, ValidationResult,
-    DEFAULT_SESSION_MEMORY_TEMPLATE,
-};
-
-use std::path::PathBuf;
-
-/// 时间阈值常量 — 仅用作 SessionMemoryConfig::default() 的回退值，
-/// 运行时使用 Layer3Config 中的对应字段。
-/// 注意：wait_for_session_memory_extraction() 已改为接受参数，
-/// 不再使用这些常量作为默认值。
-pub const EXTRACTION_WAIT_TIMEOUT_MS: u64 = 15_000;
-pub const EXTRACTION_STALE_THRESHOLD_MS: u64 = 60_000;
-
-/// Section 限制常量 — 仅用作 SessionMemoryConfig::default() 的回退值，
-/// 运行时使用 Layer3Config 中的对应字段
-pub const MAX_SECTION_LENGTH: usize = 2000;
-pub const MAX_TOTAL_SESSION_MEMORY_TOKENS: usize = 12000;
-
-/// 获取 Session Memory 目录
-pub fn get_session_memory_base_dir(workspace_dir: &std::path::Path) -> PathBuf {
-    workspace_dir.join("sessions")
-}
-
-/// 获取 Session Memory 文件路径
-pub fn get_session_memory_file_path(workspace_dir: &std::path::Path, session_id: &str) -> PathBuf {
-    use blockcell_core::session_file_stem;
-    get_session_memory_base_dir(workspace_dir)
-        .join(session_file_stem(session_id))
-        .join("memory.md")
-}
+pub use extractor::extract_session_memory;

@@ -1,16 +1,97 @@
 use super::*;
+use blockcell_core::config::{
+    provider_preset, ApiType, PluginSelection, ProviderConfig, PROVIDER_PRESETS, SECRET_MASK,
+};
 
-fn load_config_or_state(state: &GatewayState) -> Config {
-    Config::load(&state.paths.config_file()).unwrap_or_else(|_| state.config.clone())
+use crate::commands::host_config;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::path::Path;
+
+impl GatewayState {
+    pub(super) async fn config_transaction(
+        &self,
+        operation: impl FnOnce(&Path) -> anyhow::Result<Value> + Send + 'static,
+    ) -> Json<Value> {
+        let guard = self.config_write_lock.clone().lock_owned().await;
+        let path = self.paths.config_file();
+        let result = blockcell_core::blocking::spawn_blocking(move || {
+            let _guard = guard;
+            operation(&path)
+        })
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|result| result);
+        Json(result.unwrap_or_else(|error| json!({"status":"error", "message":error.to_string()})))
+    }
+
+    pub(super) async fn update_config(
+        &self,
+        edit: impl FnOnce(&mut Config) -> anyhow::Result<Value> + Send + 'static,
+    ) -> Json<Value> {
+        self.config_transaction(move |path| {
+            let mut config = Config::load(path)?;
+            let reply = edit(&mut config)?;
+            host_config::save(&config, path)?;
+            Ok(reply)
+        })
+        .await
+    }
 }
 
-fn load_config_value_or_state(state: &GatewayState) -> serde_json::Value {
-    let config_path = state.paths.config_file();
-    match std::fs::read_to_string(&config_path) {
-        Ok(content) => blockcell_core::config::parse_json5_value(&content)
-            .unwrap_or_else(|_| serde_json::to_value(&state.config).unwrap_or_default()),
-        Err(_) => serde_json::to_value(&state.config).unwrap_or_default(),
-    }
+fn saved_config() -> Value {
+    json!({"status":"ok", "message":"Config updated. Restart gateway to apply changes."})
+}
+
+pub(super) async fn handle_plugin_catalog(State(state): State<GatewayState>) -> Json<Value> {
+    let startup_config = state.config.clone();
+    state
+        .config_transaction(move |path| {
+            let config = Config::load(path)?;
+            let saved = HostPluginPlan::from_config(&config)?;
+            let startup = HostPluginPlan::from_config(&startup_config)?;
+            Ok(json!({
+                "plugins": saved.plugin_metadata(),
+                "selection": config.plugins,
+                "restartRequired": !saved.same_selection(&startup),
+            }))
+        })
+        .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PluginSelectionUpdate {
+    previous: PluginSelection,
+    selection: PluginSelection,
+}
+
+pub(super) async fn handle_plugin_selection(
+    State(state): State<GatewayState>,
+    Json(request): Json<PluginSelectionUpdate>,
+) -> Json<Value> {
+    state
+        .update_config(move |config| {
+            anyhow::ensure!(
+                config.plugins == request.previous,
+                "Plugin selection changed. Reload before saving."
+            );
+            config.plugins = request.selection;
+            Ok(saved_config())
+        })
+        .await
+}
+
+fn revision(content: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(content))
+}
+
+fn require_revision(content: &[u8], expected: Option<&str>) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        expected == Some(revision(content).as_str()),
+        "Configuration changed. Reload before saving."
+    );
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -20,8 +101,16 @@ fn load_config_value_or_state(state: &GatewayState) -> serde_json::Value {
 /// GET /v1/config — get config with credentials masked.
 /// Always reads from disk so edits via PUT are immediately reflected.
 pub(super) async fn handle_config_get(State(state): State<GatewayState>) -> impl IntoResponse {
-    let mut value = load_config_value_or_state(&state);
+    let raw = tokio::fs::read_to_string(state.paths.config_file())
+        .await
+        .ok();
+    let mut value = raw
+        .as_deref()
+        .and_then(|text| blockcell_core::config::parse_json5_value(text).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!(state.config));
     blockcell_core::config::mask_config_secret_values(&mut value);
+    value["_revision"] = json!(raw.as_deref().map(|text| revision(text.as_bytes())));
     Json(value)
 }
 
@@ -37,6 +126,7 @@ pub(super) async fn handle_config_raw_get(State(state): State<GatewayState>) -> 
     Json(serde_json::json!({
         "status": "ok",
         "path": config_path.display().to_string(),
+        "revision": revision(content.as_bytes()),
         "content": content,
     }))
 }
@@ -49,7 +139,106 @@ pub(super) struct ConfigUpdateRequest {
 
 #[derive(Deserialize)]
 pub(super) struct ConfigRawUpdateRequest {
+    #[serde(default)]
+    revision: Option<String>,
     content: String,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "domain", rename_all = "camelCase", deny_unknown_fields)]
+pub(super) enum ConfigPatch {
+    Network {
+        previous: Value,
+        value: blockcell_core::config::NetworkConfig,
+    },
+    Models {
+        revision: String,
+        providers: Value,
+        model: Option<String>,
+        provider: Option<String>,
+        #[serde(rename = "modelPool")]
+        model_pool: Value,
+    },
+}
+
+pub(super) async fn handle_config_patch(
+    State(state): State<GatewayState>,
+    Json(patch): Json<ConfigPatch>,
+) -> Json<Value> {
+    state
+        .config_transaction(move |path| {
+            let raw = std::fs::read_to_string(path)?;
+            let mut config = blockcell_core::config::validate_config_json5_file(path, &raw)?;
+            match patch {
+                ConfigPatch::Network { previous, value } => {
+                    let previous = serde_json::from_value::<
+                        Option<blockcell_core::config::NetworkConfig>,
+                    >(previous)?
+                    .unwrap_or_default();
+                    anyhow::ensure!(
+                        config.network.proxy == previous.proxy
+                            && config.network.no_proxy == previous.no_proxy,
+                        "Network settings changed. Reload before saving."
+                    );
+                    config.network = value;
+                    let mut reply = save_config_snapshot(&config, path)?;
+                    reply["network"] = json!(config.network);
+                    return Ok(reply);
+                }
+                ConfigPatch::Models {
+                    revision,
+                    providers,
+                    model,
+                    provider,
+                    model_pool,
+                } => {
+                    require_revision(raw.as_bytes(), Some(&revision))?;
+                    let current = blockcell_core::config::parse_json5_value(&raw)?;
+                    let mut incoming = json!({"providers": providers});
+                    validate_masked_provider_destinations(&current, &incoming)?;
+                    blockcell_core::config::restore_masked_secrets(&current, &mut incoming)?;
+                    config.providers = serde_json::from_value(incoming["providers"].take())?;
+                    config.agents.defaults.model_pool = serde_json::from_value(model_pool)?;
+                    if let Some(model) = model {
+                        config.agents.defaults.model = model;
+                    }
+                    config.agents.defaults.provider = provider;
+                }
+            }
+            save_config_snapshot(&config, path)
+        })
+        .await
+}
+
+fn save_config_snapshot(config: &Config, path: &Path) -> anyhow::Result<Value> {
+    host_config::save(config, path)?;
+    let mut response = saved_config();
+    response["revision"] = revision(&std::fs::read(path)?).into();
+    Ok(response)
+}
+
+fn validate_masked_provider_destinations(
+    current: &serde_json::Value,
+    incoming: &serde_json::Value,
+) -> anyhow::Result<()> {
+    let Some(providers) = incoming["providers"].as_object() else {
+        return Ok(());
+    };
+    for (name, value) in providers {
+        if value["apiKey"] != SECRET_MASK {
+            continue;
+        }
+        let stored: ProviderConfig = serde_json::from_value(current["providers"][name].clone())?;
+        let updated: ProviderConfig = serde_json::from_value(value.clone())?;
+        anyhow::ensure!(
+            blockcell_core::config::is_placeholder_api_key(&stored.api_key)
+                || (stored.api_base == updated.api_base
+                    && stored.api_type == updated.api_type
+                    && stored.proxy == updated.proxy),
+            "Re-enter the API key after changing provider settings for '{name}'"
+        );
+    }
+    Ok(())
 }
 
 /// PUT /v1/config — update config with structured JSON payload
@@ -57,28 +246,21 @@ pub(super) async fn handle_config_update(
     State(state): State<GatewayState>,
     Json(req): Json<ConfigUpdateRequest>,
 ) -> impl IntoResponse {
-    let _config_guard = state.config_write_lock.lock().await;
-    let config_path = state.paths.config_file();
-
-    // The read endpoint masks credentials; a client echoing the mask back means
-    // "keep the stored value", so restore them from disk before applying.
-    let current = load_config_value_or_state(&state);
-    let mut incoming = req.config;
-    if let Err(e) = blockcell_core::config::restore_masked_secrets(&current, &mut incoming) {
-        return Json(serde_json::json!({"status":"error", "message": e.to_string()}));
-    }
-
-    match serde_json::from_value::<Config>(incoming) {
-        Ok(new_config) => match new_config.save(&config_path) {
-            Ok(_) => Json(
-                serde_json::json!({ "status": "ok", "message": "Config updated. Restart gateway to apply changes." }),
-            ),
-            Err(e) => Json(serde_json::json!({ "status": "error", "message": format!("{}", e) })),
-        },
-        Err(e) => Json(
-            serde_json::json!({ "status": "error", "message": format!("Invalid config: {}", e) }),
-        ),
-    }
+    state
+        .config_transaction(move |path| {
+            let raw = std::fs::read_to_string(path)?;
+            let mut incoming = req.config;
+            require_revision(raw.as_bytes(), incoming["_revision"].as_str())?;
+            if let Some(fields) = incoming.as_object_mut() {
+                fields.remove("_revision");
+            }
+            let current = blockcell_core::config::parse_json5_value(&raw)?;
+            validate_masked_provider_destinations(&current, &incoming)?;
+            blockcell_core::config::restore_masked_secrets(&current, &mut incoming)?;
+            let config: Config = serde_json::from_value(incoming)?;
+            save_config_snapshot(&config, path)
+        })
+        .await
 }
 
 /// PUT /v1/config/raw — validate and write raw config.json5 text as-is
@@ -86,125 +268,134 @@ pub(super) async fn handle_config_raw_put(
     State(state): State<GatewayState>,
     Json(req): Json<ConfigRawUpdateRequest>,
 ) -> impl IntoResponse {
-    let _config_guard = state.config_write_lock.lock().await;
-    let config_path = state.paths.config_file();
-    match blockcell_core::config::write_raw_validated_config_json5(&config_path, &req.content) {
-        Ok(_) => Json(serde_json::json!({
-            "status": "ok",
-            "message": "Config updated. Restart gateway to apply changes.",
-        })),
-        Err(e) => Json(serde_json::json!({
-            "status": "error",
-            "message": format!("Invalid config.json5: {}", e),
-        })),
-    }
+    state
+        .config_transaction(move |path| {
+            require_revision(&std::fs::read(path)?, req.revision.as_deref())?;
+            host_config::save_raw(path, &req.content)?;
+            let mut response = saved_config();
+            response["revision"] = revision(req.content.as_bytes()).into();
+            Ok(response)
+        })
+        .await
 }
 
 /// POST /v1/config/reload — validate config.json5 from disk
 pub(super) async fn handle_config_reload(State(state): State<GatewayState>) -> impl IntoResponse {
-    let config_path = state.paths.config_file();
+    state.config_transaction(|path| {
+        host_config::load(path)?;
+        Ok(json!({"status":"ok", "message":"Config.json5 validated successfully. Restart gateway to apply plugin selection changes; the running plan is unchanged."}))
+    }).await
+}
 
-    match tokio::fs::read_to_string(&config_path).await {
-        Ok(content) => match blockcell_core::config::validate_config_json5_str(&content) {
-            Ok(_) => Json(serde_json::json!({
-                "status": "ok",
-                "message": "Config.json5 validated successfully. Note: Full reload still requires gateway restart for some settings.",
-            })),
-            Err(e) => Json(serde_json::json!({
-                "status": "error",
-                "message": format!("Invalid config.json5: {}", e),
-            })),
-        },
-        Err(e) => Json(serde_json::json!({
-            "status": "error",
-            "message": format!("Failed to read config file: {}", e),
-        })),
+pub(super) async fn handle_provider_presets() -> Json<Vec<serde_json::Value>> {
+    Json(
+        PROVIDER_PRESETS
+            .iter()
+            .map(|preset| {
+                serde_json::json!({
+                    "name": preset.name,
+                    "apiType": preset.api_type,
+                    "apiBase": preset.api_base,
+                    "modelPrefixes": preset.model_prefixes,
+                })
+            })
+            .collect(),
+    )
+}
+
+fn provider_probe_config(current: &Config, req: &serde_json::Value) -> anyhow::Result<Config> {
+    let name = req
+        .get("provider")
+        .and_then(|value| value.as_str())
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or("custom");
+    let preset = provider_preset(name);
+    let api_type = match req.get("api_type").or_else(|| req.get("apiType")) {
+        Some(value) => serde_json::from_value::<ApiType>(value.clone())?,
+        None => preset.map(|preset| preset.api_type).unwrap_or_default(),
+    };
+    let api_base = req
+        .get("api_base")
+        .and_then(|value| value.as_str())
+        .filter(|base| !base.trim().is_empty());
+    let proxy = req.get("proxy").and_then(|value| value.as_str());
+    let mut api_key = req
+        .get("api_key")
+        .and_then(|value| value.as_str())
+        .unwrap_or("");
+    if api_key == SECRET_MASK {
+        let stored = current
+            .providers
+            .get(name)
+            .filter(|stored| {
+                stored.api_type == api_type
+                    && stored.proxy.as_deref() == proxy
+                    && stored
+                        .api_base
+                        .as_deref()
+                        .filter(|base| !base.trim().is_empty())
+                        == api_base
+            })
+            .ok_or_else(|| {
+                anyhow::anyhow!("Re-enter the API key after changing provider settings")
+            })?;
+        api_key = &stored.api_key;
     }
+    let provider = ProviderConfig {
+        api_type,
+        api_key: api_key.to_owned(),
+        api_base: api_base.map(str::to_owned),
+        proxy: proxy.map(str::to_owned),
+        ..Default::default()
+    };
+    anyhow::ensure!(
+        blockcell_providers::factory::provider_has_credentials(&provider),
+        "api_key is required"
+    );
+    let mut config = Config::default();
+    config.network = current.network.clone();
+    config.agents.defaults.provider = Some(name.to_owned());
+    config.agents.defaults.max_tokens = 100;
+    config.agents.defaults.temperature = 0.0;
+    config.providers.insert(name.to_owned(), provider);
+    Ok(config)
 }
 
 /// POST /v1/config/test-provider — test a provider connection
 pub(super) async fn handle_config_test_provider(
+    State(state): State<GatewayState>,
     Json(req): Json<serde_json::Value>,
 ) -> impl IntoResponse {
-    use blockcell_providers::Provider;
-
-    let test_messages = vec![blockcell_core::types::ChatMessage::user("Say 'ok'")];
-
-    if let Some(content) = req.get("content").and_then(|v| v.as_str()) {
-        let config = match blockcell_core::config::validate_config_json5_str(content) {
-            Ok(config) => config,
-            Err(e) => {
-                return Json(serde_json::json!({
-                    "status": "error",
-                    "message": format!("Invalid config.json5: {}", e),
-                }))
-            }
-        };
-
-        let model = req
-            .get("model")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(config.agents.defaults.model.as_str());
-        let explicit_provider = req
-            .get("provider")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .or(config.agents.defaults.provider.as_deref());
-
-        let provider = match blockcell_providers::create_provider(&config, model, explicit_provider)
-        {
-            Ok(provider) => provider,
-            Err(e) => {
-                return Json(serde_json::json!({
-                    "status": "error",
-                    "message": format!("{}", e),
-                }))
-            }
-        };
-
-        return match provider.chat(&test_messages, &[]).await {
-            Ok(_) => Json(
-                serde_json::json!({ "status": "ok", "message": "Provider connection successful" }),
-            ),
-            Err(e) => Json(serde_json::json!({ "status": "error", "message": format!("{}", e) })),
-        };
-    }
-
-    let model = req
-        .get("model")
-        .and_then(|v| v.as_str())
-        .unwrap_or("gpt-6-luna");
-    let api_key = req.get("api_key").and_then(|v| v.as_str()).unwrap_or("");
-    let api_base = req.get("api_base").and_then(|v| v.as_str());
-    let proxy = req.get("proxy").and_then(|v| v.as_str());
-
-    if api_key.is_empty() {
-        return Json(serde_json::json!({ "status": "error", "message": "api_key is required" }));
-    }
-
-    let provider = match blockcell_providers::OpenAIProvider::new_with_proxy(
-        api_key,
-        api_base,
-        model,
-        100,
-        0.0,
-        proxy,
-        None,
-        &[],
-        blockcell_core::config::ToolCallMode::Native,
-        "",
-        None,
-    ) {
-        Ok(p) => p,
-        Err(e) => {
-            return Json(serde_json::json!({
-                "status": "error",
-                "message": format!("Failed to create provider: {}", e)
-            }));
+    let result = if let Some(content) = req.get("content").and_then(|value| value.as_str()) {
+        blockcell_core::config::validate_config_json5_str(content).map_err(anyhow::Error::from)
+    } else {
+        Config::load(&state.paths.config_file())
+            .map_err(anyhow::Error::from)
+            .and_then(|current| provider_probe_config(&current, &req))
+    };
+    let config = match result {
+        Ok(config) => config,
+        Err(error) => {
+            return Json(serde_json::json!({"status":"error", "message":error.to_string()}))
         }
     };
-
+    let model = req
+        .get("model")
+        .and_then(|value| value.as_str())
+        .filter(|model| !model.trim().is_empty())
+        .unwrap_or(&config.agents.defaults.model);
+    let explicit_provider = req
+        .get("provider")
+        .and_then(|value| value.as_str())
+        .filter(|name| !name.trim().is_empty())
+        .or(config.agents.defaults.provider.as_deref());
+    let provider = match blockcell_providers::create_provider(&config, model, explicit_provider) {
+        Ok(provider) => provider,
+        Err(error) => {
+            return Json(serde_json::json!({"status":"error", "message":error.to_string()}))
+        }
+    };
+    let test_messages = vec![blockcell_core::types::ChatMessage::user("Say 'ok'")];
     match provider.chat(&test_messages, &[]).await {
         Ok(_) => {
             Json(serde_json::json!({ "status": "ok", "message": "Provider connection successful" }))
@@ -221,7 +412,7 @@ pub(super) async fn handle_config_test_provider(
 pub(super) async fn handle_ghost_config_get(
     State(state): State<GatewayState>,
 ) -> impl IntoResponse {
-    let ghost = load_config_or_state(&state).agents.ghost;
+    let ghost = state.load_config_or_snapshot().agents.ghost;
     Json(ghost)
 }
 
@@ -232,38 +423,17 @@ pub(super) async fn handle_ghost_config_update(
     State(state): State<GatewayState>,
     Json(req): Json<serde_json::Value>,
 ) -> impl IntoResponse {
-    let _config_guard = state.config_write_lock.lock().await;
-    let config_path = state.paths.config_file();
-    let mut config = load_config_or_state(&state);
-
-    if let Some(v) = req.get("enabled").and_then(|v| v.as_bool()) {
-        config.agents.ghost.enabled = v;
-    }
-    if let Some(v) = req.get("model") {
-        if v.is_null() {
-            config.agents.ghost.model = None;
-        } else {
-            config.agents.ghost.model = v.as_str().map(|s| s.to_string());
+    state.update_config(move |config| {
+        let patch = req.as_object().ok_or_else(|| anyhow::anyhow!("Expected a Ghost configuration object"))?;
+        let mut ghost = serde_json::to_value(&config.agents.ghost)?;
+        for field in ["enabled", "model", "schedule", "maxSyncsPerDay", "autoSocial"] {
+            if let Some(value) = patch.get(field) {
+                ghost[field] = value.clone();
+            }
         }
-    }
-    if let Some(v) = req.get("schedule").and_then(|v| v.as_str()) {
-        config.agents.ghost.schedule = v.to_string();
-    }
-    if let Some(v) = req.get("maxSyncsPerDay").and_then(|v| v.as_u64()) {
-        config.agents.ghost.max_syncs_per_day = v as u32;
-    }
-    if let Some(v) = req.get("autoSocial").and_then(|v| v.as_bool()) {
-        config.agents.ghost.auto_social = v;
-    }
-
-    match config.save(&config_path) {
-        Ok(_) => Json(serde_json::json!({
-            "status": "ok",
-            "message": "Ghost config updated. Changes take effect on next cycle.",
-            "config": config.agents.ghost,
-        })),
-        Err(e) => Json(serde_json::json!({ "status": "error", "message": format!("{}", e) })),
-    }
+        config.agents.ghost = serde_json::from_value(ghost)?;
+        Ok(json!({"status":"ok", "message":"Ghost config updated. Changes take effect on next cycle.", "config":config.agents.ghost}))
+    }).await
 }
 
 /// GET /v1/ghost/activity — get ghost agent activity log from session files
@@ -278,7 +448,7 @@ pub(super) async fn handle_ghost_activity(
         .unwrap_or(20);
 
     // 将阻塞 I/O 操作移至 spawn_blocking，避免阻塞 Tokio 工作线程
-    let activities: Vec<serde_json::Value> = tokio::task::spawn_blocking(move || {
+    let activities: Vec<serde_json::Value> = blockcell_core::blocking::spawn_blocking(move || {
         let mut activities = Vec::new();
 
         let Ok(entries) = std::fs::read_dir(&sessions_dir) else {
@@ -381,25 +551,20 @@ pub(super) async fn handle_ghost_activity(
 
 pub(super) async fn handle_ghost_metrics(State(state): State<GatewayState>) -> impl IntoResponse {
     Json(serde_json::json!({
-        "metrics": blockcell_agent::ghost_metrics_summary(&state.paths),
+        "metrics": blockcell_learning::ghost_metrics_summary(&state.paths),
     }))
 }
 
 pub(super) async fn handle_ghost_model_options_get(
     State(state): State<GatewayState>,
 ) -> impl IntoResponse {
-    let config = load_config_or_state(&state);
+    let config = state.load_config_or_snapshot();
 
     let mut providers: Vec<String> = config
         .providers
         .iter()
-        .filter_map(|(name, p)| {
-            if p.api_key.trim().is_empty() {
-                None
-            } else {
-                Some(name.clone())
-            }
-        })
+        .filter(|(_, provider)| blockcell_providers::factory::provider_has_credentials(provider))
+        .map(|(name, _)| name.clone())
         .collect();
     providers.sort();
     let (default_model, _, _) = active_model_and_provider(&config);
@@ -413,7 +578,101 @@ pub(super) async fn handle_ghost_model_options_get(
 #[cfg(test)]
 mod r4_config_tests {
     use super::*;
+    use crate::commands::plugin_plan::{HostPluginPlan, Selection};
     use axum::body::to_bytes;
+
+    #[test]
+    fn provider_probe_validates_protocol_not_vendor_name() {
+        let config = Config::default();
+        let probe = |name: &str, protocol: &str, base: &str| {
+            provider_probe_config(
+                &config,
+                &serde_json::json!({
+                    "provider": name, "api_type": protocol, "api_base": base
+                }),
+            )
+        };
+        assert!(probe("local", "ollama", "https://example.test").is_ok());
+        assert!(probe("local", "anthropic", "http://localhost").is_err());
+        for protocol in ["openai", "openai_responses"] {
+            for base in [
+                "http://localhost:8000/v1",
+                "https://127.12.0.1",
+                "http://[::1]",
+            ] {
+                assert!(probe("local", protocol, base).is_ok());
+            }
+            for base in ["https://localhost.example", "ftp://localhost", "bad"] {
+                assert!(probe("ollama", protocol, base).is_err());
+            }
+        }
+        for protocol in ["gemini", "unknown", ""] {
+            assert!(provider_probe_config(
+                &config,
+                &serde_json::json!({
+                    "api_key": "key", "api_type": protocol
+                })
+            )
+            .is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_presets_expose_gemini_as_openai() {
+        let Json(presets) = handle_provider_presets().await;
+        let gemini = presets
+            .iter()
+            .find(|preset| preset["name"] == "gemini")
+            .unwrap();
+        assert_eq!(gemini["apiType"], "openai");
+        assert!(gemini["apiBase"].is_string());
+        assert!(gemini.get("apiKey").is_none());
+    }
+
+    #[test]
+    fn structured_save_requires_new_credentials_for_a_changed_destination() {
+        let current = serde_json::json!({"providers":{"work":{"apiKey":"saved", "apiBase":"https://example.test"}}});
+        let mut incoming = current.clone();
+        incoming["providers"]["work"]["apiKey"] = SECRET_MASK.into();
+        assert!(validate_masked_provider_destinations(&current, &incoming).is_ok());
+        for (field, value) in [
+            ("apiBase", "https://other.test"),
+            ("apiType", "anthropic"),
+            ("proxy", "http://other.test"),
+        ] {
+            let mut changed = incoming.clone();
+            changed["providers"]["work"][field] = value.into();
+            assert!(validate_masked_provider_destinations(&current, &changed).is_err());
+            changed["providers"]["work"]["apiKey"] = "replacement".into();
+            assert!(validate_masked_provider_destinations(&current, &changed).is_ok());
+        }
+    }
+
+    #[test]
+    fn masked_probe_credentials_are_bound_to_the_saved_destination() {
+        let mut current = Config::default();
+        current.providers.insert(
+            "work".into(),
+            ProviderConfig {
+                api_key: "saved".into(),
+                api_base: Some("https://example.test".into()),
+                ..Default::default()
+            },
+        );
+        let request = serde_json::json!({"provider":"work", "api_key":SECRET_MASK, "api_base":"https://example.test"});
+        let probe = provider_probe_config(&current, &request).unwrap();
+        assert_eq!(probe.providers["work"].api_key, "saved");
+        for (field, value) in [
+            ("api_base", "https://other.test"),
+            ("proxy", "http://other.test"),
+            ("api_type", "anthropic"),
+        ] {
+            let mut changed = request.clone();
+            changed[field] = value.into();
+            assert!(provider_probe_config(&current, &changed).is_err());
+        }
+    }
+
     struct ConfigFixture {
         state: GatewayState,
         directory: std::path::PathBuf,
@@ -421,16 +680,20 @@ mod r4_config_tests {
 
     impl ConfigFixture {
         fn new() -> Self {
+            Self::with_config(Config::default())
+        }
+
+        fn with_config(config: Config) -> Self {
             let directory = std::env::temp_dir()
                 .join(format!("blockcell-session-api-{}", uuid::Uuid::new_v4()));
             let paths = Paths::with_base(directory.clone());
-            let config = Config::default();
             let (inbound_tx, _) = mpsc::channel(4);
             let (ws_broadcast, _) = broadcast::channel(4);
-            let channel_manager = Arc::new(blockcell_channels::ChannelManager::new(
+            let channel_manager = Arc::new(blockcell_channels::ChannelManager::assemble(
                 config.clone(),
                 paths.clone(),
                 inbound_tx.clone(),
+                &[],
             ));
             let evolution_service = Arc::new(Mutex::new(EvolutionService::new(
                 paths.skills_dir(),
@@ -444,21 +707,117 @@ mod r4_config_tests {
                 paths,
                 api_token: None,
                 ws_broadcast,
-                pending_confirms: Arc::new(Mutex::new(HashMap::new())),
+                pending_confirms: Default::default(),
                 pending_channel_confirms: Arc::new(Mutex::new(HashMap::new())),
                 memory_store: None,
                 memory_stores: Arc::new(HashMap::new()),
                 cron_services: Arc::new(HashMap::new()),
                 tool_registry: Arc::new(ToolRegistry::with_defaults()),
+                evaluation: test_evaluation(),
+                command_tools: Default::default(),
                 web_password: "test".into(),
                 login_rate_limiter: Arc::new(Mutex::new(LoginRateLimiter::default())),
                 channel_manager,
                 evolution_service,
                 response_caches: Arc::new(RwLock::new(HashMap::new())),
-                active_steering: Arc::new(Mutex::new(HashMap::new())),
             };
             Self { state, directory }
         }
+
+        async fn with_excluded_data() -> Self {
+            let mut config = Config::default();
+            config.memory.memory_system.layer6.enabled = false;
+            config.memory.learning_system.enabled = Some(false);
+            let mut fixture = Self::with_config(config);
+            let host = HostPluginPlan::compile(
+                Selection {
+                    only: None,
+                    exclude: &["tools.data"],
+                },
+                Selection::default(),
+            )
+            .unwrap();
+            fixture.state.tool_registry = Arc::new(
+                crate::commands::agent_catalog::build_host_tool_registry(
+                    &host,
+                    &fixture.state.config,
+                    None,
+                )
+                .await
+                .unwrap(),
+            );
+            fixture.state.evaluation = Arc::new(SkillEvaluation {
+                config: fixture.state.config.clone(),
+                registry: fixture.state.tool_registry.evaluation_view(),
+            });
+            std::fs::create_dir_all(&fixture.directory).unwrap();
+            fixture
+                .state
+                .config
+                .save(&fixture.state.paths.config_file())
+                .unwrap();
+            fixture
+        }
+    }
+
+    struct StartupAssembly {
+        config: serde_json::Value,
+        registry: Arc<ToolRegistry>,
+        evaluation: Arc<SkillEvaluation>,
+        tool_names: Vec<String>,
+    }
+
+    impl StartupAssembly {
+        fn capture(fixture: &ConfigFixture) -> Self {
+            let snapshot = Self {
+                config: serde_json::to_value(&fixture.state.config).unwrap(),
+                registry: fixture.state.tool_registry.clone(),
+                evaluation: fixture.state.evaluation.clone(),
+                tool_names: fixture.state.tool_registry.tool_names(),
+            };
+            snapshot.assert_unchanged(fixture);
+            snapshot
+        }
+
+        fn assert_unchanged(&self, fixture: &ConfigFixture) {
+            assert_eq!(
+                serde_json::to_value(&fixture.state.config).unwrap(),
+                self.config
+            );
+            assert!(Arc::ptr_eq(&fixture.state.tool_registry, &self.registry));
+            assert!(Arc::ptr_eq(&fixture.state.evaluation, &self.evaluation));
+            assert_eq!(fixture.state.tool_registry.tool_names(), self.tool_names);
+            assert!(fixture.state.tool_registry.get("read_file").is_some());
+            assert!(fixture.state.tool_registry.get("data_process").is_none());
+            assert!(self.evaluation.registry.get("data_process").is_none());
+            assert!(!self.evaluation.config.memory.memory_system.layer6.enabled);
+        }
+    }
+
+    fn assert_disk_domain_switches(fixture: &ConfigFixture, layer6: bool, learning: bool) {
+        let disk = Config::load(&fixture.state.paths.config_file()).unwrap();
+        assert_eq!(disk.memory.memory_system.layer6.enabled, layer6);
+        assert_eq!(disk.memory.learning_system.enabled, Some(learning));
+        assert_eq!(disk.memory.learning_system.enabled(), learning);
+    }
+
+    async fn assert_reload_keeps_assembly(
+        fixture: &ConfigFixture,
+        startup: &StartupAssembly,
+        layer6: bool,
+        learning: bool,
+    ) {
+        let before = std::fs::read(fixture.state.paths.config_file()).unwrap();
+        let (status, response) =
+            json(handle_config_reload(State(fixture.state.clone())).await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(response["status"], "ok", "{response}");
+        assert_eq!(
+            std::fs::read(fixture.state.paths.config_file()).unwrap(),
+            before
+        );
+        assert_disk_domain_switches(fixture, layer6, learning);
+        startup.assert_unchanged(fixture);
     }
 
     impl Drop for ConfigFixture {
@@ -479,6 +838,141 @@ mod r4_config_tests {
         let bytes = serde_json::to_vec_pretty(value).unwrap();
         std::fs::write(fixture.state.paths.config_file(), &bytes).unwrap();
         bytes
+    }
+
+    #[tokio::test]
+    async fn c4_structured_save_and_reload_preserve_excluded_startup_assembly() {
+        let fixture = ConfigFixture::with_excluded_data().await;
+        let startup = StartupAssembly::capture(&fixture);
+        for (layer6, learning) in [(true, true), (false, true), (true, false), (false, false)] {
+            let (status, mut incoming) =
+                json(handle_config_get(State(fixture.state.clone())).await).await;
+            assert_eq!(status, StatusCode::OK);
+            incoming["memory"]["memorySystem"]["layer6"]["enabled"] = layer6.into();
+            incoming["memory"]["learningSystem"]["enabled"] = learning.into();
+            let (status, response) = json(
+                handle_config_update(
+                    State(fixture.state.clone()),
+                    Json(ConfigUpdateRequest { config: incoming }),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(response["status"], "ok", "{response}");
+            assert_disk_domain_switches(&fixture, layer6, learning);
+            startup.assert_unchanged(&fixture);
+            let (_, visible) = json(handle_config_get(State(fixture.state.clone())).await).await;
+            assert_eq!(
+                visible["memory"]["memorySystem"]["layer6"]["enabled"],
+                layer6
+            );
+            assert_eq!(visible["memory"]["learningSystem"]["enabled"], learning);
+            assert_reload_keeps_assembly(&fixture, &startup, layer6, learning).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn c4_raw_save_and_reload_preserve_excluded_startup_assembly() {
+        let fixture = ConfigFixture::with_excluded_data().await;
+        let startup = StartupAssembly::capture(&fixture);
+        for (layer6, learning) in [(true, true), (false, true), (true, false), (false, false)] {
+            let config = serde_json::json!({"memory": {
+                "memorySystem": {"layer6": {"enabled": layer6}},
+                "learningSystem": {"enabled": learning},
+            }});
+            let content = format!("\n{}\n", serde_json::to_string_pretty(&config).unwrap());
+            let (status, response) = json(
+                handle_config_raw_put(
+                    State(fixture.state.clone()),
+                    Json(ConfigRawUpdateRequest {
+                        revision: Some(revision(
+                            &std::fs::read(fixture.state.paths.config_file()).unwrap(),
+                        )),
+                        content: content.clone(),
+                    }),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(response["status"], "ok", "{response}");
+            assert_eq!(
+                std::fs::read(fixture.state.paths.config_file()).unwrap(),
+                content.as_bytes()
+            );
+            assert_disk_domain_switches(&fixture, layer6, learning);
+            startup.assert_unchanged(&fixture);
+            let (_, visible) =
+                json(handle_config_raw_get(State(fixture.state.clone())).await).await;
+            assert_eq!(visible["status"], "ok");
+            assert_eq!(visible["content"], content);
+            assert_reload_keeps_assembly(&fixture, &startup, layer6, learning).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn c4_toggle_reenable_cannot_install_excluded_data_in_startup_registry() {
+        let fixture = ConfigFixture::with_excluded_data().await;
+        let startup = StartupAssembly::capture(&fixture);
+        let config_before = std::fs::read(fixture.state.paths.config_file()).unwrap();
+        for enabled in [false, true] {
+            let request: super::super::toggles::ToggleUpdateRequest = serde_json::from_value(
+                serde_json::json!({"category": "tools", "name": "data_process", "enabled": enabled}),
+            ).unwrap();
+            let (status, response) = json(
+                super::super::toggles::handle_toggles_update(
+                    State(fixture.state.clone()),
+                    Json(request),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(response["status"], "ok", "{response}");
+            assert_eq!(response["enabled"], enabled);
+            let disk: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(fixture.state.paths.toggles_file()).unwrap())
+                    .unwrap();
+            if enabled {
+                assert!(disk["tools"].get("data_process").is_none());
+            } else {
+                assert_eq!(disk["tools"]["data_process"], false);
+            }
+            let (_, visible) =
+                json(super::super::toggles::handle_toggles_get(State(fixture.state.clone())).await)
+                    .await;
+            assert_eq!(visible, disk);
+            assert_eq!(
+                std::fs::read(fixture.state.paths.config_file()).unwrap(),
+                config_before
+            );
+            startup.assert_unchanged(&fixture);
+        }
+    }
+
+    #[test]
+    fn typed_config_reads_legacy_fields_or_uses_the_startup_snapshot() {
+        let mut fixture = ConfigFixture::new();
+        let memory = &mut fixture.state.config.memory.memory_system;
+        memory.layer1.preview_size_chars = 731;
+        let preview = || {
+            let config = fixture.state.load_config_or_snapshot();
+            config.memory.memory_system.layer1.preview_size_chars
+        };
+        let path = fixture.state.paths.config_file();
+        for alias in ["previewSizeBytes", "preview_size_bytes"] {
+            let disk = serde_json::json!({"memory":{"memorySystem":{"layer1":{(alias):123}}}});
+            let bytes = write_config(&fixture, &disk);
+            assert_eq!(preview(), 123);
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+        let bytes = write_config(&fixture, &serde_json::json!({"cronTickIntervalSecs":0}));
+        assert_eq!(preview(), 731);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(preview(), 731);
+        assert!(!path.exists());
     }
 
     #[tokio::test]
@@ -534,7 +1028,7 @@ mod r4_config_tests {
     #[tokio::test]
     async fn r4_unresolvable_or_ambiguous_secret_masks_are_rejected_before_writing() {
         let fixture = ConfigFixture::new();
-        for incoming in [
+        for mut incoming in [
             serde_json::json!({"providers":{"new":{"apiKey": blockcell_core::config::SECRET_MASK}}}),
             serde_json::json!({"agents":{"list":[{"id":"new", "apiKey":blockcell_core::config::SECRET_MASK}]}}),
             serde_json::json!({"agents":{"list":[{"id":"ops", "apiKey":blockcell_core::config::SECRET_MASK}, {"id":"ops", "apiKey":blockcell_core::config::SECRET_MASK}]}}),
@@ -543,6 +1037,7 @@ mod r4_config_tests {
                 &fixture,
                 &serde_json::json!({"providers":{"p":{"apiKey":"provider-secret"}}, "agents":{"list":[{"id":"ops", "apiKey":"ops-secret"}]}}),
             );
+            incoming["_revision"] = revision(&sentinel).into();
             let (_, response) = json(
                 handle_config_update(
                     State(fixture.state.clone()),
@@ -567,6 +1062,9 @@ mod r4_config_tests {
             serde_json::json!({"cronTickIntervalSecs":3601}),
             serde_json::json!({"defaultTimezone":"Mars/Olympus"}),
             serde_json::json!({"tools":{"exec":{"approvalPolicy":"invalid"}}}),
+            serde_json::json!({"memory":{"memoryRecall":{"chat":false}}}),
+            serde_json::json!({"memory":{"promptBudget":{"total":8000}}}),
+            serde_json::json!({"memory":{"memorySystem":{"layer7":{"enabled":false}}}}),
         ] {
             let sentinel = write_config(
                 &fixture,
@@ -576,7 +1074,11 @@ mod r4_config_tests {
                 handle_config_update(
                     State(fixture.state.clone()),
                     Json(ConfigUpdateRequest {
-                        config: invalid.clone(),
+                        config: {
+                            let mut candidate = invalid.clone();
+                            candidate["_revision"] = revision(&sentinel).into();
+                            candidate
+                        },
                     }),
                 )
                 .await,
@@ -591,6 +1093,7 @@ mod r4_config_tests {
                 handle_config_raw_put(
                     State(fixture.state.clone()),
                     Json(ConfigRawUpdateRequest {
+                        revision: Some(revision(&sentinel)),
                         content: invalid.to_string(),
                     }),
                 )
@@ -611,6 +1114,82 @@ mod r4_config_tests {
                 invalid_bytes
             );
             assert!(Config::load(&fixture.state.paths.config_file()).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_partial_transactions_keep_both_edits_and_extensions() {
+        let fixture = ConfigFixture::new();
+        write_config(&fixture, &json!({"extension":{"keep":true}}));
+        let state = &fixture.state;
+        let (first, second) = tokio::join!(
+            state.update_config(|config| {
+                config.agents.ghost.enabled = true;
+                Ok(json!({"status":"ok"}))
+            }),
+            state.update_config(|config| {
+                config.cron_tick_interval_secs = 29;
+                Ok(json!({"status":"ok"}))
+            })
+        );
+        assert_eq!(first.0["status"], "ok");
+        assert_eq!(second.0["status"], "ok");
+        let (_, disk) = json(handle_config_get(State(state.clone())).await).await;
+        assert_eq!(disk["agents"]["ghost"]["enabled"], true);
+        assert_eq!(disk["cronTickIntervalSecs"], 29);
+        assert_eq!(disk["extension"]["keep"], true);
+    }
+
+    #[tokio::test]
+    async fn partial_writes_never_replace_invalid_disk_config_with_startup_defaults() {
+        let fixture = ConfigFixture::new();
+        std::fs::create_dir_all(&fixture.directory).unwrap();
+        let path = fixture.state.paths.config_file();
+        for invalid in [
+            "{broken",
+            "{cronTickIntervalSecs:0}",
+            "{memory:{storeBackend:'unregistered'}}",
+        ] {
+            std::fs::write(&path, invalid).unwrap();
+            let (_, ghost) = json(
+                handle_ghost_config_update(
+                    State(fixture.state.clone()),
+                    Json(serde_json::json!({"enabled":true})),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(ghost["status"], "error");
+            let (_, owner) = json(
+                super::super::channels::handle_channel_owner_delete(
+                    State(fixture.state.clone()),
+                    AxumPath("telegram".into()),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(owner["status"], "error");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid);
+        }
+    }
+
+    #[tokio::test]
+    async fn ghost_update_rejects_overflow_and_invalid_field_types() {
+        let fixture = ConfigFixture::new();
+        let initial = write_config(&fixture, &serde_json::json!({}));
+        for patch in [
+            serde_json::json!({"maxSyncsPerDay":4294967296_u64}),
+            serde_json::json!({"model":42}),
+            serde_json::json!({"enabled":"false"}),
+        ] {
+            let (_, reply) =
+                json(handle_ghost_config_update(State(fixture.state.clone()), Json(patch)).await)
+                    .await;
+            assert_eq!(reply["status"], "error");
+            assert_eq!(
+                std::fs::read(fixture.state.paths.config_file()).unwrap(),
+                initial
+            );
         }
     }
 

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 
 use serde::{Deserialize, Serialize};
@@ -6,6 +6,46 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Error, Result};
 use crate::file_store::atomic_write;
 use crate::paths::Paths;
+
+pub fn valid_mcp_server_name(name: &str) -> bool {
+    !name.is_empty()
+        && !matches!(name, "." | "..")
+        && !name.contains("__")
+        && !name.ends_with('_')
+        && !name
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace() || matches!(ch, '/' | '\\'))
+}
+
+fn unique_servers<'de, Deserializer>(
+    deserializer: Deserializer,
+) -> std::result::Result<HashMap<String, McpServerDefinition>, Deserializer::Error>
+where
+    Deserializer: serde::Deserializer<'de>,
+{
+    struct Servers;
+    impl<'de> serde::de::Visitor<'de> for Servers {
+        type Value = HashMap<String, McpServerDefinition>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a map of unique MCP servers")
+        }
+
+        fn visit_map<Map: serde::de::MapAccess<'de>>(
+            self,
+            mut map: Map,
+        ) -> std::result::Result<Self::Value, Map::Error> {
+            let mut servers = HashMap::new();
+            while let Some((name, server)) = map.next_entry::<String, McpServerDefinition>()? {
+                if servers.insert(name, server).is_some() {
+                    return Err(serde::de::Error::custom("duplicate MCP server name"));
+                }
+            }
+            Ok(servers)
+        }
+    }
+    deserializer.deserialize_map(Servers)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -103,7 +143,7 @@ impl McpServerDefinition {
 pub struct McpRootConfig {
     #[serde(default)]
     pub defaults: McpDefaultsConfig,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "unique_servers")]
     pub servers: HashMap<String, McpServerDefinition>,
 }
 
@@ -118,10 +158,10 @@ impl McpRootConfig {
         })?;
         serde_json::from_str(&content).map_err(|e| {
             Error::Config(format!(
-                "Parse error in MCP config file {}:{} — {}",
+                "Parse error in MCP config file {}:{}:{}",
                 path.display(),
                 e.line(),
-                e
+                e.column()
             ))
         })
     }
@@ -159,9 +199,9 @@ pub struct McpFileServerConfig {
 
 impl McpFileServerConfig {
     fn into_parts(self) -> Result<(String, McpServerDefinition)> {
-        let name = self.name.trim().to_string();
-        if name.is_empty() {
-            return Err(Error::Config("MCP server name cannot be empty".to_string()));
+        let name = self.name;
+        if !valid_mcp_server_name(&name) {
+            return Err(Error::Config("Invalid or ambiguous MCP server name".into()));
         }
         if self.command.trim().is_empty() {
             return Err(Error::Config(format!(
@@ -203,7 +243,10 @@ impl McpResolvedConfig {
         };
 
         for (name, definition) in &root.servers {
-            if name.trim().is_empty() || definition.command.trim().is_empty() {
+            if !valid_mcp_server_name(name) {
+                return Err(Error::Config("Invalid or ambiguous MCP server name".into()));
+            }
+            if definition.command.trim().is_empty() {
                 return Err(Error::Config(format!(
                     "MCP server '{name}' requires a non-empty name and command"
                 )));
@@ -217,6 +260,7 @@ impl McpResolvedConfig {
             .collect();
 
         if paths.mcp_dir().exists() {
+            let mut file_names = HashSet::new();
             let mut entries = fs::read_dir(paths.mcp_dir())?
                 .collect::<std::result::Result<Vec<_>, std::io::Error>>()?;
             entries.sort_by_key(|entry| entry.file_name());
@@ -234,9 +278,19 @@ impl McpResolvedConfig {
                         e
                     ))
                 })?;
-                let file_cfg: McpFileServerConfig = serde_json::from_str(&content)
-                    .map_err(|e| Error::Config(format!("Parse error in MCP server file {}:{} — {}\n  Hint: each file must have a \"command\" field (e.g. \"command\": \"uvx\")", path.display(), e.line(), e)))?;
+                let file_cfg: McpFileServerConfig =
+                    serde_json::from_str(&content).map_err(|e| {
+                        Error::Config(format!(
+                            "Parse error in MCP server file {}:{}:{}; expected a name and command",
+                            path.display(),
+                            e.line(),
+                            e.column()
+                        ))
+                    })?;
                 let (name, def) = file_cfg.into_parts()?;
+                if !file_names.insert(name.clone()) {
+                    return Err(Error::Config(format!("Duplicate mcp.d server '{name}'")));
+                }
                 if servers.contains_key(&name) {
                     tracing::warn!(
                         server = %name,
@@ -254,6 +308,12 @@ impl McpResolvedConfig {
 
 #[cfg(test)]
 mod recheck_contract_probe {
+    #[test]
+    fn duplicate_root_keys_are_rejected() {
+        let raw = r#"{"servers":{"foo":{"command":"one"},"foo":{"command":"two"}}}"#;
+        assert!(serde_json::from_str::<super::McpRootConfig>(raw).is_err());
+    }
+
     #[test]
     fn recheck_contract_probe_root_command() {
         let root = std::env::temp_dir().join(format!("p3-mcp-{}", uuid::Uuid::new_v4()));

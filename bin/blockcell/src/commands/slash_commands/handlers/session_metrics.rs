@@ -6,13 +6,15 @@
 //!
 //! - `/session-metrics` - 显示所有层的指标
 //! - `/session-metrics --json` - JSON 格式输出
-//! - `/session-metrics --reset` - 重置计数器
+//! - `/session-metrics --reset` - 重置进程级计数器和所有记忆熔断器
 //! - `/session-metrics --layer N` - 只显示第 N 层 (N 为 1-7)
 
 use crate::commands::slash_commands::*;
 
 /// /session-metrics 命令 - 显示记忆系统监控指标
 pub struct SessionMetricsCommand;
+
+const USAGE: &str = "用法:\n- `/session-metrics` - 显示所有层\n- `/session-metrics --json` - JSON 格式\n- `/session-metrics --reset` - 重置进程级计数器和所有会话共享的记忆熔断器\n- `/session-metrics --layer N` - 显示第 N 层 (1-7)";
 
 #[async_trait::async_trait]
 impl SlashCommand for SessionMetricsCommand {
@@ -61,14 +63,13 @@ impl SlashCommand for SessionMetricsCommand {
                     "--reset" | "-r" => {
                         blockcell_agent::session_metrics::reset_metrics();
                         CommandResult::Handled(CommandResponse::markdown(
-                            "✅ Metrics counters have been reset.".to_string()
+                            "✅ Process-wide memory counters and circuit breakers have been reset for all sessions.".to_string()
                         ))
                     }
-                    _ => {
-                        CommandResult::Handled(CommandResponse::markdown(
-                            format!("❌ 无效参数: `{}`\n\n用法:\n- `/session-metrics` - 显示所有层\n- `/session-metrics --json` - JSON 格式\n- `/session-metrics --reset` - 重置计数器\n- `/session-metrics --layer N` - 显示第 N 层 (1-7)", parts[0])
-                        ))
-                    }
+                    _ => CommandResult::Handled(CommandResponse::markdown(format!(
+                        "❌ 无效参数: `{}`\n\n{USAGE}",
+                        parts[0]
+                    ))),
                 }
             }
             2 => {
@@ -100,9 +101,7 @@ impl SlashCommand for SessionMetricsCommand {
             }
             _ => {
                 // 超过 2 个参数：不支持
-                CommandResult::Handled(CommandResponse::markdown(
-                    "❌ 参数过多\n\n用法:\n- `/session-metrics` - 显示所有层\n- `/session-metrics --json` - JSON 格式\n- `/session-metrics --reset` - 重置计数器\n- `/session-metrics --layer N` - 显示第 N 层 (1-7)".to_string()
-                ))
+                CommandResult::Handled(CommandResponse::markdown(format!("❌ 参数过多\n\n{USAGE}")))
             }
         }
     }
@@ -148,6 +147,8 @@ mod tests {
 
         if let CommandResult::Handled(response) = result {
             assert!(response.content.contains("reset"));
+            assert!(response.content.contains("circuit breakers"));
+            assert!(response.content.contains("all sessions"));
         } else {
             panic!("Expected Handled result");
         }

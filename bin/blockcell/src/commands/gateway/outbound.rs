@@ -14,21 +14,21 @@ pub(super) async fn outbound_to_ws_bridge(
     channel_manager: Arc<ChannelManager>,
     mut shutdown_rx: broadcast::Receiver<()>,
 ) {
+    let mut draining = false;
     loop {
-        tokio::select! {
-            msg = outbound_rx.recv() => {
-                let Some(msg) = msg else { break };
-
-                // Also dispatch to external channels (telegram, slack, etc.)
-                if msg.channel != "ws" && msg.channel != "cli" && msg.channel != "http" {
-                    if let Err(e) = channel_manager.dispatch_outbound_msg(&msg).await {
-                        error!(error = %e, channel = %msg.channel, "Failed to dispatch outbound message");
-                    }
-                }
+        let msg = tokio::select! {
+            biased;
+            _ = shutdown_rx.recv(), if !draining => {
+                outbound_rx.close();
+                draining = true;
+                continue;
             }
-            _ = shutdown_rx.recv() => {
-                debug!("outbound_to_ws_bridge received shutdown signal");
-                break;
+            msg = outbound_rx.recv() => msg,
+        };
+        let Some(msg) = msg else { break };
+        if !is_internal_channel(&msg.channel) && msg.channel != "http" {
+            if let Err(e) = channel_manager.dispatch_outbound_msg(&msg).await {
+                error!(error = %e, channel = %msg.channel, "Failed to dispatch outbound message");
             }
         }
     }
@@ -40,13 +40,45 @@ mod tests {
     use tokio::sync::{broadcast, mpsc};
 
     #[tokio::test]
+    async fn shutdown_dispatches_queued_and_reserved_external_messages_with_live_senders() {
+        let (sender, receiver) = mpsc::channel(2);
+        let (events, mut events_rx) = broadcast::channel(4);
+        let manager = Arc::new(ChannelManager::assemble(
+            Config::default(),
+            Paths::new(),
+            mpsc::channel(1).0,
+            &[],
+        ));
+        let (stop, shutdown) = broadcast::channel(1);
+        let mut first = OutboundMessage::new("telegram", "chat", "queued");
+        let first_ack = first.request_delivery_ack();
+        sender.try_send(first).unwrap();
+        let permit = sender.reserve().await.unwrap();
+        stop.send(()).unwrap();
+        let worker = tokio::spawn(outbound_to_ws_bridge(receiver, events, manager, shutdown));
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            sender.closed().await;
+            let mut last = OutboundMessage::new("telegram", "chat", "reserved");
+            let last_ack = last.request_delivery_ack();
+            permit.send(last);
+            worker.await.unwrap();
+            assert!(first_ack.await.unwrap().is_err());
+            assert!(last_ack.await.unwrap().is_err());
+            assert!(events_rx.try_recv().is_err());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn outbound_bridge_does_not_broadcast_non_ws_messages_to_websocket_clients() {
         let (outbound_tx, outbound_rx) = mpsc::channel(4);
         let (ws_broadcast, mut ws_rx) = broadcast::channel(4);
-        let channel_manager = Arc::new(ChannelManager::new(
+        let channel_manager = Arc::new(ChannelManager::assemble(
             Config::default(),
             Paths::with_base(std::env::temp_dir().join("blockcell-outbound-bridge-test")),
             mpsc::channel(1).0,
+            &[],
         ));
         let (shutdown_tx, shutdown_rx) = broadcast::channel(1);
 

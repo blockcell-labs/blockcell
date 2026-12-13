@@ -9,36 +9,43 @@ use super::{
     COMBINED_REVIEW_PROMPT, LEARNED_SKILL_DISABLE_THRESHOLD, MEMORY_REVIEW_PROMPT,
     SESSION_ACTIVE_SKILL_CORRECTIONS_KEY, SESSION_ACTIVE_SKILL_NAME_KEY, SKILL_REVIEW_PROMPT,
 };
-use crate::ghost_background_review::spawn_pending_background_reviews;
-use crate::ghost_learning::{
-    estimate_turn_complexity_score, GhostLearningBoundary, GhostLearningBoundaryKind,
-};
-use crate::learning_coordinator::{LearningBoundaryJob, LearningOutputRequest};
 use blockcell_core::types::ChatMessage;
 use blockcell_core::Result;
 use blockcell_core::{scope_abort_token, InboundMessage, OutboundMessage};
-use blockcell_storage::ghost_ledger::GhostEpisodeSource;
-use blockcell_tools::{CapabilityRegistryHandle, CoreEvolutionHandle, ToolRegistry};
+use blockcell_learning::ghost_background_review::spawn_pending_background_reviews;
+use blockcell_learning::ghost_learning::{
+    estimate_turn_complexity_score, GhostLearningBoundary, GhostLearningBoundaryKind,
+};
+use blockcell_learning::learning_coordinator::{
+    LearningBoundaryJob, LearningCoordinator, LearningOutputRequest,
+};
+use blockcell_runtime_api::ghost_ledger::GhostEpisodeSource;
+use blockcell_runtime_api::{CapabilityRegistryHandle, CoreEvolutionHandle};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tracing::{debug, info, warn};
 
+mod turn;
+
 impl super::AgentRuntime {
     pub(super) fn spawn_review(
-        &self,
+        &mut self,
         mode: ReviewMode,
         session_key: &str,
         messages: Vec<ChatMessage>,
         parent_tool_schemas: Vec<serde_json::Value>,
         parent_served_model: Option<String>,
         notify_channel: Option<(String, String)>,
-        reservation: crate::learning_coordinator::LearningReviewReservationGuard,
+        reservation: blockcell_learning::learning_coordinator::LearningReviewReservationGuard,
     ) {
-        if !self.background_tasks_enabled {
+        if !self.automatic_learning_scope_enabled()
+            || !self.config.memory.learning_system.enabled()
+            || !LearningCoordinator::allows_session_capture(session_key)
+        {
             drop(reservation);
             debug!(
                 ?mode,
-                "Skipping nudge review because background tasks are disabled"
+                "Skipping nudge review because learning is disabled for this runtime or session"
             );
             return;
         }
@@ -52,7 +59,7 @@ impl super::AgentRuntime {
 
         // 确保该 paths 对应的 GhostMetrics 实例已在全局注册表中初始化，
         // 以便 run_forked_agent 结束时按路径前缀自动归入正确的 GhostMetrics。
-        let _ = crate::ghost_metrics::get_ghost_metrics(&self.paths);
+        let _ = blockcell_learning::ghost_metrics::get_ghost_metrics(&self.paths);
         let skills_dir = self.paths.skills_dir();
         // 克隆一份供 ForkedAgent 使用（spawn_blocking 会 move 原始值）
         let skills_dir_clone = skills_dir.clone();
@@ -60,8 +67,11 @@ impl super::AgentRuntime {
         let review_manager = self.context_builder.skill_manager().cloned();
         let refreshed_manager = review_manager.clone();
         let refreshed_paths = self.paths.clone();
-        let (_, review_disabled) =
-            super::load_disabled_toggles_pair(&self.paths, "tools", "skills");
+        let (_, review_disabled) = super::load_disabled_toggles_pair(
+            &self.services.toggle_settings(&self.paths),
+            "tools",
+            "skills",
+        );
         let refreshed_disabled = review_disabled.clone();
         let external_skills_dirs = vec![builtin_skills_dir];
         let provider_pool = self.provider_pool.clone();
@@ -72,15 +82,13 @@ impl super::AgentRuntime {
         let memory_store = self.memory_store.clone();
         // Automatic reviews obey Ghost's write policy independently of explicit
         // user memory commands, which always target canonical storage.
-        let memory_file_store = match crate::memory_file_store::MemoryFileStoreRouter::open(
+        let memory_file_store = match self.services.review_memory_file_store(
             &self.paths,
             Some(session_key),
             self.config.agents.ghost.learning.write_enabled(),
+            Some(Arc::clone(&self.write_guard)),
         ) {
-            Ok(mut store) => {
-                store.set_write_guard(Arc::clone(&self.write_guard));
-                Some(Arc::new(store) as blockcell_tools::MemoryFileStoreHandle)
-            }
+            Ok(store) => Some(store),
             Err(error) => {
                 warn!(%error, "Unable to initialize automatic review memory store");
                 None
@@ -105,7 +113,7 @@ impl super::AgentRuntime {
         // 根节点仍覆盖进程/运行时级取消。
         let review_abort_token = self.abort_token.root().child();
 
-        tokio::spawn(async move {
+        let review = tokio::spawn(async move {
             let _review_completion_guard = reservation.into_completion_guard();
             // 用 scope_abort_token 包裹整个 review 逻辑，取消时立即退出
             scope_abort_token(review_abort_token, async {
@@ -113,7 +121,7 @@ impl super::AgentRuntime {
             let skill_summary = match mode_clone {
                 ReviewMode::Memory => String::new(),
                 ReviewMode::Skill | ReviewMode::Combined => {
-                    let index = match tokio::task::spawn_blocking(move || {
+                    let index = match blockcell_core::blocking::spawn_blocking(move || {
                         review_manager.as_ref().map(|manager| crate::skill_index::SkillIndex::from_manager(manager, &review_disabled)).unwrap_or_default()
                     })
                     .await
@@ -177,7 +185,7 @@ impl super::AgentRuntime {
             // C10: 生产期校验 CacheSafeParams 与父轮是否兼容；若不兼容（例如父轮为无工具 Chat 模式
             // 导致回退窄 schema），记录告警与指标并平滑降级为冷请求继续执行。
             if !cache_safe.is_compatible_with(&parent_cache_safe) {
-                crate::ghost_metrics::record_fork_alignment_miss_from_fork(
+                blockcell_learning::ghost_metrics::record_fork_alignment_miss_from_fork(
                     Some(&skills_dir_clone),
                     label,
                     "cache_safe_params_incompatible_with_parent",
@@ -240,8 +248,8 @@ impl super::AgentRuntime {
                     // 刷新父 Agent 的 Skill 索引缓存 (后台 Review 可能创建/修改了 Skill)
                     // 与 Hermes 一致: 系统提示词在下次 LLM 调用时反映最新的 Skill 列表
                     if matches!(mode_clone, ReviewMode::Skill | ReviewMode::Combined) {
-                        if let Ok(index) = tokio::task::spawn_blocking(move || {
-                            let mut manager = refreshed_manager?;
+                        if let Ok(index) = blockcell_core::blocking::spawn_blocking(move || {
+                            let manager = refreshed_manager?;
                             manager.reload_skills(&refreshed_paths).ok()?;
                             Some(crate::skill_index::SkillIndex::from_manager(&manager, &refreshed_disabled))
                         })
@@ -265,6 +273,7 @@ impl super::AgentRuntime {
             }
         }).await;
         });
+        self.background_task_handles.push(review);
     }
 
     /// 缓存对齐工具解析：当父轮 `parent_tool_schemas` 已包含当前 Review 模式所需的核心工具时，
@@ -445,7 +454,7 @@ impl super::AgentRuntime {
     /// Initialize and load Layer 5 memory injector (7-layer memory system).
     /// This consolidates legacy Layer 5 files and loads only USER.md and MEMORY.md.
     pub async fn init_memory_injector(&mut self) -> std::io::Result<()> {
-        use crate::auto_memory::{consolidate_legacy_layer5, InjectionConfig, MemoryInjector};
+        use blockcell_memory::auto_memory::{InjectionConfig, MemoryInjector};
 
         // Forked message runtimes may initialize concurrently. Reserve the
         // one-shot attempt before doing disk I/O so a persistent failure does
@@ -457,7 +466,11 @@ impl super::AgentRuntime {
             return Ok(());
         }
 
-        if let Err(error) = consolidate_legacy_layer5(&self.paths) {
+        if let Err(error) = self
+            .services
+            .file_memory_access(&self.paths)
+            .and_then(|access| access.consolidate_legacy_layer5())
+        {
             warn!(
                 error = %error,
                 "[Layer 5] Failed to consolidate legacy memory files"
@@ -466,7 +479,12 @@ impl super::AgentRuntime {
 
         let mut injector = MemoryInjector::new(InjectionConfig::from(
             self.config.memory.memory_system.layer5.clone(),
-        ));
+        ))
+        .with_file_memory_access(
+            self.services
+                .file_memory_access(&self.paths)
+                .map_err(|error| std::io::Error::other(error.to_string()))?,
+        );
 
         match injector.load_canonical(&self.paths).await {
             Ok(()) => {
@@ -520,14 +538,23 @@ impl super::AgentRuntime {
         self.memory_injector_init_failed
             .store(false, std::sync::atomic::Ordering::Release);
 
-        use crate::auto_memory::{consolidate_legacy_layer5, InjectionConfig, MemoryInjector};
+        use blockcell_memory::auto_memory::{InjectionConfig, MemoryInjector};
 
-        if let Err(error) = consolidate_legacy_layer5(&self.paths) {
+        if let Err(error) = self
+            .services
+            .file_memory_access(&self.paths)
+            .and_then(|access| access.consolidate_legacy_layer5())
+        {
             warn!(error = %error, "[Layer 5] Failed to consolidate legacy memory during reload");
         }
         let mut injector = MemoryInjector::new(InjectionConfig::from(
             self.config.memory.memory_system.layer5.clone(),
-        ));
+        ))
+        .with_file_memory_access(
+            self.services
+                .file_memory_access(&self.paths)
+                .map_err(|error| std::io::Error::other(error.to_string()))?,
+        );
         injector.load_canonical(&self.paths).await?;
 
         let count = injector.cache_size();
@@ -575,7 +602,7 @@ impl super::AgentRuntime {
 
     pub fn set_evolution_workflow_store(
         &mut self,
-        store: Arc<blockcell_storage::EvolutionWorkflowStore>,
+        store: blockcell_runtime_api::evolution::EvolutionWorkflowRuntimeHandle,
     ) {
         self.evolution_workflow_store = Some(store);
     }
@@ -583,18 +610,31 @@ impl super::AgentRuntime {
     /// Deprecated: MCP tools are now injected before runtime construction via the shared MCP manager.
     pub async fn mount_mcp_servers(&mut self) {}
 
+    fn automatic_learning_scope_enabled(&self) -> bool {
+        self.background_tasks_enabled
+            && self.parent_budget.is_none()
+            && !blockcell_core::current_agent_context()
+                .is_some_and(|identity| identity.role.is_fork_child() || identity.role.is_typed())
+    }
+
     pub(super) fn ghost_learning_enabled(&self) -> bool {
-        self.background_tasks_enabled && crate::ghost_learning::ghost_capture_enabled(&self.config)
+        self.automatic_learning_scope_enabled()
+            && blockcell_learning::ghost_learning::ghost_capture_enabled(&self.config)
     }
 
     pub(super) fn spawn_pending_ghost_background_reviews(&mut self) {
         if self.ghost_learning_enabled() {
+            let services = self.services.review_services(
+                self.tool_registry.builtin_catalog(),
+                Arc::clone(&self.write_guard),
+            );
             self.background_task_handles
                 .push(spawn_pending_background_reviews(
                     self.paths.clone(),
                     Arc::clone(&self.provider_pool),
                     8,
                     self.config.clone(),
+                    services,
                 ));
         }
     }
@@ -617,6 +657,7 @@ impl super::AgentRuntime {
             boundary,
             sources,
             decision,
+            self.services.ghost_ledger_factory(),
         )
     }
 
@@ -668,7 +709,7 @@ impl super::AgentRuntime {
         let Some(episode_id) = episode_id else {
             return Ok(());
         };
-        let ledger = blockcell_storage::GhostLedger::open(&self.paths.ghost_ledger_db())?;
+        let ledger = self.services.ghost_ledger(&self.paths)?;
         ledger.merge_episode_metadata(
             episode_id,
             &serde_json::json!({
@@ -735,7 +776,7 @@ impl super::AgentRuntime {
             );
         }
         if next >= LEARNED_SKILL_DISABLE_THRESHOLD {
-            disable_skill_toggle(&self.paths, &skill_name)?;
+            disable_skill_toggle(&self.services.toggle_settings(&self.paths), &skill_name)?;
             if let Some(map) = session_metadata.as_object_mut() {
                 map.remove(SESSION_ACTIVE_SKILL_NAME_KEY);
                 map.insert(
@@ -848,18 +889,22 @@ impl super::AgentRuntime {
             boundary,
             sources,
             decision,
+            self.services.ghost_ledger_factory(),
         )
     }
 
     /// 读取当前回合在 Session Event Log 中已记录的事实（turn/end 尚未写入）。
-    fn current_turn_facts(&self, msg: &InboundMessage) -> Option<blockcell_storage::TurnFacts> {
-        use blockcell_storage::SessionEventReader;
-        let turn_id = self.current_turn_id.as_deref()?;
-        let events = blockcell_storage::JsonlSessionEventLog::new(self.paths.clone())
+    fn current_turn_facts(
+        &self,
+        msg: &InboundMessage,
+    ) -> Option<blockcell_runtime_api::session_metrics::TurnFacts> {
+        let turn_id = self.turn.id.as_deref()?;
+        let events = self
+            .session_event_log
             .read(&super::persist_session_key_for(msg))
             .map_err(|error| debug!(error = %error, "Failed to read session events for Ghost"))
             .ok()?;
-        blockcell_storage::TurnFacts::from_events(&events, turn_id)
+        blockcell_runtime_api::session_metrics::TurnFacts::from_events(&events, turn_id)
     }
 
     pub(super) async fn capture_pre_compress_learning_boundary(
@@ -867,7 +912,9 @@ impl super::AgentRuntime {
         session_key: &str,
         messages: &[ChatMessage],
     ) -> Result<Option<String>> {
-        if !self.ghost_learning_enabled() {
+        if !self.ghost_learning_enabled()
+            || !LearningCoordinator::allows_session_capture(session_key)
+        {
             return Ok(None);
         }
         let job = self.coordinate_boundary_job(session_key, "pre_compress", messages);
@@ -929,6 +976,9 @@ impl super::AgentRuntime {
         let Some(target) = self.main_session_target.as_ref() else {
             return Ok(None);
         };
+        if !LearningCoordinator::allows_session_capture(&target.session_key) {
+            return Ok(None);
+        }
         let history = self.session_store.load(&target.session_key)?;
         if history.is_empty() {
             return Ok(None);
@@ -987,7 +1037,9 @@ impl super::AgentRuntime {
         previous: &MainSessionTarget,
         next_msg: &InboundMessage,
     ) -> Result<Option<String>> {
-        if !self.ghost_learning_enabled() {
+        if !self.ghost_learning_enabled()
+            || !LearningCoordinator::allows_session_capture(&previous.session_key)
+        {
             return Ok(None);
         }
 
@@ -1064,87 +1116,10 @@ impl super::AgentRuntime {
         self.attach_boundary_job(episode_id.as_deref(), &job)?;
         Ok(episode_id)
     }
-
-    /// Create a restricted tool registry for subagents (no spawn, no message, no cron).
-    pub(crate) fn subagent_tool_registry() -> ToolRegistry {
-        use blockcell_tools::alert_rule::AlertRuleTool;
-        use blockcell_tools::app_control::AppControlTool;
-        use blockcell_tools::audio_transcribe::AudioTranscribeTool;
-        use blockcell_tools::browser::BrowseTool;
-        use blockcell_tools::camera::CameraCaptureTool;
-        use blockcell_tools::chart_generate::ChartGenerateTool;
-        use blockcell_tools::community_hub::CommunityHubTool;
-        use blockcell_tools::data_process::DataProcessTool;
-        use blockcell_tools::email::EmailTool;
-        use blockcell_tools::encrypt::EncryptTool;
-        use blockcell_tools::exec::ExecTool;
-        use blockcell_tools::file_ops::FileOpsTool;
-        use blockcell_tools::fs::*;
-        use blockcell_tools::http_request::HttpRequestTool;
-        use blockcell_tools::image_understand::ImageUnderstandTool;
-        use blockcell_tools::knowledge_graph::KnowledgeGraphTool;
-        use blockcell_tools::memory::{
-            MemoryForgetTool, MemoryManageTool, MemoryQueryTool, MemoryUpsertTool,
-        };
-        use blockcell_tools::memory_maintenance::MemoryMaintenanceTool;
-        use blockcell_tools::network_monitor::NetworkMonitorTool;
-        use blockcell_tools::ocr::OcrTool;
-        use blockcell_tools::office_write::OfficeWriteTool;
-        use blockcell_tools::skills::{ListSkillsTool, SkillManageTool, SkillViewTool};
-        use blockcell_tools::stream_subscribe::StreamSubscribeTool;
-        use blockcell_tools::system_info::{CapabilityEvolveTool, SystemInfoTool};
-        use blockcell_tools::tasks::ListTasksTool;
-        use blockcell_tools::termux_api::TermuxApiTool;
-        use blockcell_tools::toggle_manage::ToggleManageTool;
-        use blockcell_tools::tts::TtsTool;
-        use blockcell_tools::video_process::VideoProcessTool;
-        use blockcell_tools::web::*;
-
-        let mut registry = ToolRegistry::new();
-        registry.register(Arc::new(ReadFileTool::default()));
-        registry.register(Arc::new(WriteFileTool::default()));
-        registry.register(Arc::new(EditFileTool::default()));
-        registry.register(Arc::new(ListDirTool::default()));
-        registry.register(Arc::new(ExecTool::default()));
-        registry.register(Arc::new(WebSearchTool));
-        registry.register(Arc::new(WebFetchTool));
-        registry.register(Arc::new(ListTasksTool));
-        registry.register(Arc::new(BrowseTool::default()));
-        registry.register(Arc::new(MemoryManageTool));
-        registry.register(Arc::new(MemoryQueryTool));
-        registry.register(Arc::new(MemoryUpsertTool));
-        registry.register(Arc::new(MemoryForgetTool));
-        registry.register(Arc::new(ListSkillsTool));
-        registry.register(Arc::new(SkillViewTool));
-        registry.register(Arc::new(SkillManageTool));
-        registry.register(Arc::new(SystemInfoTool));
-        registry.register(Arc::new(CapabilityEvolveTool));
-        registry.register(Arc::new(CameraCaptureTool));
-        registry.register(Arc::new(AppControlTool));
-        registry.register(Arc::new(FileOpsTool));
-        registry.register(Arc::new(DataProcessTool));
-        registry.register(Arc::new(HttpRequestTool));
-        registry.register(Arc::new(EmailTool));
-        registry.register(Arc::new(AudioTranscribeTool));
-        registry.register(Arc::new(ChartGenerateTool));
-        registry.register(Arc::new(OfficeWriteTool));
-        registry.register(Arc::new(TtsTool));
-        registry.register(Arc::new(OcrTool));
-        registry.register(Arc::new(ImageUnderstandTool));
-        registry.register(Arc::new(VideoProcessTool));
-        registry.register(Arc::new(EncryptTool));
-        registry.register(Arc::new(NetworkMonitorTool));
-        registry.register(Arc::new(KnowledgeGraphTool));
-        registry.register(Arc::new(StreamSubscribeTool));
-        registry.register(Arc::new(AlertRuleTool));
-        registry.register(Arc::new(CommunityHubTool));
-        registry.register(Arc::new(MemoryMaintenanceTool));
-        registry.register(Arc::new(ToggleManageTool));
-        registry.register(Arc::new(TermuxApiTool));
-        // No SpawnTool, MessageTool, CronTool — subagents can't spawn or send messages
-        registry
-    }
 } // impl AgentRuntime
+
+#[cfg(test)]
+mod boundary_effects;
 
 #[cfg(test)]
 mod tests {

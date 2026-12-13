@@ -7,6 +7,63 @@
 //!
 //! Follows the GhostLedger pattern: `Arc<Mutex<Connection>>` + WAL + UUID v4 + RFC 3339.
 
+impl blockcell_runtime_api::EvolutionWorkflowStoreOps for EvolutionWorkflowStore {
+    fn list_workflows_json(&self, status_filter: Option<&str>) -> Result<serde_json::Value> {
+        let workflows = self.list_workflows(status_filter)?;
+        serde_json::to_value(&workflows).map_err(blockcell_core::Error::from)
+    }
+
+    fn get_workflow_json(&self, workflow_id: &str) -> Result<serde_json::Value> {
+        let workflow = self.get_workflow(workflow_id)?;
+        match workflow {
+            Some(w) => Ok(serde_json::to_value(&w).unwrap_or(serde_json::json!(null))),
+            None => Ok(serde_json::json!({"error": "workflow not found", "id": workflow_id})),
+        }
+    }
+
+    fn get_workflow_steps_json(&self, workflow_id: &str) -> Result<serde_json::Value> {
+        let steps = self.get_steps(workflow_id)?;
+        serde_json::to_value(&steps).map_err(blockcell_core::Error::from)
+    }
+
+    fn cancel_workflow(&self, workflow_id: &str) -> Result<serde_json::Value> {
+        self.cancel_workflow(workflow_id)?;
+        Ok(serde_json::json!({"workflow_id": workflow_id, "status": "Cancelled"}))
+    }
+
+    fn retry_workflow(&self, workflow_id: &str) -> Result<serde_json::Value> {
+        self.retry_workflow(workflow_id)?;
+        Ok(serde_json::json!({"workflow_id": workflow_id, "status": "Requested"}))
+    }
+
+    fn unblock_capability(&self, capability_id: &str) -> Result<serde_json::Value> {
+        let count = self.unblock_capability(capability_id)?;
+        Ok(serde_json::json!({
+            "capability_id": capability_id,
+            "unblocked": count,
+            "message": if count > 0 {
+                format!("Capability '{}' has been unblocked ({} workflows).", capability_id, count)
+            } else {
+                format!("Capability '{}' was not blocked.", capability_id)
+            }
+        }))
+    }
+}
+
+impl blockcell_runtime_api::evolution::EvolutionWorkflowRuntimeOps for EvolutionWorkflowStore {
+    fn is_active_or_blocked(&self, capability_id: &str) -> Result<bool> {
+        EvolutionWorkflowStore::is_active_or_blocked(self, capability_id)
+    }
+    fn enqueue(
+        &self,
+        capability_id: &str,
+        description: &str,
+        provider_kind: &str,
+    ) -> Result<String> {
+        EvolutionWorkflowStore::enqueue(self, capability_id, description, provider_kind)
+    }
+}
+
 use blockcell_core::Result;
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -81,24 +138,14 @@ impl EvolutionWorkflowStore {
     }
 
     pub fn open(db_path: &Path) -> Result<Self> {
-        if let Some(parent) = db_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent)?;
-        }
-        let conn = Connection::open(db_path).map_err(map_sqlite_error)?;
-        conn.execute_batch(
-            "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;",
-        )
-        .map_err(map_sqlite_error)?;
-        let store = Self {
+        let conn = crate::sqlite::open(db_path, "evolution workflow", Self::init_schema)?;
+        Ok(Self {
             inner: Arc::new(Mutex::new(conn)),
             db_path: db_path.to_path_buf(),
-        };
-        store.init_schema()?;
-        Ok(store)
+        })
     }
 
-    fn init_schema(&self) -> Result<()> {
-        let conn = self.lock_conn()?;
+    fn init_schema(conn: &Connection) -> Result<()> {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS evo_workflows (
                 id TEXT PRIMARY KEY,
@@ -141,6 +188,8 @@ impl EvolutionWorkflowStore {
                 ON evo_workflows(status);
             CREATE INDEX IF NOT EXISTS idx_evo_workflows_capability
                 ON evo_workflows(capability_id);
+            CREATE INDEX IF NOT EXISTS idx_evo_skill_record
+                ON evo_workflows(description) WHERE provider_kind = 'skill';
             CREATE INDEX IF NOT EXISTS idx_evo_workflow_steps_workflow
                 ON evo_workflow_steps(workflow_id);
             CREATE INDEX IF NOT EXISTS idx_evo_workflow_events_workflow
@@ -169,6 +218,24 @@ impl EvolutionWorkflowStore {
         )
         .map_err(map_sqlite_error)?;
         Ok(id)
+    }
+
+    pub fn enqueue_pending_skill_once(
+        &self,
+        skill_name: &str,
+        evolution_id: &str,
+    ) -> Result<Option<String>> {
+        let id = Uuid::new_v4().to_string();
+        let now = now_rfc3339();
+        let inserted = self.lock_conn()?.execute(
+            "INSERT INTO evo_workflows (id, capability_id, description, provider_kind, status, created_at, updated_at)
+             SELECT ?1, ?2, ?3, 'skill', 'Requested', ?4, ?4
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM evo_workflows WHERE provider_kind = 'skill' AND description = ?3
+             )",
+            params![id, skill_name, evolution_id, now],
+        ).map_err(map_sqlite_error)?;
+        Ok((inserted == 1).then_some(id))
     }
 
     /// Check if a capability already has an active or blocked workflow.
@@ -295,160 +362,79 @@ impl EvolutionWorkflowStore {
         let now_str = now_rfc3339();
         let updated = conn
             .execute(
-                "UPDATE evo_workflows SET lease_owner = NULL, lease_until = NULL, updated_at = ?1
-             WHERE id = ?2 AND lease_owner = ?3",
+                "UPDATE evo_workflows
+                 SET status = CASE
+                         WHEN status IN ('Claimed', 'Requested', 'RetryScheduled') AND attempt >= max_attempts THEN 'Failed'
+                         WHEN status = 'Claimed' THEN 'Requested'
+                         ELSE status END,
+                     lease_owner = NULL, lease_until = NULL, updated_at = ?1
+                 WHERE id = ?2 AND lease_owner = ?3",
                 params![now_str, workflow_id, worker_id],
             )
             .map_err(map_sqlite_error)?;
         Ok(updated == 1)
     }
 
-    /// Recover workflows with expired leases (crash recovery).
-    ///
-    /// Resets Claimed workflows with expired leases back to Requested,
-    /// and also recovers RetryScheduled workflows whose backoff has elapsed.
     pub fn recover_expired_leases(&self) -> Result<Vec<WorkflowRecord>> {
         let mut conn = self.lock_conn()?;
-        let now_str = now_rfc3339();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sqlite_error)?;
-
-        // Both statements use RETURNING so the caller only sees workflows that
-        // this call actually recovered. Previously the follow-up SELECT matched
-        // every Requested workflow (including ones never claimed), which made
-        // the "Recovered N workflows" log and the worker wake-up meaningless.
-        const RETURNING_COLS: &str =
-            "id, capability_id, description, provider_kind, status, attempt, max_attempts,
-                        priority, created_at, updated_at, lease_owner, lease_until, last_error";
-        let map_row = |row: &rusqlite::Row<'_>| {
-            Ok(WorkflowRecord {
-                id: row.get(0)?,
-                capability_id: row.get(1)?,
-                description: row.get(2)?,
-                provider_kind: row.get(3)?,
-                status: row.get(4)?,
-                attempt: row.get(5)?,
-                max_attempts: row.get(6)?,
-                priority: row.get(7)?,
-                created_at: row.get(8)?,
-                updated_at: row.get(9)?,
-                lease_owner: row.get(10)?,
-                lease_until: row.get(11)?,
-                last_error: row.get(12)?,
-            })
-        };
-
-        let mut records = Vec::new();
-
-        // 1. Reset expired leases back to Requested
-        {
-            let mut stmt = tx
-                .prepare(&format!(
-                    "UPDATE evo_workflows
-                     SET status = 'Requested', lease_owner = NULL, lease_until = NULL, updated_at = ?1
-                     WHERE status = 'Claimed'
-                       AND lease_until IS NOT NULL
-                       AND lease_until < ?1
-                       AND attempt < max_attempts
-                     RETURNING {RETURNING_COLS}"
-                ))
-                .map_err(map_sqlite_error)?;
-            let rows = stmt
-                .query_map(params![now_str], map_row)
-                .map_err(map_sqlite_error)?;
-            for row in rows {
-                records.push(row.map_err(map_sqlite_error)?);
-            }
-        }
-
-        // 2. Recover RetryScheduled workflows whose backoff has elapsed
-        {
-            let mut stmt = tx
-                .prepare(&format!(
-                    "UPDATE evo_workflows
-                     SET status = 'Requested', lease_owner = NULL, lease_until = NULL, updated_at = ?1
-                     WHERE status = 'RetryScheduled'
-                       AND (lease_until IS NULL OR lease_until < ?1)
-                       AND attempt < max_attempts
-                     RETURNING {RETURNING_COLS}"
-                ))
-                .map_err(map_sqlite_error)?;
-            let rows = stmt
-                .query_map(params![now_str], map_row)
-                .map_err(map_sqlite_error)?;
-            for row in rows {
-                records.push(row.map_err(map_sqlite_error)?);
-            }
-        }
-
+        let mut stmt = tx.prepare(
+            "UPDATE evo_workflows
+             SET status = CASE WHEN attempt >= max_attempts THEN 'Failed' ELSE 'Requested' END,
+                 lease_owner = NULL, lease_until = NULL, updated_at = ?1
+             WHERE (status = 'Claimed' AND (
+                        lease_owner IS NULL OR trim(lease_owner) = '' OR lease_until IS NULL OR lease_until <= ?1
+                    ))
+                OR (status = 'RetryScheduled' AND (lease_until IS NULL OR lease_until <= ?1))
+                OR (status IN ('Requested', 'RetryScheduled') AND attempt >= max_attempts
+                    AND (lease_owner IS NULL OR trim(lease_owner) = '' OR lease_until IS NULL OR lease_until <= ?1))
+             RETURNING id, capability_id, description, provider_kind, status, attempt, max_attempts,
+                       priority, created_at, updated_at, lease_owner, lease_until, last_error",
+        ).map_err(map_sqlite_error)?;
+        let records = stmt
+            .query_map(params![now_rfc3339()], workflow_from_row)
+            .map_err(map_sqlite_error)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(map_sqlite_error)?;
+        drop(stmt);
         tx.commit().map_err(map_sqlite_error)?;
-
         Ok(records)
     }
 
-    /// Schedule a retry for a failed workflow with exponential backoff.
-    ///
-    /// Backoff schedule (after increment): attempt 1→1min, 2→5min, 3→30min, then Blocked.
-    /// Sets status to RetryScheduled and updates updated_at to now
-    /// (the worker will use updated_at + backoff to determine when to retry).
     pub fn schedule_retry(&self, workflow_id: &str, last_error: Option<&str>) -> Result<()> {
-        let mut conn = self.lock_conn()?;
-        let now_str = now_rfc3339();
-        let tx = conn.transaction().map_err(map_sqlite_error)?;
-
-        // Increment attempt counter first
-        tx.execute(
-            "UPDATE evo_workflows SET attempt = attempt + 1, updated_at = ?1 WHERE id = ?2",
-            params![now_str, workflow_id],
-        )
-        .map_err(map_sqlite_error)?;
-
-        // Read incremented attempt and max_attempts to determine backoff.
-        // After increment: attempt 1→60s, 2→300s, 3→1800s.
-        // attempt >= max_attempts → 'Failed'（终态，可被 retry_workflow 重新拉起），
-        // 不能停留为 RetryScheduled：claim_next 要求 attempt < max_attempts，
-        // 否则该记录永远不可领、也不可恢复，形成死路。
-        let (attempt, max_attempts): (i32, i32) = tx
-            .query_row(
-                "SELECT attempt, max_attempts FROM evo_workflows WHERE id = ?1",
-                params![workflow_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .map_err(map_sqlite_error)?;
-
-        let (status, backoff_secs): (&str, i64) = if attempt >= max_attempts {
-            ("Failed", 0)
-        } else {
-            match attempt {
-                1 => ("RetryScheduled", 60),
-                2 => ("RetryScheduled", 300),
-                _ => ("RetryScheduled", 1800),
-            }
-        };
-
-        if status == "Failed" {
-            tx.execute(
-                "UPDATE evo_workflows SET status = 'Failed', last_error = ?1, updated_at = ?2
-                 WHERE id = ?3",
-                params![last_error, now_str, workflow_id],
-            )
-            .map_err(map_sqlite_error)?;
-        } else {
-            // Set lease_until to now + backoff so the worker won't claim it
-            // until the backoff period has elapsed
-            let lease_until = (Utc::now() + chrono::Duration::seconds(backoff_secs)).to_rfc3339();
-            tx.execute(
-                "UPDATE evo_workflows SET status = 'RetryScheduled', last_error = ?1,
-                        lease_owner = NULL, lease_until = ?2, updated_at = ?3
-                 WHERE id = ?4",
-                params![last_error, lease_until, now_str, workflow_id],
-            )
-            .map_err(map_sqlite_error)?;
+        if !self.transition_retry(workflow_id, None, last_error)? {
+            return Err(blockcell_core::Error::NotFound(format!(
+                "Workflow {workflow_id} not found"
+            )));
         }
-
-        tx.commit().map_err(map_sqlite_error)?;
         Ok(())
+    }
+
+    fn transition_retry(
+        &self,
+        workflow_id: &str,
+        worker_id: Option<&str>,
+        last_error: Option<&str>,
+    ) -> Result<bool> {
+        let conn = self.lock_conn()?;
+        let now = Utc::now();
+        let deadline = |seconds| (now + chrono::Duration::seconds(seconds)).to_rfc3339();
+        let updated = conn.execute(
+            "UPDATE evo_workflows
+             SET attempt = attempt + 1,
+                 status = CASE WHEN attempt + 1 >= max_attempts THEN 'Failed' ELSE 'RetryScheduled' END,
+                 last_error = ?1, updated_at = ?2, lease_owner = NULL,
+                 lease_until = CASE
+                     WHEN attempt + 1 >= max_attempts THEN NULL
+                     WHEN attempt = 0 THEN ?3
+                     WHEN attempt = 1 THEN ?4
+                     ELSE ?5 END
+             WHERE id = ?6 AND (?7 IS NULL OR (status = 'Claimed' AND lease_owner = ?7))",
+            params![last_error, now.to_rfc3339(), deadline(60), deadline(300), deadline(1800), workflow_id, worker_id],
+        ).map_err(map_sqlite_error)?;
+        Ok(updated == 1)
     }
 
     /// Cancel a workflow by ID. Sets status to Cancelled and releases lease.
@@ -674,69 +660,7 @@ impl EvolutionWorkflowStore {
         worker_id: &str,
         last_error: Option<&str>,
     ) -> Result<bool> {
-        let mut conn = self.lock_conn()?;
-        let now_str = now_rfc3339();
-        let tx = conn.transaction().map_err(map_sqlite_error)?;
-
-        let updated = tx
-            .execute(
-                "UPDATE evo_workflows
-                 SET attempt = attempt + 1, updated_at = ?1
-                 WHERE id = ?2 AND lease_owner = ?3",
-                params![now_str, workflow_id, worker_id],
-            )
-            .map_err(map_sqlite_error)?;
-
-        if updated != 1 {
-            tx.commit().map_err(map_sqlite_error)?;
-            return Ok(false);
-        }
-
-        let (attempt, max_attempts): (i32, i32) = tx
-            .query_row(
-                "SELECT attempt, max_attempts FROM evo_workflows WHERE id = ?1 AND lease_owner = ?2",
-                params![workflow_id, worker_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .map_err(map_sqlite_error)?;
-
-        // After increment, attempt values are 1,2,3 (pre-increment was 0,1,2).
-        // Backoff schedule: pre-increment 0→60s, 1→300s, 2→1800s。
-        // attempt >= max_attempts → 'Failed'：RetryScheduled 在 claim_next 的
-        // attempt < max_attempts 条件下永远不可领，会形成既不可重试又不可见的死路。
-        let (status, backoff_secs): (&str, i64) = if attempt >= max_attempts {
-            ("Failed", 0)
-        } else {
-            match attempt {
-                1 => ("RetryScheduled", 60),
-                2 => ("RetryScheduled", 300),
-                _ => ("RetryScheduled", 1800),
-            }
-        };
-
-        if status == "Failed" {
-            tx.execute(
-                "UPDATE evo_workflows
-                 SET status = 'Failed', last_error = ?1, lease_owner = NULL,
-                     lease_until = NULL, updated_at = ?2
-                 WHERE id = ?3 AND lease_owner = ?4",
-                params![last_error, now_str, workflow_id, worker_id],
-            )
-            .map_err(map_sqlite_error)?;
-        } else {
-            let lease_until = (Utc::now() + chrono::Duration::seconds(backoff_secs)).to_rfc3339();
-            tx.execute(
-                "UPDATE evo_workflows
-                 SET status = 'RetryScheduled', last_error = ?1, lease_owner = NULL,
-                     lease_until = ?2, updated_at = ?3
-                 WHERE id = ?4 AND lease_owner = ?5",
-                params![last_error, lease_until, now_str, workflow_id, worker_id],
-            )
-            .map_err(map_sqlite_error)?;
-        }
-
-        tx.commit().map_err(map_sqlite_error)?;
-        Ok(true)
+        self.transition_retry(workflow_id, Some(worker_id), last_error)
     }
 
     /// 将 workflow 延迟（defer）而不增加 attempt。
@@ -1060,6 +984,164 @@ mod tests {
         let db_path = dir.path().join("evolution.db");
         let store = EvolutionWorkflowStore::open(&db_path).expect("open store");
         (dir, store)
+    }
+
+    #[test]
+    fn releasing_a_claim_requeues_only_the_owner_and_finalizes_exhaustion() {
+        let (_dir, store) = open_temp_store();
+        let id = store.enqueue("cap", "description", "process").unwrap();
+        store.claim_next("one", 60, None, None).unwrap().unwrap();
+        assert!(!store.release_lease(&id, "other").unwrap());
+        assert!(store.release_lease(&id, "one").unwrap());
+        let requeued = store.get_workflow(&id).unwrap().unwrap();
+        assert_eq!(requeued.status, "Requested");
+        assert_eq!(requeued.attempt, 0);
+        assert!(requeued.lease_owner.is_none() && requeued.lease_until.is_none());
+        store.claim_next("two", 60, None, None).unwrap().unwrap();
+        store
+            .lock_conn()
+            .unwrap()
+            .execute(
+                "UPDATE evo_workflows SET attempt = max_attempts WHERE id = ?1",
+                params![id],
+            )
+            .unwrap();
+        assert!(store.release_lease(&id, "two").unwrap());
+        let failed = store.get_workflow(&id).unwrap().unwrap();
+        assert_eq!(failed.status, "Failed");
+        assert!(failed.lease_owner.is_none() && failed.lease_until.is_none());
+    }
+
+    #[test]
+    fn recovery_repairs_orphaned_claims_and_exhausted_queues_once() {
+        let (_dir, store) = open_temp_store();
+        let cases = [
+            ("Claimed", None, None, 0, "Requested"),
+            ("Claimed", Some("gone"), None, 1, "Requested"),
+            (
+                "Claimed",
+                None,
+                Some("2099-01-01T00:00:00Z"),
+                2,
+                "Requested",
+            ),
+            (
+                "Claimed",
+                Some("gone"),
+                Some("2000-01-01T00:00:00Z"),
+                3,
+                "Failed",
+            ),
+            ("Claimed", None, None, 3, "Failed"),
+            ("Requested", None, None, 3, "Failed"),
+            (
+                "RetryScheduled",
+                None,
+                Some("2099-01-01T00:00:00Z"),
+                3,
+                "Failed",
+            ),
+            (
+                "RetryScheduled",
+                None,
+                Some("2099-01-01T00:00:00Z"),
+                1,
+                "RetryScheduled",
+            ),
+            (
+                "Claimed",
+                Some("live"),
+                Some("2099-01-01T00:00:00Z"),
+                3,
+                "Claimed",
+            ),
+            ("Cancelled", None, None, 3, "Cancelled"),
+            ("Observing", None, None, 3, "Observing"),
+        ];
+        let mut ids = Vec::new();
+        for (status, owner, until, attempt, _) in cases {
+            let id = store.enqueue("cap", "record", "process").unwrap();
+            store
+                .lock_conn()
+                .unwrap()
+                .execute(
+                    "UPDATE evo_workflows SET status=?1, lease_owner=?2, lease_until=?3,
+                 attempt=?4, last_error='previous' WHERE id=?5",
+                    params![status, owner, until, attempt, id],
+                )
+                .unwrap();
+            ids.push(id);
+        }
+        let recovered = store.recover_expired_leases().unwrap();
+        assert_eq!(recovered.len(), 7);
+        assert!(store.recover_expired_leases().unwrap().is_empty());
+        for (id, (original, owner, until, attempt, expected)) in ids.iter().zip(cases) {
+            let row = store.get_workflow(id).unwrap().unwrap();
+            assert_eq!(row.status, expected);
+            assert_eq!(row.attempt, attempt);
+            assert_eq!(row.last_error.as_deref(), Some("previous"));
+            if original == expected {
+                assert_eq!(row.lease_owner.as_deref(), owner);
+                assert_eq!(row.lease_until.as_deref(), until);
+            } else {
+                assert!(row.lease_owner.is_none() && row.lease_until.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn late_retry_never_overwrites_a_new_owner_or_cancelled_job() {
+        let (_dir, store) = open_temp_store();
+        let id = store.enqueue("demo", "evo", "skill").unwrap();
+        store.claim_next("old", 60, None, None).unwrap().unwrap();
+        assert!(store.release_lease(&id, "old").unwrap());
+        store.claim_next("new", 60, None, None).unwrap().unwrap();
+        assert!(!store
+            .schedule_retry_if_owned(&id, "old", Some("late"))
+            .unwrap());
+        let row = store.get_workflow(&id).unwrap().unwrap();
+        assert_eq!(row.lease_owner.as_deref(), Some("new"));
+        assert_eq!(row.attempt, 0);
+        store.cancel_workflow(&id).unwrap();
+        assert!(!store
+            .schedule_retry_if_owned(&id, "new", Some("late"))
+            .unwrap());
+        assert_eq!(
+            store.get_workflow(&id).unwrap().unwrap().status,
+            "Cancelled"
+        );
+    }
+
+    #[test]
+    fn pending_skill_sync_cannot_reset_an_exhausted_workflow() {
+        let (_dir, store) = open_temp_store();
+        let id = store
+            .enqueue_pending_skill_once("demo", "evo-a")
+            .unwrap()
+            .unwrap();
+        for _ in 0..3 {
+            store.schedule_retry(&id, Some("step unavailable")).unwrap();
+        }
+        assert!(store
+            .enqueue_pending_skill_once("demo", "evo-a")
+            .unwrap()
+            .is_none());
+        let failed = store.get_workflow(&id).unwrap().unwrap();
+        assert_eq!(failed.status, "Failed");
+        assert!(failed.lease_owner.is_none() && failed.lease_until.is_none());
+        store.retry_workflow(&id).unwrap();
+        assert_eq!(
+            store
+                .claim_next("owner", 60, Some("skill"), None)
+                .unwrap()
+                .unwrap()
+                .id,
+            id
+        );
+        assert!(store
+            .enqueue_pending_skill_once("demo", "evo-b")
+            .unwrap()
+            .is_some());
     }
 
     #[test]

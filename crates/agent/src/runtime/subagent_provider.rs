@@ -2,40 +2,67 @@
 //!
 //! - Fork：继承父会话上下文，前台执行，句柄被丢弃且未取结果时自动取消；
 //! - Typed：按 agent 类型定义后台执行，状态与取消经 TaskManager，结果回传到发起会话；
-//! - 工具权限由请求中的 [`ToolGrant`] 显式决定，不复制父代理权限。
 
 use super::*;
-use blockcell_tools::subagent::{
+mod independent;
+use blockcell_runtime_api::subagent::{
     SubagentHandle, SubagentKind, SubagentLineage, SubagentPermissions, SubagentProvider,
     SubagentRequest, SubagentStatus, ToolGrant,
 };
+use blockcell_runtime_api::workspace_isolation::{
+    WorkspaceIsolationHandle, WorkspaceIsolationLeaseHandle,
+};
+use independent::IndependentRuntime;
 
 /// Upper bound for waiting on a typed subagent result. A task that stays
 /// `Running` forever (stuck provider, lost lease) must not block the calling
 /// tool indefinitely.
 const TYPED_SUBAGENT_RESULT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
+struct WorkspaceScopeGuard {
+    manager: TaskManager,
+    task_id: String,
+}
+
+impl Drop for WorkspaceScopeGuard {
+    fn drop(&mut self) {
+        self.manager.release_workspace_scope(&self.task_id);
+    }
+}
+
 #[derive(Clone)]
-pub struct InProcessSubagentProvider {
-    invocation_target: Option<MainSessionTarget>,
+struct SubagentInvocation {
+    independent: IndependentRuntime,
+    group: DelegationGroup,
+    target: MainSessionTarget,
     /// Authorization source; the target session may instead store delivery history.
     /// A provider without an invocation must not infer this from the shared target.
-    invocation_source_key: Option<String>,
-    invocation_budget: Option<BudgetTrackerHandle>,
+    source_key: String,
+    budget: BudgetTrackerHandle,
+}
+
+#[derive(Clone)]
+pub struct InProcessSubagentProvider {
+    children: Arc<background_tasks::LoopTasks>,
+    parent_tools: HashSet<String>,
+    toggles: blockcell_runtime_api::toggle_settings::ToggleSettingsHandle,
+    budgets: Arc<session_state::SessionBudgets>,
+    invocation: Option<SubagentInvocation>,
     model_prices: Vec<blockcell_core::config::ModelEntry>,
     provider_pool: Arc<ProviderPool>,
     /// 与 AgentRuntime 共享，始终读取当前主会话目标。
     main_session_target: Arc<std::sync::RwLock<Option<MainSessionTarget>>>,
     task_manager: TaskManager,
+    session_store: SessionStoreHandle,
+    audit_sink_factory: blockcell_runtime_api::audit::AuditSinkFactory,
+    session_event_log: blockcell_runtime_api::session_event::SessionEventLogHandle,
+    fork_tool_executor: blockcell_runtime_api::fork_tools::ForkToolExecutorHandle,
+    workspace_isolation: WorkspaceIsolationHandle,
     paths: Paths,
     event_tx: Option<broadcast::Sender<String>>,
     outbound_tx: Option<mpsc::Sender<OutboundMessage>>,
     abort_token: AbortToken,
     agent_type_registry: crate::agent_types::AgentTypeRegistry,
-    skill_mutex: blockcell_tools::SkillMutexHandle,
-    memory_store: Option<MemoryStoreHandle>,
-    memory_file_store: Option<blockcell_tools::MemoryFileStoreHandle>,
-    skill_file_store: Option<blockcell_tools::SkillFileStoreHandle>,
     system_prompt_snapshots: crate::context::SystemPromptSnapshotReader,
     event_bus: EventBus,
     agent_id: Option<String>,
@@ -43,23 +70,28 @@ pub struct InProcessSubagentProvider {
 
 impl InProcessSubagentProvider {
     pub fn from_runtime(runtime: &AgentRuntime) -> Self {
+        let mut installed = runtime.tool_registry.tool_names();
+        runtime.filter_capability_tools(&mut installed);
         Self {
-            invocation_target: None,
-            invocation_source_key: None,
-            invocation_budget: None,
+            children: runtime.children.clone(),
+            parent_tools: installed.into_iter().collect(),
+            toggles: runtime.services.toggle_settings(&runtime.paths),
+            budgets: runtime.session_state.budget_trackers.clone(),
+            invocation: None,
             model_prices: runtime.config.agents.defaults.model_pool.clone(),
             provider_pool: runtime.provider_pool.clone(),
             main_session_target: runtime.shared_session_target.clone(),
             task_manager: runtime.task_manager.clone(),
+            session_store: runtime.session_store.clone(),
+            audit_sink_factory: runtime.services.audit_sink_factory(),
+            session_event_log: runtime.session_event_log.clone(),
+            fork_tool_executor: runtime.services.fork_tool_executor(),
+            workspace_isolation: runtime.services.workspace_isolation(),
             paths: runtime.paths.clone(),
             event_tx: runtime.event_tx.clone(),
             outbound_tx: runtime.outbound_tx.clone(),
             abort_token: runtime.abort_token.clone(),
             agent_type_registry: runtime.agent_type_registry.clone(),
-            skill_mutex: runtime.skill_mutex.clone(),
-            memory_store: runtime.memory_store.clone(),
-            memory_file_store: runtime.memory_file_store.clone(),
-            skill_file_store: runtime.skill_file_store.clone(),
             system_prompt_snapshots: runtime.context_builder.system_prompt_snapshot_reader(),
             event_bus: runtime.event_bus.clone(),
             agent_id: runtime.agent_id.clone(),
@@ -67,22 +99,30 @@ impl InProcessSubagentProvider {
     }
 
     pub(crate) fn for_invocation(mut self, runtime: &AgentRuntime, msg: &InboundMessage) -> Self {
-        self.invocation_source_key = Some(msg.session_key());
-        self.invocation_budget =
-            Some(runtime.budget_tracker_for_session(&persist_session_key_for(msg)));
-        self.invocation_target = Some(MainSessionTarget {
-            channel: msg.channel.clone(),
-            account_id: msg.account_id.clone(),
-            chat_id: msg.chat_id.clone(),
-            session_key: persist_session_key_for(msg),
-            agent_id: runtime.agent_id.clone(),
+        let session_key = persist_session_key_for(msg);
+        self.invocation = Some(SubagentInvocation {
+            independent: IndependentRuntime::bind(
+                runtime,
+                &self.parent_tools,
+                &self.toggles.disabled().tools,
+            ),
+            group: runtime.turn.delegations.clone(),
+            source_key: msg.session_key(),
+            budget: runtime.budget_tracker_for_session(&session_key),
+            target: MainSessionTarget {
+                channel: msg.channel.clone(),
+                account_id: msg.account_id.clone(),
+                chat_id: msg.chat_id.clone(),
+                session_key,
+                agent_id: self.agent_id.clone(),
+            },
         });
         self
     }
 
     fn main_session_target(&self) -> Option<MainSessionTarget> {
-        if let Some(target) = self.invocation_target.as_ref() {
-            return Some(target.clone());
+        if let Some(invocation) = &self.invocation {
+            return Some(invocation.target.clone());
         }
         self.main_session_target
             .read()
@@ -90,19 +130,31 @@ impl InProcessSubagentProvider {
             .and_then(|guard| guard.clone())
     }
 
-    fn parent_session_id(&self) -> String {
-        self.main_session_target()
-            .map(|target| target.session_key)
-            .unwrap_or_else(|| "internal:default".to_string())
+    pub(super) fn fork_abort_token(&self) -> AbortToken {
+        blockcell_core::current_abort_token()
+            .map(|token| token.child())
+            .unwrap_or_else(|| self.abort_token.child())
     }
 
-    fn lineage(&self, agent_id: &str) -> SubagentLineage {
+    fn acquire_slot(&self) -> Result<tokio::sync::OwnedSemaphorePermit> {
+        self.invocation
+            .as_ref()
+            .map(|invocation| invocation.budget.clone())
+            .unwrap_or_else(|| {
+                self.budgets
+                    .tracker("internal:subagent-admission", &Default::default(), &None)
+            })
+            .try_acquire_subagent()
+            .map_err(|error| blockcell_core::Error::Tool(error.to_string()))
+    }
+
+    fn lineage(agent_id: &str, target: Option<&MainSessionTarget>) -> SubagentLineage {
         SubagentLineage {
             agent_id: agent_id.to_string(),
-            parent_session_id: self.parent_session_id(),
-            parent_agent_id: self
-                .main_session_target()
-                .and_then(|target| target.agent_id),
+            parent_session_id: target
+                .map(|target| target.session_key.clone())
+                .unwrap_or_else(|| "internal:default".to_string()),
+            parent_agent_id: target.and_then(|target| target.agent_id.clone()),
         }
     }
 
@@ -112,6 +164,9 @@ impl InProcessSubagentProvider {
         agent_type_defaults: Option<&[String]>,
     ) -> Result<Vec<String>> {
         match (permissions.tools, agent_type_defaults) {
+            (ToolGrant::Independent, _) => Err(blockcell_core::Error::Validation(
+                "Independent grant requires an independent runtime".into(),
+            )),
             (ToolGrant::ReadOnly, defaults) => {
                 if !permissions.workspace_scope.is_empty() {
                     return Err(blockcell_core::Error::Validation(
@@ -134,30 +189,31 @@ impl InProcessSubagentProvider {
     }
 
     fn spawn_fork(&self, request: SubagentRequest) -> Result<Box<dyn SubagentHandle>> {
-        use crate::forked::{
-            run_forked_agent, CacheSafeParams, ForkedAgentParams, SubagentOverrides,
-        };
+        use crate::forked::{run_forked_agent, CacheSafeParams, SubagentOverrides};
         use blockcell_core::types::ChatMessage;
 
         let disallowed = Self::resolve_disallowed_tools(&request.permissions, None)?;
-        let parent_session_id = self.parent_session_id();
-        // 加载父对话历史（用于 fork 上下文继承）
-        let parent_history = SessionStore::new(self.paths.clone())
-            .load(&parent_session_id)
-            .unwrap_or_default();
+        let permit = self.acquire_slot()?;
         let fork_agent_id = format!("fork-{}", short_uuid());
-        let identity = AgentIdentity::fork_child(fork_agent_id.clone(), parent_session_id);
-        // 子 token 挂在调用方 token 下，父代理取消时链式取消
-        let child_abort_token = blockcell_core::current_abort_token()
-            .map(|token| token.child())
+        let lineage = Self::lineage(&fork_agent_id, self.main_session_target().as_ref());
+        // 加载父对话历史（用于 fork 上下文继承）
+        let parent_history = self
+            .session_store
+            .load(&lineage.parent_session_id)
             .unwrap_or_default();
+        let identity = AgentIdentity::fork_child(fork_agent_id, lineage.parent_session_id.clone());
+        // 子 token 挂在调用方 token 下，父代理取消时链式取消
+        let child_abort_token = self.fork_abort_token();
 
-        let provider = self.clone();
+        let builder = self
+            .child_builder(disallowed)
+            .working_dir(self.paths.workspace());
         let prompt = request.prompt;
         let token_for_task = child_abort_token.clone();
         let join = tokio::spawn(scope_abort_token(
             token_for_task.clone(),
             scope_agent_context(identity.clone(), async move {
+                let _permit = permit;
                 info!(agent_id = %identity.agent_id, role = "fork-child", "Executing fork mode");
 
                 let safe_prompt = AgentRuntime::sanitize_fork_prompt(&prompt);
@@ -187,19 +243,14 @@ impl InProcessSubagentProvider {
                     ..Default::default()
                 };
 
-                let tool_schemas = crate::forked::build_forked_tool_schemas(&disallowed);
-                let mut builder = ForkedAgentParams::builder()
-                    .provider_pool(provider.provider_pool.clone())
+                let builder = builder
                     .prompt_messages(fork_messages)
                     .cache_safe_params(cache_safe_params)
                     .fork_label("fork")
                     .max_turns(10)
                     .agent_type(None)
-                    .disallowed_tools(disallowed)
                     .one_shot(true)
-                    .overrides(overrides)
-                    .tool_schemas(tool_schemas);
-                builder = provider.attach_shared_capabilities(builder);
+                    .overrides(overrides);
 
                 let params = builder.build().map_err(|e| {
                     blockcell_core::Error::Tool(format!("ForkedAgentParams build failed: {}", e))
@@ -221,43 +272,52 @@ impl InProcessSubagentProvider {
         ));
 
         Ok(Box::new(ForkHandle {
-            lineage: self.lineage(&fork_agent_id),
+            lineage,
             abort_token: child_abort_token,
             join: tokio::sync::Mutex::new(Some(join)),
             finished: std::sync::Mutex::new(None),
         }))
     }
 
-    /// 进度转发、技能/记忆存储等子代理共享的运行时能力。
-    fn attach_shared_capabilities(
-        &self,
-        mut builder: crate::forked::ForkedAgentParamsBuilder,
-    ) -> crate::forked::ForkedAgentParamsBuilder {
+    fn child_builder(&self, disallowed: Vec<String>) -> crate::forked::ForkedAgentParamsBuilder {
+        let disabled = self.toggles.disabled().tools;
+        let mut schemas = crate::forked::build_forked_tool_schemas(&disallowed);
+        schemas.retain(|schema| {
+            schema["function"]["name"]
+                .as_str()
+                .is_some_and(|name| self.parent_tools.contains(name) && !disabled.contains(name))
+        });
+        let mut builder = crate::forked::ForkedAgentParams::builder()
+            .provider_pool(self.provider_pool.clone())
+            .tool_executor(self.fork_tool_executor.clone())
+            .disallowed_tools(disallowed)
+            .tool_schemas(schemas);
         if let Some(ref tx) = self.event_tx {
             builder = builder.event_tx(tx.clone());
         }
         if let Some(tx) = self.task_manager.progress_tx() {
             builder = builder.progress_tx(tx);
         }
-        if let (Some(target), Some(budget)) = (&self.invocation_target, &self.invocation_budget) {
+        if let Some(invocation) = &self.invocation {
+            let target = &invocation.target;
+            // Create per invocation, never when cloning the provider: mutable
+            // session identity and recovery state must not be shared by children.
+            let audit_sink = (self.audit_sink_factory)(&self.paths);
+            audit_sink
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .set_session_id(&target.session_key);
+            builder = builder
+                .audit_sink(audit_sink)
+                .session_event_log(self.session_event_log.clone());
             builder = builder.observation(crate::forked::ForkObservation {
                 paths: self.paths.clone(),
                 session_key: target.session_key.clone(),
-                budget: budget.clone(),
+                budget: invocation.budget.clone(),
                 model_prices: self.model_prices.clone(),
             });
         }
-        builder = builder.skill_mutex(self.skill_mutex.clone());
-        if let Some(ref store) = self.memory_store {
-            builder = builder.memory_store(store.clone());
-        }
-        if let Some(ref store) = self.memory_file_store {
-            builder = builder.memory_file_store(store.clone());
-        }
-        if let Some(ref store) = self.skill_file_store {
-            builder = builder.skill_file_store(store.clone());
-        }
-        builder.skills_dir(self.paths.skills_dir())
+        builder
     }
 
     async fn spawn_typed(
@@ -265,9 +325,7 @@ impl InProcessSubagentProvider {
         agent_type: &str,
         request: SubagentRequest,
     ) -> Result<Box<dyn SubagentHandle>> {
-        use crate::forked::{
-            run_forked_agent, CacheSafeParams, ForkedAgentParams, SubagentOverrides,
-        };
+        use crate::forked::{run_forked_agent, CacheSafeParams, SubagentOverrides};
         use blockcell_core::types::ChatMessage;
 
         let def = self.agent_type_registry.get(agent_type).ok_or_else(|| {
@@ -282,11 +340,12 @@ impl InProcessSubagentProvider {
             ..
         } = request;
         let workspace_scope = permissions.workspace_scope;
+        let permit = self.acquire_slot()?;
 
         let task_id = format!("task-{}", short_uuid());
         let workspace = self.paths.workspace();
         let workspace_scope_entries = resolve_typed_workspace_scope(&workspace, &workspace_scope);
-        if agent_type == "coder" {
+        let workspace_guard = if agent_type == "coder" {
             if workspace_scope_entries.is_empty() {
                 return Err(blockcell_core::Error::Validation(
                     "coder agent requires a non-empty workspace_scope".to_string(),
@@ -298,9 +357,16 @@ impl InProcessSubagentProvider {
                 .collect::<Vec<_>>();
             self.task_manager
                 .try_acquire_workspace_scope(&task_id, &paths)?;
-        }
+            Some(WorkspaceScopeGuard {
+                manager: self.task_manager.clone(),
+                task_id: task_id.clone(),
+            })
+        } else {
+            None
+        };
 
-        let lineage = self.lineage(&task_id);
+        let target = self.main_session_target();
+        let lineage = Self::lineage(&task_id, target.as_ref());
         let parent_system_prompt = self
             .system_prompt_snapshots
             .get(&lineage.parent_session_id)
@@ -310,7 +376,6 @@ impl InProcessSubagentProvider {
             agent_type.to_string(),
             lineage.parent_session_id.clone(),
         );
-        let target = self.main_session_target();
         let (channel, chat_id) = target
             .as_ref()
             .map(|t| (t.channel.clone(), t.chat_id.clone()))
@@ -324,79 +389,81 @@ impl InProcessSubagentProvider {
             &chat_id,
         );
 
-        // 原子性地创建并标记为 Running（消除竞态条件）
-        self.task_manager
-            .create_and_start_task_with_route(
-                &task_id,
-                description.as_deref().unwrap_or(agent_type),
-                &prompt,
-                &channel,
-                &chat_id,
-                target
-                    .as_ref()
-                    .and_then(|target| target.account_id.as_deref()),
-                self.invocation_source_key.as_deref(),
-                self.agent_id.as_deref(),
-                false,
-                Some(agent_type),
-                def.one_shot,
-            )
-            .await;
-        self.task_manager
-            .send_progress(crate::agent_progress::AgentProgress::Delta {
-                task_id: task_id.clone(),
-                tokens_added: 0,
-                tools_added: 0,
-                total_tokens: 0,
-                total_tools: 0,
-            })
-            .await;
-
-        let prompt = if workspace_scope.is_empty() {
-            prompt
-        } else {
-            format!(
-                "{}\n\nAssigned workspace_scope (all writes must stay inside it):\n- {}",
-                prompt,
-                workspace_scope.join("\n- ")
-            )
-        };
-        // Create child AbortToken for chain cancellation
-        let child_abort_token = self.abort_token.child();
-        self.task_manager
-            .register_abort_token(&task_id, child_abort_token.clone());
-
-        // 检查是否需要 worktree 隔离（基于 AgentTypeDefinition.isolation 配置）
-        let needs_worktree = def.isolation == Some(crate::agent_types::IsolationMode::Worktree);
-        let worktree_path = if !needs_worktree {
-            None
-        } else if is_in_worktree(&workspace).await {
-            warn!(task_id = %task_id, "Already in worktree, skipping nested worktree creation");
-            None
-        } else {
-            match create_worktree(&workspace, &task_id).await {
-                Ok(path) => {
-                    info!(task_id = %task_id, worktree = %path.display(), "Created worktree for typed agent");
-                    Some(path)
-                }
-                Err(e) => {
-                    warn!(task_id = %task_id, error = %e, "Failed to create worktree, proceeding in current directory");
-                    None
-                }
-            }
-        };
-
+        let origin_account_id = target.and_then(|target| target.account_id);
+        let source_key = self
+            .invocation
+            .as_ref()
+            .map(|invocation| invocation.source_key.clone());
+        let owner = self.agent_id.clone();
+        let child_abort_token = self.fork_abort_token();
+        let isolation = self.workspace_isolation.clone();
         let def = def.clone();
-        let provider = self.clone();
+        let mut builder = self.child_builder(disallowed_tools);
+        if !def.skills.is_empty() {
+            builder = builder.skills_dir(self.paths.skills_dir());
+        }
+        let task_manager = self.task_manager.clone();
+        let outbound_tx = self.outbound_tx.clone();
+        let event_tx = self.event_tx.clone();
+        let session_store = self.session_store.clone();
         let agent_type = agent_type.to_string();
         let task_id_for_task = task_id.clone();
         let parent_agent_id = lineage.parent_agent_id.clone();
-        let guard_worktree_path = worktree_path.clone();
-        let guard_workspace = workspace.clone();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let join_handle = tokio::spawn(async move {
+            use futures::FutureExt;
             let task_id = task_id_for_task;
-            let result = scope_abort_token(
-                child_abort_token,
+            task_manager
+                .create_and_start_task_with_token(
+                    &task_id,
+                    description.as_deref().unwrap_or(&agent_type),
+                    &prompt,
+                    &channel,
+                    &chat_id,
+                    origin_account_id.as_deref(),
+                    source_key.as_deref(),
+                    owner.as_deref(),
+                    false,
+                    Some(&agent_type),
+                    def.one_shot,
+                    child_abort_token.clone(),
+                )
+                .await;
+            if ready_tx.send(()).is_err() {
+                child_abort_token.cancel();
+            }
+            tokio::select! {
+                biased;
+                _ = child_abort_token.cancelled() => {
+                    let _ = task_manager.set_cancelled(&task_id, "Cancelled before startup").await;
+                    return;
+                }
+                _ = task_manager.send_progress(crate::agent_progress::AgentProgress::Delta {
+                    task_id: task_id.clone(),
+                    tokens_added: 0,
+                    tools_added: 0,
+                    total_tokens: 0,
+                    total_tools: 0,
+                }) => {}
+            }
+            let prompt = if workspace_scope.is_empty() {
+                prompt
+            } else {
+                format!(
+                    "{}\n\nAssigned workspace_scope (all writes must stay inside it):\n- {}",
+                    prompt,
+                    workspace_scope.join("\n- ")
+                )
+            };
+            let needs_worktree = def.isolation == Some(crate::agent_types::IsolationMode::Worktree);
+            let worktree_lease =
+                select_workspace_isolation(&isolation, &workspace, &task_id, needs_worktree).await;
+            let worktree_path = worktree_lease
+                .as_ref()
+                .map(|lease| lease.working_dir().to_path_buf());
+            let builder = builder.working_dir(worktree_path.clone().unwrap_or(workspace));
+            let execution = scope_abort_token(
+                child_abort_token.clone(),
                 scope_agent_context(identity.clone(), async {
                     info!(
                         agent_id = %identity.agent_id,
@@ -418,16 +485,13 @@ impl InProcessSubagentProvider {
                         working_dir: worktree_path.clone(),
                         ..Default::default()
                     };
-                    let tool_schemas = crate::forked::build_forked_tool_schemas(&disallowed_tools);
-                    let mut builder = ForkedAgentParams::builder()
-                        .provider_pool(provider.provider_pool.clone())
+                    let mut builder = builder
                         .prompt_messages(messages)
                         .cache_safe_params(cache_safe_params)
                         .fork_label("typed")
                         .agent_type(Some(agent_type.clone()))
                         .task_id(Some(task_id.clone()))
                         .workspace_scope(workspace_scope_entries)
-                        .disallowed_tools(disallowed_tools)
                         .one_shot(def.one_shot)
                         .overrides(overrides)
                         .tools(def.tools.clone())
@@ -436,12 +500,10 @@ impl InProcessSubagentProvider {
                         .mcp_servers(def.mcp_servers.clone())
                         .initial_prompt(def.initial_prompt.clone())
                         .background(def.background)
-                        .color(def.color.clone())
-                        .tool_schemas(tool_schemas);
+                        .color(def.color.clone());
                     if let Some(turns) = def.max_turns {
                         builder = builder.max_turns(turns);
                     }
-                    builder = provider.attach_shared_capabilities(builder);
                     match builder.build() {
                         Ok(p) => run_forked_agent(p).await.map_err(|e| {
                             blockcell_core::Error::Tool(format!("Forked agent error: {}", e))
@@ -452,85 +514,75 @@ impl InProcessSubagentProvider {
                         ))),
                     }
                 }),
-            )
-            .await;
-
-            let task_manager = &provider.task_manager;
-            let was_cancelled = task_manager
-                .get_task(&task_id)
-                .await
-                .is_some_and(|task| task.status == TaskStatus::Cancelled);
+            );
+            let result = tokio::select! {
+                biased;
+                _ = child_abort_token.cancelled() => None,
+                result = std::panic::AssertUnwindSafe(execution).catch_unwind() => Some(result),
+            };
+            if let Some(lease) = worktree_lease {
+                lease.release().await;
+            }
+            drop(workspace_guard);
+            drop(permit);
+            let Some(result) = result.filter(|_| !child_abort_token.is_cancelled()) else {
+                let _ = task_manager
+                    .set_cancelled(&task_id, "Cancelled by parent")
+                    .await;
+                reporter.report(&task_id, false, "cancelled").await;
+                return;
+            };
+            let result = result.unwrap_or_else(|_| {
+                Err(blockcell_core::Error::Tool("Typed agent panicked".into()))
+            });
             let delivery = match result {
-                _ if was_cancelled => {
-                    info!(task_id = %task_id, "Typed agent stopped after cancellation; suppressing result delivery");
-                    task_manager.unregister_abort_token(&task_id);
-                    reporter.report(&task_id, false, "cancelled").await;
-                    None
-                }
                 Ok(output) => {
                     let content = output
                         .final_content
                         .unwrap_or_else(|| "Task completed with no output".to_string());
                     let content = normalize_typed_agent_result(&agent_type, &content);
-                    task_manager.set_completed(&task_id, &content).await;
+                    if !task_manager.try_complete(&task_id, &content).await {
+                        return;
+                    }
                     info!(task_id = %task_id, "Typed agent completed successfully");
                     reporter.report(&task_id, true, &content).await;
-                    Some(content)
+                    content
                 }
                 Err(e) => {
                     let err_msg = format!("{}", e);
-                    task_manager.set_failed(&task_id, &err_msg).await;
+                    if !task_manager.try_fail(&task_id, &err_msg).await {
+                        return;
+                    }
                     warn!(task_id = %task_id, error = %e, "Typed agent failed");
                     reporter.report(&task_id, false, &err_msg).await;
-                    Some(format!(
+                    format!(
                         "\n❌ 后台任务失败: **{}** (ID: {})\n错误: {}",
                         agent_type,
                         truncate_str(&task_id, 8),
                         err_msg
-                    ))
+                    )
                 }
             };
-            // 结果（或失败信息）回传到发起会话
-            if let Some(content) = delivery {
-                let session_store = SessionStore::new(provider.paths.clone());
-                deliver_subagent_result_to_origin(
-                    &channel,
-                    &chat_id,
-                    &content,
-                    &task_id,
-                    parent_agent_id.as_deref(),
-                    provider.outbound_tx.clone(),
-                    provider.event_tx.clone(),
-                    Some(&session_store),
-                    session_key_for_persist.as_deref(),
-                )
-                .await;
-            }
-
-            if worktree_path.is_some() {
-                cleanup_worktree(&workspace, &task_id).await;
-            }
+            deliver_subagent_result_to_origin(
+                &channel,
+                &chat_id,
+                origin_account_id.as_deref(),
+                &delivery,
+                &task_id,
+                parent_agent_id.as_deref(),
+                outbound_tx,
+                event_tx,
+                Some(session_store.as_ref()),
+                session_key_for_persist.as_deref(),
+            )
+            .await;
         });
 
-        // Guard: if the task panics, mark it Failed so it is not stuck in Running,
-        // and clean up the worktree since the task's own cleanup will not run.
-        let guard_task_manager = self.task_manager.clone();
-        let guard_task_id = task_id.clone();
-        tokio::spawn(async move {
-            if let Err(e) = join_handle.await {
-                if e.is_panic() {
-                    warn!(task_id = %guard_task_id, error = %e, "Typed agent task panicked");
-                    guard_task_manager
-                        .set_failed(&guard_task_id, &format!("Task panicked: {}", e))
-                        .await;
-                    if guard_worktree_path.is_some() {
-                        cleanup_worktree(&guard_workspace, &guard_task_id).await;
-                    }
-                } else {
-                    warn!(task_id = %guard_task_id, "Typed agent task was cancelled (not a panic)");
-                }
-            }
-        });
+        self.children
+            .supervise(self.task_manager.clone(), task_id.clone(), join_handle);
+        ready_rx
+            .await
+            .map_err(|_| blockcell_core::Error::Tool("Typed task failed during startup".into()))?;
 
         Ok(Box::new(TypedHandle {
             lineage,
@@ -547,8 +599,15 @@ impl SubagentProvider for InProcessSubagentProvider {
 
     async fn spawn(&self, request: SubagentRequest) -> Result<Box<dyn SubagentHandle>> {
         match request.kind.clone() {
+            SubagentKind::Independent => self.spawn_independent(request).await,
             SubagentKind::Fork => self.spawn_fork(request),
-            SubagentKind::Typed { agent_type } => self.spawn_typed(&agent_type, request).await,
+            SubagentKind::Typed { agent_type } => {
+                let handle = self.spawn_typed(&agent_type, request).await?;
+                if let Some(invocation) = &self.invocation {
+                    invocation.group.insert(handle.id());
+                }
+                Ok(handle)
+            }
         }
     }
 }
@@ -559,6 +618,21 @@ struct ForkHandle {
     abort_token: AbortToken,
     join: tokio::sync::Mutex<Option<tokio::task::JoinHandle<Result<String>>>>,
     finished: std::sync::Mutex<Option<SubagentStatus>>,
+}
+
+struct ForkResultGuard {
+    join: tokio::task::JoinHandle<Result<String>>,
+    abort_token: AbortToken,
+    armed: bool,
+}
+
+impl Drop for ForkResultGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.abort_token.cancel();
+            self.join.abort();
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -590,8 +664,14 @@ impl SubagentHandle for ForkHandle {
         let join = self.join.lock().await.take().ok_or_else(|| {
             blockcell_core::Error::Tool("fork result has already been taken".to_string())
         })?;
-        let outcome = join
-            .await
+        let mut guard = ForkResultGuard {
+            join,
+            abort_token: self.abort_token.clone(),
+            armed: true,
+        };
+        let joined = (&mut guard.join).await;
+        guard.armed = false;
+        let outcome = joined
             .map_err(|e| blockcell_core::Error::Tool(format!("Fork task failed: {}", e)))
             .and_then(|result| result);
         let status = match &outcome {
@@ -670,6 +750,7 @@ impl SubagentHandle for TypedHandle {
                 }
                 TaskStatus::Queued | TaskStatus::Running => {
                     if tokio::time::Instant::now() >= deadline {
+                        self.cancel().await;
                         return Err(blockcell_core::Error::Timeout(format!(
                             "subagent {} did not finish within {}s",
                             self.id(),
@@ -692,110 +773,459 @@ fn short_uuid() -> String {
         .to_string()
 }
 
-/// Detect if the workspace is already inside a git worktree.
-async fn is_in_worktree(workspace: &std::path::Path) -> bool {
-    let git_file = workspace.join(".git");
-    if !tokio::fs::try_exists(&git_file).await.unwrap_or(false) {
-        return false;
-    }
-    tokio::fs::read_to_string(&git_file)
-        .await
-        .is_ok_and(|content| content.starts_with("gitdir:"))
-}
-
-fn worktree_name(task_id: &str) -> String {
-    format!("agent-{}", &task_id[..16.min(task_id.len())])
-}
-
-fn worktree_path(workspace: &std::path::Path, task_id: &str) -> PathBuf {
-    workspace
-        .join(".claude")
-        .join("worktrees")
-        .join(worktree_name(task_id))
-}
-
-/// Create a git worktree for isolated agent execution.
-async fn create_worktree(workspace: &std::path::Path, task_id: &str) -> Result<PathBuf> {
-    let worktree_name = worktree_name(task_id);
-    let worktree_path = worktree_path(workspace, task_id);
-    let worktree_parent = worktree_path.parent().ok_or_else(|| {
-        blockcell_core::Error::Other(format!(
-            "Invalid worktree path: {}",
-            worktree_path.display()
-        ))
-    })?;
-    tokio::fs::create_dir_all(worktree_parent)
-        .await
-        .map_err(blockcell_core::Error::Io)?;
-
-    let output = tokio::process::Command::new("git")
-        .args([
-            "worktree",
-            "add",
-            "-b",
-            &worktree_name,
-            &worktree_path.display().to_string(),
-        ])
-        .current_dir(workspace)
-        .output()
-        .await
-        .map_err(blockcell_core::Error::Io)?;
-    if !output.status.success() {
-        return Err(blockcell_core::Error::Other(format!(
-            "Failed to create worktree: {}",
-            String::from_utf8_lossy(&output.stderr)
-        )));
-    }
-    info!(
-        "Created worktree at {} with branch {}",
-        worktree_path.display(),
-        worktree_name
-    );
-    Ok(worktree_path)
-}
-
-/// Clean up a git worktree after agent task completion.
-/// 检查未提交更改，避免 --force 丢失工作。
-async fn cleanup_worktree(workspace: &std::path::Path, task_id: &str) {
-    let worktree_name = worktree_name(task_id);
-    let worktree_path = worktree_path(workspace, task_id);
-    let status_result = tokio::process::Command::new("git")
-        .args(["status", "--porcelain"])
-        .current_dir(&worktree_path)
-        .output()
-        .await;
-    if status_result
-        .as_ref()
-        .is_ok_and(|o| o.status.success() && !o.stdout.is_empty())
-    {
-        warn!(
-            worktree = %worktree_name,
-            "Worktree has uncommitted changes, preserving it for manual review"
-        );
-        return;
-    }
-
-    let removed = tokio::process::Command::new("git")
-        .args(["worktree", "remove", &worktree_path.display().to_string()])
-        .current_dir(workspace)
-        .output()
-        .await;
-    if !removed.is_ok_and(|output| output.status.success()) {
-        warn!("Failed to remove worktree: {}", worktree_name);
-    }
-    let branch = tokio::process::Command::new("git")
-        .args(["branch", "-D", &worktree_name])
-        .current_dir(workspace)
-        .output()
-        .await;
-    if branch.is_ok_and(|output| output.status.success()) {
-        info!("Cleaned up worktree and branch {}", worktree_name);
+/// Agent-owned isolation selection. Mechanism failures retain the original fallback.
+async fn select_workspace_isolation(
+    isolation: &WorkspaceIsolationHandle,
+    workspace: &std::path::Path,
+    task_id: &str,
+    needs_worktree: bool,
+) -> Option<WorkspaceIsolationLeaseHandle> {
+    if !needs_worktree {
+        None
+    } else if isolation.is_isolated(workspace).await {
+        warn!(%task_id, "Already in worktree, skipping nested worktree creation");
+        None
+    } else {
+        match isolation.create(workspace, task_id).await {
+            Ok(lease) => {
+                info!(%task_id, worktree = %lease.working_dir().display(), "Created worktree for typed agent");
+                Some(lease)
+            }
+            Err(error) => {
+                warn!(%task_id, %error, "Failed to create worktree, proceeding in current directory");
+                None
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use blockcell_runtime_api::workspace_isolation::{
+        WorkspaceIsolationLeaseOps, WorkspaceIsolationOps,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn empty_parent_registry_cannot_be_widened_by_typed_or_fork_grants() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::with_base(root.path().to_path_buf());
+        paths.ensure_dirs().unwrap();
+        let runtime = AgentRuntime::new(
+            Config::default(),
+            paths,
+            ProviderPool::from_entries(vec![]),
+            blockcell_tools::ToolRegistry::new(),
+        )
+        .unwrap();
+        let provider = InProcessSubagentProvider::from_runtime(&runtime);
+        for denied in [
+            vec![],
+            crate::forked::default_read_only_fork_disallowed_tools(),
+        ] {
+            let child = provider
+                .child_builder(denied)
+                .tools(Some(vec!["*".into()]))
+                .build()
+                .unwrap();
+            assert!(child.tool_schemas.is_empty());
+            assert!(matches!(
+                (child.can_use_tool)("read_file", &serde_json::Value::Null),
+                crate::forked::ToolPermission::Deny { .. }
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn typed_cancellation_interrupts_full_progress_channel_and_releases_permit() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::with_base(root.path().to_path_buf());
+        paths.ensure_dirs().unwrap();
+        let mut runtime = AgentRuntime::new(
+            Config::default(),
+            paths,
+            ProviderPool::from_entries(vec![]),
+            blockcell_tools::ToolRegistry::new(),
+        )
+        .unwrap();
+        let (progress_tx, _rx) = mpsc::channel(1);
+        let _blocked = progress_tx.clone().reserve_owned().await.unwrap();
+        runtime.task_manager = TaskManager::with_progress_tx(progress_tx);
+        let provider = InProcessSubagentProvider::from_runtime(&runtime);
+        let _active = (0..3)
+            .map(|_| provider.acquire_slot().unwrap())
+            .collect::<Vec<_>>();
+        let handle = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            provider.spawn(SubagentRequest {
+                kind: SubagentKind::Typed {
+                    agent_type: "explore".into(),
+                },
+                prompt: "blocked startup".into(),
+                description: None,
+                permissions: SubagentPermissions::read_only(),
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(provider.acquire_slot().is_err());
+        handle.cancel().await;
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while provider.acquire_slot().is_err() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(handle.status().await, SubagentStatus::Cancelled);
+        assert!(!runtime.task_manager.try_complete(handle.id(), "late").await);
+    }
+
+    #[test]
+    fn coder_guard_keeps_scope_until_execution_exits() {
+        let manager = TaskManager::new();
+        let paths = [std::path::PathBuf::from("workspace/src")];
+        manager
+            .try_acquire_workspace_scope("owner", &paths)
+            .unwrap();
+        let guard = WorkspaceScopeGuard {
+            manager: manager.clone(),
+            task_id: "owner".into(),
+        };
+        assert!(manager.try_acquire_workspace_scope("next", &paths).is_err());
+        drop(guard);
+        manager.try_acquire_workspace_scope("next", &paths).unwrap();
+    }
+
+    #[tokio::test]
+    async fn child_injection_separates_delivery_authority_and_tool_grants() {
+        use crate::forked::ToolPermission;
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::with_base(root.path().to_path_buf());
+        paths.ensure_dirs().unwrap();
+        let mut runtime = AgentRuntime::new(
+            Config::default(),
+            paths,
+            ProviderPool::from_entries(vec![]),
+            blockcell_tools::ToolRegistry::with_defaults(),
+        )
+        .unwrap();
+        runtime.set_agent_id(Some("owner".into()));
+        *runtime.shared_session_target.write().unwrap() = Some(MainSessionTarget {
+            channel: "cli".into(),
+            account_id: None,
+            chat_id: "shared".into(),
+            session_key: "cli:shared".into(),
+            agent_id: Some("shared".into()),
+        });
+        let provider = InProcessSubagentProvider::from_runtime(&runtime);
+        let fork = provider
+            .child_builder(crate::forked::default_read_only_fork_disallowed_tools())
+            .build()
+            .unwrap();
+        assert!(provider.invocation.is_none());
+        assert!(fork.observation.is_none());
+        assert!(fork.audit_sink.is_none());
+        assert!(fork.session_event_log.is_none());
+        assert!(fork.memory_store.is_none() && fork.memory_file_store.is_none());
+        assert!(fork.skill_file_store.is_none() && fork.skill_mutex.is_none());
+        assert!(fork.skills_dir.is_none());
+        assert!(Arc::ptr_eq(
+            &fork.tool_executor,
+            &runtime.services.fork_tool_executor()
+        ));
+        let input = serde_json::Value::Null;
+        assert!(matches!(
+            (fork.can_use_tool)("read_file", &input),
+            ToolPermission::Allow
+        ));
+        assert!(matches!(
+            (fork.can_use_tool)("write_file", &input),
+            ToolPermission::Deny { .. }
+        ));
+
+        let msg = InboundMessage {
+            channel: "cron".into(),
+            account_id: None,
+            sender_id: "fixture".into(),
+            chat_id: "job".into(),
+            content: String::new(),
+            media: vec![],
+            metadata: serde_json::json!({"deliver":true,"deliver_channel":"cli","deliver_to":"origin"}),
+            timestamp_ms: 0,
+        };
+        let key = persist_session_key_for(&msg);
+        assert_ne!(key, msg.session_key());
+        runtime.set_agent_id(Some("later".into()));
+        let bound = provider.for_invocation(&runtime, &msg);
+        let invocation = bound.invocation.as_ref().unwrap();
+        assert_eq!(invocation.source_key, msg.session_key());
+        assert_eq!(invocation.target.agent_id.as_deref(), Some("owner"));
+        let typed = bound
+            .child_builder(vec![])
+            .tools(Some(vec!["grep".into()]))
+            .build()
+            .unwrap();
+        assert!(matches!(
+            (typed.can_use_tool)("grep", &input),
+            ToolPermission::Allow
+        ));
+        assert!(matches!(
+            (typed.can_use_tool)("read_file", &input),
+            ToolPermission::Deny { .. }
+        ));
+        let observation = typed.observation.unwrap();
+        assert_eq!(observation.session_key, key);
+        assert!(Arc::ptr_eq(
+            &observation.budget,
+            &runtime.budget_tracker_for_session(&key)
+        ));
+        assert!(Arc::ptr_eq(
+            &typed.session_event_log.unwrap(),
+            &runtime.session_event_log
+        ));
+        let another = bound
+            .child_builder(vec![])
+            .tools(Some(vec![]))
+            .build()
+            .unwrap();
+        assert!(!Arc::ptr_eq(
+            &typed.audit_sink.unwrap(),
+            &another.audit_sink.unwrap()
+        ));
+        assert!(matches!(
+            (another.can_use_tool)("grep", &input),
+            ToolPermission::Deny { .. }
+        ));
+    }
+
+    struct IsolationProbe {
+        nested: bool,
+        fail: bool,
+        checks: AtomicUsize,
+        creates: AtomicUsize,
+        releases: Arc<AtomicUsize>,
+    }
+
+    impl IsolationProbe {
+        fn new(nested: bool, fail: bool) -> Self {
+            Self {
+                nested,
+                fail,
+                checks: AtomicUsize::new(0),
+                creates: AtomicUsize::new(0),
+                releases: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+    }
+
+    struct ProbeLease(Arc<AtomicUsize>);
+
+    #[async_trait::async_trait]
+    impl WorkspaceIsolationLeaseOps for ProbeLease {
+        fn working_dir(&self) -> &std::path::Path {
+            std::path::Path::new("selected-isolated-workspace")
+        }
+        async fn release(&self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl WorkspaceIsolationOps for IsolationProbe {
+        async fn is_isolated(&self, _: &std::path::Path) -> bool {
+            self.checks.fetch_add(1, Ordering::SeqCst);
+            self.nested
+        }
+        async fn create(
+            &self,
+            _: &std::path::Path,
+            _: &str,
+        ) -> Result<WorkspaceIsolationLeaseHandle> {
+            self.creates.fetch_add(1, Ordering::SeqCst);
+            if self.fail {
+                return Err(blockcell_core::Error::Other(
+                    "fixture create failure".into(),
+                ));
+            }
+            Ok(Arc::new(ProbeLease(self.releases.clone())))
+        }
+    }
+
+    #[tokio::test]
+    async fn isolation_decision_skips_disabled_and_nested_and_preserves_create_failure_fallback() {
+        for (required, nested, fail, checks, creates) in [
+            (false, false, false, 0, 0),
+            (true, true, false, 1, 0),
+            (true, false, true, 1, 1),
+        ] {
+            let probe = Arc::new(IsolationProbe::new(nested, fail));
+            let isolation: WorkspaceIsolationHandle = probe.clone();
+            assert!(select_workspace_isolation(
+                &isolation,
+                std::path::Path::new("virtual-workspace"),
+                "task",
+                required
+            )
+            .await
+            .is_none());
+            assert_eq!(probe.checks.load(Ordering::SeqCst), checks);
+            assert_eq!(probe.creates.load(Ordering::SeqCst), creates);
+            assert_eq!(probe.releases.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn selected_isolation_lease_keeps_backend_identity_until_agent_releases_it() {
+        let probe = Arc::new(IsolationProbe::new(false, false));
+        let isolation: WorkspaceIsolationHandle = probe.clone();
+        let lease = select_workspace_isolation(
+            &isolation,
+            std::path::Path::new("virtual-workspace"),
+            "task",
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            lease.working_dir(),
+            std::path::Path::new("selected-isolated-workspace")
+        );
+        let guard_lease = lease.clone();
+        assert!(Arc::ptr_eq(&lease, &guard_lease));
+        drop(lease);
+        assert_eq!(probe.releases.load(Ordering::SeqCst), 0);
+        guard_lease.release().await;
+        assert_eq!(probe.releases.load(Ordering::SeqCst), 1);
+        assert_eq!(probe.creates.load(Ordering::SeqCst), 1);
+    }
+
+    struct ForkDropProbe {
+        token: AbortToken,
+        dropped: Option<tokio::sync::oneshot::Sender<bool>>,
+    }
+
+    impl Drop for ForkDropProbe {
+        fn drop(&mut self) {
+            if let Some(sender) = self.dropped.take() {
+                let _ = sender.send(self.token.is_cancelled());
+            }
+        }
+    }
+
+    fn fork_handle(token: AbortToken, join: tokio::task::JoinHandle<Result<String>>) -> ForkHandle {
+        ForkHandle {
+            lineage: SubagentLineage {
+                agent_id: "result-owner".into(),
+                parent_session_id: "cli:result-owner".into(),
+                parent_agent_id: Some("default".into()),
+            },
+            abort_token: token,
+            join: tokio::sync::Mutex::new(Some(join)),
+            finished: std::sync::Mutex::new(None),
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_polled_fork_result_cancels_token_and_destroys_child_task() {
+        let parent = AbortToken::new();
+        let token = parent.child();
+        let descendant = token.child();
+        let sibling = parent.child();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+        let probe = ForkDropProbe {
+            token: descendant.clone(),
+            dropped: Some(dropped_tx),
+        };
+        let join = tokio::spawn(async move {
+            let _probe = probe;
+            started_tx.send(()).unwrap();
+            std::future::pending::<Result<String>>().await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), started_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let handle = fork_handle(token.clone(), join);
+        let mut result = handle.result();
+        assert!(futures::poll!(result.as_mut()).is_pending());
+        assert!(handle.join.lock().await.is_none());
+        drop(result);
+        assert!(token.is_cancelled());
+        assert!(descendant.is_cancelled());
+        assert!(!parent.is_cancelled());
+        assert!(!sibling.is_cancelled());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), dropped_rx)
+                .await
+                .expect("fork task survived cancelled result waiter")
+                .expect("fork task did not report its destruction")
+        );
+        assert_eq!(handle.status().await, SubagentStatus::Cancelled);
+        assert!(handle.result().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn completed_fork_result_keeps_output_and_does_not_cancel_its_token() {
+        let token = AbortToken::new();
+        let descendant = token.child();
+        let (finish_tx, finish_rx) = tokio::sync::oneshot::channel::<String>();
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+        let probe = ForkDropProbe {
+            token: descendant.clone(),
+            dropped: Some(dropped_tx),
+        };
+        let join = tokio::spawn(async move {
+            let _probe = probe;
+            Ok(finish_rx.await.unwrap())
+        });
+        let handle = fork_handle(token.clone(), join);
+        let mut result = handle.result();
+        assert!(futures::poll!(result.as_mut()).is_pending());
+        assert!(handle.join.lock().await.is_none());
+        finish_tx.send("unchanged fork result".into()).unwrap();
+        let output = tokio::time::timeout(std::time::Duration::from_secs(2), result)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(output, "unchanged fork result");
+        assert!(
+            !tokio::time::timeout(std::time::Duration::from_secs(2), dropped_rx)
+                .await
+                .unwrap()
+                .unwrap()
+        );
+        assert_eq!(handle.status().await, SubagentStatus::Completed);
+        assert!(!token.is_cancelled());
+        assert!(!descendant.is_cancelled());
+        assert!(handle.result().await.is_err());
+        drop(handle);
+        assert!(!token.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn failed_fork_result_preserves_the_original_error_without_cancelling_token() {
+        let token = AbortToken::new();
+        let join = tokio::spawn(async {
+            Err(blockcell_core::Error::Tool("original fork failure".into()))
+        });
+        let handle = fork_handle(token.clone(), join);
+        let error = tokio::time::timeout(std::time::Duration::from_secs(2), handle.result())
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(error, blockcell_core::Error::Tool(message) if message == "original fork failure")
+        );
+        assert_eq!(handle.status().await, SubagentStatus::Failed);
+        assert!(!token.is_cancelled());
+        drop(handle);
+        assert!(!token.is_cancelled());
+    }
 
     #[test]
     fn permissions_must_be_granted_explicitly() {

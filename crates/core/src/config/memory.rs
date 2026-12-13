@@ -5,9 +5,15 @@
 
 use serde::{Deserialize, Deserializer, Serialize};
 
+pub const DEFAULT_MEMORY_STORE_BACKEND: &str = "sqlite";
+pub const DEFAULT_MEMORY_INDEX_BACKEND: &str = "rabitq";
+pub const DEFAULT_MEMORY_EMBEDDING_BACKEND: &str = "openai-compatible";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct MemoryVectorConfig {
+    pub index_backend: String,
+    pub embedding_backend: String,
     #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
@@ -23,6 +29,8 @@ pub struct MemoryVectorConfig {
 impl Default for MemoryVectorConfig {
     fn default() -> Self {
         Self {
+            index_backend: DEFAULT_MEMORY_INDEX_BACKEND.into(),
+            embedding_backend: DEFAULT_MEMORY_EMBEDDING_BACKEND.into(),
             enabled: false,
             provider: String::new(),
             model: String::new(),
@@ -347,29 +355,28 @@ impl Default for Layer6Config {
     }
 }
 
-// === Legacy Layer 7: Forked Agent 配置 ===
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Layer7Config {
+pub struct ForkedAgentConfig {
     /// 是否启用 Forked Agent
     #[serde(default = "super::default_true")]
     pub enabled: bool,
     /// 最大轮次
-    #[serde(default = "default_l7_max_turns")]
+    #[serde(default = "default_forked_agent_max_turns")]
     pub max_turns: usize,
     /// 执行超时（秒）
-    #[serde(default = "default_l7_timeout_secs")]
+    #[serde(default = "default_forked_agent_timeout_secs")]
     pub timeout_secs: u64,
 }
 
-fn default_l7_max_turns() -> usize {
+fn default_forked_agent_max_turns() -> usize {
     10
 }
-fn default_l7_timeout_secs() -> u64 {
+fn default_forked_agent_timeout_secs() -> u64 {
     120 // 2 分钟
 }
 
-impl Default for Layer7Config {
+impl Default for ForkedAgentConfig {
     fn default() -> Self {
         Self {
             enabled: true,
@@ -485,7 +492,7 @@ impl Default for CompactNotificationConfig {
 
 // === 7 层记忆系统配置 ===
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MemorySystemConfig {
     #[serde(default = "default_token_budget")]
     pub token_budget: usize,
@@ -505,9 +512,6 @@ pub struct MemorySystemConfig {
     pub layer5: Layer5Config,
     #[serde(default)]
     pub layer6: Layer6Config,
-    /// **Deprecated compatibility key.** Use `memory.contextManagement.forkedAgent`.
-    #[serde(default)]
-    pub layer7: Layer7Config,
     #[serde(
         default,
         skip_serializing_if = "CircuitBreakerSettings::is_implicit_default"
@@ -537,7 +541,6 @@ impl Default for MemorySystemConfig {
             layer4: Layer4Config::default(),
             layer5: Layer5Config::default(),
             layer6: Layer6Config::default(),
-            layer7: Layer7Config::default(),
             circuit_breaker: CircuitBreakerSettings::default(),
             monitoring: MonitoringConfig::default(),
             compact_notification: CompactNotificationConfig::default(),
@@ -763,19 +766,36 @@ impl Default for MemoryRecallConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ContextManagementConfig {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub forked_agent: Option<Layer7Config>,
+    #[serde(default)]
+    pub forked_agent: ForkedAgentConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct KnowledgeSystemConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prompt_budget: Option<PromptBudgetConfig>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub memory_recall: Option<MemoryRecallConfig>,
+    pub sources: Option<Vec<String>>,
+    #[serde(default)]
+    pub prompt_budget: PromptBudgetConfig,
+    #[serde(default)]
+    pub memory_recall: MemoryRecallConfig,
+}
+
+impl KnowledgeSystemConfig {
+    pub fn source_ids(&self) -> Vec<&str> {
+        match &self.sources {
+            Some(ids) => ids.iter().map(String::as_str).collect(),
+            None => vec![
+                "user-profile",
+                "knowledge",
+                "session",
+                "short-term",
+                "skill-index",
+            ],
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -791,20 +811,15 @@ impl LearningSystemConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct MemoryConfig {
+    pub store_backend: String,
     #[serde(default)]
     pub vector: MemoryVectorConfig,
     /// 7 层记忆系统阈值配置
     #[serde(default)]
     pub memory_system: MemorySystemConfig,
-    /// Global prompt allocation for fixed rules and retrieved context.
-    #[serde(default)]
-    pub prompt_budget: PromptBudgetConfig,
-    /// Recall policy by interaction mode and internal channel.
-    #[serde(default)]
-    pub memory_recall: MemoryRecallConfig,
     /// Public context-window management subsystem.
     #[serde(default)]
     pub context_management: ContextManagementConfig,
@@ -816,26 +831,16 @@ pub struct MemoryConfig {
     pub learning_system: LearningSystemConfig,
 }
 
-impl MemoryConfig {
-    pub fn effective_forked_agent(&self) -> Layer7Config {
-        self.context_management
-            .forked_agent
-            .clone()
-            .unwrap_or_else(|| self.memory_system.layer7.clone())
-    }
-
-    pub fn effective_prompt_budget(&self) -> PromptBudgetConfig {
-        self.knowledge_system
-            .prompt_budget
-            .clone()
-            .unwrap_or_else(|| self.prompt_budget.clone())
-    }
-
-    pub fn effective_memory_recall(&self) -> MemoryRecallConfig {
-        self.knowledge_system
-            .memory_recall
-            .clone()
-            .unwrap_or_else(|| self.memory_recall.clone())
+impl Default for MemoryConfig {
+    fn default() -> Self {
+        Self {
+            store_backend: DEFAULT_MEMORY_STORE_BACKEND.into(),
+            vector: Default::default(),
+            memory_system: Default::default(),
+            context_management: Default::default(),
+            knowledge_system: Default::default(),
+            learning_system: Default::default(),
+        }
     }
 }
 

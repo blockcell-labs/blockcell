@@ -1,10 +1,7 @@
-/// A benign reason for a listener to stop. Operational failures return Err.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ListenerExit {
-    Disabled,
-    NotConfigured,
-    Shutdown,
-}
+pub use blockcell_channel_api::ListenerExit;
+pub mod schema;
+mod webhooks;
+pub use webhooks::webhook_router;
 
 pub mod account;
 pub mod manager;
@@ -44,4 +41,7 @@ pub mod napcat;
 #[cfg(feature = "weixin")]
 pub mod weixin;
 
-pub use manager::ChannelManager;
+pub use manager::{
+    channel_plugin_catalog, compiled_channel_plugins, ChannelManager, ChannelPluginInfo,
+    CHANNEL_NAMES,
+};

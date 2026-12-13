@@ -1,40 +1,10 @@
-use blockcell_agent::{
-    AgentRuntime, CapabilityRegistryAdapter, ConfirmRequest, CoreEvolutionAdapter,
-    MemoryStoreAdapter, MessageBus, ProviderLLMBridge, ResponseCacheConfig,
-    SkillEvolutionLLMBridge, SteeringRegistry, TaskManager,
-};
-#[cfg(feature = "dingtalk")]
-use blockcell_channels::dingtalk::DingTalkChannel;
-#[cfg(feature = "discord")]
-use blockcell_channels::discord::DiscordChannel;
-#[cfg(feature = "feishu")]
-use blockcell_channels::feishu::FeishuChannel;
-#[cfg(feature = "napcat")]
-use blockcell_channels::napcat::NapCatChannel;
-#[cfg(feature = "slack")]
-use blockcell_channels::slack::SlackChannel;
-#[cfg(feature = "telegram")]
-use blockcell_channels::telegram::TelegramChannel;
-#[cfg(feature = "wecom")]
-use blockcell_channels::wecom::WeComChannel;
-#[cfg(feature = "whatsapp")]
-use blockcell_channels::whatsapp::WhatsAppChannel;
+use blockcell_agent::{ConfirmRequest, MessageBus, TaskManager};
 use blockcell_channels::ChannelManager;
 use blockcell_core::{Config, InboundMessage, OutboundMessage, Paths};
-use blockcell_scheduler::{
-    CronJob, CronService, DreamService, DreamServiceConfig, EvolutionWorker,
-    GhostMaintenanceService, GhostMaintenanceServiceConfig, HeartbeatService, JobPayload,
-    JobSchedule, JobState, ScheduleKind, SkillEvolutionWorker,
-};
-use blockcell_skills::{new_registry_handle, CoreEvolution};
+use blockcell_memory::response_cache::ResponseCache;
+use blockcell_scheduler::{CronJob, CronService, JobPayload, JobState};
 use blockcell_skills::{EvolutionService, EvolutionServiceConfig};
-use blockcell_storage::EvolutionWorkflowStore;
-use blockcell_tools::mcp::manager::McpManager;
-use blockcell_tools::{
-    build_tool_registry_for_agent_config, build_tool_registry_with_all_mcp,
-    CapabilityRegistryHandle, CoreEvolutionHandle, EventEmitterHandle, MemoryStoreHandle,
-    ToolRegistry,
-};
+use blockcell_tools::{MemoryStoreHandle, ToolRegistry};
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use tokio::sync::{broadcast, mpsc, Mutex};
@@ -54,38 +24,16 @@ use axum::{
 use rust_embed::Embed;
 use serde::{Deserialize, Serialize};
 
-use super::memory_store::open_memory_store;
-
-fn create_skill_evolution_llm_provider(
-    config: &Config,
-    provider_pool: &blockcell_providers::ProviderPool,
-    agent_id: &str,
-) -> Option<Arc<dyn blockcell_skills::LLMProvider>> {
-    let provider: Option<Arc<dyn blockcell_providers::Provider>> = if config
-        .agents
-        .defaults
-        .evolution_model
-        .is_some()
-        || config.agents.defaults.evolution_provider.is_some()
-    {
-        match super::provider::create_evolution_provider(config) {
-            Ok(evo_provider) => {
-                info!(agent_id = %agent_id, "Skill evolution provider configured with independent model");
-                Some(Arc::from(evo_provider))
-            }
-            Err(e) => {
-                warn!(agent_id = %agent_id, error = %e, "Failed to create skill evolution provider; using main provider");
-                provider_pool.acquire().map(|(_, p)| p)
-            }
-        }
-    } else {
-        provider_pool.acquire().map(|(_, p)| p)
-    };
-
-    provider.map(|p| {
-        Arc::new(SkillEvolutionLLMBridge::new_arc(p)) as Arc<dyn blockcell_skills::LLMProvider>
-    })
-}
+use super::agent_catalog;
+use super::plugin_plan::{HostPluginPlan, Selection};
+use super::runtime_builder::RuntimeBuilder;
+use super::runtime_cron::prepare_agent_cron;
+#[cfg(test)]
+use super::worker_supervisor::report_critical_task_exit;
+use super::worker_supervisor::{
+    drain_blocking_operations, with_cleanup, ShutdownReport, TrackedWorker, WorkerSupervisor,
+};
+use super::worker_supervisor::{supervise_workers, WorkerKind};
 
 mod alerts;
 mod banner;
@@ -94,19 +42,29 @@ mod channel_ids;
 mod channels;
 mod chat;
 mod config_api;
+mod confirmation;
 mod cors;
 mod cron;
+#[cfg(test)]
+mod failure_tests;
 mod files;
+mod hub;
+mod inbound;
 mod memory;
+mod message_router;
 mod outbound;
+mod progress;
 mod sessions;
 mod skills_install;
+#[cfg(all(test, unix))]
+mod startup_probe;
 mod streams;
 mod toggles;
 mod util;
-mod webhooks;
 mod websocket;
 mod webui;
+#[cfg(test)]
+mod workers;
 
 use alerts::*;
 use banner::*;
@@ -115,6 +73,7 @@ use channel_ids::*;
 use channels::*;
 use chat::*;
 use config_api::*;
+use confirmation::{ChannelConfirms, ConfirmationService, PendingWsConfirmScope, WsConfirmations};
 use cors::*;
 use cron::*;
 use files::*;
@@ -125,9 +84,7 @@ use skills_install::*;
 use streams::*;
 use toggles::*;
 use util::*;
-use webhooks::*;
 use websocket::*;
-use webui::*;
 
 // ---------------------------------------------------------------------------
 // WebSocket event types for structured protocol
@@ -226,11 +183,10 @@ struct GatewayState {
     /// Broadcast channel for streaming events to WebSocket clients
     ws_broadcast: broadcast::Sender<String>,
     /// Pending path-confirmation requests waiting for WebUI user response (keyed by request_id)
-    pending_confirms: Arc<Mutex<HashMap<String, PendingWsConfirm>>>,
+    pending_confirms: Arc<Mutex<WsConfirmations>>,
     /// Pending path-confirmation requests waiting for a matching non-ws sender reply.
     #[allow(dead_code)]
-    pending_channel_confirms:
-        Arc<Mutex<HashMap<PendingChannelConfirmScope, PendingChannelConfirm>>>,
+    pending_channel_confirms: ChannelConfirms,
     /// Default agent memory store handle
     memory_store: Option<MemoryStoreHandle>,
     /// Agent-scoped memory store handles
@@ -239,6 +195,8 @@ struct GatewayState {
     cron_services: Arc<HashMap<String, Arc<CronService>>>,
     /// Tool registry for listing tools
     tool_registry: Arc<ToolRegistry>,
+    evaluation: Arc<SkillEvaluation>,
+    command_tools: Arc<HashMap<String, Arc<[blockcell_tool_api::ToolSearchEntry]>>>,
     /// Password for WebUI login (configured or auto-generated)
     web_password: String,
     /// Per-client failed login tracking for the public WebUI login endpoint.
@@ -248,78 +206,32 @@ struct GatewayState {
     /// Shared EvolutionService for trigger/delete/status handlers
     evolution_service: Arc<Mutex<EvolutionService>>,
     /// Shared ResponseCache for all agents (for /clear command)
-    response_caches: Arc<RwLock<HashMap<String, blockcell_agent::ResponseCache>>>,
-    /// Active per-chat steering senders exposed by running agent tasks.
-    active_steering: SteeringRegistry,
+    response_caches: Arc<RwLock<HashMap<String, ResponseCache>>>,
 }
 
-#[derive(Debug, Clone, Eq, PartialEq)]
-struct PendingWsConfirmScope {
-    agent_id: String,
-    chat_id: String,
-    ws_connection_id: Option<String>,
-}
-
-struct PendingWsConfirm {
-    scope: PendingWsConfirmScope,
-    response_tx: tokio::sync::oneshot::Sender<bool>,
-}
-
-#[derive(Debug, Clone, Eq, Hash, PartialEq)]
-struct PendingChannelConfirmScope {
-    channel: String,
-    account_id: Option<String>,
-    chat_id: String,
-    sender_id: String,
-}
-
-impl PendingChannelConfirmScope {
-    fn new(channel: &str, account_id: Option<&str>, chat_id: &str, sender_id: &str) -> Self {
-        Self {
-            channel: channel.to_string(),
-            account_id: account_id.map(str::to_string),
-            chat_id: chat_id.to_string(),
-            sender_id: sender_id.to_string(),
-        }
+impl axum::extract::FromRef<GatewayState> for Arc<ToolRegistry> {
+    fn from_ref(state: &GatewayState) -> Self {
+        Arc::clone(&state.tool_registry)
     }
 }
 
-struct PendingChannelConfirm {
-    request_id: String,
-    response_tx: tokio::sync::oneshot::Sender<bool>,
-}
-
-fn register_channel_confirm(
-    map: &mut HashMap<PendingChannelConfirmScope, PendingChannelConfirm>,
-    scope: PendingChannelConfirmScope,
-    pending: PendingChannelConfirm,
-) -> bool {
-    map.retain(|_, pending| !pending.response_tx.is_closed());
-    if pending.response_tx.is_closed() {
-        return false;
+impl GatewayState {
+    fn load_config_or_snapshot(&self) -> Config {
+        Config::load(&self.paths.config_file()).unwrap_or_else(|_| self.config.clone())
     }
-    if map.contains_key(&scope) {
-        let _ = pending.response_tx.send(false);
-        return false;
-    }
-    map.insert(scope, pending);
-    true
 }
 
-fn deliver_channel_confirm(pending: PendingChannelConfirm, content: &str) -> bool {
-    // The runtime owns the deadline. send() atomically detects a receiver
-    // dropped by timeout/cancellation, including races after map removal.
-    pending
-        .response_tx
-        .send(is_channel_confirm_approved(content))
-        .is_ok()
+struct SkillEvaluation {
+    config: Config,
+    registry: ToolRegistry,
 }
 
-fn is_channel_confirm_approved(text: &str) -> bool {
-    matches!(
-        text.trim().to_lowercase().as_str(),
-        "y" | "yes" | "允许" | "确认" | "同意" | "ok"
-    )
+#[cfg(test)]
+fn test_evaluation() -> Arc<SkillEvaluation> {
+    Arc::new(SkillEvaluation {
+        config: Config::default(),
+        registry: ToolRegistry::new(),
+    })
 }
 
 #[derive(Deserialize, Default)]
@@ -354,33 +266,13 @@ fn cron_service_for_agent(
     Ok((agent_id, service))
 }
 
-fn open_agent_memory_store(paths: &Paths, config: &Config) -> Option<MemoryStoreHandle> {
-    match open_memory_store(paths, config) {
-        Ok(store) => {
-            if let Err(e) = store.migrate_from_files(&paths.memory_dir()) {
-                warn!(agent_base = %paths.base.display(), error = %e, "Memory migration failed");
-            }
-            let adapter = MemoryStoreAdapter::new(store);
-            Some(Arc::new(adapter))
-        }
-        Err(e) => {
-            warn!(
-                agent_base = %paths.base.display(),
-                error = %e,
-                "Failed to open memory store; memory tools will be unavailable"
-            );
-            None
-        }
-    }
-}
-
 /// Create a session clear callback for CommandContext.
 /// This callback is used by the /clear command to clear ResponseCache.
 ///
 /// 使用 std::sync::RwLock 而非 tokio::sync::RwLock，使回调完全同步，
 /// 避免 handle.block_on() 在 tokio worker 线程中 panic。
 fn create_session_clear_callback(
-    response_caches: Arc<RwLock<HashMap<String, blockcell_agent::ResponseCache>>>,
+    response_caches: Arc<RwLock<HashMap<String, ResponseCache>>>,
     agent_id: String,
     session_key: String,
 ) -> Arc<dyn Fn() -> bool + Send + Sync> {
@@ -407,199 +299,6 @@ fn create_session_clear_callback(
             false
         }
     })
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn spawn_agent_runtime(
-    config: &Config,
-    paths: &Paths,
-    mcp_manager: Arc<McpManager>,
-    agent_id: &str,
-    outbound_tx: mpsc::Sender<OutboundMessage>,
-    confirm_tx: mpsc::Sender<ConfirmRequest>,
-    ws_broadcast_tx: broadcast::Sender<String>,
-    shutdown_tx: broadcast::Sender<()>,
-    task_manager: TaskManager,
-    response_caches: Arc<RwLock<HashMap<String, blockcell_agent::ResponseCache>>>,
-    active_steering: SteeringRegistry,
-) -> anyhow::Result<(
-    mpsc::Sender<InboundMessage>,
-    tokio::task::JoinHandle<()>,
-    Option<MemoryStoreHandle>,
-    EventEmitterHandle,
-)> {
-    let agent_config = config
-        .config_for_agent(agent_id)
-        .ok_or_else(|| anyhow::anyhow!("Unknown agent '{}'", agent_id))?;
-    let agent_paths = paths.for_agent(agent_id);
-    agent_paths.ensure_dirs()?;
-
-    let provider_pool = blockcell_providers::ProviderPool::from_config(&agent_config)?;
-    let memory_store_handle = open_agent_memory_store(&agent_paths, &agent_config);
-
-    let cap_registry_dir = agent_paths.evolved_tools_dir();
-    let cap_registry_raw = new_registry_handle(cap_registry_dir);
-    {
-        let mut reg = cap_registry_raw.lock().await;
-        let _ = reg.load();
-        let rehydrated = reg.rehydrate_executors();
-        if rehydrated > 0 {
-            info!(agent_id = %agent_id, rehydrated, "Rehydrated evolved tool executors");
-        }
-    }
-
-    let llm_timeout_secs = 300u64;
-    let mut core_evo = CoreEvolution::new(
-        agent_paths.workspace().to_path_buf(),
-        cap_registry_raw.clone(),
-        llm_timeout_secs,
-    );
-    if let Some((_, evo_provider)) = provider_pool.acquire() {
-        let llm_bridge = Arc::new(ProviderLLMBridge::new_arc(evo_provider));
-        core_evo.set_llm_provider(llm_bridge);
-        info!(agent_id = %agent_id, "Core evolution LLM provider configured");
-    }
-    let core_evo_raw = Arc::new(Mutex::new(core_evo));
-
-    let cap_registry_adapter = CapabilityRegistryAdapter::new(cap_registry_raw.clone());
-    let cap_registry_handle: CapabilityRegistryHandle = Arc::new(cap_registry_adapter);
-
-    let core_evo_adapter = CoreEvolutionAdapter::new(core_evo_raw.clone());
-    let core_evo_handle: CoreEvolutionHandle = Arc::new(Mutex::new(core_evo_adapter));
-
-    let tool_registry =
-        build_tool_registry_for_agent_config(&agent_config, Some(&mcp_manager)).await?;
-    let mut runtime = AgentRuntime::new(
-        agent_config.clone(),
-        agent_paths.clone(),
-        Arc::clone(&provider_pool),
-        tool_registry,
-    )?;
-    runtime.validate_intent_router()?;
-
-    if agent_config.agents.defaults.evolution_model.is_some()
-        || agent_config.agents.defaults.evolution_provider.is_some()
-    {
-        match super::provider::create_evolution_provider(&agent_config) {
-            Ok(evo_provider) => {
-                runtime.set_evolution_provider(evo_provider);
-                info!(agent_id = %agent_id, "Evolution provider configured with independent model");
-            }
-            Err(e) => {
-                warn!(agent_id = %agent_id, error = %e, "Failed to create evolution provider; using main provider");
-            }
-        }
-    }
-
-    runtime.set_outbound(outbound_tx);
-    runtime.set_confirm(confirm_tx);
-    runtime.set_task_manager(task_manager);
-    runtime.set_agent_id(Some(agent_id.to_string()));
-    if let Some(ref store) = memory_store_handle {
-        runtime.set_memory_store(store.clone());
-    }
-    if let Err(e) = runtime.init_memory_file_store() {
-        warn!(agent_id = %agent_id, error = %e, "Failed to initialize file memory store");
-    }
-    if let Err(e) = runtime.init_skill_file_store() {
-        warn!(agent_id = %agent_id, error = %e, "Failed to initialize skill file store");
-    }
-
-    runtime.set_capability_registry(cap_registry_handle);
-    runtime.set_core_evolution(core_evo_handle);
-
-    // 创建核心进化工作流存储和 worker
-    let evo_workflow_db = agent_paths.evolution_workflow_db();
-    let evo_workflow_store = EvolutionWorkflowStore::open(&evo_workflow_db)?;
-    let evo_workflow_store_arc = Arc::new(evo_workflow_store);
-    let evo_worker = EvolutionWorker::new((*evo_workflow_store_arc).clone(), core_evo_raw.clone());
-    let evo_worker_arc = Arc::new(evo_worker);
-    runtime.set_evolution_workflow_store(evo_workflow_store_arc);
-    runtime.set_evolution_worker(evo_worker_arc.clone() as Arc<dyn blockcell_agent::EvolutionNotifier>);
-
-    let skill_evo_llm_provider =
-        create_skill_evolution_llm_provider(&agent_config, &provider_pool, agent_id);
-    let skill_evo_workflow_db = agent_paths.skill_evolution_workflow_db();
-    let skill_evo_workflow_store = EvolutionWorkflowStore::open(&skill_evo_workflow_db)?;
-    // 从 Config.evolution 转换配置，而非使用默认值
-    let skill_evo_config: EvolutionServiceConfig = agent_config.evolution.clone().into();
-    let mut skill_evo_worker = SkillEvolutionWorker::new(
-        skill_evo_workflow_store,
-        agent_paths.skills_dir(),
-        skill_evo_config,
-        skill_evo_llm_provider,
-    );
-    // 为 SkillEvolutionWorker 设置部署回调，确保 scheduler worker 的进化部署路径也能触发 ghost learning boundary
-    if let Some(callback) =
-        blockcell_agent::create_evolution_deploy_callback(&agent_config, &agent_paths)
-    {
-        skill_evo_worker.set_deploy_callback(callback);
-        info!("[evolution-deploy-callback] 已连接到 SkillEvolutionWorker EvolutionService");
-    }
-    let skill_evo_worker_arc = Arc::new(skill_evo_worker);
-    runtime.set_skill_evolution_worker(
-        skill_evo_worker_arc.clone() as Arc<dyn blockcell_agent::EvolutionNotifier>
-    );
-
-    // 启动核心进化 worker 后台任务
-    let evo_shutdown_rx = shutdown_tx.subscribe();
-    tokio::spawn(async move {
-        evo_worker_arc.run_loop(evo_shutdown_rx).await;
-    });
-    let skill_evo_shutdown_rx = shutdown_tx.subscribe();
-    tokio::spawn(async move {
-        skill_evo_worker_arc.run_loop(skill_evo_shutdown_rx).await;
-    });
-
-    runtime.set_event_tx(ws_broadcast_tx);
-    runtime.set_active_steering_registry(active_steering);
-
-    // Create shared ResponseCache and register it
-    let response_cache = blockcell_agent::ResponseCache::with_config(ResponseCacheConfig::from(
-        &agent_config.memory.memory_system.layer1,
-    ));
-    runtime.set_response_cache(response_cache.clone());
-    {
-        // std::sync::RwLock 的 write() 是同步的，但可能因 panic 而 poisoned
-        // 使用 recover 模式避免 cascade failure
-        match response_caches.write() {
-            Ok(mut caches) => {
-                caches.insert(agent_id.to_string(), response_cache);
-            }
-            Err(e) => {
-                // Lock poisoned - recover by clearing and re-inserting
-                let mut caches = e.into_inner();
-                caches.clear();
-                caches.insert(agent_id.to_string(), response_cache);
-                warn!("response_caches lock was poisoned, recovered");
-            }
-        }
-    }
-    info!(agent_id = %agent_id, "ResponseCache registered for /clear command");
-
-    // Initialize Layer 5 memory injector (7-layer memory system)
-    if let Err(e) = runtime.init_memory_injector().await {
-        warn!(error = %e, "Failed to initialize memory injector");
-    }
-    runtime.init_runtime_handle();
-    runtime.wire_evolution_deploy_callback();
-
-    let event_emitter = runtime.event_emitter_handle();
-
-    let (agent_inbound_tx, agent_inbound_rx) = mpsc::channel::<InboundMessage>(100);
-    let runtime_shutdown_rx = shutdown_tx.subscribe();
-    let runtime_handle = tokio::spawn(async move {
-        runtime
-            .run_loop(agent_inbound_rx, Some(runtime_shutdown_rx))
-            .await;
-    });
-
-    Ok((
-        agent_inbound_tx,
-        runtime_handle,
-        memory_store_handle,
-        event_emitter,
-    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -653,44 +352,174 @@ enum GatewayShutdownCause {
     ServerFailure(String),
 }
 
-fn report_critical_task_exit(
-    failure_tx: &mpsc::UnboundedSender<String>,
-    shutting_down: &std::sync::atomic::AtomicBool,
-    task_name: &str,
-    error: Option<String>,
-) {
-    use std::sync::atomic::Ordering;
-
-    if shutting_down.load(Ordering::Acquire) {
-        return;
-    }
-    let message = match error {
-        Some(error) => format!("Critical task '{task_name}' failed: {error}"),
-        None => format!("Critical task '{task_name}' stopped unexpectedly"),
-    };
-    error!(task = %task_name, message = %message);
-    let _ = failure_tx.send(message);
+fn drain_workers(
+    handles: Vec<(String, TrackedWorker)>,
+    grace: std::time::Duration,
+) -> impl std::future::Future<Output = ()> {
+    drain_gateway_workers(WorkerSupervisor::new(handles), grace)
 }
 
-fn supervise_critical_tasks(
-    handles: Vec<(String, tokio::task::JoinHandle<()>)>,
-    failure_tx: &mpsc::UnboundedSender<String>,
-    shutting_down: &Arc<std::sync::atomic::AtomicBool>,
-) -> Vec<(String, tokio::task::JoinHandle<()>)> {
-    handles
-        .into_iter()
-        .map(|(name, handle)| {
-            let monitor_name = name.clone();
-            let task_name = name.clone();
-            let failure_tx = failure_tx.clone();
-            let shutting_down = Arc::clone(shutting_down);
-            let monitor = tokio::spawn(async move {
-                let error = handle.await.err().map(|error| error.to_string());
-                report_critical_task_exit(&failure_tx, &shutting_down, &task_name, error);
-            });
-            (monitor_name, monitor)
-        })
-        .collect()
+async fn drain_gateway_workers(workers: WorkerSupervisor, grace: std::time::Duration) {
+    let ShutdownReport {
+        total,
+        aborted,
+        failed,
+    } = workers.drain(grace).await;
+    if failed == 0 {
+        info!(total, aborted, "Gateway shutdown complete");
+    } else {
+        warn!(
+            failed,
+            total, aborted, "Gateway shutdown completed with task failures"
+        );
+    }
+}
+
+/// Grace period for stopping workers that were started before the gateway
+/// became ready. Startup failures must not wait as long as an operator-driven
+/// shutdown: nothing has served requests yet.
+const STARTUP_ROLLBACK_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How a worker started during startup is supervised once the gateway is ready.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkerRole {
+    /// Exiting before shutdown is reported as a critical failure.
+    Critical,
+    /// A channel listener may return normally; a panic is still reported.
+    ///
+    /// Only constructed when at least one channel feature is compiled.
+    #[allow(dead_code)]
+    Channel,
+    /// Internal loop that is only waited on at shutdown, never supervised.
+    Plain,
+}
+
+impl From<super::runtime_jobs::JobCriticality> for WorkerRole {
+    fn from(role: super::runtime_jobs::JobCriticality) -> Self {
+        match role {
+            super::runtime_jobs::JobCriticality::Critical => Self::Critical,
+            super::runtime_jobs::JobCriticality::Optional => Self::Plain,
+        }
+    }
+}
+
+/// Workers spawned before the gateway can accept requests.
+///
+/// A failure in any later startup step must stop them: otherwise a half-built
+/// entry keeps running against a process that never became ready, and its
+/// listeners, registrations and background jobs outlive the failed start.
+struct StartupWorkers {
+    shutdown_started: Arc<std::sync::atomic::AtomicBool>,
+    shutdown: broadcast::Sender<()>,
+    workers: Vec<(WorkerRole, String, tokio::task::JoinHandle<()>)>,
+}
+
+impl StartupWorkers {
+    fn new(
+        shutdown_started: Arc<std::sync::atomic::AtomicBool>,
+        shutdown: broadcast::Sender<()>,
+    ) -> Self {
+        Self {
+            shutdown_started,
+            shutdown,
+            workers: Vec::new(),
+        }
+    }
+
+    fn track(
+        &mut self,
+        role: WorkerRole,
+        name: impl Into<String>,
+        handle: tokio::task::JoinHandle<()>,
+    ) {
+        self.workers.push((role, name.into(), handle));
+    }
+
+    /// Stop everything started so far, then return the original startup error.
+    ///
+    /// The caller returns this error instead of the step result, so a failed
+    /// start is reported with the step that failed rather than with a shutdown
+    /// diagnostic.
+    async fn rollback(&mut self, step: &str, error: anyhow::Error) -> anyhow::Error {
+        self.rollback_with_grace(step, error, STARTUP_ROLLBACK_GRACE)
+            .await
+    }
+
+    async fn rollback_with_grace(
+        &mut self,
+        step: &str,
+        error: anyhow::Error,
+        grace: std::time::Duration,
+    ) -> anyhow::Error {
+        use std::sync::atomic::Ordering;
+
+        let workers = std::mem::take(&mut self.workers);
+        let total = workers.len();
+        error!(
+            step = %step,
+            workers = total,
+            error = %error,
+            "Gateway startup failed before ready; stopping started workers"
+        );
+        self.shutdown_started.store(true, Ordering::Release);
+        let _ = self.shutdown.send(());
+        let handles: Vec<(String, TrackedWorker)> = workers
+            .into_iter()
+            .map(|(_, name, handle)| (name, TrackedWorker::from(handle)))
+            .collect();
+        drain_workers(handles, grace).await;
+        if let Err(cleanup_error) = drain_blocking_operations(grace).await {
+            return error.context(format!(
+                "Gateway startup rollback failed to drain blocking operations: {cleanup_error:#}"
+            ));
+        }
+        info!(
+            step = %step,
+            workers = total,
+            "Gateway startup rollback complete"
+        );
+        error
+    }
+
+    /// Split the tracked workers by supervision role. Called once, after the
+    /// last fallible startup step, so a bind failure can still stop them.
+    fn into_roles(
+        mut self,
+    ) -> (
+        Vec<(String, tokio::task::JoinHandle<()>)>,
+        Vec<(String, tokio::task::JoinHandle<()>)>,
+        Vec<(String, tokio::task::JoinHandle<()>)>,
+    ) {
+        let mut critical = Vec::new();
+        let mut channel = Vec::new();
+        let mut plain = Vec::new();
+        for (role, name, handle) in std::mem::take(&mut self.workers) {
+            match role {
+                WorkerRole::Critical => critical.push((name, handle)),
+                WorkerRole::Channel => channel.push((name, handle)),
+                WorkerRole::Plain => plain.push((name, handle)),
+            }
+        }
+        (critical, channel, plain)
+    }
+}
+
+impl Drop for StartupWorkers {
+    /// A startup future that is cancelled before it reaches a rollback or the
+    /// supervision hand-off must not leave workers attached to a process that
+    /// never became ready. Rollback and `into_roles` take the tracked workers
+    /// out first, so this only fires on an early drop.
+    fn drop(&mut self) {
+        for (_, name, handle) in &self.workers {
+            if !handle.is_finished() {
+                warn!(
+                    task = %name,
+                    "Gateway startup scope dropped before rollback; aborting worker"
+                );
+                handle.abort_handle().abort();
+            }
+        }
+    }
 }
 
 async fn wait_for_gateway_shutdown(
@@ -711,32 +540,66 @@ async fn wait_for_gateway_shutdown(
 // Main gateway entry point
 // ---------------------------------------------------------------------------
 
-pub async fn run(cli_host: Option<String>, cli_port: Option<u16>) -> anyhow::Result<()> {
+pub async fn run(
+    cli_host: Option<String>,
+    cli_port: Option<u16>,
+    no_webui: bool,
+) -> anyhow::Result<()> {
+    run_with_plan(
+        cli_host,
+        cli_port,
+        HostPluginPlan::all_compiled()?,
+        Selection::default(),
+        no_webui,
+    )
+    .await
+}
+
+pub(super) async fn run_with_plan(
+    cli_host: Option<String>,
+    cli_port: Option<u16>,
+    host_plan: HostPluginPlan,
+    default_agent_selection: Selection<'_>,
+    no_webui: bool,
+) -> anyhow::Result<()> {
     let mut paths = Paths::new();
+    let _host_activity = blockcell_core::host_activity::HostActivityGuard::shared(&paths)?;
     super::env_file::ensure_and_load_blockcell_env(&paths)?;
     let mut config = Config::load_or_default(&paths)?;
     paths.apply_workspace_config(&config.agents.defaults.workspace);
-
-    // 同步 BLOCKCELL_WORKSPACE 环境变量，供 channel listener 等模块读取 media 目录
-    std::env::set_var("BLOCKCELL_WORKSPACE", paths.workspace());
+    let host_plan = host_plan.restricted_by_config(&config)?;
+    debug!(
+        selected = ?host_plan.selected_ids().collect::<Vec<_>>(),
+        "Resolved host plugin selection"
+    );
+    let resolved_agents = config
+        .resolved_agents()
+        .into_iter()
+        .map(|agent| {
+            let selection = if agent.id == "default" {
+                default_agent_selection
+            } else {
+                Selection::default()
+            };
+            let plan = host_plan.configured_agent(&agent.id, selection)?;
+            Ok((agent, plan))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
 
     // Ensure autoUpgrade.manifestUrl has a value (migrates old configs with empty string)
     if config.auto_upgrade.manifest_url.is_empty() {
         config.auto_upgrade.manifest_url =
             "https://github.com/blockcell-labs/blockcell/releases/latest/download/manifest.json"
                 .to_string();
-        let _ = config.save(&paths.config_file());
+        let _ = super::host_config::save(&config, &paths.config_file());
     }
-
-    let _auto_upgrade_handle =
-        super::upgrade::spawn_auto_upgrade_if_enabled(config.clone(), paths.clone());
 
     // Auto-generate and persist node_alias if not set (short 8-char hex, e.g. "54c6be7b").
     // This becomes the stable display name for this node in the community hub.
     if config.community_hub.node_alias.is_none() {
         let alias = uuid::Uuid::new_v4().to_string().replace('-', "")[..8].to_string();
         config.community_hub.node_alias = Some(alias.clone());
-        if let Err(e) = config.save(&paths.config_file()) {
+        if let Err(e) = super::host_config::save(&config, &paths.config_file()) {
             warn!("Failed to persist node_alias to config.json5: {}", e);
         } else {
             info!(node_alias = %alias, "Generated and persisted node_alias to config.json5");
@@ -773,7 +636,9 @@ pub async fn run(cli_host: Option<String>, cli_port: Option<u16>) -> anyhow::Res
                             if let Some(api_key) = v.get("api_key").and_then(|x| x.as_str()) {
                                 if !api_key.trim().is_empty() {
                                     config.community_hub.api_key = Some(api_key.trim().to_string());
-                                    if let Err(e) = config.save(&paths.config_file()) {
+                                    if let Err(e) =
+                                        super::host_config::save(&config, &paths.config_file())
+                                    {
                                         warn!(error = %e, "Failed to persist community hub apiKey to config file");
                                     } else {
                                         info!("Registered with Community Hub and persisted apiKey to config");
@@ -822,7 +687,7 @@ pub async fn run(cli_host: Option<String>, cli_port: Option<u16>) -> anyhow::Res
             );
             let generated = format!("bc_{}", &raw[..61]);
             config.gateway.api_token = Some(generated);
-            if let Err(e) = config.save(&paths.config_file()) {
+            if let Err(e) = super::host_config::save(&config, &paths.config_file()) {
                 warn!(
                     "Failed to persist auto-generated apiToken to config.json5: {}",
                     e
@@ -835,7 +700,7 @@ pub async fn run(cli_host: Option<String>, cli_port: Option<u16>) -> anyhow::Res
 
     // Enforce simplified routing invariant:
     // every enabled external channel must be bound to exactly one owner agent.
-    validate_channel_owner_bindings(&config)?;
+    validate_channel_owner_bindings(&config, &host_plan.selected_channels())?;
 
     info!(host = %host, port = port, "Starting blockcell gateway");
 
@@ -852,684 +717,206 @@ pub async fn run(cli_host: Option<String>, cli_port: Option<u16>) -> anyhow::Res
     // ── Create shutdown channel ──
     let (shutdown_tx, _) = broadcast::channel::<()>(1);
 
+    // Every worker started from here on belongs to the startup scope: if a later
+    // step fails, the entry must stop them instead of leaving them detached.
+    let mut startup = StartupWorkers::new(Arc::clone(&shutdown_started), shutdown_tx.clone());
+
     // ── Create progress channel for agent execution updates ──
-    let (progress_tx, mut progress_rx) = mpsc::channel::<blockcell_agent::AgentProgress>(100);
+    let (progress_tx, progress_rx) = mpsc::channel::<blockcell_agent::AgentProgress>(100);
 
     // ── Create shared task manager with workspace and progress channel ──
-    let task_manager = TaskManager::with_workspace_and_progress(&paths.workspace(), progress_tx);
-
-    // Restore unfinished tasks from disk
-    let restored = task_manager.restore_from_disk(&paths.workspace()).await;
-    if restored > 0 {
-        info!("Restored {} unfinished tasks from disk", restored);
-    }
-
-    // Start periodic cleanup of evicted tasks (with file cleanup)
-    let cleanup_handle = Arc::new(task_manager.clone())
-        .spawn_cleanup_loop(&paths.workspace(), shutdown_tx.subscribe());
+    let (task_manager, cleanup_handle) = super::task_services::start_task_services(
+        super::runtime_jobs::JobEntry::Gateway,
+        &paths,
+        progress_tx,
+        &shutdown_tx,
+    )
+    .await;
+    startup.track(WorkerRole::Plain, "cleanup_loop", cleanup_handle);
 
     // ── Bridge progress events to WebSocket broadcast + Channel forwarding ──
     let ws_broadcast_for_progress = ws_broadcast_tx.clone();
     let task_manager_for_progress = task_manager.clone();
     let outbound_tx_for_progress = outbound_tx.clone();
-    tokio::spawn(async move {
-        use std::collections::HashMap;
-        // 节流：记录每个 task_id 上次转发到 channel 的百分比
-        // 仅当百分比变化 >= CHANNEL_PROGRESS_THRESHOLD 时才转发
-        const CHANNEL_PROGRESS_THRESHOLD: u8 = 20;
-        const THROTTLE_CLEANUP_INTERVAL: u64 = 64;
-        let mut last_forwarded_percent: HashMap<String, u8> = HashMap::new();
-        let mut progress_events_seen: u64 = 0;
+    let progress_handle = tokio::spawn(progress::forward_progress(
+        progress_rx,
+        task_manager_for_progress,
+        ws_broadcast_for_progress,
+        outbound_tx_for_progress,
+        shutdown_tx.subscribe(),
+    ));
+    startup.track(WorkerRole::Plain, "progress", progress_handle);
 
-        while let Some(progress) = progress_rx.recv().await {
-            progress_events_seen = progress_events_seen.saturating_add(1);
-            if progress_events_seen.is_multiple_of(THROTTLE_CLEANUP_INTERVAL)
-                && !last_forwarded_percent.is_empty()
-            {
-                let task_ids = last_forwarded_percent.keys().cloned().collect::<Vec<_>>();
-                let mut statuses = HashMap::new();
-                for task_id in task_ids {
-                    if let Some(task) = task_manager_for_progress.get_task(&task_id).await {
-                        statuses.insert(task_id, task.status);
-                    }
-                }
-                retain_active_progress_throttle_entries(&mut last_forwarded_percent, |task_id| {
-                    statuses.get(task_id).cloned()
-                });
-            }
-
-            // Convert AgentProgress to WsEvent and broadcast
-            let event = match &progress {
-                blockcell_agent::AgentProgress::Delta {
-                    task_id,
-                    tokens_added,
-                    tools_added,
-                    total_tokens,
-                    total_tools,
-                } => {
-                    let task = if task_id.is_empty() {
-                        None
-                    } else {
-                        task_manager_for_progress.get_task(task_id).await
-                    };
-                    WsEvent::AgentProgress {
-                        channel: task.as_ref().map(|task| task.origin_channel.clone()),
-                        agent_id: task
-                            .as_ref()
-                            .and_then(|task| task.agent_id.clone())
-                            .or_else(|| Some("default".to_string())),
-                        chat_id: task.as_ref().map(|task| task.origin_chat_id.clone()),
-                        task_id: task_id.clone(),
-                        progress_type: "delta".to_string(),
-                        tokens_added: *tokens_added,
-                        tools_added: *tools_added,
-                        total_tokens: *total_tokens,
-                        total_tools: *total_tools,
-                    }
-                }
-                blockcell_agent::AgentProgress::Stage {
-                    task_id,
-                    stage,
-                    percent,
-                } => {
-                    let task = if task_id.is_empty() {
-                        None
-                    } else {
-                        task_manager_for_progress.get_task(task_id).await
-                    };
-                    let should_forward = update_stage_progress_throttle(
-                        &mut last_forwarded_percent,
-                        task_id,
-                        *percent,
-                        CHANNEL_PROGRESS_THRESHOLD,
-                        task.as_ref().map(|task| &task.status),
-                    );
-
-                    if should_forward {
-                        if let Some(task) = task.as_ref() {
-                            // 仅转发到非 ws/cli 渠道（空渠道也跳过）
-                            if !task.origin_channel.is_empty()
-                                && task.origin_channel != "ws"
-                                && task.origin_channel != "cli"
-                            {
-                                let progress_bar = format_progress_bar(*percent);
-                                let mut text = format!(
-                                    "📊 任务进度: {} [{}%] {}",
-                                    task.label, percent, progress_bar
-                                );
-                                if !stage.is_empty() {
-                                    // 附带阶段描述（如果非空）
-                                    // 注意：部分渠道有消息长度限制，截断到 50 字符
-                                    let stage_display: String = stage.chars().take(50).collect();
-                                    text.push_str(&format!(" - {}", stage_display));
-                                }
-                                let outbound = OutboundMessage::new(
-                                    &task.origin_channel,
-                                    &task.origin_chat_id,
-                                    &text,
-                                );
-                                let _ = outbound_tx_for_progress.send(outbound).await;
-                            }
-                        }
-                    }
-
-                    WsEvent::AgentStage {
-                        channel: task.as_ref().map(|task| task.origin_channel.clone()),
-                        agent_id: task
-                            .as_ref()
-                            .and_then(|task| task.agent_id.clone())
-                            .or_else(|| Some("default".to_string())),
-                        chat_id: task.as_ref().map(|task| task.origin_chat_id.clone()),
-                        task_id: task_id.clone(),
-                        stage: stage.clone(),
-                        percent: *percent,
-                    }
-                }
-                blockcell_agent::AgentProgress::Notification(_) => {
-                    // Notifications are handled separately via system events
-                    continue;
-                }
-                blockcell_agent::AgentProgress::ToolCallStart {
-                    task_id,
-                    tool,
-                    call_id: _,
-                    agent_type,
-                    summary,
-                } => {
-                    // 转发工具调用开始事件到外部渠道
-                    if !task_id.is_empty() {
-                        if let Some(task) = task_manager_for_progress.get_task(task_id).await {
-                            if !task.origin_channel.is_empty()
-                                && task.origin_channel != "ws"
-                                && task.origin_channel != "cli"
-                            {
-                                let text = if summary.is_empty() {
-                                    format!("🔧 [{}] {}", agent_type, tool)
-                                } else {
-                                    format!("🔧 [{}] {}({})", agent_type, tool, summary)
-                                };
-                                let outbound = OutboundMessage::new(
-                                    &task.origin_channel,
-                                    &task.origin_chat_id,
-                                    &text,
-                                );
-                                let _ = outbound_tx_for_progress.send(outbound).await;
-                            }
-                        }
-                    }
-                    // 不转发到 WebSocket（event_tx 已经处理了 WebSocket）
-                    continue;
-                }
-                blockcell_agent::AgentProgress::ToolCallEnd {
-                    task_id,
-                    tool,
-                    call_id: _,
-                    agent_type,
-                    success,
-                } => {
-                    // 转发工具调用完成事件到外部渠道
-                    if !task_id.is_empty() {
-                        if let Some(task) = task_manager_for_progress.get_task(task_id).await {
-                            if !task.origin_channel.is_empty()
-                                && task.origin_channel != "ws"
-                                && task.origin_channel != "cli"
-                            {
-                                let status = if *success { "✓" } else { "✗" };
-                                let text = format!("{} [{}] {} done", status, agent_type, tool);
-                                let outbound = OutboundMessage::new(
-                                    &task.origin_channel,
-                                    &task.origin_chat_id,
-                                    &text,
-                                );
-                                let _ = outbound_tx_for_progress.send(outbound).await;
-                            }
-                        }
-                    }
-                    continue;
-                }
-            };
-            let _ = ws_broadcast_for_progress.send(event.to_json());
-        }
-    });
-
-    let mcp_manager = Arc::new(McpManager::load(&paths).await?);
+    let mcp_manager =
+        match agent_catalog::load_gateway_mcp(&paths, resolved_agents.iter().map(|(_, plan)| plan))
+            .await
+        {
+            Ok(manager) => manager,
+            Err(error) => return Err(startup.rollback("mcp manager", error).await),
+        };
 
     // ── Create tool registry (shared for listing tools) ──
-    let tool_registry_shared =
-        Arc::new(build_tool_registry_with_all_mcp(&config, Some(&mcp_manager)).await?);
+    let host_registry = match super::agent_catalog::build_host_tool_registry(
+        &host_plan,
+        &config,
+        Some(&mcp_manager),
+    )
+    .await
+    {
+        Ok(registry) => Arc::new(registry),
+        Err(error) => return Err(startup.rollback("host tool catalog", error).await),
+    };
+    let tool_registry_shared = host_registry;
 
-    // ── Set up path confirmation channel (channel-aware) ──
-    // pending_ws_confirms: keyed by request_id, for WebUI (ws) confirmations
-    let pending_ws_confirms: Arc<Mutex<HashMap<String, PendingWsConfirm>>> =
-        Arc::new(Mutex::new(HashMap::new()));
-    // Non-ws confirmations are scoped to one channel account, chat, and sender.
-    let pending_channel_confirms: Arc<
-        Mutex<HashMap<PendingChannelConfirmScope, PendingChannelConfirm>>,
-    > = Arc::new(Mutex::new(HashMap::new()));
-    let (confirm_tx, mut confirm_rx) = mpsc::channel::<ConfirmRequest>(16);
+    let confirmations = ConfirmationService::default();
+    let (confirm_tx, confirm_rx) = mpsc::channel(16);
+    let confirm_handler_handle = tokio::spawn(confirmations.clone().run(
+        confirm_rx,
+        ws_broadcast_tx.clone(),
+        outbound_tx.clone(),
+        shutdown_tx.subscribe(),
+    ));
+    startup.track(WorkerRole::Plain, "confirm_handler", confirm_handler_handle);
 
-    // Clone outbound_tx before it is moved into runtime tasks, so the confirm
-    // handler can send confirmation prompts to non-ws channels.
-    let outbound_tx_for_confirm = outbound_tx.clone();
-
-    // Spawn confirm handler: routes confirmation requests to the correct channel.
-    // - ws channel → broadcast confirm_request event to WebUI
-    // - non-ws channels → send text prompt via outbound_tx to originating channel
-    let pending_ws_for_handler = Arc::clone(&pending_ws_confirms);
-    let pending_ch_for_handler = Arc::clone(&pending_channel_confirms);
-    let ws_broadcast_for_confirm = ws_broadcast_tx.clone();
-    let mut confirm_handler_shutdown_rx = shutdown_tx.subscribe();
-    let confirm_handler_handle = tokio::spawn(async move {
-        let mut cleanup = tokio::time::interval(std::time::Duration::from_secs(1));
-        cleanup.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            let req = tokio::select! {
-                req = confirm_rx.recv() => match req {
-                    Some(req) => req,
-                    None => break,
-                },
-                _ = confirm_handler_shutdown_rx.recv() => break,
-                _ = cleanup.tick() => {
-                    // Receiver liveness is the authoritative runtime timeout/
-                    // cancellation state; no independently drifting deadline.
-                    pending_ws_for_handler.lock().await.retain(|_, p| !p.response_tx.is_closed());
-                    pending_ch_for_handler.lock().await.retain(|_, p| !p.response_tx.is_closed());
-                    continue;
-                }
-            };
-            if req.response_tx.is_closed() {
-                continue;
-            }
-
-            if req.channel == "ws" {
-                let request_id = new_confirm_request_id();
-                let agent_id = req.agent_id.unwrap_or_else(|| "default".to_string());
-                let chat_id = req.chat_id;
-                let ws_connection_id = req.ws_connection_id;
-                let Some(ws_connection_id) = ws_connection_id else {
-                    warn!(
-                        agent_id = %agent_id,
-                        chat_id = %chat_id,
-                        tool = %req.tool_name,
-                        "Rejecting ws confirmation request without a WebSocket connection binding"
-                    );
-                    let _ = req.response_tx.send(false);
-                    continue;
-                };
-                {
-                    let mut map = pending_ws_for_handler.lock().await;
-                    map.retain(|_, p| !p.response_tx.is_closed());
-                    map.insert(
-                        request_id.clone(),
-                        PendingWsConfirm {
-                            scope: PendingWsConfirmScope {
-                                agent_id: agent_id.clone(),
-                                chat_id: chat_id.clone(),
-                                ws_connection_id: Some(ws_connection_id.clone()),
-                            },
-                            response_tx: req.response_tx,
-                        },
-                    );
-                }
-                let mut event = serde_json::json!({
-                    "type": "confirm_request",
-                    "request_id": request_id,
-                    "tool_name": req.tool_name,
-                    "paths": req.paths,
-                    "agent_id": agent_id,
-                    "channel": "ws",
-                    "chat_id": chat_id,
-                });
-                event["ws_connection_id"] = serde_json::json!(ws_connection_id);
-                let _ = ws_broadcast_for_confirm.send(event.to_string());
-            } else {
-                let confirm_scope = PendingChannelConfirmScope::new(
-                    &req.channel,
-                    req.account_id.as_deref(),
-                    &req.chat_id,
-                    &req.sender_id,
-                );
-                let request_id = new_confirm_request_id();
-                {
-                    let mut map = pending_ch_for_handler.lock().await;
-                    if !register_channel_confirm(
-                        &mut map,
-                        confirm_scope.clone(),
-                        PendingChannelConfirm {
-                            request_id: request_id.clone(),
-                            response_tx: req.response_tx,
-                        },
-                    ) {
-                        warn!(
-                            ?confirm_scope,
-                            "Rejecting overlapping channel confirmation request"
-                        );
-                        continue;
-                    }
-                }
-                let prompt = format!(
-                    "⚠️ 工具 {} 需要访问以下路径：
-{}
-
-确认编号：{}
-回复 yes / y / 允许 / 同意 进行确认，其他任意内容将拒绝。",
-                    req.tool_name,
-                    req.paths.join("\n"),
-                    request_id,
-                );
-                let mut outbound = OutboundMessage::new(&req.channel, &req.chat_id, &prompt);
-                outbound.account_id = req.account_id;
-                outbound.metadata = serde_json::json!({
-                    "confirm_request": true,
-                    "confirm_request_id": request_id,
-                });
-                if outbound_tx_for_confirm.send(outbound).await.is_err() {
-                    let mut map = pending_ch_for_handler.lock().await;
-                    // An old failed prompt must never remove a replacement.
-                    if map
-                        .get(&confirm_scope)
-                        .is_some_and(|p| p.request_id == request_id)
-                    {
-                        if let Some(pending) = map.remove(&confirm_scope) {
-                            let _ = pending.response_tx.send(false);
-                        }
-                    }
-                } else {
-                    info!(?confirm_scope, %request_id, tool = %req.tool_name, "Sent confirm_request to channel");
-                }
-            }
+    let mut caches = HashMap::new();
+    let mut runtime_senders = HashMap::new();
+    let mut agent_memory_stores = HashMap::new();
+    let mut evaluation = None;
+    let mut command_tools = HashMap::new();
+    let mut cron_services_map = HashMap::new();
+    let mut residents = Vec::with_capacity(resolved_agents.len());
+    for (agent, plan) in &resolved_agents {
+        let id = &agent.id;
+        let setup = async {
+            let (agent_config, agent_paths) =
+                super::runtime_builder::resolve_agent(&config, &paths, id)?;
+            agent_paths.ensure_dirs()?;
+            let pool = blockcell_providers::create_provider_pool(&agent_config)?;
+            let prepared = RuntimeBuilder::Gateway
+                .prepare(id, plan, &agent_config, &agent_paths, &pool, &mcp_manager)
+                .await?;
+            Ok::<_, anyhow::Error>((prepared, agent_config, agent_paths))
         }
-        pending_ws_for_handler.lock().await.clear();
-        pending_ch_for_handler.lock().await.clear();
-    });
-
-    // ── Create one runtime per resolved agent ──
-    let resolved_agents = config.resolved_agents();
-    // Shared ResponseCache for /clear command
-    let response_caches: Arc<RwLock<HashMap<String, blockcell_agent::ResponseCache>>> =
-        Arc::new(RwLock::new(HashMap::new()));
-    let active_steering: SteeringRegistry = Arc::new(Mutex::new(HashMap::new()));
-    let mut runtime_senders: HashMap<String, mpsc::Sender<InboundMessage>> = HashMap::new();
-    let mut runtime_handles: Vec<(String, tokio::task::JoinHandle<()>)> = Vec::new();
-    let mut agent_memory_stores: HashMap<String, MemoryStoreHandle> = HashMap::new();
-    let mut agent_event_emitters: HashMap<String, EventEmitterHandle> = HashMap::new();
-    for agent in &resolved_agents {
-        let agent_id = agent.id.clone();
-        let (agent_tx, agent_handle, memory_store_handle, event_emitter) = spawn_agent_runtime(
-            &config,
-            &paths,
-            Arc::clone(&mcp_manager),
-            &agent_id,
-            outbound_tx.clone(),
-            confirm_tx.clone(),
-            ws_broadcast_tx.clone(),
-            shutdown_tx.clone(),
-            task_manager.clone(),
-            response_caches.clone(),
-            active_steering.clone(),
+        .await;
+        let (mut prepared, agent_config, agent_paths) = match setup {
+            Ok(setup) => setup,
+            Err(error) => return Err(startup.rollback("agent runtime", error).await),
+        };
+        let cron = match prepare_agent_cron(
+            plan,
+            &agent_config,
+            agent_paths,
+            (id != "default").then_some(id.as_str()),
+            inbound_tx.clone(),
+            Some(prepared.runtime.event_emitter_handle()),
         )
-        .await?;
-        if let Some(memory_store_handle) = memory_store_handle {
-            agent_memory_stores.insert(agent_id.clone(), memory_store_handle);
+        .await
+        {
+            Ok(cron) => cron,
+            Err(error) => return Err(startup.rollback("agent cron", error).await),
+        };
+        if let Some(registry) = prepared.evaluation.take() {
+            evaluation = Some(Arc::new(SkillEvaluation {
+                config: agent_config,
+                registry,
+            }));
         }
-        task_manager.register_event_emitter(Some(&agent_id), event_emitter.clone());
-        let replayed = task_manager
-            .replay_restored_failure_notifications(Some(&agent_id))
-            .await;
-        if replayed > 0 {
-            info!(replayed, agent_id = %agent_id, "Queued interrupted task failure notifications");
-        }
-        agent_event_emitters.insert(agent_id.clone(), event_emitter);
-        runtime_senders.insert(agent_id.clone(), agent_tx);
-        runtime_handles.push((format!("runtime:{}", agent_id), agent_handle));
+        residents.push((prepared, cron));
     }
+    let Some(evaluation) = evaluation else {
+        return Err(startup
+            .rollback(
+                "default agent",
+                anyhow::anyhow!("Missing default agent assembly"),
+            )
+            .await);
+    };
+    for (prepared, _) in &mut residents {
+        prepared
+            .bind_resident(
+                &task_manager,
+                outbound_tx.clone(),
+                confirm_tx.clone(),
+                ws_broadcast_tx.clone(),
+            )
+            .await;
+    }
+    for (mut prepared, cron) in residents {
+        let id = prepared.id.clone();
+        let (sender, receiver) = mpsc::channel(100);
+        runtime_senders.insert(id.clone(), sender);
+        command_tools.insert(id.clone(), prepared.runtime.command_tools());
+        caches.insert(id.clone(), prepared.runtime.response_cache().clone());
+        info!(agent_id = %id, "ResponseCache registered for /clear command");
+        if let Some(store) = prepared.memory.take() {
+            agent_memory_stores.insert(id.clone(), store);
+        }
+        if let Some(service) = &cron {
+            cron_services_map.insert(id, service.clone());
+        }
+        prepared.start(receiver, cron, &shutdown_tx, |name, role, handle| {
+            startup.track(role.into(), name, handle)
+        });
+    }
+    let response_caches = Arc::new(RwLock::new(caches));
     let default_memory_store_handle = agent_memory_stores.get("default").cloned();
 
     // ── Create channel manager for outbound dispatch ──
-    let channel_manager = ChannelManager::new(config.clone(), paths.clone(), inbound_tx.clone());
+    let mut channel_manager = ChannelManager::assemble(
+        config.clone(),
+        paths.clone(),
+        inbound_tx.clone(),
+        &host_plan.selected_channels(),
+    );
 
-    // ── Create scheduler services ──
-    let mut cron_services_map: HashMap<String, Arc<CronService>> = HashMap::new();
-    let mut cron_handles: Vec<(String, tokio::task::JoinHandle<()>)> = Vec::new();
-    let tick_interval_secs = config.cron_tick_interval_secs;
-    let default_timezone = config.default_timezone.as_deref();
-    for agent in &resolved_agents {
-        let agent_id = agent.id.clone();
-        let cron_service = Arc::new(CronService::new_with_options(
-            paths.for_agent(&agent_id),
-            inbound_tx.clone(),
-            if agent_id == "default" {
-                None
-            } else {
-                Some(agent_id.clone())
-            },
-            Some(tick_interval_secs),
-            default_timezone,
-        ));
-        if let Some(emitter) = agent_event_emitters.get(&agent_id) {
-            cron_service.set_event_emitter(emitter.clone());
-        }
-        cron_service.load().await?;
-        let shutdown_rx = shutdown_tx.subscribe();
-        let cron = cron_service.clone();
-        cron_handles.push((
-            format!("cron:{}", agent_id),
-            tokio::spawn(async move {
-                cron.run_loop(shutdown_rx).await;
-            }),
-        ));
-        cron_services_map.insert(agent_id, cron_service);
+    if let Err(error) = super::runtime_jobs::start_process_jobs(
+        super::runtime_jobs::ProcessJobContext {
+            inbound: Some(&inbound_tx),
+            host: &host_plan,
+            config: &config,
+            paths: &paths,
+            pool: None,
+            shutdown: &shutdown_tx,
+            entry: super::runtime_jobs::JobEntry::Gateway,
+        },
+        |job, handle| {
+            startup.track(job.criticality.into(), job.worker_name, handle);
+        },
+    ) {
+        return Err(startup.rollback("process jobs", error).await);
     }
 
-    let heartbeat_service = Arc::new(HeartbeatService::new(paths.clone(), inbound_tx.clone()));
+    if let Some(handle) = hub::start(&config, &host, port, shutdown_tx.subscribe()) {
+        startup.track(WorkerRole::Plain, "hub_heartbeat", handle);
+    }
 
-    // ── Layer 6: Dream Service (跨会话知识整合) ──
-    // 使用 default agent 的配置创建 provider_pool
-    let dream_provider_pool = if let Some(default_config) = config.config_for_agent("default") {
-        match blockcell_providers::ProviderPool::from_config(&default_config) {
-            Ok(pool) => Some(Arc::new(pool)),
-            Err(e) => {
-                warn!("Failed to create provider pool for Dream service: {}", e);
-                None
-            }
-        }
-    } else {
-        None
+    let (filtered_inbound_tx, filtered_inbound_rx) = mpsc::channel(100);
+    let command_tools = Arc::new(command_tools);
+    let router = message_router::MessageRouter {
+        config: config.clone(),
+        paths: paths.clone(),
+        task_manager: task_manager.clone(),
+        tools: command_tools.clone(),
+        caches: response_caches.clone(),
+        channels: confirmations.channels.clone(),
+        outbound: outbound_tx.clone(),
     };
-
-    if let Some(ref pool) = dream_provider_pool {
-        let dream_config = DreamServiceConfig {
-            enabled: config.memory.memory_system.layer6.enabled,
-            check_interval_secs: config.memory.memory_system.layer6.check_interval_secs,
-            time_gate_threshold_hours: config.memory.memory_system.layer6.time_gate_threshold_hours
-                as f64,
-            session_gate_threshold: config.memory.memory_system.layer6.session_gate_threshold,
-            timeout_secs: config.memory.memory_system.layer6.timeout_secs,
-            provider_pool: Some(Arc::clone(pool)),
-        };
-        let dream_service = DreamService::new(dream_config, paths.clone());
-        let dream_shutdown_rx = shutdown_tx.subscribe();
-        let dream_handle = tokio::spawn(async move {
-            dream_service.run_loop(dream_shutdown_rx).await;
-        });
-        runtime_handles.push(("dream".to_string(), dream_handle));
-        info!("[dream] Dream service started for cross-session knowledge consolidation");
-    } else {
-        warn!("[dream] Dream service not started: no provider pool available");
-    }
-
-    // Optional: register this gateway with the configured community hub.
-    // This runs in the background and does not block gateway startup.
-    if let Some(hub_url) = config.community_hub_url() {
-        let client = reqwest::Client::new();
-        let register_url = format!("{}/v1/nodes/heartbeat", hub_url.trim_end_matches('/'));
-        let api_key = config.community_hub_api_key();
-        let version = env!("CARGO_PKG_VERSION").to_string();
-        let public_url = if host != "0.0.0.0" {
-            Some(format!("http://{}:{}", host, port))
-        } else {
-            None
-        };
-        let node_alias = config.community_hub.node_alias.clone();
-
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(240));
-            loop {
-                interval.tick().await;
-
-                let body = serde_json::json!({
-                    "name": node_alias,
-                    "version": version,
-                    "public_url": public_url,
-                    "tags": ["gateway", "cli"],
-                    "skills": [],
-                });
-
-                let mut req = client.post(&register_url).json(&body);
-                if let Some(key) = &api_key {
-                    req = req.header("Authorization", format!("Bearer {}", key));
-                }
-
-                if let Err(e) = req.send().await {
-                    warn!("Failed to send heartbeat to hub: {}", e);
-                } else {
-                    debug!("Sent heartbeat to hub");
-                }
-            }
-        });
-    }
-
-    // ── Create scheduled Ghost maintenance service ──
-    // Embedded Ghost learning runs inside AgentRuntime during normal turns and
-    // does not depend on this scheduled maintenance service being enabled.
-    let ghost_config = GhostMaintenanceServiceConfig::from_config(&config);
-    let ghost_service =
-        GhostMaintenanceService::new(ghost_config, paths.clone(), inbound_tx.clone());
-
-    // ── Inbound interceptor: check for pending channel confirm replies ──
-    // Sits between channel inbound_rx and the runtime, intercepting confirm
-    // replies from non-ws channels before they reach the runtime loop.
-    let (filtered_inbound_tx, filtered_inbound_rx) = mpsc::channel::<InboundMessage>(100);
-    let pending_ch_for_interceptor = Arc::clone(&pending_channel_confirms);
-    let mut interceptor_shutdown_rx = shutdown_tx.subscribe();
-    // 斜杠命令拦截需要的变量
-    let slash_paths = paths.clone();
-    let slash_task_manager = task_manager.clone();
-    let slash_outbound_tx = outbound_tx.clone();
-    let slash_response_caches = response_caches.clone();
-    let slash_config = config.clone();
-    let interceptor_handle = tokio::spawn(async move {
-        let mut inbound_rx = inbound_rx;
-        loop {
-            let mut msg = tokio::select! {
-                msg = inbound_rx.recv() => match msg {
-                    Some(m) => m,
-                    None => break,
-                },
-                _ = interceptor_shutdown_rx.recv() => break,
-            };
-            // Check if this message is a reply to a pending channel confirm
-            if !is_internal_channel(&msg.channel) {
-                let confirm_scope = PendingChannelConfirmScope::new(
-                    &msg.channel,
-                    msg.account_id.as_deref(),
-                    &msg.chat_id,
-                    &msg.sender_id,
-                );
-                let maybe_pending = {
-                    let mut map = pending_ch_for_interceptor.lock().await;
-                    map.retain(|_, p| !p.response_tx.is_closed());
-                    map.remove(&confirm_scope)
-                };
-                if let Some(pending) = maybe_pending {
-                    // Parse the reply as a confirm response
-                    let approved = is_channel_confirm_approved(&msg.content);
-                    info!(
-                        ?confirm_scope,
-                        request_id = %pending.request_id,
-                        approved = approved,
-                        reply = %msg.content.trim(),
-                        "Channel confirm reply intercepted"
-                    );
-                    if deliver_channel_confirm(pending, &msg.content) {
-                        continue; // A live confirmation consumed this message.
-                    }
-                }
-            }
-
-            // 斜杠命令拦截（在 confirm reply 检查之后，转发给 runtime 之前）
-            if !is_internal_channel(&msg.channel) && msg.content.starts_with('/') {
-                use crate::commands::slash_commands::{
-                    reply_to_source, CommandContext, CommandResult, SLASH_COMMAND_HANDLER,
-                };
-
-                // 解析目标 agent_id 和 session_key
-                let agent_id = resolve_runtime_agent_id(&slash_config, &msg)
-                    .unwrap_or_else(|| "default".to_string());
-                let session_key = msg.session_key();
-
-                let ctx = CommandContext::for_gateway(
-                    slash_paths.clone(),
-                    slash_task_manager.clone(),
-                    &msg,
-                    &agent_id,
-                )
-                .with_clear_callback(create_session_clear_callback(
-                    slash_response_caches.clone(),
-                    agent_id,
-                    session_key,
-                ));
-
-                match SLASH_COMMAND_HANDLER.try_handle(&msg.content, &ctx).await {
-                    CommandResult::Handled(response) => {
-                        // 发送响应回原渠道
-                        let reply = reply_to_source(&msg, &response.content);
-                        if let Err(e) = slash_outbound_tx.send(reply).await {
-                            warn!(error = %e, "Failed to send command response");
-                        }
-                        continue; // 不转发给 AgentRuntime
-                    }
-                    CommandResult::NotACommand => {
-                        // 非斜杠命令，继续正常消息处理流程
-                    }
-                    CommandResult::PermissionDenied(err_msg) => {
-                        let reply = reply_to_source(&msg, &format!("权限不足: {}", err_msg));
-                        let _ = slash_outbound_tx.send(reply).await;
-                        continue;
-                    }
-                    CommandResult::Error(e) => {
-                        let reply = reply_to_source(&msg, &format!("命令执行错误: {}", e));
-                        let _ = slash_outbound_tx.send(reply).await;
-                        continue;
-                    }
-                    CommandResult::ExitRequested => {
-                        // /quit 和 /exit 在 Channel 模式下不应该到达这里
-                        let reply = reply_to_source(&msg, "此命令仅在 CLI 模式可用");
-                        let _ = slash_outbound_tx.send(reply).await;
-                        continue;
-                    }
-                    CommandResult::ForwardToRuntime {
-                        transformed_content,
-                        original_command,
-                    } => {
-                        // 命令需要转发给 AgentRuntime（如 /learn, /cancel-task, /resume）
-                        info!(
-                            channel = %msg.channel,
-                            command = %original_command,
-                            "Forwarding command to AgentRuntime"
-                        );
-                        // 修改消息内容为转换后的内容
-                        msg.content = transformed_content;
-                        // 标记来源为斜杠命令，runtime 据此验证授权
-                        msg.metadata = serde_json::json!({
-                            "source": "slash_command",
-                            "original_command": original_command
-                        });
-                        // 继续正常流程，转发给 AgentRuntime
-                    }
-                }
-            }
-
-            // Not a confirm reply — forward to the runtime dispatcher
-            if filtered_inbound_tx.send(msg).await.is_err() {
-                break;
-            }
-        }
-    });
+    let interceptor_handle =
+        tokio::spawn(router.run(inbound_rx, filtered_inbound_tx, shutdown_tx.subscribe()));
+    startup.track(WorkerRole::Plain, "interceptor", interceptor_handle);
 
     // ── Spawn runtime dispatcher ──
-    let config_for_dispatch = config.clone();
-    let runtime_senders_for_dispatch = runtime_senders.clone();
-    let mut dispatcher_shutdown_rx = shutdown_tx.subscribe();
-    let dispatcher_handle = tokio::spawn(async move {
-        let mut filtered_inbound_rx = filtered_inbound_rx;
-        loop {
-            let msg = tokio::select! {
-                msg = filtered_inbound_rx.recv() => match msg {
-                    Some(m) => m,
-                    None => break,
-                },
-                _ = dispatcher_shutdown_rx.recv() => break,
-            };
-
-            let Some(agent_id) = resolve_runtime_agent_id(&config_for_dispatch, &msg) else {
-                warn!(channel = %msg.channel, chat_id = %msg.chat_id, "Dropping inbound message: unable to resolve target agent");
-                continue;
-            };
-
-            let Some(agent_tx) = runtime_senders_for_dispatch.get(&agent_id) else {
-                warn!(agent_id = %agent_id, channel = %msg.channel, chat_id = %msg.chat_id, "Dropping inbound message: runtime sender missing");
-                continue;
-            };
-
-            let routed_msg = with_route_agent_id(msg, &agent_id);
-            if agent_tx.send(routed_msg).await.is_err() {
-                warn!(agent_id = %agent_id, "Agent runtime channel closed; dropping inbound message");
-            }
-        }
-    });
+    let dispatcher_handle = tokio::spawn(inbound::dispatch_runtime_inbound_with_events(
+        config.clone(),
+        runtime_senders.clone(),
+        filtered_inbound_rx,
+        shutdown_tx.subscribe(),
+        Some(ws_broadcast_tx.clone()),
+    ));
+    startup.track(WorkerRole::Plain, "dispatcher", dispatcher_handle);
 
     // Wrap channel_manager in Arc so it can be shared between the outbound bridge and gateway state
+    let channel_tasks = channel_manager.prepare_listeners(&shutdown_tx, None);
     let channel_manager = Arc::new(channel_manager);
 
     // Outbound → WS broadcast bridge + external channel dispatch
@@ -1545,217 +932,24 @@ pub async fn run(cli_host: Option<String>, cli_port: Option<u16>) -> anyhow::Res
         )
         .await;
     });
+    startup.track(WorkerRole::Plain, "outbound", outbound_handle);
 
-    let heartbeat_handle = {
-        let heartbeat = heartbeat_service.clone();
-        let shutdown_rx = shutdown_tx.subscribe();
-        tokio::spawn(async move {
-            heartbeat.run_loop(shutdown_rx).await;
-        })
-    };
-
-    let ghost_handle = {
-        let shutdown_rx = shutdown_tx.subscribe();
-        tokio::spawn(async move {
-            ghost_service.run_loop(shutdown_rx).await;
-        })
-    };
-
-    // ── Start messaging channels ──
-    let mut channel_handles: Vec<(String, tokio::task::JoinHandle<()>)> = Vec::new();
-
-    // 辅助函数：根据 channel/account 解析所属 agent 的 workspace，设置为 BLOCKCELL_WORKSPACE。
-    // 每个 listener 的 channel 创建前调用，确保 media_dir 指向正确的 agent workspace。
-    let set_workspace_for_listener = |channel: &str, account_id: Option<&str>| {
-        let agent_id = config
-            .resolve_effective_channel_owner(channel, account_id)
-            .unwrap_or("default");
-        let ws = paths.for_agent(agent_id).workspace();
-        std::env::set_var("BLOCKCELL_WORKSPACE", &ws);
-    };
-
-    #[cfg(feature = "telegram")]
-    for listener in blockcell_channels::account::telegram_listener_configs(&config) {
-        let listener_name = listener.label.clone();
-        set_workspace_for_listener("telegram", listener.account_id.as_deref());
-        let telegram = Arc::new(TelegramChannel::new(listener.config, inbound_tx.clone()));
-        let shutdown_rx = shutdown_tx.subscribe();
-        channel_handles.push((
-            listener_name,
+    for task in channel_tasks {
+        let failure = task.critical.then(|| server_failure_tx.clone());
+        startup.track(
+            WorkerRole::Channel,
+            task.label.clone(),
             tokio::spawn(async move {
-                telegram.run_loop(shutdown_rx).await;
-            }),
-        ));
-    }
-
-    #[cfg(feature = "whatsapp")]
-    for listener in blockcell_channels::account::whatsapp_listener_configs(&config) {
-        let listener_name = listener.label.clone();
-        set_workspace_for_listener("whatsapp", listener.account_id.as_deref());
-        let whatsapp = Arc::new(WhatsAppChannel::new(listener.config, inbound_tx.clone()));
-        let shutdown_rx = shutdown_tx.subscribe();
-        let listener_failure_tx = server_failure_tx.clone();
-        channel_handles.push((
-            listener_name,
-            tokio::spawn(async move {
-                if let Err(error) = whatsapp.run_loop(shutdown_rx).await {
-                    let _ = listener_failure_tx.send(format!("Channel listener failed: {error}"));
+                if let Err(error) = task.run.await {
+                    tracing::error!(listener = %task.label, %error, "Channel listener failed");
+                    if let Some(failure) = failure {
+                        let _ = failure
+                            .send(format!("Channel listener failed: {}: {error}", task.label));
+                    }
                 }
             }),
-        ));
+        );
     }
-
-    #[cfg(feature = "feishu")]
-    for listener in blockcell_channels::account::feishu_scoped_configs(&config) {
-        let listener_name = listener.label.clone();
-        set_workspace_for_listener("feishu", listener.account_id.as_deref());
-        let feishu = Arc::new(FeishuChannel::new(listener.config, inbound_tx.clone()));
-        let shutdown_rx = shutdown_tx.subscribe();
-        channel_handles.push((
-            listener_name,
-            tokio::spawn(async move {
-                feishu.run_loop(shutdown_rx).await;
-            }),
-        ));
-    }
-
-    #[cfg(feature = "slack")]
-    for listener in blockcell_channels::account::slack_listener_configs(&config) {
-        let listener_name = listener.label.clone();
-        set_workspace_for_listener("slack", listener.account_id.as_deref());
-        let slack = Arc::new(SlackChannel::new(listener.config, inbound_tx.clone()));
-        let shutdown_rx = shutdown_tx.subscribe();
-        channel_handles.push((
-            listener_name,
-            tokio::spawn(async move {
-                slack.run_loop(shutdown_rx).await;
-            }),
-        ));
-    }
-
-    #[cfg(feature = "discord")]
-    for listener in blockcell_channels::account::discord_listener_configs(&config) {
-        let listener_name = listener.label.clone();
-        set_workspace_for_listener("discord", listener.account_id.as_deref());
-        let discord = Arc::new(DiscordChannel::new(listener.config, inbound_tx.clone()));
-        let shutdown_rx = shutdown_tx.subscribe();
-        channel_handles.push((
-            listener_name,
-            tokio::spawn(async move {
-                discord.run_loop(shutdown_rx).await;
-            }),
-        ));
-    }
-
-    #[cfg(feature = "dingtalk")]
-    for listener in blockcell_channels::account::dingtalk_listener_configs(&config) {
-        let listener_name = listener.label.clone();
-        set_workspace_for_listener("dingtalk", listener.account_id.as_deref());
-        let dingtalk = Arc::new(DingTalkChannel::new(listener.config, inbound_tx.clone()));
-        let shutdown_rx = shutdown_tx.subscribe();
-        channel_handles.push((
-            listener_name,
-            tokio::spawn(async move {
-                dingtalk.run_loop(shutdown_rx).await;
-            }),
-        ));
-    }
-
-    #[cfg(feature = "wecom")]
-    for listener in blockcell_channels::account::wecom_listener_configs(&config) {
-        let listener_name = listener.label.clone();
-        info!(listener = %listener_name, "Starting WeCom listener");
-        set_workspace_for_listener("wecom", listener.account_id.as_deref());
-        let wecom = Arc::new(WeComChannel::new(listener.config, inbound_tx.clone()));
-        let shutdown_rx = shutdown_tx.subscribe();
-        channel_handles.push((
-            listener_name,
-            tokio::spawn(async move {
-                wecom.run_loop(shutdown_rx).await;
-            }),
-        ));
-    }
-
-    #[cfg(feature = "qq")]
-    for listener in blockcell_channels::account::qq_listener_configs(&config) {
-        let listener_name = listener.label.clone();
-        info!(listener = %listener_name, "Starting QQ listener");
-        set_workspace_for_listener("qq", listener.account_id.as_deref());
-        let qq = Arc::new(blockcell_channels::qq::QQChannel::new(
-            listener.config,
-            inbound_tx.clone(),
-        ));
-        let shutdown_rx = shutdown_tx.subscribe();
-        channel_handles.push((
-            listener_name,
-            tokio::spawn(async move {
-                qq.run_loop(shutdown_rx).await;
-            }),
-        ));
-    }
-
-    #[cfg(feature = "napcat")]
-    for listener in blockcell_channels::account::napcat_listener_configs(&config) {
-        let listener_name = listener.label.clone();
-        info!(listener = %listener_name, "Starting NapCatQQ listener");
-        set_workspace_for_listener("napcat", listener.account_id.as_deref());
-        let napcat = Arc::new(NapCatChannel::new(listener.config, inbound_tx.clone()));
-        let shutdown_rx = shutdown_tx.subscribe();
-        let listener_failure_tx = server_failure_tx.clone();
-        channel_handles.push((
-            listener_name,
-            tokio::spawn(async move {
-                if let Err(error) = napcat.run_loop(shutdown_rx).await {
-                    let _ = listener_failure_tx.send(format!("Channel listener failed: {error}"));
-                }
-            }),
-        ));
-    }
-
-    #[cfg(feature = "weixin")]
-    for listener in blockcell_channels::account::weixin_listener_configs(&config) {
-        let listener_name = listener.label.clone();
-        info!(listener = %listener_name, "Starting Weixin listener");
-        set_workspace_for_listener("weixin", listener.account_id.as_deref());
-        let weixin = Arc::new(blockcell_channels::weixin::WeixinChannel::new(
-            listener.config,
-            inbound_tx.clone(),
-        ));
-        let shutdown_rx = shutdown_tx.subscribe();
-        channel_handles.push((
-            listener_name,
-            tokio::spawn(async move {
-                weixin.run_loop(shutdown_rx).await;
-            }),
-        ));
-    }
-
-    runtime_handles =
-        supervise_critical_tasks(runtime_handles, &server_failure_tx, &shutdown_started);
-    cron_handles = supervise_critical_tasks(cron_handles, &server_failure_tx, &shutdown_started);
-    // Channels can finish normally when disabled, unconfigured or disconnected.
-    // Keep runtime/cron early exits critical, but do not shut down the gateway
-    // merely because one optional listener returned normally.
-    channel_handles = channel_handles
-        .into_iter()
-        .map(|(name, handle)| {
-            let failure_tx = server_failure_tx.clone();
-            let shutting_down = Arc::clone(&shutdown_started);
-            let label = name.clone();
-            let monitor = tokio::spawn(async move {
-                match handle.await {
-                    Ok(()) => info!(listener = %label, "Channel listener stopped normally"),
-                    Err(error) => report_critical_task_exit(
-                        &failure_tx,
-                        &shutting_down,
-                        &label,
-                        Some(error.to_string()),
-                    ),
-                }
-            });
-            (name, monitor)
-        })
-        .collect();
 
     // ── Build HTTP/WebSocket server ──
     // Guarantee api_token is Some and non-empty — defensive fallback in case auto-gen above
@@ -1802,6 +996,15 @@ pub async fn run(cli_host: Option<String>, cli_port: Option<u16>) -> anyhow::Res
         evo_service_config,
     )));
 
+    shared_evo_service.lock().await.sync_tool_names(
+        &blockcell_runtime_api::skills::SkillToolSnapshot {
+            known: blockcell_tools::BuiltinToolCatalog::known_tool_names()
+                .map(str::to_owned)
+                .collect(),
+            available: tool_registry_shared.tool_names().into_iter().collect(),
+            ..Default::default()
+        },
+    );
     let gateway_state = GatewayState {
         inbound_tx: inbound_tx.clone(),
         task_manager,
@@ -1810,18 +1013,19 @@ pub async fn run(cli_host: Option<String>, cli_port: Option<u16>) -> anyhow::Res
         paths: paths.clone(),
         api_token: api_token.clone(),
         ws_broadcast: ws_broadcast_tx.clone(),
-        pending_confirms: Arc::clone(&pending_ws_confirms),
-        pending_channel_confirms: Arc::clone(&pending_channel_confirms),
+        pending_confirms: confirmations.ws,
+        pending_channel_confirms: confirmations.channels,
         memory_store: default_memory_store_handle.clone(),
         memory_stores: Arc::new(agent_memory_stores),
         cron_services: Arc::new(cron_services_map),
         tool_registry: tool_registry_shared,
+        command_tools,
+        evaluation,
         web_password: web_password.clone(),
         login_rate_limiter: Arc::new(Mutex::new(LoginRateLimiter::default())),
         channel_manager: Arc::clone(&channel_manager),
         evolution_service: shared_evo_service,
         response_caches: response_caches.clone(),
-        active_steering,
     };
 
     let app = Router::new()
@@ -1831,6 +1035,11 @@ pub async fn run(cli_host: Option<String>, cli_port: Option<u16>) -> anyhow::Res
         .route("/v1/chat", post(handle_chat))
         .route("/v1/health", get(handle_health))
         .route("/v1/tasks", get(handle_tasks))
+        .route(
+            "/v1/tasks/:id",
+            get(handle_task_get).delete(handle_task_delete),
+        )
+        .route("/v1/tasks/:id/cancel", post(handle_task_cancel))
         .route("/v1/ws", get(handle_ws_upgrade))
         // P0: Sessions
         .route("/v1/sessions", get(handle_sessions_list))
@@ -1842,13 +1051,20 @@ pub async fn run(cli_host: Option<String>, cli_port: Option<u16>) -> anyhow::Res
         // P1: Config
         .route(
             "/v1/config",
-            get(handle_config_get).put(handle_config_update),
+            get(handle_config_get)
+                .put(handle_config_update)
+                .patch(handle_config_patch),
         )
         .route(
             "/v1/config/raw",
             get(handle_config_raw_get).put(handle_config_raw_put),
         )
         .route("/v1/config/reload", post(handle_config_reload))
+        .route(
+            "/v1/config/plugins",
+            get(handle_plugin_catalog).put(handle_plugin_selection),
+        )
+        .route("/v1/config/provider-presets", get(handle_provider_presets))
         .route(
             "/v1/config/test-provider",
             post(handle_config_test_provider),
@@ -1927,7 +1143,10 @@ pub async fn run(cli_host: Option<String>, cli_port: Option<u16>) -> anyhow::Res
         .route("/v1/stats", get(handle_stats))
         // P1: Cron
         .route("/v1/cron", get(handle_cron_list).post(handle_cron_create))
-        .route("/v1/cron/:id", delete(handle_cron_delete))
+        .route(
+            "/v1/cron/:id",
+            delete(handle_cron_delete).put(handle_cron_update),
+        )
         .route("/v1/cron/:id/run", post(handle_cron_run))
         // Toggles
         .route(
@@ -1971,18 +1190,53 @@ pub async fn run(cli_host: Option<String>, cli_port: Option<u16>) -> anyhow::Res
             auth_middleware,
         ))
         .layer(build_api_cors_layer(&config))
-        // Webhook endpoints — public (no auth), must be outside auth middleware
-        .route("/webhook/lark", post(handle_lark_webhook))
-        .route(
-            "/webhook/wecom",
-            get(handle_wecom_webhook).post(handle_wecom_webhook),
-        )
-        .route("/webhook/qq", post(handle_qq_webhook))
-        .with_state(gateway_state);
+        .with_state(gateway_state)
+        .merge(blockcell_channels::webhook_router(channel_manager.clone()));
 
     let bind_addr = format!("{}:{}", host, port);
-    let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
+    #[cfg(all(test, unix))]
+    if let Err(error) = startup_probe::checkpoint("before_api", None).await {
+        return Err(startup.rollback("api checkpoint", error).await);
+    }
+    let listener = match tokio::net::TcpListener::bind(&bind_addr).await {
+        Ok(listener) => listener,
+        Err(error) => return Err(startup.rollback("api listener", error.into()).await),
+    };
 
+    // ── WebUI static file server (embedded via rust-embed) ──
+    // `--no-webui` 时整块跳过：桌面端的 sidecar 不需要它，而它监听的是 config
+    // 里固定的 webuiPort，两个实例同时开就会撞端口把整个网关拉进回滚。
+    let webui_host = config.gateway.webui_host.clone();
+    let webui_port = config.gateway.webui_port;
+    let webui_bind = format!("{}:{}", webui_host, webui_port);
+    let webui_app = webui::router(&config);
+    #[cfg(all(test, unix))]
+    if !no_webui {
+        if let Err(error) =
+            startup_probe::checkpoint("before_webui", listener.local_addr().ok()).await
+        {
+            return Err(startup.rollback("webui checkpoint", error).await);
+        }
+    }
+    let webui_listener = if no_webui {
+        None
+    } else {
+        match tokio::net::TcpListener::bind(&webui_bind).await {
+            Ok(listener) => Some(listener),
+            Err(error) => return Err(startup.rollback("webui listener", error.into()).await),
+        }
+    };
+
+    if let Some(handle) = super::upgrade::spawn_auto_upgrade_if_enabled(
+        config.clone(),
+        paths.clone(),
+        shutdown_tx.subscribe(),
+    ) {
+        startup.track(WorkerRole::Plain, "auto_upgrade", handle);
+    }
+
+    // Both listeners are bound before either server starts, so a failed bind
+    // cannot leave the API reachable from an entry that never becomes ready.
     let http_shutdown_rx = shutdown_tx.subscribe();
     let http_failure_tx = server_failure_tx.clone();
     let http_handle = tokio::spawn(async move {
@@ -2005,45 +1259,68 @@ pub async fn run(cli_host: Option<String>, cli_port: Option<u16>) -> anyhow::Res
         }
     });
 
-    // ── WebUI static file server (embedded via rust-embed) ──
-    let webui_host = config.gateway.webui_host.clone();
-    let webui_port = config.gateway.webui_port;
-    let webui_bind = format!("{}:{}", webui_host, webui_port);
-    let webui_config = config.clone();
-    let webui_app = Router::new()
-        .route(
-            "/env.js",
-            get(move || {
-                let cfg = webui_config.clone();
-                async move { handle_webui_env_js(cfg).await }
-            }),
-        )
-        .fallback(handle_webui_static)
-        .layer(build_webui_cors_layer(&config));
-    let webui_listener = tokio::net::TcpListener::bind(&webui_bind).await?;
     let webui_shutdown_rx = shutdown_tx.subscribe();
     let webui_failure_tx = server_failure_tx.clone();
-    let webui_handle = tokio::spawn(async move {
-        let result = axum::serve(webui_listener, webui_app)
-            .with_graceful_shutdown(async move {
-                let mut rx = webui_shutdown_rx;
-                let _ = rx.recv().await;
-            })
-            .await;
-        let message = match result {
-            Ok(()) => "WebUI server stopped unexpectedly".to_string(),
-            Err(error) => format!("WebUI server failed: {error}"),
-        };
-        if !webui_failure_tx.is_closed() {
-            error!(message = %message);
-            let _ = webui_failure_tx.send(message);
-        }
+    let webui_handle = webui_listener.map(|webui_listener| {
+        tokio::spawn(async move {
+            let result = axum::serve(webui_listener, webui_app)
+                .with_graceful_shutdown(async move {
+                    let mut rx = webui_shutdown_rx;
+                    let _ = rx.recv().await;
+                })
+                .await;
+            let message = match result {
+                Ok(()) => "WebUI server stopped unexpectedly".to_string(),
+                Err(error) => format!("WebUI server failed: {error}"),
+            };
+            if !webui_failure_tx.is_closed() {
+                error!(message = %message);
+                let _ = webui_failure_tx.send(message);
+            }
+        })
     });
+    // ── Supervise the workers started above ──
+    // Supervision happens after both listeners bind so that a bind failure can
+    // still stop every worker instead of leaving it detached from a process that
+    // never becomes ready.
+    let (critical_workers, channel_workers, plain_workers) = startup.into_roles();
+    let runtime_handles = supervise_workers(
+        WorkerKind::Critical,
+        critical_workers,
+        &server_failure_tx,
+        &shutdown_started,
+    );
+    let channel_handles = supervise_workers(
+        WorkerKind::ChannelListener,
+        channel_workers,
+        &server_failure_tx,
+        &shutdown_started,
+    );
+    let mut handles: Vec<(String, TrackedWorker)> =
+        vec![("http_server".to_string(), TrackedWorker::from(http_handle))];
+    if let Some(webui_handle) = webui_handle {
+        handles.push((
+            "webui_server".to_string(),
+            TrackedWorker::from(webui_handle),
+        ));
+    }
+    handles.extend(
+        plain_workers
+            .into_iter()
+            .map(|(name, handle)| (name, TrackedWorker::from(handle))),
+    );
+    handles.extend(runtime_handles);
+    handles.extend(channel_handles);
     drop(server_failure_tx);
+
+    // From here the entry owns these workers until the drain finishes. Dropping
+    // the set (a cancelled entry) aborts whatever is still running.
+    let workers = WorkerSupervisor::new(handles);
 
     // ── Print beautiful startup banner ──
     print_startup_banner(
         &config,
+        &channel_manager,
         &host,
         &webui_host,
         webui_port,
@@ -2051,17 +1328,19 @@ pub async fn run(cli_host: Option<String>, cli_port: Option<u16>) -> anyhow::Res
         webui_pass_is_temp,
         is_exposed,
         &bind_addr,
+        no_webui,
     );
 
     // ── Wait for shutdown signal or a critical server failure ──
-    let shutdown_error = match wait_for_gateway_shutdown(server_failure_rx).await? {
-        GatewayShutdownCause::Signal => {
+    let result = match wait_for_gateway_shutdown(server_failure_rx).await {
+        Err(error) => Err(error),
+        Ok(GatewayShutdownCause::Signal) => {
             info!("Shutdown signal received, draining tasks...");
-            None
+            Ok(())
         }
-        GatewayShutdownCause::ServerFailure(message) => {
+        Ok(GatewayShutdownCause::ServerFailure(message)) => {
             error!(message = %message, "Critical server stopped; shutting down gateway");
-            Some(message)
+            Err(anyhow::anyhow!(message))
         }
     };
 
@@ -2071,202 +1350,18 @@ pub async fn run(cli_host: Option<String>, cli_port: Option<u16>) -> anyhow::Res
     drop(inbound_tx);
     // Drop local services that still hold inbound_tx clones so runtime can observe
     // channel closure and exit promptly.
-    drop(heartbeat_service);
 
-    let mut handles: Vec<(String, tokio::task::JoinHandle<()>)> = vec![
-        ("http_server".to_string(), http_handle),
-        ("webui_server".to_string(), webui_handle),
-        ("confirm_handler".to_string(), confirm_handler_handle),
-        ("dispatcher".to_string(), dispatcher_handle),
-        ("outbound".to_string(), outbound_handle),
-        ("interceptor".to_string(), interceptor_handle),
-        ("heartbeat".to_string(), heartbeat_handle),
-        ("ghost".to_string(), ghost_handle),
-        ("cleanup_loop".to_string(), cleanup_handle),
-    ];
-    handles.extend(runtime_handles);
-    handles.extend(cron_handles);
-    handles.extend(channel_handles);
-
-    let total = handles.len();
-    let graceful_timeout = std::time::Duration::from_secs(30);
-    let deadline = tokio::time::Instant::now() + graceful_timeout;
-
-    // Wait briefly for graceful shutdown.
-    loop {
-        if handles.iter().all(|(_, h)| h.is_finished()) {
-            break;
-        }
-        if tokio::time::Instant::now() >= deadline {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-
-    // Force-stop any stragglers so Ctrl+C returns quickly.
-    let mut aborted = 0;
-    for (name, handle) in &handles {
-        if !handle.is_finished() {
-            warn!(
-                task = %name,
-                "Task did not exit in graceful window, aborting"
-            );
-            handle.abort();
-            aborted += 1;
-        }
-    }
-
-    let mut failed = 0;
-    for (name, handle) in handles {
-        match handle.await {
-            Ok(()) => {}
-            Err(e) if e.is_cancelled() => {
-                debug!(task = %name, "Task cancelled during shutdown");
-            }
-            Err(e) => {
-                error!(task = %name, error = %e, "Task panicked during shutdown");
-                failed += 1;
-            }
-        }
-    }
-
-    if failed == 0 {
-        info!(total, aborted, "Gateway shutdown complete");
-    } else {
-        warn!(
-            failed,
-            total, aborted, "Gateway shutdown completed with task failures"
-        );
-    }
-
+    let budget = std::time::Duration::from_secs(30);
+    drain_gateway_workers(workers, budget).await;
+    let cleanup = drain_blocking_operations(budget).await;
     info!("Gateway stopped");
-    if let Some(message) = shutdown_error {
-        return Err(anyhow::anyhow!(message));
-    }
-    Ok(())
+    with_cleanup(result, cleanup)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use blockcell_agent::task_manager::TaskStatus;
-
-    #[test]
-    fn expired_confirmation_does_not_consume_next_message() {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        drop(rx); // The runtime timeout/cancellation drops this receiver.
-        assert!(!deliver_channel_confirm(
-            PendingChannelConfirm {
-                request_id: "expired".into(),
-                response_tx: tx,
-            },
-            "ordinary next message"
-        ));
-    }
-
-    #[test]
-    fn expired_confirmation_allows_replacement_but_live_overlap_is_rejected() {
-        let scope = PendingChannelConfirmScope::new("telegram", Some("a"), "chat", "user");
-        let mut map = HashMap::new();
-        let (old_tx, old_rx) = tokio::sync::oneshot::channel();
-        assert!(register_channel_confirm(
-            &mut map,
-            scope.clone(),
-            PendingChannelConfirm {
-                request_id: "old".into(),
-                response_tx: old_tx,
-            }
-        ));
-        drop(old_rx);
-        let (new_tx, mut new_rx) = tokio::sync::oneshot::channel();
-        assert!(register_channel_confirm(
-            &mut map,
-            scope.clone(),
-            PendingChannelConfirm {
-                request_id: "new".into(),
-                response_tx: new_tx,
-            }
-        ));
-        let (overlap_tx, mut overlap_rx) = tokio::sync::oneshot::channel();
-        assert!(!register_channel_confirm(
-            &mut map,
-            scope.clone(),
-            PendingChannelConfirm {
-                request_id: "overlap".into(),
-                response_tx: overlap_tx,
-            }
-        ));
-        assert_eq!(overlap_rx.try_recv(), Ok(false));
-        let pending = map.remove(&scope).unwrap();
-        assert_eq!(pending.request_id, "new");
-        assert!(deliver_channel_confirm(pending, "yes"));
-        assert_eq!(new_rx.try_recv(), Ok(true));
-        assert!(map.is_empty());
-    }
-
-    #[test]
-    fn live_confirmation_denial_is_delivered_once() {
-        let (tx, mut rx) = tokio::sync::oneshot::channel();
-        assert!(deliver_channel_confirm(
-            PendingChannelConfirm {
-                request_id: "live".into(),
-                response_tx: tx,
-            },
-            "no"
-        ));
-        assert_eq!(rx.try_recv(), Ok(false));
-    }
-
-    #[test]
-    fn test_confirm_request_id_is_random_uuid_not_timestamp() {
-        let first = new_confirm_request_id();
-        let second = new_confirm_request_id();
-
-        assert_ne!(first, second);
-        assert!(first.starts_with("confirm_"));
-        assert_eq!("confirm_".len() + 32, first.len());
-        assert!(first["confirm_".len()..]
-            .chars()
-            .all(|ch| ch.is_ascii_hexdigit()));
-    }
-
-    #[test]
-    fn channel_confirmation_requires_an_exact_affirmative_reply() {
-        for approved in ["y", "Y", "yes", " YES ", "允许", "确认", "同意", "ok"] {
-            assert!(
-                is_channel_confirm_approved(approved),
-                "expected approval: {approved}"
-            );
-        }
-
-        for rejected in [
-            "n",
-            "no",
-            "不允许",
-            "不同意",
-            "不确认",
-            "not ok",
-            "okay",
-            "yes please",
-        ] {
-            assert!(
-                !is_channel_confirm_approved(rejected),
-                "expected rejection: {rejected}"
-            );
-        }
-    }
-
-    #[test]
-    fn channel_confirmation_scope_includes_account_and_sender() {
-        let base = PendingChannelConfirmScope::new("telegram", Some("bot-a"), "chat-1", "user-1");
-        let other_account =
-            PendingChannelConfirmScope::new("telegram", Some("bot-b"), "chat-1", "user-1");
-        let other_sender =
-            PendingChannelConfirmScope::new("telegram", Some("bot-a"), "chat-1", "user-2");
-
-        assert_ne!(base, other_account);
-        assert_ne!(base, other_sender);
-    }
 
     #[test]
     fn test_progress_throttle_cleanup_removes_terminal_or_missing_tasks() {
@@ -2322,9 +1417,10 @@ mod tests {
     fn test_validate_channel_owner_bindings_requires_owner_for_enabled_channel() {
         let mut config = Config::default();
         config.channels.telegram.enabled = true;
+        validate_channel_owner_bindings(&config, &[]).expect("excluded channels need no owner");
         config.channels.telegram.token = "token".to_string();
 
-        let err = validate_channel_owner_bindings(&config)
+        let err = validate_channel_owner_bindings(&config, blockcell_channels::CHANNEL_NAMES)
             .expect_err("enabled external channel without owner should fail");
         assert!(
             err.to_string().contains("has no owner agent"),
@@ -2342,7 +1438,7 @@ mod tests {
             .channel_owners
             .insert("telegram".to_string(), "ghost-agent".to_string());
 
-        let err = validate_channel_owner_bindings(&config)
+        let err = validate_channel_owner_bindings(&config, blockcell_channels::CHANNEL_NAMES)
             .expect_err("owner must exist in agents.list or default fallback");
         assert!(
             err.to_string().contains("does not exist in agents.list"),
@@ -2389,7 +1485,7 @@ mod tests {
             ]),
         );
 
-        validate_channel_owner_bindings(&config)
+        validate_channel_owner_bindings(&config, blockcell_channels::CHANNEL_NAMES)
             .expect("complete account owner coverage should pass without channel fallback owner");
     }
 
@@ -2421,7 +1517,7 @@ mod tests {
             std::collections::HashMap::from([("bot1".to_string(), "default".to_string())]),
         );
 
-        let err = validate_channel_owner_bindings(&config)
+        let err = validate_channel_owner_bindings(&config, blockcell_channels::CHANNEL_NAMES)
             .expect_err("missing account owner coverage should fail without fallback owner");
         assert!(
             err.to_string()
@@ -2449,8 +1545,8 @@ mod tests {
             std::collections::HashMap::from([("bot1".to_string(), "ghost-agent".to_string())]),
         );
 
-        let err =
-            validate_channel_owner_bindings(&config).expect_err("account owner agent must exist");
+        let err = validate_channel_owner_bindings(&config, blockcell_channels::CHANNEL_NAMES)
+            .expect_err("account owner agent must exist");
         assert!(
             err.to_string()
                 .contains("account owner 'ghost-agent' does not exist"),
@@ -2468,7 +1564,7 @@ mod tests {
             .channel_owners
             .insert("telegram".to_string(), "default".to_string());
 
-        validate_channel_owner_bindings(&config)
+        validate_channel_owner_bindings(&config, blockcell_channels::CHANNEL_NAMES)
             .expect("enabled channel with valid owner should pass");
     }
 
@@ -2545,6 +1641,7 @@ mod tests {
                 enabled: true,
                 name: None,
                 intent_profile: Some("ops".to_string()),
+                plugins: Default::default(),
                 model: None,
                 provider: None,
                 model_pool: Vec::new(),
@@ -2626,6 +1723,86 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn worker_supervision_distinguishes_normal_exits() {
+        for (policy, name, expected) in [
+            (
+                WorkerKind::Critical,
+                "cron:fixture",
+                Some("Critical task 'cron:fixture' stopped unexpectedly"),
+            ),
+            (WorkerKind::ChannelListener, "telegram:fixture", None),
+        ] {
+            let (failure_tx, mut failures) = mpsc::unbounded_channel();
+            let worker = tokio::spawn(async {});
+            let worker_id = worker.id();
+            let monitors = supervise_workers(
+                policy,
+                vec![(name.to_owned(), worker)],
+                &failure_tx,
+                &Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            );
+            drop(failure_tx);
+            let [(label, monitor)] = monitors.try_into().unwrap();
+            assert_eq!(label, name);
+            assert_ne!(monitor.join.id(), worker_id);
+            monitor.join.await.unwrap();
+            assert_eq!(failures.recv().await.as_deref(), expected);
+            assert_eq!(failures.recv().await, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_supervision_reports_channel_panics_unless_shutting_down() {
+        for shutting_down in [false, true] {
+            let (failure_tx, mut failures) = mpsc::unbounded_channel();
+            let worker = tokio::spawn(async { panic!("listener fixture panic") });
+            let monitors = supervise_workers(
+                WorkerKind::ChannelListener,
+                vec![("telegram:fixture".into(), worker)],
+                &failure_tx,
+                &Arc::new(std::sync::atomic::AtomicBool::new(shutting_down)),
+            );
+            drop(failure_tx);
+            let [(_, monitor)] = monitors.try_into().unwrap();
+            monitor.join.await.unwrap();
+            if !shutting_down {
+                let message = failures.recv().await.unwrap();
+                assert!(
+                    message.starts_with("Critical task 'telegram:fixture' failed: "),
+                    "{message}"
+                );
+                assert!(message.contains("listener fixture panic"), "{message}");
+            }
+            assert_eq!(failures.recv().await, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn critical_worker_panic_reaches_shutdown_through_its_monitor() {
+        let (failure_tx, failure_rx) = mpsc::unbounded_channel();
+        let worker = tokio::spawn(async { panic!("fixture worker panic") });
+        let monitors = supervise_workers(
+            WorkerKind::Critical,
+            vec![("runtime:fixture".into(), worker)],
+            &failure_tx,
+            &Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        drop(failure_tx);
+        for (_, monitor) in monitors {
+            monitor.join.await.unwrap();
+        }
+        let cause = wait_for_gateway_shutdown(failure_rx).await.unwrap();
+        let GatewayShutdownCause::ServerFailure(message) = cause else {
+            panic!("worker failure was not reported")
+        };
+        assert!(
+            message.contains("Critical task 'runtime:fixture' failed"),
+            "{message}"
+        );
+        assert!(message.contains("fixture worker panic"), "{message}");
+    }
+
     #[test]
     fn unexpected_critical_task_exit_is_reported() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -2647,5 +1824,257 @@ mod tests {
         report_critical_task_exit(&tx, &shutting_down, "cron:default", None);
 
         assert!(rx.try_recv().is_err());
+    }
+
+    struct StartupDrop(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl Drop for StartupDrop {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn startup_rollback_ignores_another_runtime_but_retains_its_own_work() {
+        use std::time::Duration;
+        let runtime = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+        };
+        let producer = runtime();
+        let unrelated = runtime();
+        let (release, wait) = std::sync::mpsc::channel();
+        producer.block_on(async {
+            tokio::spawn(async move {
+                drop(blockcell_core::blocking::spawn_blocking(move || {
+                    wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                }));
+            })
+            .await
+            .unwrap();
+        });
+        let rollback = || async {
+            let (shutdown, _) = broadcast::channel(1);
+            StartupWorkers::new(Arc::new(false.into()), shutdown)
+                .rollback_with_grace("fixture", anyhow::anyhow!("startup failed"), Duration::ZERO)
+                .await
+        };
+        let other = unrelated.block_on(rollback());
+        let own = producer.block_on(rollback());
+        release.send(()).unwrap();
+        producer
+            .block_on(drain_blocking_operations(Duration::from_secs(2)))
+            .unwrap();
+        assert_eq!(other.to_string(), "startup failed");
+        assert!(own.to_string().contains("failed to drain"));
+        assert_eq!(own.root_cause().to_string(), "startup failed");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn startup_rollback_stops_cooperative_and_stuck_workers_once() {
+        let shutdown_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (shutdown, _) = broadcast::channel::<()>(1);
+        let mut startup = StartupWorkers::new(Arc::clone(&shutdown_started), shutdown.clone());
+        let drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut statuses = Vec::new();
+        for cooperative in [true, false] {
+            let guard = StartupDrop(Arc::clone(&drops));
+            let mut stopping = shutdown.subscribe();
+            let handle = tokio::spawn(async move {
+                let _guard = guard;
+                if cooperative {
+                    let _ = stopping.recv().await;
+                } else {
+                    // Ignores the shutdown broadcast; the rollback grace must
+                    // still reclaim it instead of leaving it running.
+                    std::future::pending::<()>().await;
+                }
+            });
+            statuses.push(handle.abort_handle());
+            startup.track(WorkerRole::Critical, "runtime:fixture", handle);
+        }
+        let error = startup
+            .rollback_with_grace(
+                "agent runtime",
+                anyhow::anyhow!("fixture startup failure"),
+                std::time::Duration::from_millis(100),
+            )
+            .await;
+        assert_eq!(error.to_string(), "fixture startup failure");
+        assert!(statuses.iter().all(|status| status.is_finished()));
+        assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(shutdown_started.load(std::sync::atomic::Ordering::SeqCst));
+        // A rollback consumes what it tracked, so a second rollback has nothing
+        // left to stop: shared resources are not torn down twice.
+        assert!(startup.workers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn startup_rollback_without_workers_still_reports_the_step() {
+        let shutdown_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (shutdown, mut shutdown_rx) = broadcast::channel::<()>(1);
+        let mut startup = StartupWorkers::new(Arc::clone(&shutdown_started), shutdown);
+        let error = startup
+            .rollback("mcp manager", anyhow::anyhow!("fixture catalog failure"))
+            .await;
+        assert_eq!(error.to_string(), "fixture catalog failure");
+        assert!(shutdown_rx.try_recv().is_ok());
+        assert!(shutdown_started.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn startup_roles_keep_critical_channel_and_plain_workers_apart() {
+        let shutdown_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (shutdown, _) = broadcast::channel::<()>(1);
+        let mut startup = StartupWorkers::new(shutdown_started, shutdown);
+        for (role, name) in [
+            (WorkerRole::Critical, "runtime:default"),
+            (WorkerRole::Critical, "cron:default"),
+            (WorkerRole::Channel, "whatsapp:default"),
+            (WorkerRole::Plain, "cleanup_loop"),
+            (WorkerRole::Plain, "heartbeat"),
+        ] {
+            startup.track(role, name, tokio::spawn(async {}));
+        }
+        let (critical, channel, plain) = startup.into_roles();
+        let names = |workers: &[(String, tokio::task::JoinHandle<()>)]| {
+            workers
+                .iter()
+                .map(|(name, _)| name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&critical), ["runtime:default", "cron:default"]);
+        assert_eq!(names(&channel), ["whatsapp:default"]);
+        assert_eq!(names(&plain), ["cleanup_loop", "heartbeat"]);
+        for (_, handle) in critical.into_iter().chain(channel).chain(plain) {
+            handle.await.unwrap();
+        }
+    }
+
+    /// Worker that ignores shutdown until it is aborted, plus the bookkeeping the
+    /// cancellation tests assert on.
+    async fn stubborn_worker(
+        drops: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> (
+        tokio::task::AbortHandle,
+        tokio::sync::oneshot::Sender<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (ready, started) = tokio::sync::oneshot::channel();
+        let (release, gate) = tokio::sync::oneshot::channel::<()>();
+        let guard = StartupDrop(Arc::clone(&drops));
+        let handle = tokio::spawn(async move {
+            let _guard = guard;
+            ready.send(()).unwrap();
+            let _ = gate.await;
+        });
+        started.await.unwrap();
+        (handle.abort_handle(), release, handle)
+    }
+
+    async fn wait_for_exit(status: &tokio::task::AbortHandle) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !status.is_finished() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            status.is_finished(),
+            "worker still running after its cancellation was scheduled"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_drain_aborts_workers_that_ignore_shutdown() {
+        let drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut workers = Vec::new();
+        let mut statuses = Vec::new();
+        let mut releases = Vec::new();
+        for index in 0..3 {
+            let (status, release, handle) = stubborn_worker(Arc::clone(&drops)).await;
+            workers.push((format!("worker:{index}"), TrackedWorker::from(handle)));
+            statuses.push(status);
+            releases.push(release);
+        }
+        let (entered, waiting) = tokio::sync::oneshot::channel();
+        let drainer = tokio::spawn(async move {
+            let drain = WorkerSupervisor::new(workers).drain(std::time::Duration::from_secs(60));
+            tokio::pin!(drain);
+            assert!(futures::poll!(&mut drain).is_pending());
+            entered.send(()).unwrap();
+            drain.await;
+        });
+        waiting.await.unwrap();
+
+        drainer.abort();
+        assert!(drainer.await.unwrap_err().is_cancelled());
+
+        for status in &statuses {
+            wait_for_exit(status).await;
+        }
+        assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert!(
+            releases.iter().all(|release| release.is_closed()),
+            "a cancelled drain left a worker waiting on its release"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_the_worker_set_aborts_every_unfinished_worker() {
+        let drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut workers = Vec::new();
+        let mut statuses = Vec::new();
+        for index in 0..2 {
+            let (status, _release, handle) = stubborn_worker(Arc::clone(&drops)).await;
+            workers.push((format!("worker:{index}"), TrackedWorker::from(handle)));
+            statuses.push(status);
+        }
+        let finished = tokio::spawn(async {});
+        workers.push(("finished".into(), TrackedWorker::from(finished)));
+        // A cancelled entry drops its worker set without draining it.
+        drop(WorkerSupervisor::new(workers));
+
+        for status in &statuses {
+            wait_for_exit(status).await;
+        }
+        assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropped_startup_scope_aborts_workers_it_still_owns() {
+        let shutdown_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (shutdown, _) = broadcast::channel::<()>(1);
+        let drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (status, _release, handle) = stubborn_worker(Arc::clone(&drops)).await;
+        let mut startup = StartupWorkers::new(shutdown_started, shutdown);
+        startup.track(WorkerRole::Critical, "runtime:default", handle);
+        // Startup was cancelled before it could reach a rollback.
+        drop(startup);
+
+        wait_for_exit(&status).await;
+        assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cooperative_drain_does_not_abort_workers_that_already_exited() {
+        let drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (release, gate) = tokio::sync::oneshot::channel::<()>();
+        let guard = StartupDrop(Arc::clone(&drops));
+        let worker = tokio::spawn(async move {
+            let _guard = guard;
+            let _ = gate.await;
+        });
+        let status = worker.abort_handle();
+        let drain = tokio::spawn(async move {
+            WorkerSupervisor::new(vec![("cooperative".into(), TrackedWorker::from(worker))])
+                .drain(std::time::Duration::from_secs(5))
+                .await;
+        });
+        tokio::task::yield_now().await;
+        release.send(()).unwrap();
+        drain.await.unwrap();
+        assert!(status.is_finished());
+        assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

@@ -12,6 +12,9 @@ pub(super) async fn handle_cron_list(
         Ok(value) => value,
         Err(err) => return Json(serde_json::json!({ "error": err })),
     };
+    if let Err(error) = cron_service.load().await {
+        return Json(serde_json::json!({"error": error.to_string()}));
+    }
     let jobs = cron_service.list_jobs().await;
     let jobs_json: Vec<serde_json::Value> = jobs
         .iter()
@@ -29,12 +32,8 @@ pub(super) async fn handle_cron_list(
 pub(super) struct CronCreateRequest {
     name: String,
     message: String,
-    #[serde(default)]
-    at_ms: Option<i64>,
-    #[serde(default)]
-    every_seconds: Option<i64>,
-    #[serde(default)]
-    cron_expr: Option<String>,
+    #[serde(flatten)]
+    schedule: blockcell_core::cron::ScheduleInput,
     #[serde(default)]
     skill_name: Option<String>,
     #[serde(default)]
@@ -47,9 +46,11 @@ pub(super) struct CronCreateRequest {
     deliver_to: Option<String>,
     #[serde(default)]
     deliver_account_id: Option<String>,
-    /// For every_seconds jobs: execute immediately on first tick instead of waiting one cycle.
-    #[serde(default)]
-    run_immediately: bool,
+}
+
+#[derive(Deserialize)]
+pub(super) struct CronUpdateRequest {
+    enabled: bool,
 }
 
 fn resolve_cron_skill_payload_kind(paths: &Paths, skill_name: Option<&str>) -> &'static str {
@@ -73,23 +74,6 @@ fn resolve_cron_skill_payload_kind(paths: &Paths, skill_name: Option<&str>) -> &
     } else {
         "rhai"
     }
-}
-
-fn build_every_schedule(every_seconds: i64, run_immediately: bool) -> Result<JobSchedule, String> {
-    if every_seconds <= 0 {
-        return Err("every_seconds must be a positive integer".to_string());
-    }
-    let every_ms = every_seconds
-        .checked_mul(1000)
-        .ok_or_else(|| "every_seconds is too large".to_string())?;
-    Ok(JobSchedule {
-        kind: ScheduleKind::Every,
-        at_ms: None,
-        every_ms: Some(every_ms),
-        expr: None,
-        tz: None,
-        run_immediately,
-    })
 }
 
 fn build_manual_cron_inbound(job: &CronJob, agent_id: &str) -> InboundMessage {
@@ -180,33 +164,9 @@ pub(super) async fn handle_cron_create(
 ) -> impl IntoResponse {
     let now_ms = chrono::Utc::now().timestamp_millis();
 
-    let schedule = if let Some(at_ms) = req.at_ms {
-        JobSchedule {
-            kind: ScheduleKind::At,
-            at_ms: Some(at_ms),
-            every_ms: None,
-            expr: None,
-            tz: None,
-            run_immediately: false, // Not applicable for At jobs
-        }
-    } else if let Some(every) = req.every_seconds {
-        match build_every_schedule(every, req.run_immediately) {
-            Ok(schedule) => schedule,
-            Err(error) => return Json(serde_json::json!({ "error": error })),
-        }
-    } else if let Some(expr) = req.cron_expr {
-        JobSchedule {
-            kind: ScheduleKind::Cron,
-            at_ms: None,
-            every_ms: None,
-            expr: Some(expr),
-            tz: None,
-            run_immediately: false, // Not applicable for Cron jobs
-        }
-    } else {
-        return Json(
-            serde_json::json!({ "error": "Must specify at_ms, every_seconds, or cron_expr" }),
-        );
+    let schedule = match req.schedule.build(now_ms, None) {
+        Ok(schedule) => schedule,
+        Err(error) => return Json(serde_json::json!({ "error": error.to_string() })),
     };
 
     let agent_id = match resolve_requested_agent_id(&state.config, agent.agent.as_deref()) {
@@ -254,6 +214,29 @@ pub(super) async fn handle_cron_create(
     }
 }
 
+/// PUT /v1/cron/:id — enable or disable a cron job without recreating it
+pub(super) async fn handle_cron_update(
+    State(state): State<GatewayState>,
+    AxumPath(job_id): AxumPath<String>,
+    Query(agent): Query<AgentScopedQuery>,
+    Json(req): Json<CronUpdateRequest>,
+) -> impl IntoResponse {
+    let (_, cron_service) = match cron_service_for_agent(&state, agent.agent.as_deref()) {
+        Ok(value) => value,
+        Err(err) => return Json(serde_json::json!({ "error": err })),
+    };
+    match cron_service.update_job_enabled(&job_id, req.enabled).await {
+        Ok(Some(name)) => Json(serde_json::json!({
+            "status": "ok",
+            "job_id": job_id,
+            "name": name,
+            "enabled": req.enabled,
+        })),
+        Ok(None) => Json(serde_json::json!({ "status": "not_found", "job_id": job_id })),
+        Err(e) => Json(serde_json::json!({ "error": format!("{}", e) })),
+    }
+}
+
 /// DELETE /v1/cron/:id — delete a cron job
 pub(super) async fn handle_cron_delete(
     State(state): State<GatewayState>,
@@ -285,6 +268,9 @@ pub(super) async fn handle_cron_run(
         Ok(value) => value,
         Err(err) => return Json(serde_json::json!({ "error": err })),
     };
+    if let Err(error) = cron_service.load().await {
+        return Json(serde_json::json!({"error": error.to_string()}));
+    }
     let jobs = cron_service.list_jobs().await;
     let job = jobs.iter().find(|j| j.id == job_id);
 
@@ -306,6 +292,7 @@ pub(super) async fn handle_cron_run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blockcell_scheduler::{JobSchedule, ScheduleKind};
 
     #[test]
     fn r2_manual_cron_trigger_preserves_delivery_account() {
@@ -401,6 +388,27 @@ mod tests {
             inbound.metadata.get("deliver_to").and_then(|v| v.as_str()),
             Some("manual:test")
         );
+    }
+
+    fn build_every_schedule(
+        every_seconds: i64,
+        run_immediately: bool,
+    ) -> blockcell_core::Result<JobSchedule> {
+        blockcell_core::cron::ScheduleInput {
+            every_seconds: Some(every_seconds),
+            run_immediately,
+            ..Default::default()
+        }
+        .build(1, None)
+    }
+
+    #[test]
+    fn conflicting_schedules_are_rejected() {
+        let request: CronCreateRequest = serde_json::from_value(serde_json::json!({
+            "name":"conflict", "message":"test", "every_seconds":1, "cron_expr":"0 0 9 * * *"
+        }))
+        .unwrap();
+        assert!(request.schedule.build(1, None).is_err());
     }
 
     #[test]

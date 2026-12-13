@@ -1,0 +1,32 @@
+[package]
+name = "blockcell-host-services"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+blockcell-agent = { path = "../agent", default-features = false }
+blockcell-memory = { path = "../memory" }
+blockcell-core = { path = "../core" }
+blockcell-model-api = { path = "../model-api" }
+blockcell-runtime-api = { path = "../runtime-api" }
+blockcell-tool-api = { path = "../tool-api" }
+blockcell-tools = { path = "../tools", default-features = false }
+blockcell-storage = { path = "../storage" }
+blockcell-skills = { path = "../skills" }
+async-trait = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml = { workspace = true }
+regex = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[features]
+default = []
+napcat = ["blockcell-tools/napcat"]

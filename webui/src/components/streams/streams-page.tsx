@@ -1,16 +1,17 @@
-import { useEffect, useState, useCallback } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import {
   Radio, RefreshCw, Loader2, Wifi, WifiOff, ChevronDown, ChevronRight,
-  Activity, Clock, AlertCircle, BarChart3,
+  Activity, AlertCircle, BarChart3,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { getStreams, getStreamData, type StreamInfo } from '@/lib/api';
 import { useT } from '@/lib/i18n';
 import { useConnectionStore } from '@/lib/store';
 import { useRecurringTask } from '@/lib/use-recurring-task';
-import {
-  LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer,
-} from 'recharts';
+
+const StreamChart = lazy(() => import('./stream-chart').catch(() => ({
+  default: () => <AlertCircle aria-label="Chart unavailable" />,
+})));
 
 export function StreamsPage() {
   const t = useT();
@@ -71,9 +72,7 @@ export function StreamsPage() {
           // not JSON, skip charting
         }
       }
-      if (chartPoints.length > 0) {
-        setChartData((prev) => ({ ...prev, [streamId]: chartPoints }));
-      }
+      setChartData((prev) => ({ ...prev, [streamId]: chartPoints }));
     } catch {
       // ignore
     }
@@ -199,36 +198,9 @@ export function StreamsPage() {
                           <span className="text-rust">▸</span> Live Chart
                         </h3>
                         <div className="h-48 w-full">
-                          <ResponsiveContainer width="100%" height="100%">
-                            <LineChart data={chartData[stream.stream_id]}>
-                              <CartesianGrid strokeDasharray="3 3" stroke="hsl(217 33% 17%)" />
-                              <XAxis
-                                dataKey="time"
-                                tick={{ fontSize: 10, fill: 'hsl(215 20% 65%)' }}
-                                interval="preserveStartEnd"
-                              />
-                              <YAxis
-                                tick={{ fontSize: 10, fill: 'hsl(215 20% 65%)' }}
-                                domain={['auto', 'auto']}
-                              />
-                              <Tooltip
-                                contentStyle={{
-                                  backgroundColor: 'hsl(222 47% 11%)',
-                                  border: '1px solid hsl(217 33% 17%)',
-                                  borderRadius: '8px',
-                                  fontSize: '12px',
-                                }}
-                              />
-                              <Line
-                                type="monotone"
-                                dataKey="value"
-                                stroke="#ea580c"
-                                strokeWidth={2}
-                                dot={false}
-                                activeDot={{ r: 4, fill: '#ea580c' }}
-                              />
-                            </LineChart>
-                          </ResponsiveContainer>
+                          <Suspense fallback={<Loader2 className="animate-spin" />}>
+                            <StreamChart data={chartData[stream.stream_id]} />
+                          </Suspense>
                         </div>
                       </div>
                     )}

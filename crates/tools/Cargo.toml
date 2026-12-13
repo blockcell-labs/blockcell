@@ -8,13 +8,16 @@ rust-version.workspace = true
 
 [features]
 default = []
-napcat = ["blockcell-channels/napcat"]
+napcat = ["dep:blockcell-channel-api"]
 
 [dependencies]
 blockcell-core = { path = "../core" }
+blockcell-tool-api = { path = "../tool-api" }
+blockcell-runtime-api = { path = "../runtime-api" }
+blockcell-security = { path = "../security" }
 blockcell-skills = { path = "../skills" }
 blockcell-storage = { path = "../storage" }
-blockcell-channels = { path = "../channels", optional = true }
+blockcell-channel-api = { path = "../channel-api", optional = true }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

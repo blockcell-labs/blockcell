@@ -208,7 +208,7 @@ export default function App() {
             {activePage === 'dashboard' && <DashboardPage />}
             {activePage === 'evolution' && <EvolutionPage />}
             {activePage === 'config' && <ConfigPage />}
-            {activePage === 'memory' && <MemoryPage />}
+            {activePage === 'memory' && <MemoryPage key={selectedAgentId} />}
             {activePage === 'ghost' && <GhostPage />}
             {activePage === 'cron' && <CronPage />}
             {activePage === 'alerts' && <AlertsPage />}

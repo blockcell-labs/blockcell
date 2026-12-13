@@ -1,17 +1,15 @@
 use blockcell_core::{
     config::{
         mask_config_secret_values, parse_json5_value, parse_json5_value_preserving_env,
-        stringify_json5_pretty, write_raw_validated_config_json5,
+        stringify_json5_pretty,
     },
     Config, Paths,
 };
 use serde_json::Value;
 
 /// Show the current configuration as pretty-printed JSON.
-pub async fn show() -> anyhow::Result<()> {
-    let paths = Paths::new();
-    let config = Config::load_or_default(&paths)?;
-    let mut json = serde_json::to_value(&config)?;
+pub fn show(paths: &Paths, config: &Config) -> anyhow::Result<()> {
+    let mut json = serde_json::to_value(config)?;
     // Never print credentials: this output lands in terminals, logs and bug reports.
     mask_config_secret_values(&mut json);
 
@@ -238,10 +236,8 @@ pub async fn schema() -> anyhow::Result<()> {
 }
 
 /// Get a config value by dot-separated key path.
-pub async fn get(key: &str) -> anyhow::Result<()> {
-    let paths = Paths::new();
-    let config = Config::load_or_default(&paths)?;
-    let mut json = serde_json::to_value(&config)?;
+pub fn get(config: &Config, key: &str) -> anyhow::Result<()> {
+    let mut json = serde_json::to_value(config)?;
     mask_config_secret_values(&mut json);
 
     let value = resolve_json_path(&json, key);
@@ -290,11 +286,7 @@ pub async fn set(key: &str, value: &str) -> anyhow::Result<()> {
 
     set_json_path(&mut json, key, parsed.clone());
 
-    // Refuse to leave an unloadable config behind if the key path was a typo.
-    serde_json::from_value::<Config>(json.clone())
-        .map_err(|e| anyhow::anyhow!("refusing to write an invalid config: {}", e))?;
-
-    write_raw_validated_config_json5(&config_path, &stringify_json5_pretty(&json)?)?;
+    super::host_config::save_raw(&config_path, &stringify_json5_pretty(&json)?)?;
 
     if parsed.is_string() {
         println!("✓ Set {} = {}", key, parsed.as_str().unwrap());
@@ -340,10 +332,7 @@ pub async fn edit() -> anyhow::Result<()> {
 }
 
 /// Show all providers and their status.
-pub async fn providers() -> anyhow::Result<()> {
-    let paths = Paths::new();
-    let config = Config::load_or_default(&paths)?;
-
+pub fn providers(config: &Config) -> anyhow::Result<()> {
     println!();
     println!("📡 Provider Configuration");
     println!();
@@ -415,7 +404,7 @@ pub async fn reset(force: bool) -> anyhow::Result<()> {
     }
 
     let config = Config::default();
-    config.save(&paths.config_file())?;
+    super::host_config::save(&config, &paths.config_file())?;
     println!(
         "✓ Config reset to defaults: {}",
         paths.config_file().display()

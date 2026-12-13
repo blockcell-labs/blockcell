@@ -1,8 +1,8 @@
 use std::path::Path;
 
 use blockcell_core::Result;
-pub use blockcell_tools::security_scan::UnifiedSecurityScanner;
-use blockcell_tools::security_scan::{IssueLevel, SecurityReport, TrustLevel};
+pub use blockcell_security::UnifiedSecurityScanner;
+use blockcell_security::{IssueLevel, SecurityReport, TrustLevel};
 
 pub fn scan_learned_memory_content(content: &str) -> Result<()> {
     UnifiedSecurityScanner::new().scan_memory_content(content)

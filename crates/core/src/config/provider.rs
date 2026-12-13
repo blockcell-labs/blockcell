@@ -5,6 +5,225 @@
 
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ApiType {
+    #[default]
+    #[serde(rename = "openai")]
+    OpenAI,
+    #[serde(rename = "openai_responses")]
+    OpenAIResponses,
+    #[serde(rename = "anthropic")]
+    Anthropic,
+    #[serde(rename = "ollama")]
+    Ollama,
+}
+
+#[cfg(test)]
+mod api_type_contract {
+    use super::*;
+    use serde::de::{value::Error, Deserializer, Visitor};
+
+    struct ProtocolNames(&'static [&'static str]);
+
+    impl<'de> Deserializer<'de> for &mut ProtocolNames {
+        type Error = Error;
+
+        fn deserialize_enum<V: Visitor<'de>>(
+            self,
+            _: &'static str,
+            variants: &'static [&'static str],
+            visitor: V,
+        ) -> Result<V::Value, Error> {
+            self.0 = variants;
+            visitor.visit_enum(serde::de::value::StrDeserializer::<Error>::new(variants[0]))
+        }
+
+        fn deserialize_any<V: Visitor<'de>>(self, _: V) -> Result<V::Value, Error> {
+            Err(serde::de::Error::custom("expected an ApiType enum"))
+        }
+
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+            bytes byte_buf option unit unit_struct newtype_struct seq tuple tuple_struct
+            map struct identifier ignored_any
+        }
+    }
+
+    #[test]
+    fn webui_protocols_match_serde_names_and_default() {
+        let source = include_str!("../../../../webui/src/lib/provider.ts");
+        let (_, declaration) = source.split_once("export const apiTypes =").unwrap();
+        let (literal, _) = declaration.split_once("as const").unwrap();
+        let mut frontend: Vec<String> = json5::from_str(literal.trim()).unwrap();
+        let default: ApiType = serde_json::from_value(serde_json::json!(frontend[0])).unwrap();
+        assert_eq!(default, ApiType::default());
+
+        let mut names = ProtocolNames(&[]);
+        ApiType::deserialize(&mut names).unwrap();
+        let mut backend = names.0.to_vec();
+        frontend.sort_unstable();
+        backend.sort_unstable();
+        assert_eq!(frontend, backend);
+        for name in frontend {
+            let protocol: ApiType = serde_json::from_value(serde_json::json!(name)).unwrap();
+            assert_eq!(serde_json::to_value(protocol).unwrap(), name);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningStyle {
+    Disabled,
+    Thinking,
+    NvidiaNim,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProviderPreset {
+    pub name: &'static str,
+    pub api_type: ApiType,
+    pub api_base: &'static str,
+    pub model_prefixes: &'static [&'static str],
+    pub reasoning_style: ReasoningStyle,
+}
+
+impl ProviderPreset {
+    pub fn wire_model<'a>(&self, model: &'a str) -> &'a str {
+        match self.name {
+            "gemini" => model.strip_prefix("gemini/").unwrap_or(model),
+            _ => model,
+        }
+    }
+}
+
+pub const OPENAI_API_BASE: &str = "https://api.openai.com/v1";
+pub const ANTHROPIC_API_BASE: &str = "https://api.anthropic.com";
+pub const OLLAMA_API_BASE: &str = "http://localhost:11434";
+
+pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
+    ProviderPreset {
+        name: "anthropic",
+        api_type: ApiType::Anthropic,
+        api_base: ANTHROPIC_API_BASE,
+        model_prefixes: &["anthropic/", "claude-"],
+        reasoning_style: ReasoningStyle::Disabled,
+    },
+    ProviderPreset {
+        name: "openai",
+        api_type: ApiType::OpenAI,
+        api_base: OPENAI_API_BASE,
+        model_prefixes: &["openai/", "gpt-", "o1", "o3", "o4"],
+        reasoning_style: ReasoningStyle::Disabled,
+    },
+    ProviderPreset {
+        name: "openrouter",
+        api_type: ApiType::OpenAI,
+        api_base: "https://openrouter.ai/api/v1",
+        model_prefixes: &[],
+        reasoning_style: ReasoningStyle::Thinking,
+    },
+    ProviderPreset {
+        name: "deepseek",
+        api_type: ApiType::OpenAI,
+        api_base: "https://api.deepseek.com/v1",
+        model_prefixes: &["deepseek"],
+        reasoning_style: ReasoningStyle::Thinking,
+    },
+    ProviderPreset {
+        name: "kimi",
+        api_type: ApiType::OpenAI,
+        api_base: "https://api.moonshot.cn/v1",
+        model_prefixes: &["kimi", "moonshot"],
+        reasoning_style: ReasoningStyle::Disabled,
+    },
+    ProviderPreset {
+        name: "gemini",
+        api_type: ApiType::OpenAI,
+        api_base: "https://generativelanguage.googleapis.com/v1beta/openai",
+        model_prefixes: &["gemini/", "gemini-"],
+        reasoning_style: ReasoningStyle::Disabled,
+    },
+    ProviderPreset {
+        name: "zhipu",
+        api_type: ApiType::OpenAI,
+        api_base: "https://open.bigmodel.cn/api/paas/v4",
+        model_prefixes: &["glm-"],
+        reasoning_style: ReasoningStyle::Disabled,
+    },
+    ProviderPreset {
+        name: "glm",
+        api_type: ApiType::OpenAI,
+        api_base: "https://api.z.ai/api/paas/v4",
+        model_prefixes: &[],
+        reasoning_style: ReasoningStyle::Disabled,
+    },
+    ProviderPreset {
+        name: "qwen",
+        api_type: ApiType::OpenAI,
+        api_base: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        model_prefixes: &["qwen"],
+        reasoning_style: ReasoningStyle::Disabled,
+    },
+    ProviderPreset {
+        name: "xai",
+        api_type: ApiType::OpenAI,
+        api_base: "https://api.x.ai/v1",
+        model_prefixes: &["grok-"],
+        reasoning_style: ReasoningStyle::Disabled,
+    },
+    ProviderPreset {
+        name: "mistral",
+        api_type: ApiType::OpenAI,
+        api_base: "https://api.mistral.ai/v1",
+        model_prefixes: &["mistral"],
+        reasoning_style: ReasoningStyle::Disabled,
+    },
+    ProviderPreset {
+        name: "minimax",
+        api_type: ApiType::Anthropic,
+        api_base: "https://api.minimaxi.com/anthropic",
+        model_prefixes: &["minimax"],
+        reasoning_style: ReasoningStyle::Disabled,
+    },
+    ProviderPreset {
+        name: "groq",
+        api_type: ApiType::OpenAI,
+        api_base: "https://api.groq.com/openai/v1",
+        model_prefixes: &["groq/"],
+        reasoning_style: ReasoningStyle::Disabled,
+    },
+    ProviderPreset {
+        name: "siliconflow",
+        api_type: ApiType::OpenAI,
+        api_base: "https://api.siliconflow.cn/v1",
+        model_prefixes: &["deepseek-ai/", "zai-org/", "moonshotai/", "qwen/"],
+        reasoning_style: ReasoningStyle::Disabled,
+    },
+    ProviderPreset {
+        name: "vllm",
+        api_type: ApiType::OpenAI,
+        api_base: "http://localhost:8000/v1",
+        model_prefixes: &[],
+        reasoning_style: ReasoningStyle::Disabled,
+    },
+    ProviderPreset {
+        name: "ollama",
+        api_type: ApiType::Ollama,
+        api_base: OLLAMA_API_BASE,
+        model_prefixes: &["ollama/"],
+        reasoning_style: ReasoningStyle::Disabled,
+    },
+];
+
+pub fn provider_preset(name: &str) -> Option<&'static ProviderPreset> {
+    let name = match name {
+        "moonshot" => "kimi",
+        other => other,
+    };
+    PROVIDER_PRESETS.iter().find(|preset| preset.name == name)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderConfig {
@@ -17,21 +236,26 @@ pub struct ProviderConfig {
     /// 格式："http://host:port" 或 "socks5://host:port"
     #[serde(default)]
     pub proxy: Option<String>,
-    /// API 接口类型："openai" | "openai_responses" | "anthropic" | "gemini" | "ollama"
-    /// 用于前端显示和接口兼容性标识，默认 "openai"（序列化时省略默认值）
-    #[serde(
-        default = "default_api_type",
-        skip_serializing_if = "is_default_api_type"
-    )]
-    pub api_type: String,
+    #[serde(default)]
+    pub api_type: ApiType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_style: Option<ReasoningStyle>,
 }
 
-fn default_api_type() -> String {
-    "openai".to_string()
-}
-
-fn is_default_api_type(t: &str) -> bool {
-    t == "openai"
+impl From<&ProviderPreset> for ProviderConfig {
+    fn from(preset: &ProviderPreset) -> Self {
+        Self {
+            api_key: match preset.name {
+                "vllm" => super::PLACEHOLDER_API_KEY,
+                "ollama" => "ollama",
+                _ => "",
+            }
+            .to_owned(),
+            api_base: Some(preset.api_base.to_owned()),
+            api_type: preset.api_type,
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

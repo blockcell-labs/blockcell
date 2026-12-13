@@ -91,18 +91,12 @@ declare global {
   }
 }
 
-function resolveApiBase(): string {
-  return (typeof window !== 'undefined' && window.BLOCKCELL_API_BASE) || import.meta.env.VITE_API_BASE || 'http://localhost:18790';
-}
-
 function resolveWsUrl(): string {
   if (typeof window !== 'undefined' && window.BLOCKCELL_WS_URL) return window.BLOCKCELL_WS_URL;
-  if (import.meta.env.VITE_WS_URL) return import.meta.env.VITE_WS_URL;
-
-  const apiBase = resolveApiBase();
-  const wsProto = apiBase.startsWith('https://') ? 'wss://' : 'ws://';
-  const host = apiBase.replace(/^https?:\/\//, '');
-  return `${wsProto}${host}/v1/ws`;
+  const runtimeBase = typeof window !== 'undefined' && window.BLOCKCELL_API_BASE;
+  if (!runtimeBase && import.meta.env.VITE_WS_URL) return import.meta.env.VITE_WS_URL;
+  const base = runtimeBase || import.meta.env.VITE_API_BASE || 'http://localhost:18790';
+  return `${base.replace(/^http/, 'ws').replace(/\/+$/, '')}/v1/ws`;
 }
 
 class WebSocketManager {
@@ -118,8 +112,6 @@ class WebSocketManager {
   private _reconnectAttempt = 0;
   private _reason: DisconnectReason = 'none';
   private _wasConnected = false;
-  private _generation = 0;
-  private _healthProbed = false;
   private _emitTimer: ReturnType<typeof setTimeout> | null = null;
   private _emitScheduled = false;
 
@@ -134,7 +126,6 @@ class WebSocketManager {
 
     this.shouldReconnect = true;
     this._reason = 'connecting';
-    this._generation++;
     this.emitConnectionState();
 
     try {
@@ -175,22 +166,8 @@ class WebSocketManager {
             clearTimeout(this.reconnectTimer);
             this.reconnectTimer = null;
           }
-        } else if (event.code === 1006) {
-          this._reason = this._wasConnected ? 'network_error' : 'server_down';
         } else {
           this._reason = this._wasConnected ? 'network_error' : 'server_down';
-        }
-
-        // If the browser had a stored token, and the WS failed before ever being connected,
-        // this is often caused by the gateway restarting and invalidating the token.
-        // Probe /v1/health to distinguish auth failure from server down.
-        if (this._reason === 'server_down' && !this._healthProbed) {
-          const token = getAuthToken();
-          if (token && !this._wasConnected) {
-            this._healthProbed = true;
-            const gen = this._generation;
-            void this.probeHealthAndSetReason(gen);
-          }
         }
 
         this._wasConnected = false;
@@ -241,7 +218,6 @@ class WebSocketManager {
     this._reconnectAttempt = 0;
     this._reason = 'connecting';
     this._wasConnected = false;
-    this._healthProbed = false;
     this.emitConnectionState();
     this.connect();
   }
@@ -251,30 +227,6 @@ class WebSocketManager {
     this.disconnect();
     clearAuthToken();
     window.location.reload();
-  }
-
-  private async probeHealthAndSetReason(gen: number) {
-    try {
-      const res = await fetch(`${resolveApiBase()}/v1/health`, { signal: AbortSignal.timeout(3000) });
-      // If a newer connect() has started, discard this stale probe result
-      if (gen !== this._generation) return;
-      if (res.ok) {
-        // Server is up but WS was rejected → auth failure
-        this._reason = 'auth_failed';
-        // Stop reconnecting — stale token won't help
-        this.shouldReconnect = false;
-        if (this.reconnectTimer) {
-          clearTimeout(this.reconnectTimer);
-          this.reconnectTimer = null;
-        }
-      } else {
-        this._reason = 'server_down';
-      }
-    } catch {
-      if (gen !== this._generation) return;
-      this._reason = 'server_down';
-    }
-    this.emitConnectionState();
   }
 
   private scheduleReconnect() {

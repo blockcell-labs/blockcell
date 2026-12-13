@@ -55,11 +55,10 @@ impl Tool for NapcatGetGroupListTool {
     async fn execute(&self, ctx: ToolContext, params: Value) -> Result<Value> {
         check_channel(&ctx)?;
 
-        let account_id = resolve_account_id(&ctx, &params);
+        let account_id = resolve_account_id(&ctx, &params)?;
 
         let request = ApiRequest::get_group_list(None);
-        let response =
-            call_api(&ctx.config.channels.napcat, account_id.as_deref(), request).await?;
+        let response = call_api(&ctx.config, account_id.as_deref(), request).await?;
 
         if !response.is_success() {
             return Err(Error::Tool(format!(
@@ -130,11 +129,10 @@ impl Tool for NapcatGetGroupInfoTool {
             .get("no_cache")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let account_id = resolve_account_id(&ctx, &params);
+        let account_id = resolve_account_id(&ctx, &params)?;
 
         let request = ApiRequest::get_group_info(group_id, no_cache, None);
-        let response =
-            call_api(&ctx.config.channels.napcat, account_id.as_deref(), request).await?;
+        let response = call_api(&ctx.config, account_id.as_deref(), request).await?;
 
         if !response.is_success() {
             return Err(Error::Tool(format!(
@@ -197,11 +195,10 @@ impl Tool for NapcatGetGroupMemberListTool {
         check_channel(&ctx)?;
 
         let group_id = params.get("group_id").and_then(|v| v.as_str()).unwrap();
-        let account_id = resolve_account_id(&ctx, &params);
+        let account_id = resolve_account_id(&ctx, &params)?;
 
         let request = ApiRequest::get_group_member_list(group_id, None);
-        let response =
-            call_api(&ctx.config.channels.napcat, account_id.as_deref(), request).await?;
+        let response = call_api(&ctx.config, account_id.as_deref(), request).await?;
 
         if !response.is_success() {
             return Err(Error::Tool(format!(
@@ -283,11 +280,10 @@ impl Tool for NapcatGetGroupMemberInfoTool {
             .get("no_cache")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let account_id = resolve_account_id(&ctx, &params);
+        let account_id = resolve_account_id(&ctx, &params)?;
 
         let request = ApiRequest::get_group_member_info(group_id, user_id, no_cache, None);
-        let response =
-            call_api(&ctx.config.channels.napcat, account_id.as_deref(), request).await?;
+        let response = call_api(&ctx.config, account_id.as_deref(), request).await?;
 
         if !response.is_success() {
             return Err(Error::Tool(format!(
@@ -413,11 +409,10 @@ impl Tool for NapcatSetGroupKickTool {
         let group_id = params.get("group_id").and_then(|v| v.as_str()).unwrap();
         let user_id = params.get("user_id").and_then(|v| v.as_str()).unwrap();
         let reject_add_request = params.get("reject_add_request").and_then(|v| v.as_bool());
-        let account_id = resolve_account_id(&ctx, &params);
+        let account_id = resolve_account_id(&ctx, &params)?;
 
         let request = ApiRequest::set_group_kick(group_id, user_id, reject_add_request, None);
-        let response =
-            call_api(&ctx.config.channels.napcat, account_id.as_deref(), request).await?;
+        let response = call_api(&ctx.config, account_id.as_deref(), request).await?;
 
         if !response.is_success() {
             return Err(Error::Tool(format!(
@@ -515,11 +510,10 @@ impl Tool for NapcatSetGroupBanTool {
             .unwrap_or(1800);
         let duration = u32::try_from(duration)
             .map_err(|_| Error::Validation("duration is too large".into()))?;
-        let account_id = resolve_account_id(&ctx, &params);
+        let account_id = resolve_account_id(&ctx, &params)?;
 
         let request = ApiRequest::set_group_ban(group_id, user_id, duration, None);
-        let response =
-            call_api(&ctx.config.channels.napcat, account_id.as_deref(), request).await?;
+        let response = call_api(&ctx.config, account_id.as_deref(), request).await?;
 
         if !response.is_success() {
             return Err(Error::Tool(format!(
@@ -602,11 +596,10 @@ impl Tool for NapcatSetGroupWholeBanTool {
 
         let group_id = params.get("group_id").and_then(|v| v.as_str()).unwrap();
         let enable = params.get("enable").and_then(|v| v.as_bool()).unwrap();
-        let account_id = resolve_account_id(&ctx, &params);
+        let account_id = resolve_account_id(&ctx, &params)?;
 
         let request = ApiRequest::set_group_whole_ban(group_id, enable, None);
-        let response =
-            call_api(&ctx.config.channels.napcat, account_id.as_deref(), request).await?;
+        let response = call_api(&ctx.config, account_id.as_deref(), request).await?;
 
         if !response.is_success() {
             return Err(Error::Tool(format!(
@@ -692,11 +685,10 @@ impl Tool for NapcatSetGroupAdminTool {
         let group_id = params.get("group_id").and_then(|v| v.as_str()).unwrap();
         let user_id = params.get("user_id").and_then(|v| v.as_str()).unwrap();
         let enable = params.get("enable").and_then(|v| v.as_bool()).unwrap();
-        let account_id = resolve_account_id(&ctx, &params);
+        let account_id = resolve_account_id(&ctx, &params)?;
 
         let request = ApiRequest::set_group_admin(group_id, user_id, enable, None);
-        let response =
-            call_api(&ctx.config.channels.napcat, account_id.as_deref(), request).await?;
+        let response = call_api(&ctx.config, account_id.as_deref(), request).await?;
 
         if !response.is_success() {
             return Err(Error::Tool(format!(
@@ -790,11 +782,10 @@ impl Tool for NapcatSetGroupCardTool {
         let group_id = params.get("group_id").and_then(|v| v.as_str()).unwrap();
         let user_id = params.get("user_id").and_then(|v| v.as_str()).unwrap();
         let card = params.get("card").and_then(|v| v.as_str()).unwrap();
-        let account_id = resolve_account_id(&ctx, &params);
+        let account_id = resolve_account_id(&ctx, &params)?;
 
         let request = ApiRequest::set_group_card(group_id, user_id, card, None);
-        let response =
-            call_api(&ctx.config.channels.napcat, account_id.as_deref(), request).await?;
+        let response = call_api(&ctx.config, account_id.as_deref(), request).await?;
 
         if !response.is_success() {
             return Err(Error::Tool(format!(
@@ -867,11 +858,10 @@ impl Tool for NapcatSetGroupNameTool {
 
         let group_id = params.get("group_id").and_then(|v| v.as_str()).unwrap();
         let group_name = params.get("group_name").and_then(|v| v.as_str()).unwrap();
-        let account_id = resolve_account_id(&ctx, &params);
+        let account_id = resolve_account_id(&ctx, &params)?;
 
         let request = ApiRequest::set_group_name(group_id, group_name, None);
-        let response =
-            call_api(&ctx.config.channels.napcat, account_id.as_deref(), request).await?;
+        let response = call_api(&ctx.config, account_id.as_deref(), request).await?;
 
         if !response.is_success() {
             return Err(Error::Tool(format!(
@@ -961,11 +951,10 @@ impl Tool for NapcatSetGroupSpecialTitleTool {
             .get("special_title")
             .and_then(|v| v.as_str())
             .unwrap();
-        let account_id = resolve_account_id(&ctx, &params);
+        let account_id = resolve_account_id(&ctx, &params)?;
 
         let request = ApiRequest::set_group_special_title(group_id, user_id, special_title, None);
-        let response =
-            call_api(&ctx.config.channels.napcat, account_id.as_deref(), request).await?;
+        let response = call_api(&ctx.config, account_id.as_deref(), request).await?;
 
         if !response.is_success() {
             return Err(Error::Tool(format!(
@@ -1037,11 +1026,10 @@ impl Tool for NapcatSetGroupLeaveTool {
             .get("is_dismiss")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let account_id = resolve_account_id(&ctx, &params);
+        let account_id = resolve_account_id(&ctx, &params)?;
 
         let request = ApiRequest::set_group_leave(group_id, is_dismiss, None);
-        let response =
-            call_api(&ctx.config.channels.napcat, account_id.as_deref(), request).await?;
+        let response = call_api(&ctx.config, account_id.as_deref(), request).await?;
 
         if !response.is_success() {
             return Err(Error::Tool(format!(
@@ -1065,23 +1053,26 @@ impl Tool for NapcatSetGroupLeaveTool {
 
 /// Register all group tools into the registry.
 pub fn register_group_tools(registry: &mut crate::ToolRegistry) {
-    // Query tools
-    registry.register(std::sync::Arc::new(NapcatGetGroupListTool));
-    registry.register(std::sync::Arc::new(NapcatGetGroupInfoTool));
-    registry.register(std::sync::Arc::new(NapcatGetGroupMemberListTool));
-    registry.register(std::sync::Arc::new(NapcatGetGroupMemberInfoTool));
+    for tool in builtin_tools() {
+        registry.register(tool);
+    }
+}
 
-    // Admin tools
-    registry.register(std::sync::Arc::new(NapcatSetGroupKickTool));
-    registry.register(std::sync::Arc::new(NapcatSetGroupBanTool));
-    registry.register(std::sync::Arc::new(NapcatSetGroupWholeBanTool));
-    registry.register(std::sync::Arc::new(NapcatSetGroupAdminTool));
-
-    // Settings tools
-    registry.register(std::sync::Arc::new(NapcatSetGroupCardTool));
-    registry.register(std::sync::Arc::new(NapcatSetGroupNameTool));
-    registry.register(std::sync::Arc::new(NapcatSetGroupSpecialTitleTool));
-    registry.register(std::sync::Arc::new(NapcatSetGroupLeaveTool));
+pub(crate) fn builtin_tools() -> Vec<std::sync::Arc<dyn crate::Tool>> {
+    vec![
+        std::sync::Arc::new(NapcatGetGroupListTool),
+        std::sync::Arc::new(NapcatGetGroupInfoTool),
+        std::sync::Arc::new(NapcatGetGroupMemberListTool),
+        std::sync::Arc::new(NapcatGetGroupMemberInfoTool),
+        std::sync::Arc::new(NapcatSetGroupKickTool),
+        std::sync::Arc::new(NapcatSetGroupBanTool),
+        std::sync::Arc::new(NapcatSetGroupWholeBanTool),
+        std::sync::Arc::new(NapcatSetGroupAdminTool),
+        std::sync::Arc::new(NapcatSetGroupCardTool),
+        std::sync::Arc::new(NapcatSetGroupNameTool),
+        std::sync::Arc::new(NapcatSetGroupSpecialTitleTool),
+        std::sync::Arc::new(NapcatSetGroupLeaveTool),
+    ]
 }
 
 #[cfg(test)]
@@ -1129,12 +1120,13 @@ mod tests {
             skill_file_store: None,
             session_search: None,
             outbound_tx: None,
-            spawn_handle: None,
             capability_registry: None,
             core_evolution: None,
             event_emitter: None,
             channel_contacts_file: None,
+            channel_contacts: None,
             response_cache: None,
+            tool_results: None,
             runtime_handle: None,
             agent_identity: None,
             skill_mutex: None,

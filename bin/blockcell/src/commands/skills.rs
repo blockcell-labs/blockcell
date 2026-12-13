@@ -1,15 +1,19 @@
 use blockcell_agent::AgentRuntime;
 use blockcell_core::types::ChatMessage;
 use blockcell_core::{build_session_key, Config, InboundMessage, Paths};
+use blockcell_runtime_api::toggle_settings::ToggleSettingsOps;
 use blockcell_skills::evolution::EvolutionRecord;
-use blockcell_skills::is_builtin_tool;
 use blockcell_skills::SkillTestFixture;
-use blockcell_storage::SessionStore;
-use blockcell_tools::build_tool_registry_for_agent_config;
+use blockcell_skills::{discover_skills, load_skill_meta, SkillManager, SkillResource};
+use blockcell_storage::{toggle_settings::JsonToggleSettings, SessionStore};
 use blockcell_tools::mcp::manager::McpManager;
 use std::sync::Arc;
 
+#[cfg(test)]
+use super::agent_catalog::all_compiled_agent_plan;
+use super::agent_catalog::{build_agent_tool_registry, configured_agent_plan, ToolExecution};
 use super::memory_store::open_memory_store;
+use super::plugin_plan::AgentPluginPlan;
 
 fn skill_test_intro_note() -> &'static str {
     "SKILL.md decides when script assets run; this command only validates top-level compatibility assets and basic asset contracts."
@@ -52,7 +56,7 @@ fn prepare_skill_test_workspace(source_dir: &std::path::Path) -> anyhow::Result<
     for entry in std::fs::read_dir(source_dir)? {
         let entry = entry?;
         let path = entry.path();
-        if !path.is_dir() {
+        if !entry.file_type()?.is_dir() {
             continue;
         }
 
@@ -190,22 +194,39 @@ fn response_matches_expected_output(actual: &str, expected: Option<&str>) -> boo
     actual.to_lowercase().contains(&expected.to_lowercase())
 }
 
-async fn build_skill_test_runtime(paths: &Paths) -> anyhow::Result<AgentRuntime> {
-    let config = Config::load_or_default(paths)?;
+struct SkillCliRuntime {
+    runtime: AgentRuntime,
+    _mcp_manager: Arc<McpManager>,
+}
 
-    let provider_pool = blockcell_providers::ProviderPool::from_config(&config)?;
+async fn build_skill_cli_runtime(
+    paths: &Paths,
+    plan: &AgentPluginPlan,
+) -> anyhow::Result<SkillCliRuntime> {
+    let root_config = Config::load_or_default(paths)?;
+    let plan = plan.restricted_by_config(&root_config, "default")?;
+    let config = root_config
+        .config_for_agent("default")
+        .ok_or_else(|| anyhow::anyhow!("Missing default agent"))?;
+
+    let provider_pool = blockcell_providers::create_provider_pool(&config)?;
 
     let memory_store_handle = if let Ok(store) = open_memory_store(paths, &config) {
-        use blockcell_agent::MemoryStoreAdapter;
+        use blockcell_storage::memory_adapter::MemoryStoreAdapter;
         use std::sync::Arc;
         Some(Arc::new(MemoryStoreAdapter::new(store)) as blockcell_tools::MemoryStoreHandle)
     } else {
         None
     };
 
-    let mcp_manager = Arc::new(McpManager::load(paths).await?);
-    let tool_registry = build_tool_registry_for_agent_config(&config, Some(&mcp_manager)).await?;
-    let mut runtime = AgentRuntime::new(config, paths.clone(), provider_pool, tool_registry)?;
+    let mcp_manager = ToolExecution::Agent(&plan).load_mcp(paths).await?;
+    let tool_registry = build_agent_tool_registry(&plan, &config, Some(&mcp_manager)).await?;
+    let mut runtime = super::runtime_builder::RuntimeBuilder::from_registry(
+        &config,
+        paths,
+        &provider_pool,
+        tool_registry,
+    )?;
 
     if let Some(handle) = memory_store_handle {
         runtime.set_memory_store(handle);
@@ -213,20 +234,24 @@ async fn build_skill_test_runtime(paths: &Paths) -> anyhow::Result<AgentRuntime>
 
     runtime.init_memory_file_store()?;
 
-    Ok(runtime)
+    Ok(SkillCliRuntime {
+        runtime,
+        _mcp_manager: mcp_manager,
+    })
 }
 
 async fn run_skill_fixtures(
     skill_name: &str,
     skill_path: &std::path::Path,
     runtime_paths: &Paths,
+    plan: &AgentPluginPlan,
 ) -> anyhow::Result<FixtureSummary> {
     let fixtures = load_skill_test_fixtures(skill_path);
     if fixtures.is_empty() {
         return Ok(FixtureSummary::default());
     }
 
-    let mut runtime = build_skill_test_runtime(runtime_paths).await?;
+    let mut runtime = build_skill_cli_runtime(runtime_paths, plan).await?.runtime;
     let session_store = SessionStore::new(runtime_paths.clone());
     let mut summary = FixtureSummary {
         total: fixtures.len(),
@@ -305,7 +330,7 @@ pub async fn list(all: bool, enabled_only: bool) -> anyhow::Result<()> {
     let skills_dir = paths.skills_dir();
 
     // 将阻塞 I/O 移至 spawn_blocking，避免阻塞 Tokio 工作线程
-    let mut records: Vec<EvolutionRecord> = tokio::task::spawn_blocking(move || {
+    let mut records: Vec<EvolutionRecord> = blockcell_core::blocking::spawn_blocking(move || {
         let mut records = Vec::new();
         if records_dir.exists() {
             if let Ok(entries) = std::fs::read_dir(&records_dir) {
@@ -335,7 +360,10 @@ pub async fn list(all: bool, enabled_only: bool) -> anyhow::Result<()> {
     let mut builtin_count: usize = 0;
 
     for r in &records {
-        if is_builtin_tool(&r.skill_name) {
+        if r.skill_name == "__llm_provider__"
+            || blockcell_tools::BuiltinToolCatalog::known_tool_names()
+                .any(|name| name == r.skill_name)
+        {
             builtin_count += 1;
             if !all {
                 continue;
@@ -355,39 +383,12 @@ pub async fn list(all: bool, enabled_only: bool) -> anyhow::Result<()> {
         }
     }
 
-    // 将阻塞 I/O 移至 spawn_blocking，收集可用 skills
-    let skill_roots = [paths.builtin_skills_dir(), skills_dir.clone()];
-    let mut available_skills: Vec<(String, std::path::PathBuf)> =
-        tokio::task::spawn_blocking(move || {
-            let mut skills = std::collections::BTreeMap::new();
-            for root in skill_roots {
-                if let Ok(entries) = std::fs::read_dir(&root) {
-                    for entry in entries.flatten() {
-                        let p = entry.path();
-                        if p.is_dir()
-                            && (p.join("SKILL.rhai").exists()
-                                || p.join("SKILL.py").exists()
-                                || p.join("SKILL.md").exists())
-                        {
-                            let name = p
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or("")
-                                .to_string();
-                            skills.insert(name, p);
-                        }
-                    }
-                }
-            }
-            skills.into_iter().collect()
-        })
-        .await
-        .unwrap_or_default();
-    available_skills.sort_by(|a, b| a.0.cmp(&b.0));
-
-    // Filter by enabled if requested (skills with .disabled marker are excluded)
+    let skill_roots = [paths.builtin_skills_dir(), skills_dir];
+    let mut available_skills =
+        blockcell_core::blocking::spawn_blocking(move || discover_skills(&skill_roots)).await??;
     if enabled_only {
-        available_skills.retain(|(_, p)| !p.join(".disabled").exists());
+        let disabled = JsonToggleSettings::for_paths(&paths).disabled().skills;
+        available_skills.retain(|skill| !disabled.contains(&skill.name));
     }
 
     let available_count = available_skills.len();
@@ -405,8 +406,10 @@ pub async fn list(all: bool, enabled_only: bool) -> anyhow::Result<()> {
     if !available_skills.is_empty() {
         println!();
         println!("  📦 Available skills:");
-        for (name, path) in &available_skills {
-            let desc = read_skill_description(path);
+        for skill in &available_skills {
+            let name = &skill.name;
+            let path = &skill.path;
+            let desc = &skill.meta.description;
             if desc.is_empty() {
                 println!("    • {}", name);
             } else {
@@ -461,40 +464,26 @@ pub async fn list(all: bool, enabled_only: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Resolve user overrides before builtins, accepting only a single skill name.
-fn resolve_skill_path(paths: &Paths, name: &str) -> anyhow::Result<std::path::PathBuf> {
-    let mut components = std::path::Path::new(name).components();
-    anyhow::ensure!(
-        matches!(components.next(), Some(std::path::Component::Normal(_)))
-            && components.next().is_none(),
-        "Invalid skill name: {}",
-        name
-    );
-    let user_path = paths.skills_dir().join(name);
-    if user_path.is_dir() {
-        Ok(user_path)
-    } else {
-        Ok(paths.builtin_skills_dir().join(name))
-    }
+fn resolve_skill(paths: &Paths, name: &str) -> anyhow::Result<SkillResource> {
+    discover_skills(&[paths.builtin_skills_dir(), paths.skills_dir()])?
+        .into_iter()
+        .find(|skill| skill.name == name)
+        .ok_or_else(|| anyhow::anyhow!("Skill '{}' not found", name))
 }
 
-/// Show details for a specific skill.
 pub async fn show(name: &str) -> anyhow::Result<()> {
     let paths = Paths::new_configured();
-    let skills_dir = paths.skills_dir();
-    let skill_path = resolve_skill_path(&paths, name)?;
-
-    if !skill_path.exists() || !skill_path.is_dir() {
-        println!("❌ Skill '{}' not found in {}", name, skills_dir.display());
-        println!("  Use `blockcell skills list` to see available skills.");
-        return Ok(());
-    }
+    let skill = resolve_skill(&paths, name)?;
+    let skill_path = &skill.path;
 
     println!();
     println!("🧠 Skill: {}", name);
     println!("  Path: {}", skill_path.display());
 
-    let disabled = skill_path.join(".disabled").exists();
+    let disabled = JsonToggleSettings::for_paths(&paths)
+        .disabled_for_skill(name)
+        .skills
+        .contains(name);
     println!(
         "  Status: {}",
         if disabled {
@@ -504,16 +493,10 @@ pub async fn show(name: &str) -> anyhow::Result<()> {
         }
     );
 
-    let meta_path = skill_path.join("meta.yaml");
-    if meta_path.exists() {
-        println!();
-        println!("  meta.yaml:");
-        let content = tokio::fs::read_to_string(&meta_path)
-            .await
-            .unwrap_or_default();
-        for line in content.lines().take(30) {
-            println!("    {}", line);
-        }
+    println!("  ID: {}", skill.id);
+    println!("  Metadata:");
+    for line in serde_yaml::to_string(&skill.meta)?.lines().take(30) {
+        println!("    {}", line);
     }
 
     if skill_path.join("SKILL.rhai").exists() {
@@ -532,7 +515,7 @@ pub async fn show(name: &str) -> anyhow::Result<()> {
     // 将阻塞 I/O 移至 spawn_blocking，加载进化记录
     let records_dir = paths.workspace().join("evolution_records");
     let name_clone = name.to_string();
-    let mut records: Vec<EvolutionRecord> = tokio::task::spawn_blocking(move || {
+    let mut records: Vec<EvolutionRecord> = blockcell_core::blocking::spawn_blocking(move || {
         let mut records = Vec::new();
         if records_dir.exists() {
             if let Ok(entries) = std::fs::read_dir(&records_dir) {
@@ -572,31 +555,36 @@ pub async fn show(name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Enable or disable a skill by creating/removing a .disabled marker.
 pub async fn set_enabled(name: &str, enable: bool) -> anyhow::Result<()> {
     let paths = Paths::new_configured();
-    let skill_path = resolve_skill_path(&paths, name)?;
+    resolve_skill(&paths, name)?;
 
-    if !skill_path.exists() || !skill_path.is_dir() {
-        println!("❌ Skill '{}' not found.", name);
-        return Ok(());
-    }
-
-    let marker = skill_path.join(".disabled");
+    JsonToggleSettings::for_paths(&paths)
+        .set_skill_enabled(name, enable)
+        .await?;
     if enable {
-        if marker.exists() {
-            tokio::fs::remove_file(&marker).await?;
-            println!("✅ Skill '{}' enabled.", name);
-        } else {
-            println!("  Skill '{}' is already enabled.", name);
-        }
-    } else if !marker.exists() {
-        tokio::fs::write(&marker, "").await?;
-        println!("⏸  Skill '{}' disabled.", name);
+        println!("✅ Skill '{}' enabled.", name);
     } else {
-        println!("  Skill '{}' is already disabled.", name);
+        println!("⏸  Skill '{}' disabled.", name);
     }
     Ok(())
+}
+
+pub(super) fn selected_skill_manager(
+    config: &Config,
+    registry: &blockcell_tools::ToolRegistry,
+    disabled: std::collections::HashSet<String>,
+) -> SkillManager {
+    let mut manager = SkillManager::new();
+    manager.set_openclaw_skill_enabled(config.openclaw_skill_enabled);
+    manager.sync_skill_tools(blockcell_agent::runtime::skill_tool_snapshot(
+        &blockcell_tools::runtime_adapter::LocalToolRuntime,
+        config,
+        Some("default"),
+        registry,
+        disabled,
+    ));
+    manager
 }
 
 /// Hot-reload: report skill count (actual reload happens at agent startup).
@@ -618,23 +606,17 @@ pub async fn reload() -> anyhow::Result<()> {
         }
     }
 
-    let mut manager = blockcell_skills::SkillManager::new();
-    manager.set_openclaw_skill_enabled(Config::load_or_default(&paths)?.openclaw_skill_enabled);
+    let root = Config::load_or_default(&paths)?;
+    let plan = configured_agent_plan(&root, "default")?;
+    let config = root
+        .config_for_agent("default")
+        .ok_or_else(|| anyhow::anyhow!("Missing default agent"))?;
+    let mcp = ToolExecution::Agent(&plan).load_mcp(&paths).await?;
+    let registry = build_agent_tool_registry(&plan, &config, Some(&mcp)).await?;
+    let settings = JsonToggleSettings::for_paths(&paths).disabled();
+    let mut manager = selected_skill_manager(&config, &registry, settings.tools);
     manager.load_from_paths(&paths)?;
-    let disabled = std::fs::read_to_string(paths.toggles_file())
-        .ok()
-        .and_then(|content| serde_json::from_str::<serde_json::Value>(&content).ok())
-        .and_then(|value| {
-            value
-                .get("skills")
-                .and_then(serde_json::Value::as_object)
-                .cloned()
-        })
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|(_, enabled)| *enabled == false)
-        .map(|(name, _)| name)
-        .collect();
+    let disabled = settings.skills;
     let index = blockcell_agent::skill_index::SkillIndex::from_manager(&manager, &disabled);
     let count = index.entries().len();
 
@@ -711,31 +693,17 @@ pub async fn forget(skill_name: &str) -> anyhow::Result<()> {
 
 /// Learn a new skill by sending a request to the agent.
 pub async fn learn(description: &str) -> anyhow::Result<()> {
+    let config = Config::load_or_default(&Paths::new_configured())?;
+    let plan = configured_agent_plan(&config, "default")?;
+    learn_with_plan(description, &plan).await
+}
+
+pub(super) async fn learn_with_plan(
+    description: &str,
+    plan: &AgentPluginPlan,
+) -> anyhow::Result<()> {
     let paths = Paths::new_configured();
-    let config = Config::load_or_default(&paths)?;
-
-    // Create provider pool using shared multi-provider dispatch
-    let provider_pool = blockcell_providers::ProviderPool::from_config(&config)?;
-
-    // Optionally wire up memory store
-    let memory_store_handle = if let Ok(store) = open_memory_store(&paths, &config) {
-        use blockcell_agent::MemoryStoreAdapter;
-        use std::sync::Arc;
-        Some(Arc::new(MemoryStoreAdapter::new(store)) as blockcell_tools::MemoryStoreHandle)
-    } else {
-        None
-    };
-
-    // Create runtime
-    let mcp_manager = Arc::new(McpManager::load(&paths).await?);
-    let tool_registry = build_tool_registry_for_agent_config(&config, Some(&mcp_manager)).await?;
-    let mut runtime = AgentRuntime::new(config, paths.clone(), provider_pool, tool_registry)?;
-
-    if let Some(handle) = memory_store_handle {
-        runtime.set_memory_store(handle);
-    }
-
-    runtime.init_memory_file_store()?;
+    let mut skill_cli = build_skill_cli_runtime(&paths, plan).await?;
 
     println!("🔄 Learning skill: {}", description);
     println!();
@@ -758,13 +726,20 @@ pub async fn learn(description: &str) -> anyhow::Result<()> {
         timestamp_ms: chrono::Utc::now().timestamp_millis(),
     };
 
-    let response = runtime.process_message(inbound).await?;
+    let response = skill_cli.runtime.process_message(inbound).await?;
     println!("{}", response);
     Ok(())
 }
 
 /// Install a skill from the Community Hub.
 pub async fn install(name: &str, version: Option<String>) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !name.is_empty()
+            && !name.starts_with('.')
+            && !name.contains(['/', '\\', ':'])
+            && name.trim() == name,
+        "Invalid skill name: {name}"
+    );
     let paths = Paths::new_configured();
     let config = Config::load_or_default(&paths)?;
 
@@ -902,44 +877,24 @@ pub async fn test(path: &str, input: Option<String>, verbose: bool) -> anyhow::R
     let mut pass = 0usize;
     let mut fail = 0usize;
 
-    // ── Step 1: meta.yaml ────────────────────────────────────────────────────
-    let meta_path = skill_path.join("meta.yaml");
-    print!("  [1/3] meta.yaml          ");
-    if !meta_path.exists() {
-        println!("❌ MISSING");
-        fail += 1;
-    } else {
-        let meta_str = std::fs::read_to_string(&meta_path)?;
-        match serde_yaml::from_str::<serde_json::Value>(&meta_str) {
-            Ok(meta) => {
-                let required = ["name", "description"];
-                let missing: Vec<&str> = required
-                    .iter()
-                    .filter(|key| {
-                        meta.get(**key)
-                            .and_then(|value| value.as_str())
-                            .map(|value| value.trim().is_empty())
-                            .unwrap_or(true)
-                    })
-                    .copied()
-                    .collect();
-                if missing.is_empty() {
-                    println!("✅ OK");
-                    pass += 1;
-                    if verbose {
-                        for line in meta_str.lines().take(8) {
-                            println!("            {}", line);
-                        }
-                    }
-                } else {
-                    println!("❌ Missing required fields: {}", missing.join(", "));
-                    fail += 1;
+    print!("  [1/3] Metadata           ");
+    match load_skill_meta(skill_path) {
+        Ok(meta) if !meta.description.trim().is_empty() => {
+            println!("✅ OK");
+            pass += 1;
+            if verbose {
+                for line in serde_yaml::to_string(&meta)?.lines().take(8) {
+                    println!("            {}", line);
                 }
             }
-            Err(err) => {
-                println!("❌ Invalid YAML: {}", err);
-                fail += 1;
-            }
+        }
+        Ok(_) => {
+            println!("❌ Missing description");
+            fail += 1;
+        }
+        Err(error) => {
+            println!("❌ Invalid metadata: {error}");
+            fail += 1;
         }
     }
 
@@ -1346,6 +1301,17 @@ fn python_syntax_check(py_path: &std::path::Path) -> std::result::Result<(), Str
 
 /// Batch-test all skills under a directory.
 pub async fn test_all(dir: &str, input: Option<String>, verbose: bool) -> anyhow::Result<()> {
+    let config = Config::load_or_default(&Paths::new_configured())?;
+    let plan = configured_agent_plan(&config, "default")?;
+    test_all_with_plan(dir, input, verbose, &plan).await
+}
+
+pub(super) async fn test_all_with_plan(
+    dir: &str,
+    input: Option<String>,
+    verbose: bool,
+    plan: &AgentPluginPlan,
+) -> anyhow::Result<()> {
     let base = std::path::Path::new(dir);
     if !base.exists() || !base.is_dir() {
         anyhow::bail!("Directory not found: {}", dir);
@@ -1353,16 +1319,7 @@ pub async fn test_all(dir: &str, input: Option<String>, verbose: bool) -> anyhow
 
     let runtime_paths = prepare_skill_test_workspace(base)?;
 
-    let entries: Vec<_> = std::fs::read_dir(base)?
-        .flatten()
-        .filter(|e| {
-            let p = e.path();
-            p.is_dir()
-                && (p.join("SKILL.rhai").exists()
-                    || p.join("SKILL.py").exists()
-                    || p.join("meta.yaml").exists())
-        })
-        .collect();
+    let entries = discover_skills(&[base.to_path_buf()])?;
 
     if entries.is_empty() {
         println!("No skill directories found in: {}", dir);
@@ -1381,11 +1338,8 @@ pub async fn test_all(dir: &str, input: Option<String>, verbose: bool) -> anyhow
     println!("{}", "─".repeat(60));
 
     for entry in &entries {
-        let skill_path = entry.path();
-        let name = skill_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("?");
+        let skill_path = &entry.path;
+        let name = entry.name.as_str();
 
         // Run test and capture whether the top-level compatibility assets still validate
         let result = test(skill_path.to_str().unwrap_or(""), input.clone(), verbose).await;
@@ -1414,7 +1368,7 @@ pub async fn test_all(dir: &str, input: Option<String>, verbose: bool) -> anyhow
                     record_failed_skill(&mut failed_names, name);
                 }
 
-                match run_skill_fixtures(name, &skill_path, &runtime_paths).await {
+                match run_skill_fixtures(name, skill_path, &runtime_paths, plan).await {
                     Ok(summary) => {
                         fixture_total += summary.total;
                         fixture_passed += summary.passed;
@@ -1483,34 +1437,6 @@ fn status_desc(s: &str) -> &'static str {
 }
 
 /// Read a skill's description from meta.yaml or meta.json (first `description:` line).
-fn read_skill_description(skill_dir: &std::path::Path) -> String {
-    // Try meta.yaml
-    let yaml = skill_dir.join("meta.yaml");
-    if yaml.exists() {
-        if let Ok(content) = std::fs::read_to_string(&yaml) {
-            for line in content.lines() {
-                if let Some(val) = line.strip_prefix("description:") {
-                    return val.trim().trim_matches('"').to_string();
-                }
-            }
-        }
-    }
-    // Try meta.json
-    let json = skill_dir.join("meta.json");
-    if json.exists() {
-        if let Ok(content) = std::fs::read_to_string(&json) {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&content) {
-                return v
-                    .get("description")
-                    .and_then(|d| d.as_str())
-                    .unwrap_or("")
-                    .to_string();
-            }
-        }
-    }
-    String::new()
-}
-
 fn format_ts(ts: i64) -> String {
     use chrono::{Local, TimeZone};
     match Local.timestamp_opt(ts, 0) {
@@ -1522,6 +1448,47 @@ fn format_ts(ts: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skill_cli_resolves_named_overrides_without_path_fallback() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let paths = Paths::with_base(directory.path().to_owned());
+        let builtin = paths.managed_builtin_skills_dir().join("canonical");
+        let selected = paths.skills_dir().join("pack/alias");
+        std::fs::create_dir_all(&builtin)?;
+        std::fs::create_dir_all(&selected)?;
+        std::fs::write(builtin.join("SKILL.md"), "builtin")?;
+        std::fs::write(selected.join("meta.json"), r#"{"name":"canonical"}"#)?;
+        let resource = resolve_skill(&paths, "canonical")?;
+        assert_eq!(resource.path, selected);
+        assert_eq!(resource.id, "pack/alias");
+        assert!(resolve_skill(&paths, "alias").is_err());
+        assert!(resolve_skill(&paths, "../canonical").is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn skill_cli_runtime_rejects_malformed_mcp_at_the_supplied_root() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let paths = Paths::with_base(directory.path().to_owned());
+        std::fs::write(
+            paths.config_file(),
+            r#"{"agents":{"defaults":{"provider":"fixture","model":"primary"}},"providers":{"fixture":{"apiKey":"fixture","apiBase":"http://127.0.0.1:1/v1","proxy":""}}}"#,
+        )?;
+        std::fs::write(paths.mcp_config_file(), "not valid JSON")?;
+        let plan = all_compiled_agent_plan("default")?;
+        let error = build_skill_cli_runtime(&paths, &plan)
+            .await
+            .err()
+            .expect("invalid MCP config must fail startup");
+        assert!(
+            error
+                .to_string()
+                .contains(&paths.mcp_config_file().display().to_string()),
+            "{error}"
+        );
+        Ok(())
+    }
 
     #[test]
     fn test_skill_test_describes_rhai_as_skill_md_driven_asset() {

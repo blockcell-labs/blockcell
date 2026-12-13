@@ -11,8 +11,8 @@ use blockcell_core::types::ChatMessage;
 use serde_json::Value;
 use std::collections::HashSet;
 
-use crate::memory_event;
-use crate::token::estimate_tokens;
+use blockcell_memory::memory_event;
+use blockcell_memory::token::estimate_tokens;
 
 /// 历史分析结果
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -340,17 +340,20 @@ fn maybe_clear_tool_result(message: &ChatMessage, clear_set: &HashSet<String>) -
         if clear_set.contains(tool_call_id) {
             // 检查是否包含持久化输出标签，如果包含则保留最小存根
             if let Some(content) = message.content.as_str() {
-                if let Some(start) = content.find(crate::response_cache::PERSISTED_OUTPUT_TAG) {
+                if let Some(start) =
+                    content.find(blockcell_memory::response_cache::PERSISTED_OUTPUT_TAG)
+                {
                     // 从起始标签之后搜索闭合标签，避免找到起始标签之前的闭合标签
-                    let after_start = start + crate::response_cache::PERSISTED_OUTPUT_TAG.len();
+                    let after_start =
+                        start + blockcell_memory::response_cache::PERSISTED_OUTPUT_TAG.len();
                     if let Some(end) = content[after_start..]
-                        .find(crate::response_cache::PERSISTED_OUTPUT_CLOSING_TAG)
+                        .find(blockcell_memory::response_cache::PERSISTED_OUTPUT_CLOSING_TAG)
                     {
                         let end = after_start + end;
                         let mut cleared = message.clone();
                         cleared.content = Value::String(
                             content[start
-                                ..end + crate::response_cache::PERSISTED_OUTPUT_CLOSING_TAG.len()]
+                                ..end + blockcell_memory::response_cache::PERSISTED_OUTPUT_CLOSING_TAG.len()]
                                 .to_string(),
                         );
                         return cleared;
@@ -359,8 +362,9 @@ fn maybe_clear_tool_result(message: &ChatMessage, clear_set: &HashSet<String>) -
             }
 
             let mut cleared = message.clone();
-            cleared.content =
-                Value::String(crate::response_cache::TIME_BASED_MC_CLEARED_MESSAGE.to_string());
+            cleared.content = Value::String(
+                blockcell_memory::response_cache::TIME_BASED_MC_CLEARED_MESSAGE.to_string(),
+            );
             return cleared;
         }
     }

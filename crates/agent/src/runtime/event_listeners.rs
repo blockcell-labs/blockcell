@@ -1,14 +1,68 @@
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
-use blockcell_storage::{NewSessionEvent, SessionEventKind, SessionEventWriter};
+use blockcell_runtime_api::session_event::{NewSessionEvent, SessionEventKind, SessionEventWriter};
 use tokio::sync::broadcast;
 
-use crate::runtime_kernel::{
-    AgentEvent, AgentEventContext, AgentEventListener, EventClass, EventDecision, ListenerSpec,
-};
+use crate::runtime_kernel::{AgentEvent, AgentEventContext, AgentEventObserver, EventClass};
 
 pub(crate) type EventTxSlot = Arc<RwLock<Option<broadcast::Sender<String>>>>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    #[tokio::test]
+    async fn stream_starts_only_admitted_calls_and_masks_both_payloads() {
+        let (tx, mut rx) = broadcast::channel(4);
+        let listener = WsToolEventListener::new(Arc::new(RwLock::new(Some(tx))));
+        let ctx = AgentEventContext {
+            agent_id: "ops".into(),
+            session_id: "cli:1".into(),
+            turn_id: Some("turn".into()),
+            step: Some(3),
+            ..Default::default()
+        };
+        let mut call = AgentEvent::ToolCall {
+            tool_name: "test".into(),
+            call_id: "c1".into(),
+            arguments: json!({"password":"secret"}),
+            environment: Default::default(),
+            admitted: false,
+        };
+        listener.observe(&ctx, &call).await.unwrap();
+        assert!(rx.try_recv().is_err());
+        assert_eq!(session_events_for(&call)[0].1["admitted"], false);
+        if let AgentEvent::ToolCall { admitted, .. } = &mut call {
+            *admitted = true;
+        }
+        let mut result = AgentEvent::ToolResult {
+            tool_name: "test".into(),
+            call_id: "c1".into(),
+            result: json!({"nested":[{"password":"secret"}]}),
+            duration_ms: 2,
+            outcome: blockcell_core::ToolOutcome::Succeeded,
+            idempotency: blockcell_core::Idempotency::Required,
+        };
+        for event in [&mut call, &mut result] {
+            listener.observe(&ctx, event).await.unwrap();
+            let raw = rx.try_recv().unwrap();
+            let payload: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(payload["turn_id"], "turn");
+            assert_eq!(payload["step"], 3);
+            assert_eq!(payload["session_id"], "cli:1");
+            assert!(!raw.contains("secret"));
+            assert!(!session_events_for(event)[0]
+                .1
+                .to_string()
+                .contains("secret"));
+        }
+        assert!(
+            matches!(call, AgentEvent::ToolCall { arguments, .. } if arguments["password"] == "secret")
+        );
+    }
+}
 
 /// 将工具生命周期事件转发给 WebSocket 客户端（`tool_call_start` / `tool_call_result`）。
 ///
@@ -24,26 +78,31 @@ impl WsToolEventListener {
 }
 
 #[async_trait]
-impl AgentEventListener for WsToolEventListener {
-    fn spec(&self) -> ListenerSpec {
-        ListenerSpec::new("ws_tool_events").priority(i32::MAX)
-    }
-
-    async fn handle(
+impl AgentEventObserver for WsToolEventListener {
+    async fn observe(
         &self,
         ctx: &AgentEventContext,
-        event: &mut AgentEvent,
-    ) -> blockcell_core::Result<EventDecision> {
-        let payload = match event {
-            AgentEvent::ToolPreExecute {
+        event: &AgentEvent,
+    ) -> blockcell_core::Result<()> {
+        let Some(tx) = self
+            .event_tx
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        else {
+            return Ok(());
+        };
+        if tx.receiver_count() == 0 {
+            return Ok(());
+        }
+        let mut payload = match event {
+            AgentEvent::ToolCall {
+                admitted: true,
+                environment,
                 tool_name,
                 call_id,
                 arguments,
             } => {
-                // 凭据类参数（password/api_key/Authorization 头）不能明文进
-                // dashboard 事件流；与 storage audit 同口径掩码。
-                let mut masked = arguments.clone();
-                blockcell_core::config::mask_secret_values(&mut masked);
                 serde_json::json!({
                     "type": "tool_call_start",
                     "channel": ctx.channel,
@@ -52,7 +111,8 @@ impl AgentEventListener for WsToolEventListener {
                     "task_id": "",
                     "tool": tool_name,
                     "call_id": call_id,
-                    "params": masked,
+                    "params": arguments,
+                    "environment": environment.as_str(),
                 })
             }
             AgentEvent::ToolResult {
@@ -75,17 +135,14 @@ impl AgentEventListener for WsToolEventListener {
                 "outcome": outcome,
                 "duration_ms": duration_ms,
             }),
-            _ => return Ok(EventDecision::Continue),
+            _ => return Ok(()),
         };
-        if let Some(tx) = self
-            .event_tx
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_ref()
-        {
-            let _ = tx.send(payload.to_string());
-        }
-        Ok(EventDecision::Continue)
+        blockcell_core::config::mask_secret_values(&mut payload);
+        payload["session_id"] = serde_json::json!(ctx.session_id);
+        payload["turn_id"] = serde_json::json!(ctx.turn_id);
+        payload["step"] = serde_json::json!(ctx.step);
+        let _ = tx.send(payload.to_string());
+        Ok(())
     }
 }
 
@@ -105,7 +162,7 @@ impl SessionEventRecorder {
 
 fn session_events_for(event: &AgentEvent) -> Vec<(SessionEventKind, serde_json::Value)> {
     use serde_json::json;
-    match event {
+    let mut events = match event {
         AgentEvent::TurnStart {
             user_input,
             is_new_session,
@@ -207,6 +264,7 @@ fn session_events_for(event: &AgentEvent) -> Vec<(SessionEventKind, serde_json::
             json!({ "content": content, "tool_calls": tool_calls, "error": error }),
         )],
         AgentEvent::ToolCall {
+            admitted,
             tool_name,
             call_id,
             arguments,
@@ -214,6 +272,7 @@ fn session_events_for(event: &AgentEvent) -> Vec<(SessionEventKind, serde_json::
         } => vec![(
             SessionEventKind::ToolCall,
             json!({
+                "admitted": admitted,
                 "tool": tool_name,
                 "call_id": call_id,
                 "arguments": arguments,
@@ -303,22 +362,30 @@ fn session_events_for(event: &AgentEvent) -> Vec<(SessionEventKind, serde_json::
             }),
         )],
         _ => Vec::new(),
+    };
+    for (kind, payload) in &mut events {
+        match kind {
+            SessionEventKind::ToolCall | SessionEventKind::ToolResult => {
+                blockcell_core::config::mask_secret_values(payload)
+            }
+            SessionEventKind::ModelResponse => {
+                blockcell_core::config::mask_secret_values(&mut payload["tool_calls"])
+            }
+            _ => {}
+        }
     }
+    events
 }
 
 #[async_trait]
-impl AgentEventListener for SessionEventRecorder {
-    fn spec(&self) -> ListenerSpec {
-        ListenerSpec::new("session_event_log").priority(i32::MAX - 1)
-    }
-
-    async fn handle(
+impl AgentEventObserver for SessionEventRecorder {
+    async fn observe(
         &self,
         ctx: &AgentEventContext,
-        event: &mut AgentEvent,
-    ) -> blockcell_core::Result<EventDecision> {
+        event: &AgentEvent,
+    ) -> blockcell_core::Result<()> {
         if event.class() != EventClass::Durable || ctx.session_id.is_empty() {
-            return Ok(EventDecision::Continue);
+            return Ok(());
         }
         let events: Vec<NewSessionEvent> = session_events_for(event)
             .into_iter()
@@ -330,17 +397,17 @@ impl AgentEventListener for SessionEventRecorder {
             })
             .collect();
         if events.is_empty() {
-            return Ok(EventDecision::Continue);
+            return Ok(());
         }
         let writer = Arc::clone(&self.writer);
         let session_id = ctx.session_id.clone();
-        tokio::task::spawn_blocking(move || {
+        blockcell_core::blocking::spawn_blocking(move || {
             events
                 .into_iter()
                 .try_for_each(|event| writer.append(&session_id, event).map(|_| ()))
         })
         .await
         .map_err(|error| blockcell_core::Error::Storage(error.to_string()))??;
-        Ok(EventDecision::Continue)
+        Ok(())
     }
 }

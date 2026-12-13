@@ -6,201 +6,16 @@
 
 use blockcell_core::{Config, InboundMessage};
 
-pub(super) const EXTERNAL_CHANNELS: [&str; 11] = [
-    "telegram", "whatsapp", "feishu", "slack", "discord", "dingtalk", "wecom", "lark", "qq",
-    "napcat", "weixin",
-];
+use blockcell_channels::account::{
+    enabled_account_ids as enabled_channel_account_ids,
+    known_account_ids as known_channel_account_ids,
+};
 
-pub(super) fn known_channel_account_ids(config: &Config, channel: &str) -> Vec<String> {
-    let mut ids = match channel {
-        "telegram" => config
-            .channels
-            .telegram
-            .accounts
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>(),
-        "whatsapp" => config
-            .channels
-            .whatsapp
-            .accounts
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>(),
-        "feishu" => config
-            .channels
-            .feishu
-            .accounts
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>(),
-        "slack" => config
-            .channels
-            .slack
-            .accounts
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>(),
-        "discord" => config
-            .channels
-            .discord
-            .accounts
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>(),
-        "dingtalk" => config
-            .channels
-            .dingtalk
-            .accounts
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>(),
-        "wecom" => config
-            .channels
-            .wecom
-            .accounts
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>(),
-        "lark" => config
-            .channels
-            .lark
-            .accounts
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>(),
-        "weixin" => config
-            .channels
-            .weixin
-            .accounts
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>(),
-        "qq" => config
-            .channels
-            .qq
-            .accounts
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>(),
-        "napcat" => config
-            .channels
-            .napcat
-            .accounts
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>(),
-        _ => Vec::new(),
-    };
-    ids.sort();
-    ids
-}
-
-pub(super) fn enabled_channel_account_ids(config: &Config, channel: &str) -> Vec<String> {
-    let mut ids = match channel {
-        "telegram" => config
-            .channels
-            .telegram
-            .accounts
-            .iter()
-            .filter(|(_, account)| account.enabled && !account.token.trim().is_empty())
-            .map(|(account_id, _)| account_id.clone())
-            .collect::<Vec<_>>(),
-        "whatsapp" => config
-            .channels
-            .whatsapp
-            .accounts
-            .iter()
-            .filter(|(_, account)| account.enabled && !account.bridge_url.trim().is_empty())
-            .map(|(account_id, _)| account_id.clone())
-            .collect::<Vec<_>>(),
-        "feishu" => config
-            .channels
-            .feishu
-            .accounts
-            .iter()
-            .filter(|(_, account)| account.enabled && !account.app_id.trim().is_empty())
-            .map(|(account_id, _)| account_id.clone())
-            .collect::<Vec<_>>(),
-        "slack" => config
-            .channels
-            .slack
-            .accounts
-            .iter()
-            .filter(|(_, account)| account.enabled && !account.bot_token.trim().is_empty())
-            .map(|(account_id, _)| account_id.clone())
-            .collect::<Vec<_>>(),
-        "discord" => config
-            .channels
-            .discord
-            .accounts
-            .iter()
-            .filter(|(_, account)| account.enabled && !account.bot_token.trim().is_empty())
-            .map(|(account_id, _)| account_id.clone())
-            .collect::<Vec<_>>(),
-        "dingtalk" => config
-            .channels
-            .dingtalk
-            .accounts
-            .iter()
-            .filter(|(_, account)| account.enabled && !account.app_key.trim().is_empty())
-            .map(|(account_id, _)| account_id.clone())
-            .collect::<Vec<_>>(),
-        "wecom" => config
-            .channels
-            .wecom
-            .accounts
-            .iter()
-            .filter(|(_, account)| account.enabled && !account.corp_id.trim().is_empty())
-            .map(|(account_id, _)| account_id.clone())
-            .collect::<Vec<_>>(),
-        "lark" => config
-            .channels
-            .lark
-            .accounts
-            .iter()
-            .filter(|(_, account)| account.enabled && !account.app_id.trim().is_empty())
-            .map(|(account_id, _)| account_id.clone())
-            .collect::<Vec<_>>(),
-        "weixin" => config
-            .channels
-            .weixin
-            .accounts
-            .iter()
-            .filter(|(_, account)| account.enabled && !account.token.trim().is_empty())
-            .map(|(account_id, _)| account_id.clone())
-            .collect::<Vec<_>>(),
-        "qq" => config
-            .channels
-            .qq
-            .accounts
-            .iter()
-            .filter(|(_, account)| account.enabled && !account.app_id.trim().is_empty())
-            .map(|(account_id, _)| account_id.clone())
-            .collect::<Vec<_>>(),
-        "napcat" => config
-            .channels
-            .napcat
-            .accounts
-            .iter()
-            .filter(|(_, account)| {
-                account.enabled
-                    && account
-                        .ws_url
-                        .as_ref()
-                        .map(|s| !s.trim().is_empty())
-                        .unwrap_or(false)
-            })
-            .map(|(account_id, _)| account_id.clone())
-            .collect::<Vec<_>>(),
-        _ => Vec::new(),
-    };
-    ids.sort();
-    ids
-}
-
-pub(super) fn validate_channel_owner_bindings(config: &Config) -> anyhow::Result<()> {
-    for channel in EXTERNAL_CHANNELS {
+pub(super) fn validate_channel_owner_bindings(
+    config: &Config,
+    selected: &[&str],
+) -> anyhow::Result<()> {
+    for &channel in blockcell_channels::CHANNEL_NAMES {
         let account_owner_bindings = config.channel_account_owners.get(channel);
         let known_account_ids = known_channel_account_ids(config, channel);
 
@@ -239,7 +54,9 @@ pub(super) fn validate_channel_owner_bindings(config: &Config) -> anyhow::Result
             }
         }
 
-        if !config.is_external_channel_enabled(channel) {
+        if !selected.contains(&channel)
+            || !blockcell_channels::account::channel_enabled(config, channel)
+        {
             continue;
         }
 

@@ -9,7 +9,7 @@ fn parse_env_pairs(env_pairs: &[String]) -> anyhow::Result<BTreeMap<String, Stri
     let mut env = BTreeMap::new();
     for pair in env_pairs {
         let Some((key, value)) = pair.split_once('=') else {
-            bail!("Invalid --env '{}', expected KEY=VALUE", pair);
+            bail!("Invalid --env, expected KEY=VALUE");
         };
         let key = key.trim();
         if key.is_empty() {
@@ -161,20 +161,10 @@ fn build_template(
 }
 
 fn validate_server_name(name: &str) -> anyhow::Result<&str> {
-    let trimmed = name.trim();
-    if trimmed.is_empty() || trimmed != name || matches!(trimmed, "." | "..") {
-        bail!("Invalid MCP server name '{}'", name);
+    if !blockcell_core::mcp_config::valid_mcp_server_name(name) {
+        bail!("Invalid MCP server name: use a file-safe name without '__' or a trailing '_'");
     }
-    if trimmed
-        .chars()
-        .any(|ch| ch == '/' || ch == '\\' || ch.is_control())
-    {
-        bail!(
-            "Invalid MCP server name '{}': use a single file-safe name",
-            name
-        );
-    }
-    Ok(trimmed)
+    Ok(name)
 }
 
 fn server_file_path(paths: &Paths, name: &str) -> anyhow::Result<PathBuf> {
@@ -262,7 +252,11 @@ pub async fn show(name: &str) -> anyhow::Result<()> {
         println!("  source: {}", source);
     }
     println!();
-    println!("{}", serde_json::to_string_pretty(server)?);
+    let mut redacted = server.clone();
+    for value in redacted.env.values_mut().chain(redacted.args.iter_mut()) {
+        *value = "[redacted]".into();
+    }
+    println!("{}", serde_json::to_string_pretty(&redacted)?);
     Ok(())
 }
 

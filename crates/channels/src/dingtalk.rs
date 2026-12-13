@@ -156,21 +156,15 @@ pub struct DingTalkChannel {
     #[allow(dead_code)]
     token_cache: Arc<tokio::sync::Mutex<CachedToken>>,
     dedup_cache: Arc<tokio::sync::Mutex<DedupCache>>,
-    /// 媒体文件下载目录，在 new() 中从 BLOCKCELL_WORKSPACE 环境变量解析并缓存
     media_dir: PathBuf,
 }
 
 impl DingTalkChannel {
-    pub fn new(config: Config, inbound_tx: mpsc::Sender<InboundMessage>) -> Self {
-        // 从 BLOCKCELL_WORKSPACE 环境变量读取 media 目录，支持自定义 workspace
-        let media_dir = std::env::var("BLOCKCELL_WORKSPACE")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| {
-                dirs::home_dir()
-                    .map(|h| h.join(".blockcell").join("workspace"))
-                    .unwrap_or_else(|| PathBuf::from(".blockcell/workspace"))
-            })
-            .join("media");
+    pub fn new(
+        config: Config,
+        inbound_tx: mpsc::Sender<InboundMessage>,
+        media_dir: std::path::PathBuf,
+    ) -> Self {
         let _ = std::fs::create_dir_all(&media_dir);
         Self {
             config,

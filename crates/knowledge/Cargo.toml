@@ -1,0 +1,17 @@
+[package]
+name = "blockcell-knowledge"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+blockcell-core = { path = "../core" }
+blockcell-memory = { path = "../memory" }
+blockcell-runtime-api = { path = "../runtime-api" }
+serde_json.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-use crate::{Tool, ToolContext, ToolSchema};
+use crate::{Tool, ToolContext, ToolRegistry, ToolSchema};
 
 /// Persistent alert rule store — saved to workspace/alerts/rules.json
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -288,7 +288,22 @@ impl Tool for AlertRuleTool {
         Ok(())
     }
 
-    async fn execute(&self, ctx: ToolContext, params: Value) -> Result<Value> {
+    async fn execute(&self, _ctx: ToolContext, _params: Value) -> Result<Value> {
+        Err(Error::Tool(
+            "alert_rule requires a bound tool catalog".into(),
+        ))
+    }
+
+    async fn execute_in_catalog(
+        &self,
+        ctx: ToolContext,
+        params: Value,
+        catalog: blockcell_tool_api::ToolCatalog,
+    ) -> Result<Value> {
+        let catalog = catalog
+            .downcast_ref::<crate::BuiltinToolCatalog>()
+            .cloned()
+            .ok_or_else(|| blockcell_core::Error::Tool("Foreign tool catalog binding".into()))?;
         let action = params["action"].as_str().unwrap();
 
         match action {
@@ -296,14 +311,14 @@ impl Tool for AlertRuleTool {
                 // 使用 ctx.base + ctx.workspace 重建完整的 Paths，
                 // 确保 alert 规则存储在配置的 workspace 下（而非默认路径）。
                 let paths = Paths::with_base_and_workspace(ctx.base.clone(), ctx.workspace.clone());
-                action_evaluate(&paths, &ctx, &params).await
+                action_evaluate(&paths, &ctx, &params, catalog).await
             }
             _ => {
                 let p = params.clone();
                 let a = action.to_string();
                 let base = ctx.base.clone();
                 let workspace = ctx.workspace.clone();
-                tokio::task::spawn_blocking(move || {
+                blockcell_core::blocking::spawn_blocking(move || {
                     // 使用 ctx.base + ctx.workspace 重建完整的 Paths，
                     // 确保 alert 规则存储在配置的 workspace 下（而非默认路径）。
                     let paths = Paths::with_base_and_workspace(base, workspace);
@@ -551,12 +566,43 @@ fn action_delete(paths: &Paths, params: &Value) -> Result<Value> {
 async fn run_store_io<T: Send + 'static>(
     f: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
-    tokio::task::spawn_blocking(f)
+    blockcell_core::blocking::spawn_blocking(f)
         .await
         .map_err(|e| Error::Tool(format!("Alert store task failed: {}", e)))?
 }
 
-async fn action_evaluate(paths: &Paths, ctx: &ToolContext, params: &Value) -> Result<Value> {
+async fn execute_alert_tool(
+    registry: &ToolRegistry,
+    ctx: &ToolContext,
+    name: &str,
+    params: Value,
+) -> Result<Value> {
+    if matches!(name, "alert_rule" | "exec_skill_script") {
+        return Err(Error::PermissionDenied(format!(
+            "Nested alert call to '{name}' is not supported"
+        )));
+    }
+    let call = registry.prepare_execution(name, ctx.clone(), params)?;
+    let guard = crate::tool_guard::NestedToolGuard::new(ctx);
+    guard.admit(name, call.arguments())?;
+    if registry.requires_confirmation(name, call.arguments()) {
+        return Err(Error::PermissionDenied(format!(
+            "Tool '{name}' requires interactive confirmation"
+        )));
+    }
+    blockcell_runtime_api::tool_execution::dispatch_prepared_tool(call).await
+}
+
+fn alert_tool_registry(ctx: &ToolContext, catalog: crate::BuiltinToolCatalog) -> ToolRegistry {
+    ToolRegistry::with_configured_exec_and_catalog(&ctx.config.tools.exec, catalog)
+}
+
+async fn action_evaluate(
+    paths: &Paths,
+    ctx: &ToolContext,
+    params: &Value,
+    catalog: crate::BuiltinToolCatalog,
+) -> Result<Value> {
     let paths_c = paths.clone();
     let mut store = run_store_io(move || load_store(&paths_c)).await?;
     let rule_id = params["rule_id"].as_str().unwrap();
@@ -590,10 +636,8 @@ async fn action_evaluate(paths: &Paths, ctx: &ToolContext, params: &Value) -> Re
     let last_triggered_at = store.rules[rule_idx].state.last_triggered_at;
 
     // Execute the source tool call
-    let tool_registry = crate::ToolRegistry::with_defaults();
-    let result = tool_registry
-        .execute(&tool_name, ctx.clone(), tool_params)
-        .await;
+    let tool_registry = alert_tool_registry(ctx, catalog);
+    let result = execute_alert_tool(&tool_registry, ctx, &tool_name, tool_params).await;
 
     let result_val = match result {
         Ok(v) => v,
@@ -700,7 +744,6 @@ async fn action_evaluate(paths: &Paths, ctx: &ToolContext, params: &Value) -> Re
 
     let mut action_results = Vec::new();
     if actually_triggered && !on_trigger_actions.is_empty() {
-        let tool_registry = crate::ToolRegistry::with_defaults();
         for action in &on_trigger_actions {
             // Substitute template vars in params
             let params_str = serde_json::to_string(&action.params).unwrap_or_default();
@@ -725,8 +768,7 @@ async fn action_evaluate(paths: &Paths, ctx: &ToolContext, params: &Value) -> Re
                 }));
             } else {
                 // Auto-execute non-confirm actions (e.g. notifications, logging)
-                match tool_registry
-                    .execute(&action.tool, ctx.clone(), action_params.clone())
+                match execute_alert_tool(&tool_registry, ctx, &action.tool, action_params.clone())
                     .await
                 {
                     Ok(result) => {
@@ -845,6 +887,9 @@ fn extract_json_path<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
     }
     Some(current)
 }
+
+#[cfg(test)]
+mod catalog_tests;
 
 #[cfg(test)]
 mod tests {

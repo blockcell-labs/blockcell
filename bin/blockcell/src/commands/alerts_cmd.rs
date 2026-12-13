@@ -1,10 +1,12 @@
 use blockcell_core::Paths;
-use blockcell_tools::{alert_rule::AlertRuleTool, Tool};
+use blockcell_runtime_api::tool_execution::dispatch_prepared_tool;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::agent_catalog::build_host_tool_registry;
 use super::json_store::{read_json, update_json};
-use super::tools_cmd::build_cli_tool_context;
+use super::plugin_plan::HostPluginPlan;
+use super::tools_cmd::{cli_tool_context, prepare_cli_tool};
 
 #[derive(Debug, Serialize, Deserialize)]
 struct AlertStore {
@@ -171,7 +173,10 @@ pub async fn history(limit: usize) -> anyhow::Result<()> {
 
 /// Manually evaluate all alert rules once.
 pub async fn evaluate() -> anyhow::Result<()> {
-    let paths = Paths::new_configured();
+    evaluate_with_plan(&Paths::new_configured(), &HostPluginPlan::all_compiled()?).await
+}
+
+async fn evaluate_with_plan(paths: &Paths, plan: &HostPluginPlan) -> anyhow::Result<()> {
     let rules_file = paths.workspace().join("alerts").join("rules.json");
 
     if !rules_file.exists() {
@@ -186,14 +191,18 @@ pub async fn evaluate() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let ctx = build_cli_tool_context(&paths)?;
-    let tool = AlertRuleTool;
+    let config = blockcell_core::Config::load_or_default(paths)?;
+    let plan = plan.restricted_by_config(&config)?;
+    let registry = build_host_tool_registry(&plan, &config, None).await?;
+    let ctx = cli_tool_context(paths, config, "cli:alerts".into())?;
     let mut failures = Vec::new();
     println!("⏳ Evaluating {} enabled alert rules...", rule_ids.len());
     for rule_id in rule_ids {
         let params = serde_json::json!({"action": "evaluate", "rule_id": rule_id});
-        tool.validate(&params)?;
-        match tool.execute(ctx.clone(), params).await {
+        let call = prepare_cli_tool(&registry, paths, "alert_rule", &params.to_string(), || {
+            Ok(ctx.clone())
+        })?;
+        match dispatch_prepared_tool(call).await {
             Ok(result) if result.get("error").is_none() => {
                 println!(
                     "  ✓ {} value={} triggered={}",
@@ -320,8 +329,47 @@ pub async fn remove(rule_id: &str) -> anyhow::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    pub(in crate::commands) async fn create_data_alert(paths: &Paths) -> anyhow::Result<String> {
+        let params = serde_json::json!({
+            "action": "create", "name": "row count", "metric_path": "total_rows",
+            "operator": "gt", "threshold": 10,
+            "source": {"tool": "data_process", "params": {"action": "query", "data": [{"n": 1}]}}
+        });
+        let registry = blockcell_tools::ToolRegistry::with_defaults();
+        let call = prepare_cli_tool(&registry, paths, "alert_rule", &params.to_string(), || {
+            super::super::tools_cmd::build_cli_tool_context(paths)
+        })?;
+        let rule = dispatch_prepared_tool(call).await?;
+        Ok(serde_json::json!({"action": "evaluate", "rule_id": rule["rule_id"]}).to_string())
+    }
+
+    pub(in crate::commands) fn assert_data_alert_state(
+        paths: &Paths,
+        allowed: bool,
+    ) -> anyhow::Result<()> {
+        let store = read_alert_store(&paths.workspace().join("alerts/rules.json"))?;
+        assert!(!store.rules.is_empty());
+        for rule in &store.rules {
+            let state = &rule["state"];
+            assert!(state["last_check_at"].is_number(), "{state}");
+            if allowed {
+                assert_eq!(state["last_value"].as_f64(), Some(1.0), "{state}");
+                assert!(state["last_error"].is_null(), "{state}");
+            } else {
+                assert!(
+                    state["last_error"]
+                        .as_str()
+                        .is_some_and(|error| error.contains("Unknown tool: data_process")),
+                    "{state}"
+                );
+                assert!(state["last_value"].is_null(), "{state}");
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn enabled_rule_ids_excludes_disabled_rules() {
@@ -334,6 +382,41 @@ mod tests {
         };
 
         assert_eq!(enabled_rule_ids(&store).unwrap(), vec!["enabled"]);
+    }
+
+    #[tokio::test]
+    async fn alert_source_uses_evaluate_host_selection_without_mcp() -> anyhow::Result<()> {
+        use crate::commands::plugin_plan::Selection;
+        let exclude = Selection {
+            exclude: &["tools.data"],
+            ..Selection::default()
+        };
+        for (host, defaults, allowed) in [
+            (Selection::default(), exclude, true),
+            (exclude, Selection::default(), false),
+        ] {
+            let plan = HostPluginPlan::compile(host, defaults)?;
+            let temp = tempfile::tempdir()?;
+            let paths = Paths::with_base(temp.path().to_owned());
+            evaluate_with_plan(&paths, &plan).await?;
+            assert_eq!(std::fs::read_dir(temp.path())?.count(), 0);
+
+            let first = create_data_alert(&paths).await?;
+            let second = create_data_alert(&paths).await?;
+            assert_ne!(first, second);
+            std::fs::write(paths.mcp_config_file(), "not valid JSON")?;
+            let result = evaluate_with_plan(&paths, &plan).await;
+            assert_data_alert_state(&paths, allowed)?;
+            if allowed {
+                result?;
+            } else {
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "2 alert evaluation(s) failed"
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]

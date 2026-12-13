@@ -12,12 +12,20 @@ path = "src/main.rs"
 
 [dependencies]
 blockcell-core = { path = "../../crates/core" }
-blockcell-agent = { path = "../../crates/agent" }
+blockcell-dream = { path = "../../crates/dream" }
+blockcell-agent = { path = "../../crates/agent", default-features = false }
+blockcell-learning = { path = "../../crates/learning" }
+blockcell-memory = { path = "../../crates/memory" }
+blockcell-knowledge = { path = "../../crates/knowledge" }
+blockcell-host-services = { path = "../../crates/host-services", default-features = false }
 blockcell-tools = { path = "../../crates/tools" }
+blockcell-tool-api = { path = "../../crates/tool-api" }
 blockcell-providers = { path = "../../crates/providers" }
 blockcell-storage = { path = "../../crates/storage" }
+blockcell-runtime-api = { path = "../../crates/runtime-api" }
 blockcell-scheduler = { path = "../../crates/scheduler" }
-blockcell-channels = { path = "../../crates/channels" }
+blockcell-channels = { path = "../../crates/channels", default-features = false }
+blockcell-channel-api = { path = "../../crates/channel-api" }
 blockcell-skills = { path = "../../crates/skills" }
 blockcell-updater = { path = "../../crates/updater" }
 tokio = { workspace = true }
@@ -26,10 +34,12 @@ clap_complete = { workspace = true }
 rusqlite = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 serde_yaml = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 chrono = { workspace = true }
+cron = { workspace = true }
 uuid = { workspace = true }
 futures = { workspace = true }
 anyhow = { workspace = true }
@@ -53,6 +63,9 @@ qrcode = "0.14"
 [build-dependencies]
 sha2 = { workspace = true }
 
+[dev-dependencies]
+tempfile = { workspace = true }
+
 [features]
 default = ["telegram", "whatsapp", "feishu", "slack", "discord", "dingtalk", "wecom", "lark", "qq", "weixin", "napcat"]
 telegram = ["blockcell-channels/telegram"]
@@ -64,5 +77,5 @@ dingtalk = ["blockcell-channels/dingtalk"]
 wecom = ["blockcell-channels/wecom"]
 lark = ["blockcell-channels/lark"]
 qq = ["blockcell-channels/qq"]
-napcat = ["blockcell-channels/napcat", "blockcell-tools/napcat"]
+napcat = ["blockcell-channels/napcat", "blockcell-tools/napcat", "blockcell-host-services/napcat", "blockcell-agent/napcat"]
 weixin = ["blockcell-channels/weixin"]

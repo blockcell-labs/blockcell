@@ -33,6 +33,43 @@ fn default_max_results() -> u32 {
     5
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SandboxPolicy {
+    ReadOnly,
+    WorkspaceWrite,
+    FullAccess,
+}
+
+impl SandboxPolicy {
+    pub fn exceeds(self, configured: Self) -> bool {
+        matches!(
+            (configured, self),
+            (Self::ReadOnly, Self::WorkspaceWrite | Self::FullAccess)
+                | (Self::WorkspaceWrite, Self::FullAccess)
+        )
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read-only",
+            Self::WorkspaceWrite => "workspace-write",
+            Self::FullAccess => "full-access",
+        }
+    }
+
+    pub fn parse(value: Option<&str>) -> crate::Result<Self> {
+        match value.unwrap_or("workspace-write") {
+            "read-only" => Ok(Self::ReadOnly),
+            "workspace-write" => Ok(Self::WorkspaceWrite),
+            "full-access" => Ok(Self::FullAccess),
+            other => Err(crate::Error::Validation(format!(
+                "Invalid sandbox_policy '{other}'; expected read-only, workspace-write, or full-access"
+            ))),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ApprovalPolicy {
     #[default]
@@ -66,6 +103,25 @@ pub struct ExecConfig {
     pub allow_unsandboxed_shell: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_policy: Option<String>,
+}
+
+impl ExecConfig {
+    pub fn shell_override(&self) -> Option<&str> {
+        self.sandbox_policy
+            .as_deref()
+            .or_else(|| self.allow_unsandboxed_shell.then_some("full-access"))
+    }
+
+    pub fn shell_policy(&self) -> crate::Result<SandboxPolicy> {
+        SandboxPolicy::parse(self.shell_override())
+    }
+
+    pub fn exec_policy(&self) -> crate::Result<SandboxPolicy> {
+        if self.sandbox_policy.is_none() && !self.restrict_to_workspace {
+            return Ok(SandboxPolicy::FullAccess);
+        }
+        self.shell_policy()
+    }
 }
 
 impl Default for ExecConfig {

@@ -453,17 +453,26 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "blockcell-agent",
+ "blockcell-channel-api",
  "blockcell-channels",
  "blockcell-core",
+ "blockcell-dream",
+ "blockcell-host-services",
+ "blockcell-knowledge",
+ "blockcell-learning",
+ "blockcell-memory",
  "blockcell-providers",
+ "blockcell-runtime-api",
  "blockcell-scheduler",
  "blockcell-skills",
  "blockcell-storage",
+ "blockcell-tool-api",
  "blockcell-tools",
  "blockcell-updater",
  "chrono",
  "clap",
  "clap_complete",
+ "cron",
  "crossterm",
  "dirs",
  "futures",
@@ -478,6 +487,7 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "sha2",
+ "tempfile",
  "tokio",
  "tower-http 0.5.2",
  "tracing",
@@ -496,9 +506,18 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "blockcell-core",
+ "blockcell-host-services",
+ "blockcell-kernel",
+ "blockcell-knowledge",
+ "blockcell-learning",
+ "blockcell-memory",
+ "blockcell-model-api",
  "blockcell-providers",
+ "blockcell-runtime-api",
+ "blockcell-security",
  "blockcell-skills",
  "blockcell-storage",
+ "blockcell-tool-api",
  "blockcell-tools",
  "chrono",
  "dirs",
@@ -522,6 +541,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "blockcell-channel-api"
+version = "0.1.8"
+dependencies = [
+ "async-trait",
+ "blockcell-core",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "blockcell-channels"
 version = "0.1.8"
 dependencies = [
@@ -529,6 +559,7 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.22.1",
+ "blockcell-channel-api",
  "blockcell-core",
  "cbc",
  "chrono",
@@ -578,12 +609,133 @@ dependencies = [
 ]
 
 [[package]]
+name = "blockcell-dream"
+version = "0.1.8"
+dependencies = [
+ "async-trait",
+ "blockcell-core",
+ "blockcell-memory",
+ "blockcell-model-api",
+ "blockcell-runtime-api",
+ "blockcell-storage",
+ "chrono",
+ "libc",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+ "uuid",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "blockcell-host-services"
+version = "0.1.8"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "blockcell-agent",
+ "blockcell-core",
+ "blockcell-memory",
+ "blockcell-model-api",
+ "blockcell-runtime-api",
+ "blockcell-skills",
+ "blockcell-storage",
+ "blockcell-tool-api",
+ "blockcell-tools",
+ "regex",
+ "serde_json",
+ "serde_yaml",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "blockcell-kernel"
+version = "0.1.8"
+dependencies = [
+ "async-trait",
+ "blockcell-core",
+ "blockcell-runtime-api",
+ "futures",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "blockcell-knowledge"
+version = "0.1.8"
+dependencies = [
+ "blockcell-core",
+ "blockcell-memory",
+ "blockcell-runtime-api",
+ "serde_json",
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
+name = "blockcell-learning"
+version = "0.1.8"
+dependencies = [
+ "blockcell-core",
+ "blockcell-memory",
+ "blockcell-model-api",
+ "blockcell-runtime-api",
+ "blockcell-tool-api",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "blockcell-memory"
+version = "0.1.8"
+dependencies = [
+ "async-trait",
+ "blockcell-core",
+ "blockcell-model-api",
+ "blockcell-runtime-api",
+ "blockcell-security",
+ "blockcell-storage",
+ "chrono",
+ "dirs",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tiktoken-rs",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "blockcell-model-api"
+version = "0.1.8"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "blockcell-core",
+ "rand 0.8.5",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "blockcell-providers"
 version = "0.1.8"
 dependencies = [
  "anyhow",
  "async-trait",
  "blockcell-core",
+ "blockcell-model-api",
  "blockcell-storage",
  "bytes",
  "chrono",
@@ -597,15 +749,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "blockcell-runtime-api"
+version = "0.1.8"
+dependencies = [
+ "async-trait",
+ "blockcell-core",
+ "chrono",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "blockcell-scheduler"
 version = "0.1.8"
 dependencies = [
- "blockcell-agent",
  "blockcell-core",
- "blockcell-providers",
- "blockcell-skills",
- "blockcell-storage",
- "blockcell-tools",
+ "blockcell-runtime-api",
  "chrono",
  "chrono-tz",
  "cron",
@@ -621,11 +784,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "blockcell-security"
+version = "0.1.8"
+dependencies = [
+ "blockcell-core",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "blockcell-skills"
 version = "0.1.8"
 dependencies = [
  "async-trait",
  "blockcell-core",
+ "blockcell-runtime-api",
  "chrono",
  "flate2",
  "fs2",
@@ -638,6 +813,7 @@ dependencies = [
  "sha2",
  "shellexpand",
  "tar",
+ "tempfile",
  "tokio",
  "tracing",
  "uuid",
@@ -649,7 +825,11 @@ dependencies = [
 name = "blockcell-storage"
 version = "0.1.8"
 dependencies = [
+ "async-trait",
  "blockcell-core",
+ "blockcell-runtime-api",
+ "blockcell-security",
+ "blockcell-skills",
  "chrono",
  "fs2",
  "futures",
@@ -659,12 +839,26 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "serde_yaml",
  "sha2",
  "tempfile",
  "tokio",
  "tracing",
  "uuid",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "blockcell-tool-api"
+version = "0.1.8"
+dependencies = [
+ "async-trait",
+ "blockcell-core",
+ "blockcell-runtime-api",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+ "tokio",
 ]
 
 [[package]]
@@ -675,10 +869,13 @@ dependencies = [
  "async-imap",
  "async-trait",
  "base64 0.22.1",
- "blockcell-channels",
+ "blockcell-channel-api",
  "blockcell-core",
+ "blockcell-runtime-api",
+ "blockcell-security",
  "blockcell-skills",
  "blockcell-storage",
+ "blockcell-tool-api",
  "calamine",
  "cbc",
  "chrono",

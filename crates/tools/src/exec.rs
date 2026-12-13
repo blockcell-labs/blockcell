@@ -71,15 +71,7 @@ impl ExecTool {
     pub fn resolve_config_policy(
         config: &blockcell_core::config::ExecConfig,
     ) -> Result<SandboxPolicy> {
-        if let Some(raw_policy) = config.sandbox_policy.as_deref() {
-            SandboxPolicy::parse(Some(raw_policy))
-        } else if config.allow_unsandboxed_shell {
-            Ok(SandboxPolicy::FullAccess)
-        } else if config.restrict_to_workspace {
-            Ok(SandboxPolicy::WorkspaceWrite)
-        } else {
-            Ok(SandboxPolicy::FullAccess)
-        }
+        config.exec_policy()
     }
 
     fn current_policy(&self) -> SandboxPolicy {
@@ -296,6 +288,9 @@ impl Tool for ExecTool {
                 }
             })
             .unwrap_or_else(|| ctx.workspace.clone());
+        let resolved_working_dir = working_dir
+            .canonicalize()
+            .unwrap_or_else(|_| working_dir.clone());
 
         let timeout_secs = ctx.config.tools.exec.timeout as u64;
         let max_output_chars = 10000;
@@ -321,7 +316,11 @@ impl Tool for ExecTool {
                 timeout_secs,
                 sandbox,
             )
-            .await;
+            .await
+            .map(|mut result| {
+                result["working_dir"] = json!(resolved_working_dir);
+                result
+            });
         }
 
         let result = self
@@ -368,6 +367,7 @@ impl Tool for ExecTool {
                 }
 
                 Ok(json!({
+                    "working_dir": resolved_working_dir,
                     "pipefail": output.pipefail,
                     "exit_code": output.exit_code,
                     "stdout": stdout,

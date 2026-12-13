@@ -10,11 +10,11 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::client::build_blocking_http_client;
-use crate::factory::default_api_base;
 use crate::security::{
     consume_blocking_error_body, http_status_error, read_blocking_response_limited, request_error,
     MAX_PROVIDER_RESPONSE_BYTES,
 };
+use blockcell_core::config::ApiType;
 
 pub struct OpenAICompatibleEmbedder {
     client: Client,
@@ -35,7 +35,7 @@ impl OpenAICompatibleEmbedder {
         no_proxy: &[String],
     ) -> Result<Self> {
         let resolved_base = api_base
-            .unwrap_or("https://api.openai.com/v1")
+            .unwrap_or(blockcell_core::config::OPENAI_API_BASE)
             .trim_end_matches('/')
             .to_string();
         let client = build_blocking_http_client(
@@ -124,27 +124,21 @@ pub fn create_embedder(config: &Config) -> anyhow::Result<Option<Arc<dyn Embedde
         .get(provider_name)
         .with_context(|| format!("Provider '{}' not found for memory.vector", provider_name))?;
 
-    if matches!(
-        provider_cfg.api_type.as_str(),
-        "anthropic" | "gemini" | "ollama"
-    ) {
+    if matches!(provider_cfg.api_type, ApiType::Anthropic | ApiType::Ollama) {
         return Err(anyhow!(
             "memory.vector provider '{}' is not OpenAI-compatible",
             provider_name
         ));
     }
 
-    if provider_cfg.api_key.trim().is_empty() || provider_cfg.api_key == "dummy" {
+    if blockcell_core::config::is_placeholder_api_key(&provider_cfg.api_key) {
         return Err(anyhow!(
             "Provider '{}' has no API key for memory.vector embeddings",
             provider_name
         ));
     }
 
-    let api_base = provider_cfg
-        .api_base
-        .as_deref()
-        .unwrap_or_else(|| default_api_base(provider_name));
+    let api_base = crate::factory::endpoint(provider_name, provider_cfg)?;
     let embedder = OpenAICompatibleEmbedder::new_with_proxy(
         &provider_cfg.api_key,
         Some(api_base),
@@ -176,6 +170,36 @@ mod tests {
     fn test_create_embedder_returns_none_when_disabled() {
         let config = Config::default();
         assert!(create_embedder(&config).unwrap().is_none());
+    }
+
+    #[test]
+    fn embeddings_require_openai_protocol_and_a_resolved_endpoint() {
+        let mut config = Config::default();
+        config.memory.vector.enabled = true;
+        config.memory.vector.provider = "custom".into();
+        config.memory.vector.model = "embedding".into();
+        for api_type in [
+            ApiType::Anthropic,
+            ApiType::Ollama,
+            ApiType::OpenAI,
+            ApiType::OpenAIResponses,
+        ] {
+            config.providers.insert(
+                "custom".into(),
+                blockcell_core::config::ProviderConfig {
+                    api_type,
+                    api_key: "fixture".into(),
+                    ..Default::default()
+                },
+            );
+            assert!(create_embedder(&config).is_err());
+            config.providers.get_mut("custom").unwrap().api_base =
+                Some("http://localhost:8000/v1".into());
+            assert_eq!(
+                create_embedder(&config).is_ok(),
+                matches!(api_type, ApiType::OpenAI | ApiType::OpenAIResponses)
+            );
+        }
     }
 
     #[test]

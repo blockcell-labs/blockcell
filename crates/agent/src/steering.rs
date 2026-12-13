@@ -1,5 +1,5 @@
 use blockcell_core::{build_session_key, InboundMessage};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio::sync::Mutex;
@@ -39,6 +39,127 @@ pub struct SteeringMessage {
 
 pub struct SteeringChannel {
     rx: mpsc::Receiver<SteeringMessage>,
+    mailbox: Option<ConversationMailbox>,
+}
+
+const MAILBOX_CAPACITY: usize = 16;
+
+#[derive(Default)]
+struct PendingMessages(VecDeque<InboundMessage>);
+
+impl Drop for PendingMessages {
+    fn drop(&mut self) {
+        for msg in self.0.drain(..) {
+            if let Some(id) = receipt_id(&msg) {
+                blockcell_core::message_receipt::cancel_message_receipt(id);
+            }
+        }
+    }
+}
+
+pub(crate) fn receipt_id(msg: &InboundMessage) -> Option<&str> {
+    msg.metadata
+        .get(blockcell_core::message_receipt::MESSAGE_RECEIPT_ID)
+        .and_then(serde_json::Value::as_str)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SteeringIdentity {
+    sender_id: String,
+    role: Option<serde_json::Value>,
+    connection: Option<serde_json::Value>,
+}
+
+impl SteeringIdentity {
+    pub(crate) fn of(msg: &InboundMessage) -> Self {
+        Self {
+            sender_id: msg.sender_id.clone(),
+            role: msg.metadata.get("sender_role").cloned(),
+            connection: msg.metadata.get("ws_connection_id").cloned(),
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct ConversationMailbox(Arc<std::sync::Mutex<PendingMessages>>);
+
+impl ConversationMailbox {
+    fn pending(&self) -> std::sync::MutexGuard<'_, PendingMessages> {
+        self.0.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    pub(crate) fn enqueue(&self, msg: InboundMessage) -> Result<(), InboundMessage> {
+        let mut pending = self.pending();
+        if pending.0.len() >= MAILBOX_CAPACITY {
+            return Err(msg);
+        }
+        pending.0.push_back(msg);
+        Ok(())
+    }
+
+    pub(crate) fn next(&self) -> Option<InboundMessage> {
+        let mut pending = self.pending();
+        while let Some(msg) = pending.0.pop_front() {
+            if receipt_id(&msg).is_none_or(|id| {
+                blockcell_core::message_receipt::observe_message_receipt(id)
+                    .is_some_and(|receipt| !receipt.was_claimed())
+            }) {
+                return Some(msg);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn channel(&self) -> (SteeringChannel, SteeringSender) {
+        let (mut channel, sender) = SteeringChannel::new(1);
+        channel.rx.close();
+        channel.mailbox = Some(self.clone());
+        (channel, sender)
+    }
+
+    fn drain_for(&self, active: &InboundMessage) -> Vec<SteeringMessage> {
+        let mut messages = Vec::new();
+        if receipt_id(active).is_some()
+            || active.sender_id.trim().is_empty()
+            || active.metadata.get("source").is_some()
+        {
+            return messages;
+        }
+        let identity = SteeringIdentity::of(active);
+        let mut pending = self.pending();
+        while let Some(msg) = pending.0.pop_front_if(|item| {
+            item.channel == active.channel
+                && item.account_id == active.account_id
+                && item.chat_id == active.chat_id
+                && SteeringIdentity::of(item) == identity
+                && item.media.is_empty()
+                && !item.content.trim().is_empty()
+                && receipt_id(item).is_none()
+                && (item.metadata.is_null()
+                    || item.metadata.as_object().is_some_and(|metadata| {
+                        metadata.keys().all(|key| {
+                            matches!(
+                                key.as_str(),
+                                "sender_role"
+                                    | "ws_connection_id"
+                                    | "route_agent_id"
+                                    | "route_match_level"
+                            )
+                        })
+                    }))
+                && !matches!(
+                    item.channel.as_str(),
+                    "cron" | "system" | "heartbeat" | "ghost"
+                )
+        }) {
+            messages.push(SteeringMessage {
+                content: msg.content,
+                channel: msg.channel,
+                chat_id: msg.chat_id,
+            });
+        }
+        messages
+    }
 }
 
 #[derive(Clone)]
@@ -56,7 +177,14 @@ pub enum SteeringRouteOutcome {
 impl SteeringChannel {
     pub fn new(buffer_size: usize) -> (Self, SteeringSender) {
         let (tx, rx) = mpsc::channel(buffer_size);
-        (Self { rx }, SteeringSender { tx })
+        (Self { rx, mailbox: None }, SteeringSender { tx })
+    }
+
+    pub(crate) fn drain_for(&mut self, active: &InboundMessage) -> Vec<SteeringMessage> {
+        match &self.mailbox {
+            Some(mailbox) => mailbox.drain_for(active),
+            None => self.drain(),
+        }
     }
 
     pub fn try_recv(&mut self) -> Option<SteeringMessage> {
@@ -73,10 +201,18 @@ impl SteeringChannel {
 
     pub fn has_pending(&self) -> bool {
         !self.rx.is_empty()
+            || self
+                .mailbox
+                .as_ref()
+                .is_some_and(|mailbox| !mailbox.pending().0.is_empty())
     }
 }
 
 impl SteeringSender {
+    pub(crate) fn same_channel(&self, other: &Self) -> bool {
+        self.tx.same_channel(&other.tx)
+    }
+
     /// Route without waiting for capacity so a busy conversation cannot block
     /// the runtime's global inbound dispatcher.
     pub fn try_route(&self, message: SteeringMessage) -> SteeringRouteOutcome {
@@ -148,6 +284,90 @@ mod tests {
             channel: "ws".to_string(),
             chat_id: "chat-1".to_string(),
         }
+    }
+
+    #[test]
+    fn mailbox_preserves_identity_and_fifo_across_message_forks() {
+        let mailbox = ConversationMailbox::default();
+        let first = inbound("telegram", Some("bot"), "group");
+        let mut other = first.clone();
+        other.sender_id = "other".into();
+        let mut followup = first.clone();
+        followup.content = "later".into();
+        for item in [first.clone(), other.clone(), followup] {
+            mailbox.enqueue(item).unwrap();
+        }
+        let (mut channel, sender) = mailbox.channel();
+        assert!(sender.try_send(message("unattributed")).is_err());
+        assert_eq!(channel.drain_for(&first).len(), 1);
+        assert!(channel.drain_for(&first).is_empty());
+        drop(channel);
+        let next = mailbox.next().unwrap();
+        assert_eq!(next.sender_id, other.sender_id);
+        let (mut channel, _) = mailbox.channel();
+        assert!(channel.drain_for(&next).is_empty());
+        assert_eq!(mailbox.next().unwrap().content, "later");
+        assert!(mailbox.next().is_none());
+    }
+
+    #[test]
+    fn mailbox_only_steers_plain_text_from_the_same_principal() {
+        let active = inbound("ws", None, "room");
+        for metadata in [
+            serde_json::json!({"sender_role":"admin"}),
+            serde_json::json!({"ws_connection_id":"other"}),
+            serde_json::json!({"source":"slash_command"}),
+        ] {
+            let mailbox = ConversationMailbox::default();
+            let mut item = active.clone();
+            item.metadata = metadata.clone();
+            mailbox.enqueue(item).unwrap();
+            assert!(mailbox.channel().0.drain_for(&active).is_empty());
+            assert_eq!(mailbox.next().unwrap().metadata, metadata);
+        }
+        let mailbox = ConversationMailbox::default();
+        let mut attachment = active.clone();
+        attachment.media.push("attachment".into());
+        mailbox.enqueue(attachment).unwrap();
+        assert!(mailbox.channel().0.drain_for(&active).is_empty());
+        assert_eq!(mailbox.next().unwrap().media, vec!["attachment"]);
+    }
+
+    #[test]
+    fn full_mailbox_returns_the_rejected_envelope_without_evicting_older_work() {
+        let mailbox = ConversationMailbox::default();
+        for index in 0..MAILBOX_CAPACITY {
+            let mut item = inbound("cli", None, "room");
+            item.content = index.to_string();
+            mailbox.enqueue(item).unwrap();
+        }
+        let rejected = mailbox.enqueue(inbound("cli", None, "room")).unwrap_err();
+        assert_eq!(rejected.content, "hello");
+        assert_eq!(mailbox.next().unwrap().content, "0");
+        mailbox.enqueue(rejected).unwrap();
+    }
+
+    #[tokio::test]
+    async fn revoked_receipts_are_skipped_and_shutdown_releases_unclaimed_work() {
+        use blockcell_core::message_receipt::{
+            cancel_message_receipt, register_message_receipt, MESSAGE_RECEIPT_ID,
+        };
+        let mailbox = ConversationMailbox::default();
+        let (revoked, _receiver) = register_message_receipt();
+        let (waiting, mut waiting_rx) = register_message_receipt();
+        let mut job = inbound("cron", None, "room");
+        job.metadata = serde_json::json!({});
+        job.metadata[MESSAGE_RECEIPT_ID] = serde_json::json!(revoked);
+        mailbox.enqueue(job.clone()).unwrap();
+        cancel_message_receipt(&revoked);
+        assert!(mailbox.next().is_none());
+        job.metadata[MESSAGE_RECEIPT_ID] = serde_json::json!(waiting);
+        mailbox.enqueue(job).unwrap();
+        drop(mailbox);
+        assert_eq!(
+            waiting_rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        );
     }
 
     #[test]

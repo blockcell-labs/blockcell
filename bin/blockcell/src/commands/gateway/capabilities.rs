@@ -1,18 +1,21 @@
 use super::*;
-use blockcell_skills::read_skill_description;
+use blockcell_runtime_api::toggle_settings::ToggleSettingsOps;
+#[cfg(test)]
+mod catalog_tests;
+
 // ---------------------------------------------------------------------------
 // P1: Tools / Skills / Evolution endpoints
 // ---------------------------------------------------------------------------
 
 /// GET /v1/tools — list all registered tools
-pub(super) async fn handle_tools(State(state): State<GatewayState>) -> impl IntoResponse {
-    let names = state.tool_registry.tool_names();
+pub(super) async fn handle_tools(State(registry): State<Arc<ToolRegistry>>) -> impl IntoResponse {
+    let names = registry.tool_names();
     let tools: Vec<serde_json::Value> = names
         .iter()
         .map(|name| {
-            if let Some(tool) = state.tool_registry.get(name) {
+            if let Some(tool) = registry.get(name) {
                 let schema = tool.schema();
-                let presentation = state.tool_registry.presentation(name).unwrap_or_default();
+                let presentation = registry.presentation(name).unwrap_or_default();
                 serde_json::json!({
                     "name": schema.name,
                     "description": presentation.description.as_ref().unwrap_or(&schema.description),
@@ -33,547 +36,143 @@ pub(super) async fn handle_tools(State(state): State<GatewayState>) -> impl Into
     }))
 }
 
-/// 判断目录是否包含 skill 标识文件
-fn is_skill_dir(path: &std::path::Path) -> bool {
-    path.join("SKILL.md").exists()
-        || path.join("meta.yaml").exists()
-        || path.join("meta.json").exists()
-        || path.join("SKILL.rhai").exists()
-        || path.join("SKILL.py").exists()
+struct GatewaySkills {
+    manager: blockcell_skills::SkillManager,
+    disabled: std::collections::HashSet<String>,
 }
 
-/// 递归扫描技能目录，收集 skill 信息（支持 skill 包目录和 category 目录）
-fn collect_skill_entries(
-    dir: &std::path::Path,
-    source: &str,
-    disabled_skills: &std::collections::HashSet<String>,
-    out: &mut Vec<serde_json::Value>,
-) {
-    collect_skill_entries_recursive(dir, source, "", disabled_skills, out);
-}
-
-fn collect_skill_entries_recursive(
-    dir: &std::path::Path,
-    source: &str,
-    category: &str,
-    disabled_skills: &std::collections::HashSet<String>,
-    out: &mut Vec<serde_json::Value>,
-) {
-    if !dir.exists() {
-        return;
-    }
-
-    const EXCLUDED_DIRS: &[&str] = &[
-        ".git",
-        ".github",
-        ".hub",
-        ".snapshots",
-        ".skill_file_store.lockdir",
-        "__pycache__",
-        "node_modules",
-    ];
-
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
-            let dir_name = match path.file_name().and_then(|n| n.to_str()) {
-                Some(n) => n.to_string(),
-                None => continue,
-            };
-
-            if EXCLUDED_DIRS.contains(&dir_name.as_str()) {
-                continue;
-            }
-
-            // 统一构造 sub_category，确保深层 category 路径累积完整
-            let sub_category = if category.is_empty() {
-                dir_name.clone()
-            } else {
-                format!("{}/{}", category, dir_name)
-            };
-
-            // 目录本身是 skill：优先加载自身
-            if is_skill_dir(&path) {
-                let composite_name = sub_category.clone();
-                let meta_path = path.join("meta.yaml");
-                let has_rhai = path.join("SKILL.rhai").exists();
-                let has_py = path.join("SKILL.py").exists();
-                let has_md = path.join("SKILL.md").exists();
-                let enabled = !disabled_skills.contains(&composite_name);
-
-                let mut skill_info = serde_json::json!({
-                    "name": composite_name,
-                    "category": category,
-                    "source": source,
-                    "has_rhai": has_rhai,
-                    "has_py": has_py,
-                    "has_md": has_md,
-                    "enabled": enabled,
-                });
-
-                // 统一描述读取：支持 SKILL.md frontmatter / meta.yaml / meta.json
-                let desc = read_skill_description(&path);
-                if !desc.is_empty() {
-                    skill_info["description"] = serde_json::Value::String(desc);
-                }
-
-                // meta.yaml 额外提供完整 meta 字段
-                if meta_path.exists() {
-                    if let Ok(content) = std::fs::read_to_string(&meta_path) {
-                        if let Ok(parsed) = serde_yaml::from_str::<serde_json::Value>(&content) {
-                            skill_info["meta"] = parsed;
-                        }
-                    }
-                }
-
-                out.push(skill_info);
-
-                // 若同时是 skill 包（含 manifest.json），也递归扫描子目录
-                // 使用 sub_category 保持路径完整，确保子 skill 可被 SkillFileStore 解析
-                if path.join("manifest.json").exists() {
-                    collect_skill_entries_recursive(
-                        &path,
-                        source,
-                        &sub_category,
-                        disabled_skills,
-                        out,
-                    );
-                }
-                continue;
-            }
-
-            // 非 skill 目录但含 manifest.json：作为 skill 包递归扫描子目录
-            // pack 目录本身是路径的一部分，需要计入 category
-            if path.join("manifest.json").exists() {
-                collect_skill_entries_recursive(&path, source, &sub_category, disabled_skills, out);
-                continue;
-            }
-
-            // 否则：视为 category 目录，递归扫描子目录
-            // 使用 sub_category 累积路径，避免深层 category 截断
-            collect_skill_entries_recursive(&path, source, &sub_category, disabled_skills, out);
-        }
-    }
-}
-
-/// 递归扫描技能目录，收集 skill 信息（跳过已存在的名称，支持 category 目录）
-fn collect_skill_entries_filtered(
-    dir: &std::path::Path,
-    source: &str,
-    disabled_skills: &std::collections::HashSet<String>,
-    existing_names: &std::collections::HashSet<&str>,
-    out: &mut Vec<serde_json::Value>,
-) {
-    collect_skill_entries_filtered_recursive(dir, source, "", disabled_skills, existing_names, out);
-}
-
-fn collect_skill_entries_filtered_recursive(
-    dir: &std::path::Path,
-    source: &str,
-    category: &str,
-    disabled_skills: &std::collections::HashSet<String>,
-    existing_names: &std::collections::HashSet<&str>,
-    out: &mut Vec<serde_json::Value>,
-) {
-    if !dir.exists() {
-        return;
-    }
-
-    const EXCLUDED_DIRS: &[&str] = &[
-        ".git",
-        ".github",
-        ".hub",
-        ".snapshots",
-        ".skill_file_store.lockdir",
-        "__pycache__",
-        "node_modules",
-    ];
-
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
-            let dir_name = match path.file_name().and_then(|n| n.to_str()) {
-                Some(n) => n.to_string(),
-                None => continue,
-            };
-
-            if EXCLUDED_DIRS.contains(&dir_name.as_str()) {
-                continue;
-            }
-
-            // 统一构造 sub_category，确保深层 category 路径累积完整
-            let sub_category = if category.is_empty() {
-                dir_name.clone()
-            } else {
-                format!("{}/{}", category, dir_name)
-            };
-
-            // 目录本身是 skill：优先加载自身
-            if is_skill_dir(&path) {
-                let composite_name = sub_category.clone();
-
-                if !existing_names.contains(composite_name.as_str()) {
-                    let meta_path = path.join("meta.yaml");
-                    let has_rhai = path.join("SKILL.rhai").exists();
-                    let has_py = path.join("SKILL.py").exists();
-                    let has_md = path.join("SKILL.md").exists();
-                    let enabled = !disabled_skills.contains(&composite_name);
-
-                    let mut skill_info = serde_json::json!({
-                        "name": composite_name,
-                        "category": category,
-                        "source": source,
-                        "has_rhai": has_rhai,
-                        "has_py": has_py,
-                        "has_md": has_md,
-                        "enabled": enabled,
-                    });
-
-                    // 统一描述读取：支持 SKILL.md frontmatter / meta.yaml / meta.json
-                    let desc = read_skill_description(&path);
-                    if !desc.is_empty() {
-                        skill_info["description"] = serde_json::Value::String(desc);
-                    }
-
-                    // meta.yaml 额外提供完整 meta 字段
-                    if meta_path.exists() {
-                        if let Ok(content) = std::fs::read_to_string(&meta_path) {
-                            if let Ok(parsed) = serde_yaml::from_str::<serde_json::Value>(&content)
-                            {
-                                skill_info["meta"] = parsed;
-                            }
-                        }
-                    }
-
-                    out.push(skill_info);
-                }
-
-                // 若同时是 skill 包（含 manifest.json），也递归扫描子目录
-                if path.join("manifest.json").exists() {
-                    collect_skill_entries_filtered_recursive(
-                        &path,
-                        source,
-                        &sub_category,
-                        disabled_skills,
-                        existing_names,
-                        out,
-                    );
-                }
-                continue;
-            }
-
-            // 非 skill 目录但含 manifest.json：作为 skill 包递归扫描子目录
-            // pack 目录本身是路径的一部分，需要计入 category
-            if path.join("manifest.json").exists() {
-                collect_skill_entries_filtered_recursive(
-                    &path,
-                    source,
-                    &sub_category,
-                    disabled_skills,
-                    existing_names,
-                    out,
-                );
-                continue;
-            }
-
-            // 否则：视为 category 目录，递归扫描子目录
-            collect_skill_entries_filtered_recursive(
-                &path,
-                source,
-                &sub_category,
-                disabled_skills,
-                existing_names,
-                out,
+impl GatewaySkills {
+    async fn load(state: &GatewayState) -> anyhow::Result<Self> {
+        let paths = state.paths.clone();
+        let evaluation = state.evaluation.clone();
+        blockcell_core::blocking::spawn_blocking(move || {
+            let settings =
+                blockcell_storage::toggle_settings::JsonToggleSettings::for_paths(&paths)
+                    .disabled();
+            let mut manager = super::super::skills::selected_skill_manager(
+                &evaluation.config,
+                &evaluation.registry,
+                settings.tools,
             );
-        }
-    }
-}
-
-/// 递归扫描技能目录，收集搜索结果（支持 skill 包目录和 category 目录）
-fn collect_skill_search_entries(
-    dir: &std::path::Path,
-    source: &str,
-    query: &str,
-    check_skill: &dyn Fn(&std::path::Path, &str, &str) -> Option<serde_json::Value>,
-    out: &mut Vec<serde_json::Value>,
-) {
-    collect_skill_search_entries_recursive(dir, source, "", query, check_skill, out);
-}
-
-fn collect_skill_search_entries_recursive(
-    dir: &std::path::Path,
-    source: &str,
-    category: &str,
-    query: &str,
-    check_skill: &dyn Fn(&std::path::Path, &str, &str) -> Option<serde_json::Value>,
-    out: &mut Vec<serde_json::Value>,
-) {
-    let _ = query; // only used in recursion
-    if !dir.exists() {
-        return;
-    }
-
-    const EXCLUDED_DIRS: &[&str] = &[
-        ".git",
-        ".github",
-        ".hub",
-        ".snapshots",
-        ".skill_file_store.lockdir",
-        "__pycache__",
-        "node_modules",
-    ];
-
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
-            let dir_name = match path.file_name().and_then(|n| n.to_str()) {
-                Some(n) => n.to_string(),
-                None => continue,
-            };
-
-            if EXCLUDED_DIRS.contains(&dir_name.as_str()) {
-                continue;
-            }
-
-            // 统一构造 sub_category，确保深层 category 路径累积完整
-            let sub_category = if category.is_empty() {
-                dir_name.clone()
-            } else {
-                format!("{}/{}", category, dir_name)
-            };
-
-            // 目录本身是 skill：优先检查自身
-            if is_skill_dir(&path) {
-                let composite_name = sub_category.clone();
-
-                if let Some(result) = check_skill(&path, source, &composite_name) {
-                    out.push(result);
-                }
-                // 若同时是 skill 包（含 manifest.json），也递归扫描子目录
-                if path.join("manifest.json").exists() {
-                    collect_skill_search_entries_recursive(
-                        &path,
-                        source,
-                        &sub_category,
-                        query,
-                        check_skill,
-                        out,
-                    );
-                }
-                continue;
-            }
-
-            // 非 skill 目录但含 manifest.json：作为 skill 包递归扫描子目录
-            // pack 目录本身是路径的一部分，需要计入 category
-            if path.join("manifest.json").exists() {
-                collect_skill_search_entries_recursive(
-                    &path,
-                    source,
-                    &sub_category,
-                    query,
-                    check_skill,
-                    out,
-                );
-                continue;
-            }
-
-            // 否则：视为 category 目录，递归扫描子目录
-            collect_skill_search_entries_recursive(
-                &path,
-                source,
-                &sub_category,
-                query,
-                check_skill,
-                out,
-            );
-        }
-    }
-}
-
-/// 递归扫描技能目录，收集搜索结果（跳过已存在的名称，支持 category 目录）
-fn collect_skill_search_entries_filtered(
-    dir: &std::path::Path,
-    source: &str,
-    query: &str,
-    existing_names: &std::collections::HashSet<&str>,
-    check_skill: &dyn Fn(&std::path::Path, &str, &str) -> Option<serde_json::Value>,
-    out: &mut Vec<serde_json::Value>,
-) {
-    collect_skill_search_entries_filtered_recursive(
-        dir,
-        source,
-        "",
-        query,
-        existing_names,
-        check_skill,
-        out,
-    );
-}
-
-fn collect_skill_search_entries_filtered_recursive(
-    dir: &std::path::Path,
-    source: &str,
-    category: &str,
-    query: &str,
-    existing_names: &std::collections::HashSet<&str>,
-    check_skill: &dyn Fn(&std::path::Path, &str, &str) -> Option<serde_json::Value>,
-    out: &mut Vec<serde_json::Value>,
-) {
-    let _ = query; // only used in recursion
-    if !dir.exists() {
-        return;
-    }
-
-    const EXCLUDED_DIRS: &[&str] = &[
-        ".git",
-        ".github",
-        ".hub",
-        ".snapshots",
-        ".skill_file_store.lockdir",
-        "__pycache__",
-        "node_modules",
-    ];
-
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
-            let dir_name = match path.file_name().and_then(|n| n.to_str()) {
-                Some(n) => n.to_string(),
-                None => continue,
-            };
-
-            if EXCLUDED_DIRS.contains(&dir_name.as_str()) {
-                continue;
-            }
-
-            // 统一构造 sub_category，确保深层 category 路径累积完整
-            let sub_category = if category.is_empty() {
-                dir_name.clone()
-            } else {
-                format!("{}/{}", category, dir_name)
-            };
-
-            // 目录本身是 skill：优先检查自身
-            if is_skill_dir(&path) {
-                let composite_name = sub_category.clone();
-
-                if !existing_names.contains(composite_name.as_str()) {
-                    if let Some(result) = check_skill(&path, source, &composite_name) {
-                        out.push(result);
-                    }
-                }
-                // 若同时是 skill 包（含 manifest.json），也递归扫描子目录
-                if path.join("manifest.json").exists() {
-                    collect_skill_search_entries_filtered_recursive(
-                        &path,
-                        source,
-                        &sub_category,
-                        query,
-                        existing_names,
-                        check_skill,
-                        out,
-                    );
-                }
-                continue;
-            }
-
-            // 非 skill 目录但含 manifest.json：作为 skill 包递归扫描子目录
-            // pack 目录本身是路径的一部分，需要计入 category
-            if path.join("manifest.json").exists() {
-                collect_skill_search_entries_filtered_recursive(
-                    &path,
-                    source,
-                    &sub_category,
-                    query,
-                    existing_names,
-                    check_skill,
-                    out,
-                );
-                continue;
-            }
-
-            // 否则：视为 category 目录，递归扫描子目录
-            collect_skill_search_entries_filtered_recursive(
-                &path,
-                source,
-                &sub_category,
-                query,
-                existing_names,
-                check_skill,
-                out,
-            );
-        }
-    }
-}
-
-/// GET /v1/skills — list skills
-pub(super) async fn handle_skills(State(state): State<GatewayState>) -> impl IntoResponse {
-    // Load disabled toggles once for all skills
-    let toggles_path = state.paths.toggles_file();
-    let disabled_skills: std::collections::HashSet<String> =
-        tokio::fs::read_to_string(&toggles_path)
-            .await
-            .ok()
-            .and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok())
-            .and_then(|v| v.get("skills").and_then(|s| s.as_object()).cloned())
-            .map(|obj| {
-                obj.into_iter()
-                    .filter(|(_, v)| v == &serde_json::Value::Bool(false))
-                    .map(|(k, _)| k)
-                    .collect()
+            manager.discover_from_paths(&paths)?;
+            Ok(Self {
+                manager,
+                disabled: settings.skills,
             })
-            .unwrap_or_default();
-
-    let mut skills = Vec::new();
-
-    // Scan user skills directory (支持 skill 包递归)
-    collect_skill_entries(
-        &state.paths.skills_dir(),
-        "user",
-        &disabled_skills,
-        &mut skills,
-    );
-
-    // Scan builtin skills directory (支持 skill 包递归)
-    let builtin_dir = state.paths.builtin_skills_dir();
-    let user_names: std::collections::HashSet<String> = skills
-        .iter()
-        .filter_map(|s| {
-            s.get("name")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
         })
-        .collect();
-    let user_name_refs: std::collections::HashSet<&str> =
-        user_names.iter().map(|s| s.as_str()).collect();
-    collect_skill_entries_filtered(
-        &builtin_dir,
-        "builtin",
-        &disabled_skills,
-        &user_name_refs,
-        &mut skills,
-    );
+        .await?
+    }
 
-    let count = skills.len();
-    Json(serde_json::json!({
-        "skills": skills,
-        "count": count,
-    }))
+    fn entries(&self, paths: &Paths, query: Option<&str>) -> Vec<serde_json::Value> {
+        let workspace = paths.skills_dir();
+        let builtin = paths.builtin_skills_dir();
+        let mut results = Vec::new();
+        for skill in self.manager.all_skills() {
+            let dir = &skill.path;
+            let (source, root) = if dir.starts_with(&workspace) {
+                ("user", &workspace)
+            } else {
+                ("builtin", &builtin)
+            };
+            let Ok(relative) = dir.strip_prefix(root) else {
+                continue;
+            };
+            let id = relative.to_string_lossy().replace('\\', "/");
+            let enabled = !self.disabled.contains(&skill.name);
+            let mut entry = serde_json::json!({
+                "id": id,
+                "name": skill.name,
+                "category": id.rsplit_once('/').map_or("", |(category, _)| category),
+                "source": source,
+                "has_rhai": dir.join("SKILL.rhai").is_file(),
+                "has_py": dir.join("SKILL.py").is_file(),
+                "has_md": dir.join("SKILL.md").is_file(),
+                "description": skill.meta.description,
+                "meta": skill.meta,
+                "enabled": enabled,
+                "available": enabled && skill.available,
+                "unavailable_reason": skill.unavailable_reason,
+            });
+            if let Some(query) = query {
+                let mut score = 0;
+                let mut fields = Vec::new();
+                for (field, weight, text) in [
+                    ("name", 10, skill.name.clone()),
+                    ("description", 8, skill.meta.description.clone()),
+                    ("meta", 2, entry["meta"].to_string()),
+                    (
+                        "skill_md",
+                        3,
+                        skill
+                            .load_prompt_bundle()
+                            .unwrap_or_default()
+                            .chars()
+                            .take(500)
+                            .collect(),
+                    ),
+                ] {
+                    if text.to_lowercase().contains(query) {
+                        score += weight;
+                        fields.push(field);
+                    }
+                }
+                if score == 0 {
+                    continue;
+                }
+                entry["score"] = serde_json::json!(score);
+                entry["matched_fields"] = serde_json::json!(fields);
+            }
+            results.push(entry);
+        }
+        if query.is_some() {
+            results.sort_by_key(|entry| std::cmp::Reverse(entry["score"].as_u64()));
+        }
+        results
+    }
 }
 
-/// POST /v1/skills/search — search skills by keyword
+pub(super) async fn handle_skills(State(state): State<GatewayState>) -> impl IntoResponse {
+    match GatewaySkills::load(&state).await {
+        Ok(catalog) => {
+            let skills = catalog.entries(&state.paths, None);
+            Json(serde_json::json!({"skills": skills, "count": skills.len()}))
+        }
+        Err(error) => Json(serde_json::json!({"error": error.to_string()})),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn skill_catalog_selects_overrides_before_search_and_separates_status() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let paths = Paths::with_base(temp.path().to_owned());
+    let builtin = paths.managed_builtin_skills_dir().join("canonical");
+    let selected = paths.skills_dir().join("group/alias");
+    std::fs::create_dir_all(&builtin)?;
+    std::fs::create_dir_all(&selected)?;
+    std::fs::write(builtin.join("SKILL.md"), "builtin-only")?;
+    std::fs::write(
+        selected.join("meta.yaml"),
+        "name: canonical\ndescription: selected-only\ntools: [probe__echo]",
+    )?;
+    let mut manager = blockcell_skills::SkillManager::new();
+    manager.sync_skill_tools(Default::default());
+    manager.discover_from_paths(&paths)?;
+    let catalog = GatewaySkills {
+        manager,
+        disabled: Default::default(),
+    };
+    let entries = catalog.entries(&paths, None);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["id"], "group/alias");
+    assert_eq!(entries[0]["name"], "canonical");
+    assert_eq!(entries[0]["enabled"], true);
+    assert_eq!(entries[0]["available"], false);
+    assert!(catalog.entries(&paths, Some("builtin-only")).is_empty());
+    assert_eq!(catalog.entries(&paths, Some("selected-only")).len(), 1);
+    Ok(())
+}
+
 #[derive(Deserialize)]
 pub(super) struct SkillSearchRequest {
     query: String,
@@ -583,115 +182,15 @@ pub(super) async fn handle_skills_search(
     State(state): State<GatewayState>,
     Json(req): Json<SkillSearchRequest>,
 ) -> impl IntoResponse {
-    let query = req.query.to_lowercase();
-    let mut results = Vec::new();
-
-    // Helper: check if a skill directory matches the query
-    let check_skill =
-        |dir: &std::path::Path, source: &str, composite_name: &str| -> Option<serde_json::Value> {
-            let meta_path = dir.join("meta.yaml");
-            let has_rhai = dir.join("SKILL.rhai").exists();
-            let has_py = dir.join("SKILL.py").exists();
-            let has_md = dir.join("SKILL.md").exists();
-
-            let mut score = 0u32;
-            let mut matched_fields = Vec::new();
-
-            // Match against name (composite: category/name)
-            if composite_name.to_lowercase().contains(&query) {
-                score += 10;
-                matched_fields.push("name".to_string());
-            }
-
-            // 统一描述读取：SKILL.md frontmatter / meta.yaml / meta.json
-            let description = read_skill_description(dir);
-            if description.to_lowercase().contains(&query) {
-                score += 8;
-                matched_fields.push("description".to_string());
-            }
-
-            // Match against meta.yaml text
-            let mut meta_val = serde_json::Value::Null;
-            if meta_path.exists() {
-                if let Ok(content) = std::fs::read_to_string(&meta_path) {
-                    if content.to_lowercase().contains(&query) {
-                        score += 2;
-                        matched_fields.push("meta".to_string());
-                    }
-                    // Try parse as JSON for meta field
-                    if let Ok(m) = serde_yaml::from_str::<serde_json::Value>(&content) {
-                        meta_val = m;
-                    }
-                }
-            }
-
-            // Match against SKILL.md content (first 500 chars)
-            if has_md {
-                let md_path = dir.join("SKILL.md");
-                if let Ok(md_content) = std::fs::read_to_string(&md_path) {
-                    let preview: String = md_content.chars().take(500).collect();
-                    if preview.to_lowercase().contains(&query) {
-                        score += 3;
-                        matched_fields.push("skill_md".to_string());
-                    }
-                }
-            }
-
-            if score == 0 {
-                return None;
-            }
-
-            Some(serde_json::json!({
-                "name": composite_name,
-                "source": source,
-                "has_rhai": has_rhai,
-                "has_py": has_py,
-                "has_md": has_md,
-                "description": description,
-                "score": score,
-                "matched_fields": matched_fields,
-                "meta": meta_val,
-            }))
-        };
-
-    // Search user skills (支持 skill 包递归)
-    let skills_dir = state.paths.skills_dir();
-    collect_skill_search_entries(&skills_dir, "user", &query, &check_skill, &mut results);
-
-    // Search builtin skills (支持 skill 包递归)
-    let builtin_dir = state.paths.builtin_skills_dir();
-    let user_names: std::collections::HashSet<String> = results
-        .iter()
-        .filter_map(|r| {
-            r.get("name")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-        })
-        .collect();
-    let user_name_refs: std::collections::HashSet<&str> =
-        user_names.iter().map(|s| s.as_str()).collect();
-    collect_skill_search_entries_filtered(
-        &builtin_dir,
-        "builtin",
-        &query,
-        &user_name_refs,
-        &check_skill,
-        &mut results,
-    );
-
-    // Sort by score descending
-    results.sort_by(|a, b| {
-        let sa = a.get("score").and_then(|v| v.as_u64()).unwrap_or(0);
-        let sb = b.get("score").and_then(|v| v.as_u64()).unwrap_or(0);
-        sb.cmp(&sa)
-    });
-
-    let count = results.len();
-    Json(serde_json::json!({
-        "results": results,
-        "count": count,
-        "query": req.query,
-    }))
+    match GatewaySkills::load(&state).await {
+        Ok(catalog) => {
+            let results = catalog.entries(&state.paths, Some(&req.query.to_lowercase()));
+            Json(
+                serde_json::json!({"results": results, "count": results.len(), "query": req.query}),
+            )
+        }
+        Err(error) => Json(serde_json::json!({"error": error.to_string()})),
+    }
 }
 
 /// GET /v1/evolution — list evolution records (lightweight: strips heavy fields for list view)
@@ -948,52 +447,26 @@ pub(super) async fn handle_evolution_trigger(
         .await
     {
         Ok(evolution_id) => {
-            // 使用 tokio::fs 异步 I/O 避免阻塞工作线程
-            let toggles_path = state.paths.toggles_file();
-            if let Ok(content) = tokio::fs::read_to_string(&toggles_path).await {
-                if let Ok(mut store) = serde_json::from_str::<serde_json::Value>(&content) {
-                    let skill_enabled = store
-                        .get("skills")
-                        .and_then(|s| s.get(&req.skill_name))
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(true);
-                    if skill_enabled {
-                        if store.get("skills").is_none() {
-                            store["skills"] = serde_json::json!({});
-                        }
-                        store["skills"][&req.skill_name] = serde_json::json!(false);
-                        let _ = tokio::fs::write(
-                            &toggles_path,
-                            serde_json::to_string_pretty(&store).unwrap_or_default(),
-                        )
-                        .await;
-                    }
-                }
-            } else {
-                let store =
-                    serde_json::json!({ "skills": { &req.skill_name: false }, "tools": {} });
-                if let Some(parent) = toggles_path.parent() {
-                    let _ = tokio::fs::create_dir_all(parent).await;
-                }
-                let _ = tokio::fs::write(
-                    &toggles_path,
-                    serde_json::to_string_pretty(&store).unwrap_or_default(),
-                )
-                .await;
-            }
-
-            // Broadcast WS event so WebUI refreshes immediately without waiting for 10s poll
-            let event = serde_json::json!({
+            let mut response = serde_json::json!({
+                "status": "triggered",
+                "evolution_id": evolution_id,
+            });
+            let mut event = serde_json::json!({
                 "type": "evolution_triggered",
                 "skill_name": req.skill_name,
                 "evolution_id": evolution_id,
             });
+            let settings =
+                blockcell_storage::toggle_settings::JsonToggleSettings::for_paths(&state.paths);
+            if let Err(error) = settings.set_skill_enabled(&req.skill_name, false).await {
+                warn!(%evolution_id, skill = %req.skill_name, %error, "Evolution accepted but skill disable failed");
+                response["warning"] = serde_json::json!(
+                    "Evolution accepted, but failed to disable the skill. Disable it separately; do not retry the trigger."
+                );
+                event["warning"] = response["warning"].clone();
+            }
             let _ = state.ws_broadcast.send(event.to_string());
-
-            Json(serde_json::json!({
-                "status": "triggered",
-                "evolution_id": evolution_id,
-            }))
+            Json(response)
         }
         Err(e) => Json(serde_json::json!({
             "status": "error",
@@ -1262,18 +735,26 @@ pub(super) async fn handle_evolution_test(
     State(state): State<GatewayState>,
     Json(req): Json<EvolutionTestRequest>,
 ) -> impl IntoResponse {
-    // Locate the skill directory (user skills take precedence over builtin)
-    let skill_dir = state.paths.skills_dir().join(&req.skill_name);
-    let builtin_dir = state.paths.builtin_skills_dir().join(&req.skill_name);
-
-    if !skill_dir.exists() && !builtin_dir.exists() {
+    let catalog = match GatewaySkills::load(&state).await {
+        Ok(catalog) => catalog,
+        Err(error) => {
+            return Json(serde_json::json!({"status": "failed", "error": error.to_string()}))
+        }
+    };
+    if catalog.disabled.contains(&req.skill_name)
+        || !catalog
+            .manager
+            .get(&req.skill_name)
+            .is_some_and(|skill| skill.available)
+    {
         return Json(serde_json::json!({
             "status": "failed",
-            "error": format!("技能 '{}' 未找到", req.skill_name),
+            "error": format!("Skill '{}' is not available", req.skill_name),
         }));
     }
 
-    let test_pool = match blockcell_providers::ProviderPool::from_config(&state.config) {
+    let evaluation = &state.evaluation;
+    let test_pool = match blockcell_providers::create_provider_pool(&evaluation.config) {
         Ok(p) => p,
         Err(e) => {
             return Json(serde_json::json!({
@@ -1283,11 +764,11 @@ pub(super) async fn handle_evolution_test(
         }
     };
 
-    let tool_registry = state.tool_registry.as_ref().clone();
-    let mut runtime = match AgentRuntime::new(
-        state.config.clone(),
-        state.paths.clone(),
-        test_pool,
+    let tool_registry = evaluation.registry.evaluation_view();
+    let mut runtime = match super::super::runtime_builder::RuntimeBuilder::from_registry(
+        &evaluation.config,
+        &state.paths,
+        &test_pool,
         tool_registry,
     ) {
         Ok(r) => r,
@@ -1351,14 +832,11 @@ pub(super) async fn handle_evolution_test_suggest(
     State(state): State<GatewayState>,
     Json(req): Json<EvolutionTestSuggestRequest>,
 ) -> impl IntoResponse {
-    let mut skill_manager = blockcell_skills::SkillManager::new();
-    if let Err(err) = skill_manager.load_from_paths(&state.paths) {
-        return Json(serde_json::json!({
-            "error": format!("Failed to load skills: {}", err),
-        }));
-    }
-
-    let Some(skill) = skill_manager.get(&req.skill_name) else {
+    let catalog = match GatewaySkills::load(&state).await {
+        Ok(catalog) => catalog,
+        Err(error) => return Json(serde_json::json!({"error": error.to_string()})),
+    };
+    let Some(skill) = catalog.manager.get(&req.skill_name) else {
         return Json(serde_json::json!({
             "error": format!("Skill '{}' not found", req.skill_name),
         }));
@@ -1416,7 +894,7 @@ pub(super) async fn handle_evolution_test_suggest(
     // Call LLM directly for a lightweight suggestion
     use blockcell_core::types::ChatMessage;
 
-    let suggestion_pool = match blockcell_providers::ProviderPool::from_config(&state.config) {
+    let suggestion_pool = match blockcell_providers::create_provider_pool(&state.config) {
         Ok(p) => p,
         Err(e) => {
             return Json(serde_json::json!({
@@ -1463,18 +941,22 @@ pub(super) async fn handle_evolution_versions(
     State(state): State<GatewayState>,
     AxumPath(skill_name): AxumPath<String>,
 ) -> impl IntoResponse {
-    let history_file = state
-        .paths
-        .skills_dir()
-        .join(&skill_name)
-        .join("version_history.json");
-    if !history_file.exists() {
+    let catalog = match GatewaySkills::load(&state).await {
+        Ok(catalog) => catalog,
+        Err(error) => return Json(serde_json::json!({"error": error.to_string()})),
+    };
+    let Some(history_file) = catalog
+        .manager
+        .get(&skill_name)
+        .map(|skill| skill.path.join("version_history.json"))
+        .filter(|file| file.is_file() && !file.is_symlink())
+    else {
         return Json(serde_json::json!({
             "skill_name": skill_name,
             "versions": [],
             "current_version": "v1",
         }));
-    }
+    };
 
     match tokio::fs::read_to_string(&history_file).await {
         Ok(content) => match serde_json::from_str::<serde_json::Value>(&content) {
@@ -1578,7 +1060,11 @@ pub(super) async fn handle_evolution_summary(
                         let status = record.get("status").and_then(|s| s.as_str()).unwrap_or("");
                         match status {
                             "Active" => cap_completed += 1,
-                            "Failed" | "Blocked" => cap_failed += 1,
+                            // ValidationFailed / CompileFailed 是终态失败：不归到这里就会被
+                            // 算成「进行中」，桌面上的统计卡会显示「进行 1 · 失败 0」。
+                            "Failed" | "Blocked" | "ValidationFailed" | "CompileFailed" => {
+                                cap_failed += 1
+                            }
                             _ => cap_active += 1,
                         }
                     }
@@ -1647,7 +1133,7 @@ pub(super) async fn handle_stats(State(state): State<GatewayState>) -> impl Into
     // Active tasks = queued + running
     let active_tasks = queued + running;
     let (active_model, _, _) = active_model_and_provider(&state.config);
-    let ghost_metrics = blockcell_agent::ghost_metrics_summary(&state.paths);
+    let ghost_metrics = blockcell_learning::ghost_metrics_summary(&state.paths);
 
     Json(serde_json::json!({
         "uptime_secs": start.elapsed().as_secs(),

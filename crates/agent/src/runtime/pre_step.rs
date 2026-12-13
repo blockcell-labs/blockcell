@@ -128,7 +128,7 @@ impl AgentRuntime {
         let token_budget = memory_system.config().token_budget;
         let threshold = memory_system.config().layer4.compact_threshold_ratio;
         self.record_context_window_estimate(session_key, estimated_tokens, token_budget, threshold);
-        crate::memory_event!(
+        blockcell_memory::memory_event!(
             layer4,
             token_usage,
             estimated_tokens,
@@ -153,14 +153,21 @@ impl AgentRuntime {
         history: Option<&mut Vec<ChatMessage>>,
         throttle: Option<std::time::Duration>,
     ) {
-        for notification in blockcell_tools::exec_jobs::take_finished_job_notifications(session_key)
+        for notification in self
+            .services
+            .tool_runtime()
+            .take_finished_job_notifications(session_key)
         {
             messages.push(ChatMessage::user(&format!(
                 "<runtime-context>\n{notification}\n</runtime-context>"
             )));
         }
         // 计划由 plan 工具按来源会话写入。
-        if let Some(plan) = blockcell_tools::plan::take_changed_plan_context(&msg.session_key()) {
+        if let Some(plan) = self
+            .services
+            .tool_runtime()
+            .take_changed_plan_context(&msg.session_key())
+        {
             messages.push(ChatMessage::user(&format!(
                 "<runtime-context>\n{plan}\n</runtime-context>"
             )));

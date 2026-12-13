@@ -113,6 +113,14 @@ enum Commands {
         /// Host to bind to (overrides config gateway.host)
         #[arg(long)]
         host: Option<String>,
+
+        /// Skip the WebUI listener.
+        ///
+        /// 桌面端的 sidecar 用它：桌面只需要 HTTP/WS API，WebUI 监听的是
+        /// config 里固定的 `gateway.webuiPort`，同时开两个实例时第二个必然
+        /// 撞端口（Address already in use）并连带整个网关回滚。
+        #[arg(long)]
+        no_webui: bool,
     },
 
     /// Run environment diagnostics
@@ -858,9 +866,55 @@ enum MemoryCommands {
 }
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> std::process::ExitCode {
     let cli = Cli::parse();
+    // Keep writers fenced through command shutdown and actual blocking joins.
+    // Updater takes an exclusive lease for downgrade/rollback itself.
+    let _activity = if matches!(&cli.command, Commands::Upgrade { .. }) {
+        None
+    } else {
+        match blockcell_core::host_activity::HostActivityGuard::shared(&Paths::new()) {
+            Ok(guard) => Some(guard),
+            Err(error) => return report_result(Err(error.into())),
+        }
+    };
+    let mut result = run(cli).await;
+    let budget = std::time::Duration::from_secs(30);
+    // Commands have stopped their producers. Keep synchronous work owned until
+    // its actual join completes, including direct-tool and one-shot failures.
+    let (scheduler, tools) = tokio::join!(
+        blockcell_scheduler::blocking::drain_pending(budget),
+        blockcell_core::blocking::drain_pending(budget),
+    );
+    for cleanup in [scheduler, tools] {
+        result = match (result, cleanup) {
+            (Err(error), Err(cleanup)) => {
+                Err(error.context(format!("blocking shutdown failed: {cleanup}")))
+            }
+            (Err(error), Ok(())) => Err(error),
+            (Ok(()), Err(error)) => Err(error.into()),
+            (Ok(()), Ok(())) => Ok(()),
+        };
+    }
+    report_result(result)
+}
 
+fn report_result(result: anyhow::Result<()>) -> std::process::ExitCode {
+    use std::process::Termination;
+
+    match result {
+        Err(error) if error.is::<commands::agent::oneshot::LlmFailure>() => {
+            let failure = error
+                .downcast_ref::<commands::agent::oneshot::LlmFailure>()
+                .expect("LLM failure type checked");
+            eprintln!("[blockcell] llm_failed: {failure}");
+            std::process::ExitCode::from(2)
+        }
+        result => result.report(),
+    }
+}
+
+async fn run(cli: Cli) -> anyhow::Result<()> {
     // 初始化路径和配置
     let mut paths = Paths::new();
 
@@ -875,9 +929,6 @@ async fn main() -> anyhow::Result<()> {
 
     // 应用 workspace 配置覆盖，确保日志等路径使用配置值
     paths.apply_workspace_config(&config.agents.defaults.workspace);
-
-    // 同步 BLOCKCELL_WORKSPACE 环境变量，供 channel listener 等模块读取 media 目录
-    std::env::set_var("BLOCKCELL_WORKSPACE", paths.workspace());
 
     let logs_dir = paths.logs_dir();
 
@@ -943,8 +994,12 @@ async fn main() -> anyhow::Result<()> {
             commands::agent::run(message, agent, session, model, provider, background, mode)
                 .await?;
         }
-        Commands::Gateway { port, host } => {
-            commands::gateway::run(host, port).await?;
+        Commands::Gateway {
+            port,
+            host,
+            no_webui,
+        } => {
+            commands::gateway::run(host, port, no_webui).await?;
         }
 
         // ── P0: Doctor ──────────────────────────────────────────────────
@@ -955,13 +1010,13 @@ async fn main() -> anyhow::Result<()> {
         // ── P0: Config ──────────────────────────────────────────────────
         Commands::Config { command } => match command {
             ConfigCommands::Show => {
-                commands::config_cmd::show().await?;
+                commands::config_cmd::show(&paths, &config)?;
             }
             ConfigCommands::Schema => {
                 commands::config_cmd::schema().await?;
             }
             ConfigCommands::Get { key } => {
-                commands::config_cmd::get(&key).await?;
+                commands::config_cmd::get(&config, &key)?;
             }
             ConfigCommands::Set { key, value } => {
                 commands::config_cmd::set(&key, &value).await?;
@@ -970,7 +1025,7 @@ async fn main() -> anyhow::Result<()> {
                 commands::config_cmd::edit().await?;
             }
             ConfigCommands::Providers => {
-                commands::config_cmd::providers().await?;
+                commands::config_cmd::providers(&config)?;
             }
             ConfigCommands::Reset { force } => {
                 commands::config_cmd::reset(force).await?;
@@ -1342,6 +1397,30 @@ async fn main() -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn exit_boundary_preserves_success_and_ordinary_error_codes() {
+        assert_eq!(
+            super::report_result(Ok(())),
+            std::process::ExitCode::SUCCESS
+        );
+        assert_eq!(
+            super::report_result(Err(anyhow::anyhow!("ordinary failure"))),
+            std::process::ExitCode::FAILURE
+        );
+    }
+
+    #[test]
+    fn exit_boundary_recognizes_context_wrapped_llm_failure() {
+        let error = anyhow::Error::new(super::commands::agent::oneshot::LlmFailure(
+            "HTTP_STATUS=400".into(),
+        ))
+        .context("run message failed");
+        assert_eq!(
+            super::report_result(Err(error)),
+            std::process::ExitCode::from(2)
+        );
+    }
+
     use super::*;
     use clap::Parser;
 

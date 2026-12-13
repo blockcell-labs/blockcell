@@ -230,6 +230,25 @@ impl Tool for MessageTool {
 }
 
 impl MessageTool {
+    /// Resolve the host backend once so lookup and its hints use the same
+    /// registry. Only legacy callers without an injected backend use the file.
+    fn contacts_backend(
+        &self,
+        ctx: &ToolContext,
+    ) -> Result<blockcell_runtime_api::contacts::ChannelContactsHandle> {
+        if let Some(contacts) = &ctx.channel_contacts {
+            return Ok(contacts.clone());
+        }
+        let contacts_file = ctx.channel_contacts_file.as_ref().ok_or_else(|| {
+            Error::Tool("Channel contacts registry is not configured.".to_string())
+        })?;
+        let base = contacts_file.parent().unwrap_or(Path::new("."));
+        let paths = Paths::with_base(base.to_path_buf());
+        Ok(std::sync::Arc::new(
+            blockcell_storage::ChannelContacts::new(paths),
+        ))
+    }
+
     /// Look up a contact by name in the channel contacts registry.
     /// Returns the chat_id if exactly one match is found, or an error with hints.
     fn lookup_contact_by_name(
@@ -238,18 +257,12 @@ impl MessageTool {
         channel: &str,
         name: &str,
     ) -> Result<String> {
-        let contacts_file = ctx.channel_contacts_file.as_ref().ok_or_else(|| {
-            Error::Tool("Channel contacts registry is not configured.".to_string())
-        })?;
-        // Derive the base dir from the contacts file path (it lives at ~/.blockcell/channel_contacts.json)
-        let base = contacts_file.parent().unwrap_or(Path::new("."));
-        let paths = Paths::with_base(base.to_path_buf());
-        let store = blockcell_storage::ChannelContacts::new(paths);
-        let matches = store.lookup(channel, name);
+        let store = self.contacts_backend(ctx)?;
+        let matches = store.lookup(channel, name)?;
 
         match matches.len() {
             0 => {
-                let all = store.list_by_channel(channel);
+                let all = store.list_by_channel(channel)?;
                 if all.is_empty() {
                     Err(Error::Tool(format!(
                         "No known contacts for channel '{}'. A user must first send a message to the bot on '{}' before you can send messages to them.",
@@ -298,14 +311,19 @@ impl MessageTool {
 
     /// Build a hint string listing known contacts for a channel.
     fn list_known_contacts_hint(&self, ctx: &ToolContext, channel: &str) -> String {
-        let contacts_file = match ctx.channel_contacts_file.as_ref() {
-            Some(f) => f,
-            None => return "Channel contacts registry is not configured.".to_string(),
+        if ctx.channel_contacts.is_none() && ctx.channel_contacts_file.is_none() {
+            return "Channel contacts registry is not configured.".to_string();
+        }
+        let store = match self.contacts_backend(ctx) {
+            Ok(store) => store,
+            Err(error) => return error.to_string(),
         };
-        let base = contacts_file.parent().unwrap_or(Path::new("."));
-        let paths = Paths::with_base(base.to_path_buf());
-        let store = blockcell_storage::ChannelContacts::new(paths);
-        let all = store.list_by_channel(channel);
+        let all = match store.list_by_channel(channel) {
+            Ok(contacts) => contacts,
+            Err(error) => {
+                return format!("Failed to list known contacts for '{}': {}", channel, error);
+            }
+        };
         if all.is_empty() {
             format!(
                 "No known contacts for '{}'. A user must first send a message to the bot on '{}' so the system can remember their ID.",
@@ -351,6 +369,10 @@ fn resolve_media_path(workspace: &std::path::Path, input: &str) -> Result<String
 
     Err(Error::Tool(format!("Media file not found: {}", input)))
 }
+
+#[cfg(test)]
+#[path = "message/contact_port_tests.rs"]
+mod contact_port_tests;
 
 #[cfg(test)]
 mod tests {

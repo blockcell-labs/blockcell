@@ -1,0 +1,27 @@
+[package]
+name = "blockcell-memory"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+blockcell-core = { path = "../core" }
+blockcell-runtime-api = { path = "../runtime-api" }
+blockcell-model-api = { path = "../model-api" }
+blockcell-security = { path = "../security" }
+async-trait = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+tiktoken-rs = { workspace = true }
+thiserror = { workspace = true }
+dirs = { workspace = true }
+chrono = { workspace = true }
+
+[dev-dependencies]
+blockcell-storage = { path = "../storage" }
+tempfile = { workspace = true }

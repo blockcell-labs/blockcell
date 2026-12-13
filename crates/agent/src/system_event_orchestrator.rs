@@ -3,7 +3,7 @@ use blockcell_core::system_event::{
 };
 
 use crate::summary_queue::{MainSessionSummaryQueue, SummaryQueueSnapshot};
-use crate::system_event_store::{InMemorySystemEventStore, SystemEventStoreOps};
+use blockcell_runtime_api::system_event_store::SystemEventStoreHandle;
 
 #[derive(Debug, Clone)]
 pub struct NotificationRequest {
@@ -38,12 +38,12 @@ pub struct HeartbeatContext {
 
 #[derive(Clone)]
 pub struct SystemEventOrchestrator {
-    store: InMemorySystemEventStore,
+    store: SystemEventStoreHandle,
     queue: MainSessionSummaryQueue,
 }
 
 impl SystemEventOrchestrator {
-    pub fn new(store: InMemorySystemEventStore, queue: MainSessionSummaryQueue) -> Self {
+    pub fn new(store: SystemEventStoreHandle, queue: MainSessionSummaryQueue) -> Self {
         Self { store, queue }
     }
 
@@ -51,7 +51,7 @@ impl SystemEventOrchestrator {
         &self.queue
     }
 
-    pub fn store(&self) -> &InMemorySystemEventStore {
+    pub fn store(&self) -> &SystemEventStoreHandle {
         &self.store
     }
 

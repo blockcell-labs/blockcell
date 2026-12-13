@@ -4,7 +4,6 @@
 
 use crate::commands::slash_commands::*;
 use blockcell_skills::evolution::EvolutionRecord;
-use blockcell_skills::read_skill_description;
 use std::collections::{BTreeMap, HashSet};
 
 /// 技能分类
@@ -99,57 +98,6 @@ impl SlashCommand for SkillsCommand {
     }
 }
 
-/// 判断目录是否包含 skill 标识文件
-fn is_skill_dir(path: &std::path::Path) -> bool {
-    path.join("SKILL.md").exists()
-        || path.join("meta.yaml").exists()
-        || path.join("meta.json").exists()
-        || path.join("SKILL.rhai").exists()
-        || path.join("SKILL.py").exists()
-}
-
-/// 扫描技能目录（支持 skill 包递归）
-fn scan_skill_dirs(dir: &std::path::Path) -> Vec<(String, String)> {
-    let mut skills = Vec::new();
-    if !dir.exists() {
-        return skills;
-    }
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
-
-            // 目录本身是 skill：优先加载自身
-            if is_skill_dir(&path) {
-                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                    let desc = read_skill_description(&path);
-                    skills.push((name.to_string(), desc));
-                }
-                // 若同时是 skill 包（含 manifest.json），也递归扫描子目录
-                if path.join("manifest.json").exists() {
-                    skills.extend(scan_skill_dirs(&path));
-                }
-                continue;
-            }
-
-            // 非 skill 目录但含 manifest.json：作为 skill 包递归扫描子目录
-            if path.join("manifest.json").exists() {
-                skills.extend(scan_skill_dirs(&path));
-                continue;
-            }
-        }
-    }
-    skills
-}
-
-/// 判断是否为内置工具
-fn is_builtin_tool(name: &str) -> bool {
-    // 简单判断，可以根据需要扩展
-    name.starts_with("capability_") || name.starts_with("tool_")
-}
-
 /// 格式化时间戳
 fn format_timestamp(ts: i64) -> String {
     use chrono::{TimeZone, Utc};
@@ -164,18 +112,17 @@ fn format_timestamp(ts: i64) -> String {
 fn print_skills_status(paths: &blockcell_core::Paths) -> String {
     let records_dir = paths.workspace().join("evolution_records");
 
-    // 收集所有技能
-    let builtin_skills = scan_skill_dirs(&paths.builtin_skills_dir());
-    let workspace_skills = scan_skill_dirs(&paths.skills_dir());
-
-    // 合并：workspace 覆盖 built-in
-    let mut skill_map: BTreeMap<String, String> = BTreeMap::new();
-    for (name, desc) in &builtin_skills {
-        skill_map.insert(name.clone(), desc.clone());
-    }
-    for (name, desc) in &workspace_skills {
-        skill_map.insert(name.clone(), desc.clone());
-    }
+    let resources = match blockcell_skills::discover_skills(&[
+        paths.builtin_skills_dir(),
+        paths.skills_dir(),
+    ]) {
+        Ok(resources) => resources,
+        Err(error) => return format!("Skill catalog unavailable: {error}"),
+    };
+    let skill_map: BTreeMap<_, _> = resources
+        .into_iter()
+        .map(|skill| (skill.name, skill.meta.description))
+        .collect();
 
     let mut content = String::new();
     content.push_str(&format!("🧠 **Skills** ({} total)\n\n", skill_map.len()));
@@ -257,7 +204,8 @@ fn print_skills_status(paths: &blockcell_core::Paths) -> String {
     let mut failed = Vec::new();
 
     for r in &records {
-        if is_builtin_tool(&r.skill_name) {
+        if blockcell_tools::BuiltinToolCatalog::known_tool_names().any(|name| name == r.skill_name)
+        {
             continue;
         }
         if !seen.insert(r.skill_name.clone()) {

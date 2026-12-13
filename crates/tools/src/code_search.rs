@@ -6,6 +6,9 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+use crate::tool_guard::{
+    current_nested_tool_admission, standalone_path_admission, NestedToolAdmission,
+};
 use crate::{Tool, ToolContext, ToolSchema};
 
 const DEFAULT_MAX_RESULTS: usize = 200;
@@ -69,11 +72,16 @@ fn estimated_json_bytes(value: &Value) -> usize {
         .unwrap_or(0)
 }
 
-fn capped_grep_result(mut matches: Vec<Value>, total_matches: usize) -> Value {
+fn capped_grep_result(
+    mut matches: Vec<Value>,
+    total_matches: usize,
+    search_path: &str,
+) -> Result<Value> {
     loop {
         let omitted = total_matches.saturating_sub(matches.len());
         let match_count = matches.len();
         let mut result = json!({
+            "search_path": search_path,
             "matches": matches.clone(),
             "count": match_count,
             "truncated": omitted > 0,
@@ -86,14 +94,37 @@ fn capped_grep_result(mut matches: Vec<Value>, total_matches: usize) -> Value {
         let chars = serde_json::to_string(&result)
             .map(|serialized| serialized.chars().count())
             .unwrap_or(usize::MAX);
-        if chars <= MAX_OUTPUT_CHARS || matches.is_empty() {
-            return result;
+        if chars <= MAX_OUTPUT_CHARS {
+            return Ok(result);
         }
-        matches.pop();
+        if matches.pop().is_none() {
+            return Err(Error::Validation(
+                "grep search path exceeds the output limit".into(),
+            ));
+        }
     }
 }
 
-fn grep_sync(root: PathBuf, params: Value) -> Result<Value> {
+fn admit_grep_path(admission: &NestedToolAdmission, path: &Path) -> Result<()> {
+    let path = path.to_str().ok_or_else(|| {
+        Error::PermissionDenied("grep cannot check the read policy of a non-UTF-8 path".into())
+    })?;
+    admission("grep", &json!({"path": path}))
+}
+
+fn grep_sync(root: PathBuf, params: Value, admission: NestedToolAdmission) -> Result<Value> {
+    GrepTool.validate(&params)?;
+    let root = root.canonicalize()?;
+    let search_path = match params.get("path").and_then(Value::as_str) {
+        Some(path) => root.join(path).canonicalize()?,
+        None => root.clone(),
+    };
+    if !search_path.starts_with(&root) {
+        return Err(Error::PermissionDenied(
+            "grep path must remain within the workspace".into(),
+        ));
+    }
+    admit_grep_path(&admission, &search_path)?;
     let pattern = required_string(&params, "pattern")?;
     let regex = Regex::new(pattern)
         .map_err(|e| Error::Validation(format!("Invalid regular expression: {e}")))?;
@@ -107,7 +138,7 @@ fn grep_sync(root: PathBuf, params: Value) -> Result<Value> {
     let mut matches = Vec::new();
     let mut total_matches = 0usize;
 
-    for entry in walker(&root) {
+    for entry in walker(&search_path) {
         let entry = match entry {
             Ok(entry) if entry.file_type().is_some_and(|kind| kind.is_file()) => entry,
             _ => continue,
@@ -115,10 +146,16 @@ fn grep_sync(root: PathBuf, params: Value) -> Result<Value> {
         if !path_matches(&root, entry.path(), file_glob.as_ref()) {
             continue;
         }
+        let Ok(candidate) = entry.path().canonicalize() else {
+            continue;
+        };
+        if !candidate.starts_with(&root) || admit_grep_path(&admission, &candidate).is_err() {
+            continue;
+        }
         // Skip huge files instead of slurping them into memory: grep output is
         // already capped, but the read itself was unbounded.
         const MAX_GREP_FILE_BYTES: u64 = 32 * 1024 * 1024;
-        if std::fs::metadata(entry.path())
+        if std::fs::metadata(&candidate)
             .map(|metadata| metadata.len() > MAX_GREP_FILE_BYTES)
             .unwrap_or(false)
         {
@@ -128,7 +165,7 @@ fn grep_sync(root: PathBuf, params: Value) -> Result<Value> {
             );
             continue;
         }
-        let content = match std::fs::read_to_string(entry.path()) {
+        let content = match std::fs::read_to_string(&candidate) {
             Ok(content) => content,
             Err(_) => continue,
         };
@@ -153,7 +190,7 @@ fn grep_sync(root: PathBuf, params: Value) -> Result<Value> {
         }
     }
 
-    Ok(capped_grep_result(matches, total_matches))
+    capped_grep_result(matches, total_matches, &relative_path(&root, &search_path))
 }
 
 fn glob_sync(root: PathBuf, params: Value) -> Result<Value> {
@@ -233,21 +270,36 @@ impl Tool for GrepTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "grep".to_string(),
-            description: "Search with regex.".to_string(),
+            description: "Search file contents with regex. path selects a workspace file or directory; glob filters workspace-relative filenames. context adds surrounding lines. Results report search_path and truncation.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "pattern": {"type": "string"},
+                    "path": {"type": "string", "minLength": 1},
                     "glob": {"type": "string"},
                     "context": {"type": "integer", "minimum": 0, "maximum": 50},
                     "max_results": {"type": "integer", "minimum": 1, "maximum": MAX_RESULTS}
                 },
-                "required": ["pattern"]
+                "required": ["pattern"],
+                "additionalProperties": false
             }),
         }
     }
 
     fn validate(&self, params: &Value) -> Result<()> {
+        let properties = self.schema().parameters["properties"]
+            .as_object()
+            .unwrap()
+            .clone();
+        if let Some(unknown) = params
+            .as_object()
+            .and_then(|object| object.keys().find(|key| !properties.contains_key(*key)))
+        {
+            return Err(Error::Validation(format!("Unknown grep parameter: {unknown}; use path for a file/directory and glob for filename filtering")));
+        }
+        if params.get("path").is_some() {
+            required_string(params, "path")?;
+        }
         let pattern = required_string(params, "pattern")?;
         Regex::new(pattern)
             .map(|_| ())
@@ -257,9 +309,13 @@ impl Tool for GrepTool {
     }
 
     async fn execute(&self, ctx: ToolContext, params: Value) -> Result<Value> {
-        tokio::task::spawn_blocking(move || grep_sync(ctx.workspace, params))
-            .await
-            .map_err(|e| Error::Tool(format!("grep worker failed: {e}")))?
+        let admission =
+            current_nested_tool_admission().unwrap_or_else(|| standalone_path_admission(&ctx));
+        blockcell_core::blocking::spawn_blocking(move || {
+            grep_sync(ctx.workspace, params, admission)
+        })
+        .await
+        .map_err(|e| Error::Tool(format!("grep worker failed: {e}")))?
     }
 }
 
@@ -301,7 +357,7 @@ impl Tool for GlobTool {
     }
 
     async fn execute(&self, ctx: ToolContext, params: Value) -> Result<Value> {
-        tokio::task::spawn_blocking(move || glob_sync(ctx.workspace, params))
+        blockcell_core::blocking::spawn_blocking(move || glob_sync(ctx.workspace, params))
             .await
             .map_err(|e| Error::Tool(format!("glob worker failed: {e}")))?
     }
@@ -317,6 +373,14 @@ mod tests {
     use tempfile::tempdir;
 
     fn context(workspace: &std::path::Path) -> ToolContext {
+        let mut config = blockcell_core::Config::default();
+        config.security.path_access.enabled = true;
+        config.security.path_access.policy_file = String::new();
+        std::fs::write(
+            workspace.join("path_access.json5"),
+            json!({"builtin_protected_paths": false}).to_string(),
+        )
+        .unwrap();
         ToolContext {
             workspace: workspace.to_path_buf(),
             sandbox_writable_roots: None,
@@ -329,7 +393,7 @@ mod tests {
             sender_id: None,
             sender_role: None,
             chat_id: "test-chat".to_string(),
-            config: blockcell_core::Config::default(),
+            config,
             permissions: crate::PermissionSet::new(),
             task_manager: None,
             memory_store: None,
@@ -338,18 +402,147 @@ mod tests {
             skill_file_store: None,
             session_search: None,
             outbound_tx: None,
-            spawn_handle: None,
             capability_registry: None,
             core_evolution: None,
             event_emitter: None,
             channel_contacts_file: None,
+            channel_contacts: None,
             response_cache: None,
+            tool_results: None,
             runtime_handle: None,
             agent_identity: None,
             skill_mutex: None,
             agent_type_registry: None,
             evolution_workflow_store: None,
         }
+    }
+
+    #[test]
+    fn grep_bounds_escaped_path_metadata_without_matches() {
+        let search_path = "\u{1}".repeat(MAX_OUTPUT_CHARS / 5);
+        let error = capped_grep_result(Vec::new(), 0, &search_path).unwrap_err();
+        assert!(matches!(error, Error::Validation(_)));
+        assert!(error.to_string().chars().count() <= MAX_OUTPUT_CHARS);
+    }
+
+    #[tokio::test]
+    async fn grep_registry_applies_standalone_policy_to_all_read_candidates() {
+        let dir = tempdir().unwrap();
+        let ctx = context(dir.path());
+        let private = dir.path().join("private");
+        std::fs::create_dir(&private).unwrap();
+        std::fs::write(private.join("blocked.txt"), "needle blocked").unwrap();
+        std::fs::write(dir.path().join("allowed.txt"), "needle allowed").unwrap();
+        std::fs::write(
+            dir.path().join("path_access.json5"),
+            json!({
+                "builtin_protected_paths": false,
+                "rules": [{"name": "private", "action": "deny", "ops": ["read"], "paths": [private]}],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut registry = crate::registry::ToolRegistry::new();
+        registry.register(Arc::new(GrepTool));
+
+        let result = registry
+            .execute("grep", ctx.clone(), json!({"pattern": "^needle"}))
+            .await
+            .unwrap();
+        assert_eq!(result["count"], 1, "{result}");
+        assert_eq!(result["matches"][0]["path"], "allowed.txt");
+        assert!(matches!(
+            registry
+                .execute(
+                    "grep",
+                    ctx,
+                    json!({"pattern": "^needle", "path": "private/blocked.txt"})
+                )
+                .await,
+            Err(Error::PermissionDenied(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn grep_path_limits_search_to_file_or_directory() {
+        let dir = tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/main.rs"), "needle\n").unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "needle\n").unwrap();
+        for path in [dir.path().join("src/main.rs"), PathBuf::from("src")] {
+            let result = GrepTool
+                .execute(context(dir.path()), json!({"pattern":"needle","path":path}))
+                .await
+                .unwrap();
+            assert_eq!(result["count"], 1);
+            assert_eq!(result["matches"][0]["path"], "src/main.rs");
+            assert!(result.get("search_path").is_some());
+        }
+        assert!(GrepTool
+            .execute(
+                context(dir.path()),
+                json!({"pattern":"needle","path":"missing"})
+            )
+            .await
+            .is_err());
+        let outside = tempdir().unwrap();
+        assert!(GrepTool
+            .execute(
+                context(dir.path()),
+                json!({"pattern":"needle","path":outside.path()})
+            )
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn scoped_grep_includes_scope_in_output_limit() {
+        let dir = tempdir().unwrap();
+        let scope = "a".repeat(180);
+        std::fs::create_dir(dir.path().join(&scope)).unwrap();
+        for length in (3400..3900).step_by(20) {
+            std::fs::write(
+                dir.path().join(&scope).join("match.txt"),
+                "x".repeat(length),
+            )
+            .unwrap();
+            let result = GrepTool
+                .execute(context(dir.path()), json!({"pattern":"x","path":scope}))
+                .await
+                .unwrap();
+            assert!(serde_json::to_string(&result).unwrap().chars().count() <= MAX_OUTPUT_CHARS);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn scoped_grep_rejects_symlink_escape() {
+        let dir = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.txt"), "needle").unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("escape")).unwrap();
+        assert!(GrepTool
+            .execute(
+                context(dir.path()),
+                json!({"pattern":"needle","path":"escape"})
+            )
+            .await
+            .is_err());
+        let result = GrepTool
+            .execute(context(dir.path()), json!({"pattern":"needle","path":"."}))
+            .await
+            .unwrap();
+        assert_eq!(result["count"], 0);
+    }
+
+    #[test]
+    fn grep_rejects_unknown_or_invalid_scope_parameters() {
+        assert!(GrepTool
+            .validate(&json!({"pattern":"x","paths":["src"]}))
+            .is_err());
+        assert!(GrepTool
+            .validate(&json!({"pattern":"x","path":42}))
+            .is_err());
     }
 
     #[tokio::test]

@@ -426,10 +426,7 @@ impl EvolutionStatus {
 
 // === Trait 定义 ===
 
-#[async_trait::async_trait]
-pub trait LLMProvider: Send + Sync {
-    async fn generate(&self, prompt: &str) -> Result<String>;
-}
+pub use blockcell_runtime_api::skills::LLMProvider;
 
 #[cfg(test)]
 mod tests;

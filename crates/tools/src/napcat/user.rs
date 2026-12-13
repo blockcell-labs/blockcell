@@ -55,11 +55,10 @@ impl Tool for NapcatGetLoginInfoTool {
     async fn execute(&self, ctx: ToolContext, params: Value) -> Result<Value> {
         check_channel(&ctx)?;
 
-        let account_id = resolve_account_id(&ctx, &params);
+        let account_id = resolve_account_id(&ctx, &params)?;
 
         let request = ApiRequest::get_login_info(None);
-        let response =
-            call_api(&ctx.config.channels.napcat, account_id.as_deref(), request).await?;
+        let response = call_api(&ctx.config, account_id.as_deref(), request).await?;
 
         if !response.is_success() {
             return Err(Error::Tool(format!(
@@ -111,11 +110,10 @@ impl Tool for NapcatGetStatusTool {
     async fn execute(&self, ctx: ToolContext, params: Value) -> Result<Value> {
         check_channel(&ctx)?;
 
-        let account_id = resolve_account_id(&ctx, &params);
+        let account_id = resolve_account_id(&ctx, &params)?;
 
         let request = ApiRequest::get_status(None);
-        let response =
-            call_api(&ctx.config.channels.napcat, account_id.as_deref(), request).await?;
+        let response = call_api(&ctx.config, account_id.as_deref(), request).await?;
 
         if !response.is_success() {
             return Err(Error::Tool(format!(
@@ -167,11 +165,10 @@ impl Tool for NapcatGetVersionInfoTool {
     async fn execute(&self, ctx: ToolContext, params: Value) -> Result<Value> {
         check_channel(&ctx)?;
 
-        let account_id = resolve_account_id(&ctx, &params);
+        let account_id = resolve_account_id(&ctx, &params)?;
 
         let request = ApiRequest::get_version_info(None);
-        let response =
-            call_api(&ctx.config.channels.napcat, account_id.as_deref(), request).await?;
+        let response = call_api(&ctx.config, account_id.as_deref(), request).await?;
 
         if !response.is_success() {
             return Err(Error::Tool(format!(
@@ -246,11 +243,10 @@ impl Tool for NapcatGetStrangerInfoTool {
             .get("no_cache")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let account_id = resolve_account_id(&ctx, &params);
+        let account_id = resolve_account_id(&ctx, &params)?;
 
         let request = ApiRequest::get_stranger_info(user_id, no_cache, None);
-        let response =
-            call_api(&ctx.config.channels.napcat, account_id.as_deref(), request).await?;
+        let response = call_api(&ctx.config, account_id.as_deref(), request).await?;
 
         if !response.is_success() {
             return Err(Error::Tool(format!(
@@ -303,11 +299,10 @@ impl Tool for NapcatGetFriendListTool {
     async fn execute(&self, ctx: ToolContext, params: Value) -> Result<Value> {
         check_channel(&ctx)?;
 
-        let account_id = resolve_account_id(&ctx, &params);
+        let account_id = resolve_account_id(&ctx, &params)?;
 
         let request = ApiRequest::get_friend_list(None);
-        let response =
-            call_api(&ctx.config.channels.napcat, account_id.as_deref(), request).await?;
+        let response = call_api(&ctx.config, account_id.as_deref(), request).await?;
 
         if !response.is_success() {
             return Err(Error::Tool(format!(
@@ -379,11 +374,10 @@ impl Tool for NapcatSendLikeTool {
 
         let user_id = params.get("user_id").and_then(|v| v.as_str()).unwrap();
         let times = params.get("times").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
-        let account_id = resolve_account_id(&ctx, &params);
+        let account_id = resolve_account_id(&ctx, &params)?;
 
         let request = ApiRequest::send_like(user_id, times, None);
-        let response =
-            call_api(&ctx.config.channels.napcat, account_id.as_deref(), request).await?;
+        let response = call_api(&ctx.config, account_id.as_deref(), request).await?;
 
         if !response.is_success() {
             return Err(Error::Tool(format!(
@@ -455,11 +449,10 @@ impl Tool for NapcatSetFriendRemarkTool {
 
         let user_id = params.get("user_id").and_then(|v| v.as_str()).unwrap();
         let remark = params.get("remark").and_then(|v| v.as_str()).unwrap();
-        let account_id = resolve_account_id(&ctx, &params);
+        let account_id = resolve_account_id(&ctx, &params)?;
 
         let request = ApiRequest::set_friend_remark(user_id, remark, None);
-        let response =
-            call_api(&ctx.config.channels.napcat, account_id.as_deref(), request).await?;
+        let response = call_api(&ctx.config, account_id.as_deref(), request).await?;
 
         if !response.is_success() {
             return Err(Error::Tool(format!(
@@ -521,11 +514,10 @@ impl Tool for NapcatDeleteFriendTool {
         check_channel(&ctx)?;
 
         let user_id = params.get("user_id").and_then(|v| v.as_str()).unwrap();
-        let account_id = resolve_account_id(&ctx, &params);
+        let account_id = resolve_account_id(&ctx, &params)?;
 
         let request = ApiRequest::delete_friend(user_id, None);
-        let response =
-            call_api(&ctx.config.channels.napcat, account_id.as_deref(), request).await?;
+        let response = call_api(&ctx.config, account_id.as_deref(), request).await?;
 
         if !response.is_success() {
             return Err(Error::Tool(format!(
@@ -594,11 +586,10 @@ impl Tool for NapcatSetQQProfileTool {
         let nickname = params.get("nickname").and_then(|v| v.as_str());
         let personal_note = params.get("personal_note").and_then(|v| v.as_str());
         let sex = params.get("sex").and_then(|v| v.as_str());
-        let account_id = resolve_account_id(&ctx, &params);
+        let account_id = resolve_account_id(&ctx, &params)?;
 
         let request = ApiRequest::set_qq_profile(nickname, personal_note, sex, None);
-        let response =
-            call_api(&ctx.config.channels.napcat, account_id.as_deref(), request).await?;
+        let response = call_api(&ctx.config, account_id.as_deref(), request).await?;
 
         if !response.is_success() {
             return Err(Error::Tool(format!(
@@ -616,18 +607,21 @@ impl Tool for NapcatSetQQProfileTool {
 
 /// Register all user tools into the registry.
 pub fn register_user_tools(registry: &mut crate::ToolRegistry) {
-    // Account info tools
-    registry.register(std::sync::Arc::new(NapcatGetLoginInfoTool));
-    registry.register(std::sync::Arc::new(NapcatGetStatusTool));
-    registry.register(std::sync::Arc::new(NapcatGetVersionInfoTool));
+    for tool in builtin_tools() {
+        registry.register(tool);
+    }
+}
 
-    // User info tools
-    registry.register(std::sync::Arc::new(NapcatGetStrangerInfoTool));
-    registry.register(std::sync::Arc::new(NapcatGetFriendListTool));
-
-    // User action tools
-    registry.register(std::sync::Arc::new(NapcatSendLikeTool));
-    registry.register(std::sync::Arc::new(NapcatSetFriendRemarkTool));
-    registry.register(std::sync::Arc::new(NapcatDeleteFriendTool));
-    registry.register(std::sync::Arc::new(NapcatSetQQProfileTool));
+pub(crate) fn builtin_tools() -> Vec<std::sync::Arc<dyn crate::Tool>> {
+    vec![
+        std::sync::Arc::new(NapcatGetLoginInfoTool),
+        std::sync::Arc::new(NapcatGetStatusTool),
+        std::sync::Arc::new(NapcatGetVersionInfoTool),
+        std::sync::Arc::new(NapcatGetStrangerInfoTool),
+        std::sync::Arc::new(NapcatGetFriendListTool),
+        std::sync::Arc::new(NapcatSendLikeTool),
+        std::sync::Arc::new(NapcatSetFriendRemarkTool),
+        std::sync::Arc::new(NapcatDeleteFriendTool),
+        std::sync::Arc::new(NapcatSetQQProfileTool),
+    ]
 }

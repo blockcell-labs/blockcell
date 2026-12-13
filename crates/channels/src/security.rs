@@ -1,11 +1,34 @@
+#[cfg(any(
+    test,
+    feature = "telegram",
+    feature = "feishu",
+    feature = "slack",
+    feature = "discord",
+    feature = "dingtalk",
+    feature = "lark",
+    feature = "napcat",
+))]
 use blockcell_core::{Error, Result};
-use futures::StreamExt;
-use reqwest::{Response, Url};
+#[cfg(any(test, feature = "napcat"))]
+use reqwest::Url;
+#[cfg(any(test, feature = "napcat"))]
 use std::net::IpAddr;
+#[cfg(any(test, feature = "napcat"))]
 use std::path::{Component, Path, PathBuf};
 
+#[cfg(any(
+    feature = "telegram",
+    feature = "whatsapp",
+    feature = "feishu",
+    feature = "slack",
+    feature = "discord",
+    feature = "dingtalk",
+    feature = "lark",
+    feature = "napcat",
+))]
 pub(crate) const MAX_MEDIA_DOWNLOAD_BYTES: u64 = 25 * 1024 * 1024;
 
+#[cfg(any(test, feature = "telegram", feature = "napcat"))]
 pub(crate) fn safe_filename(value: &str) -> Result<String> {
     let normalized = value.replace('\\', "/");
     let name = normalized.rsplit('/').next().unwrap_or("").trim();
@@ -15,12 +38,22 @@ pub(crate) fn safe_filename(value: &str) -> Result<String> {
     Ok(name.to_string())
 }
 
+#[cfg(any(feature = "telegram", feature = "napcat"))]
 pub(crate) fn unique_media_filename(value: &str) -> Result<String> {
     let safe = safe_filename(value)?;
     let nonce = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default();
     Ok(format!("{}_{}", nonce, safe))
 }
 
+#[cfg(any(
+    feature = "whatsapp",
+    feature = "feishu",
+    feature = "discord",
+    feature = "dingtalk",
+    feature = "wecom",
+    feature = "lark",
+    feature = "napcat",
+))]
 pub(crate) fn safe_path_component(value: &str) -> String {
     let sanitized: String = value
         .chars()
@@ -39,6 +72,7 @@ pub(crate) fn safe_path_component(value: &str) -> String {
     }
 }
 
+#[cfg(any(test, feature = "napcat"))]
 pub(crate) fn safe_relative_dir(value: &str) -> Result<PathBuf> {
     let path = Path::new(value);
     if path.is_absolute()
@@ -56,7 +90,21 @@ pub(crate) fn safe_relative_dir(value: &str) -> Result<PathBuf> {
     Ok(path.to_path_buf())
 }
 
-pub(crate) async fn read_response_limited(response: Response, max_bytes: u64) -> Result<Vec<u8>> {
+#[cfg(any(
+    feature = "telegram",
+    feature = "feishu",
+    feature = "slack",
+    feature = "discord",
+    feature = "dingtalk",
+    feature = "lark",
+    feature = "napcat",
+))]
+pub(crate) async fn read_response_limited(
+    response: reqwest::Response,
+    max_bytes: u64,
+) -> Result<Vec<u8>> {
+    use futures::StreamExt;
+
     if response.content_length().is_some_and(|len| len > max_bytes) {
         return Err(Error::Channel(format!(
             "Media download exceeds size limit of {} bytes",
@@ -73,6 +121,16 @@ pub(crate) async fn read_response_limited(response: Response, max_bytes: u64) ->
     Ok(data)
 }
 
+#[cfg(any(
+    test,
+    feature = "telegram",
+    feature = "feishu",
+    feature = "slack",
+    feature = "discord",
+    feature = "dingtalk",
+    feature = "lark",
+    feature = "napcat",
+))]
 fn append_limited(data: &mut Vec<u8>, chunk: &[u8], max_bytes: u64) -> Result<()> {
     if data.len() as u64 + chunk.len() as u64 > max_bytes {
         return Err(Error::Channel(format!(
@@ -84,6 +142,7 @@ fn append_limited(data: &mut Vec<u8>, chunk: &[u8], max_bytes: u64) -> Result<()
     Ok(())
 }
 
+#[cfg(any(test, feature = "napcat"))]
 fn is_forbidden_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => {
@@ -109,6 +168,7 @@ fn is_forbidden_ip(ip: IpAddr) -> bool {
     }
 }
 
+#[cfg(any(test, feature = "napcat"))]
 pub(crate) async fn validate_public_http_url(value: &str) -> Result<Url> {
     let url = Url::parse(value).map_err(|e| Error::Channel(format!("Invalid media URL: {}", e)))?;
     if !matches!(url.scheme(), "http" | "https") {

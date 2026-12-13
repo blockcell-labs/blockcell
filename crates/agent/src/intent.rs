@@ -1,9 +1,9 @@
 use blockcell_core::mcp_config::McpResolvedConfig;
 use blockcell_core::{Config, Error, Result};
-use blockcell_tools::ToolRegistry;
+use blockcell_tool_api::ToolRegistryOps;
 use regex::Regex;
 use std::collections::HashSet;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use tracing::warn;
 
 /// Intent categories for user messages.
@@ -120,9 +120,18 @@ impl Default for IntentRule {
     }
 }
 
+pub trait IntentClassificationPolicy: Send + Sync {
+    fn classify(&self, input: &str) -> Vec<IntentCategory>;
+}
+
+#[derive(Clone)]
+struct LexicalPolicy {
+    rules: Vec<IntentRule>,
+}
+
 #[derive(Clone)]
 pub struct IntentClassifier {
-    rules: Vec<IntentRule>,
+    policy: Arc<dyn IntentClassificationPolicy>,
 }
 
 impl Default for IntentClassifier {
@@ -142,6 +151,51 @@ impl IntentClassifier {
     }
 
     pub fn new() -> Self {
+        Self::with_policy(LexicalPolicy::builtin().clone())
+    }
+
+    pub fn with_policy(policy: Arc<dyn IntentClassificationPolicy>) -> Self {
+        Self { policy }
+    }
+
+    pub fn with_extra_rules(extra_rules: &[blockcell_core::config::IntentRuleConfig]) -> Self {
+        if extra_rules.is_empty() {
+            return Self::new();
+        }
+        Self::with_policy(Arc::new(LexicalPolicy::with_extra_rules(extra_rules)))
+    }
+
+    pub fn classify(&self, input: &str) -> Vec<IntentCategory> {
+        let mut categories = self.policy.classify(input);
+        if categories
+            .iter()
+            .any(|category| *category != IntentCategory::Chat)
+        {
+            categories.retain(|category| *category != IntentCategory::Chat);
+        }
+        let mut result = Vec::with_capacity(2);
+        for category in categories {
+            if !result.contains(&category) {
+                result.push(category);
+                if result.len() == 2 {
+                    break;
+                }
+            }
+        }
+        if result.is_empty() {
+            result.push(IntentCategory::Unknown);
+        }
+        result
+    }
+}
+
+impl LexicalPolicy {
+    fn builtin() -> &'static Arc<Self> {
+        static BUILTIN: OnceLock<Arc<LexicalPolicy>> = OnceLock::new();
+        BUILTIN.get_or_init(|| Arc::new(Self::new()))
+    }
+
+    fn new() -> Self {
         let rules = builtin_rules::builtin_rules();
 
         // 预小写关键词和否定词，避免每次匹配时重复 to_lowercase() 分配
@@ -163,10 +217,10 @@ impl IntentClassifier {
     ///
     /// 配置规则始终在内置规则之后追加，优先级由配置中的 priority 字段决定。
     /// 如果配置文件中出现重复 category，只会记录第一次，忽略后续重复项并发出警告。
-    pub fn with_extra_rules(extra_rules: &[blockcell_core::config::IntentRuleConfig]) -> Self {
+    fn with_extra_rules(extra_rules: &[blockcell_core::config::IntentRuleConfig]) -> Self {
         // 克隆全局单例，复用已编译的内置正则（Regex 克隆是廉价的 Arc 引用计数），
         // 避免每条消息重新编译数十个内置正则。
-        let mut classifier = Self::global().clone();
+        let mut classifier = Self::builtin().as_ref().clone();
         // 用 String 而非 &IntentCategory 引用，避免 borrow 冲突
         let mut seen_extra_categories: std::collections::HashSet<String> =
             std::collections::HashSet::new();
@@ -218,10 +272,10 @@ impl IntentClassifier {
         }
         classifier
     }
+}
 
-    /// Classify user input into one or more intent categories.
-    /// Returns up to 2 categories, sorted by priority.
-    pub fn classify(&self, input: &str) -> Vec<IntentCategory> {
+impl IntentClassificationPolicy for LexicalPolicy {
+    fn classify(&self, input: &str) -> Vec<IntentCategory> {
         let clauses: Vec<_> = input
             .split(['，', '。', '；', ';', '\n', ','])
             .map(|clause| (clause, clause.to_lowercase()))
@@ -234,30 +288,13 @@ impl IntentClassifier {
             }
         }
 
-        if matches.is_empty() {
-            return vec![IntentCategory::Unknown];
-        }
-
         // Sort by priority descending; use category name as secondary key for determinism
         matches.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.as_str().cmp(b.0.as_str())));
-        matches.dedup_by(|a, b| a.0 == b.0);
-
-        // If Chat is the only match, return it alone
-        if matches.len() == 1 && matches[0].0 == IntentCategory::Chat {
-            return vec![IntentCategory::Chat];
-        }
-
-        // If Chat is matched alongside other intents, drop Chat
-        matches.retain(|m| m.0 != IntentCategory::Chat);
-
-        if matches.is_empty() {
-            return vec![IntentCategory::Unknown];
-        }
-
-        // Take top 2
-        matches.into_iter().take(2).map(|(c, _)| c).collect()
+        matches.into_iter().map(|(category, _)| category).collect()
     }
+}
 
+impl LexicalPolicy {
     fn rule_matches(&self, rule: &IntentRule, clauses: &[(&str, String)]) -> bool {
         // Normalize once per input. A negative term suppresses only its own clause.
         clauses.iter().any(|(clause, lower)| {
@@ -414,13 +451,13 @@ impl<'a> IntentToolResolver<'a> {
         Some(result)
     }
 
-    pub fn validate(&self, registry: &ToolRegistry) -> Result<()> {
+    pub fn validate(&self, registry: &dyn ToolRegistryOps) -> Result<()> {
         self.validate_with_mcp(registry, None)
     }
 
     pub fn validate_with_mcp(
         &self,
-        registry: &ToolRegistry,
+        registry: &dyn ToolRegistryOps,
         mcp: Option<&McpResolvedConfig>,
     ) -> Result<()> {
         let default_router;
@@ -486,23 +523,29 @@ impl<'a> IntentToolResolver<'a> {
                 }
             }
 
+            let validate_tool = |tool: &str| {
+                if registry.is_excluded_builtin(tool) {
+                    return Ok(());
+                }
+                ensure_known_tool(self.config, mcp, profile_name, tool, &registered)
+            };
             for tool in &profile.core_tools {
-                ensure_known_tool(self.config, mcp, profile_name, tool, &registered)?;
+                validate_tool(tool)?;
             }
             for (skill, granted_tools) in &profile.skill_grants {
                 if skill.trim().is_empty() {
                     return Err(Error::Config(format!("intentRouter.profiles.{profile_name}.skillGrants requires nonempty skill names")));
                 }
                 for tool in granted_tools {
-                    ensure_known_tool(self.config, mcp, profile_name, tool, &registered)?;
+                    validate_tool(tool)?;
                 }
             }
             for tool in &profile.deny_tools {
-                ensure_known_tool(self.config, mcp, profile_name, tool, &registered)?;
+                validate_tool(tool)?;
             }
             for entry in profile.intent_tools.values() {
                 for tool in entry.tools() {
-                    ensure_known_tool(self.config, mcp, profile_name, tool, &registered)?;
+                    validate_tool(tool)?;
                 }
             }
         }
@@ -543,16 +586,10 @@ fn declared_mcp_tool(
     tool_name: &str,
     registered: &HashSet<String>,
 ) -> bool {
-    let Some((server_name, tool_suffix)) = tool_name.split_once("__") else {
+    let Some(target) = blockcell_tool_api::mcp::McpToolTarget::parse(tool_name) else {
         return false;
     };
-
-    let server_name = server_name.trim();
-    let tool_suffix = tool_suffix.trim();
-    if server_name.is_empty() || tool_suffix.is_empty() {
-        return false;
-    }
-
+    let server_name = target.server_name.as_str();
     let Some(mcp) = mcp else {
         return false;
     };
@@ -586,6 +623,87 @@ mod tests {
     use super::*;
     use blockcell_core::Config;
     use blockcell_tools::ToolRegistry;
+
+    #[tokio::test]
+    async fn validation_accepts_excluded_builtins_but_not_typos() -> Result<()> {
+        use blockcell_tools::build_tool_registry_for_agent_config_with_catalog;
+
+        let mut config = Config::default();
+        let registry = build_tool_registry_for_agent_config_with_catalog(
+            &config,
+            None,
+            blockcell_tools::BuiltinToolCatalog::default().without_packages(&["tools.data"]),
+        )
+        .await?;
+        IntentToolResolver::new(&config).validate(&registry)?;
+        let profile = config
+            .intent_router
+            .as_mut()
+            .unwrap()
+            .profiles
+            .get_mut("default")
+            .unwrap();
+        profile.core_tools.push("data_proces".into());
+        let error = IntentToolResolver::new(&config)
+            .validate(&registry)
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("unknown tool 'data_proces'"),
+            "{error}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn injected_policy_drives_classification_without_granting_tools() {
+        struct CustomPolicy;
+        impl IntentClassificationPolicy for CustomPolicy {
+            fn classify(&self, input: &str) -> Vec<IntentCategory> {
+                if input == "hello" {
+                    vec![
+                        IntentCategory::Chat,
+                        IntentCategory::Finance,
+                        IntentCategory::Finance,
+                        IntentCategory::Media,
+                        IntentCategory::Coding,
+                    ]
+                } else {
+                    Vec::new()
+                }
+            }
+        }
+
+        let classifier = IntentClassifier::with_policy(std::sync::Arc::new(CustomPolicy));
+        let intents = classifier.classify("hello");
+        assert_eq!(
+            intents,
+            vec![IntentCategory::Finance, IntentCategory::Media]
+        );
+        assert_eq!(classifier.classify("hi"), vec![IntentCategory::Unknown]);
+        assert_eq!(
+            IntentClassifier::global().classify("hello"),
+            vec![IntentCategory::Chat]
+        );
+
+        let mut config = Config::default();
+        let router = config.intent_router.get_or_insert_with(Default::default);
+        router.enabled = true;
+        let profile = router.profiles.get_mut(&router.default_profile).unwrap();
+        profile.intent_tools.insert(
+            "Finance".into(),
+            blockcell_core::config::IntentToolEntryConfig::Tools(vec![
+                "allowed".into(),
+                "blocked".into(),
+                "absent".into(),
+            ]),
+        );
+        profile.deny_tools = ["blocked".to_string()].into_iter().collect();
+        let available = HashSet::from(["allowed".to_string(), "blocked".to_string()]);
+        assert_eq!(
+            IntentToolResolver::new(&config).resolve_tool_names(None, &intents, Some(&available)),
+            Some(vec!["allowed".to_string()])
+        );
+    }
 
     #[test]
     fn test_chat_classification() {

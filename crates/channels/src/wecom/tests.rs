@@ -217,7 +217,7 @@ fn test_decrypt_longconn_media_bytes_rejects_short_key() {
 async fn test_build_inbound_from_long_connection_text() {
     let config = Config::default();
     let (tx, _rx) = tokio::sync::mpsc::channel(1);
-    let ch = WeComChannel::new(config, tx);
+    let ch = WeComChannel::new(config, tx, std::env::temp_dir());
     let body = serde_json::json!({
         "msgid": "m1",
         "aibotid": "bot1",
@@ -243,7 +243,7 @@ async fn test_build_inbound_from_long_connection_allowlist() {
     let mut config = Config::default();
     config.channels.wecom.allow_from = vec!["allowed".to_string()];
     let (tx, _rx) = tokio::sync::mpsc::channel(1);
-    let ch = WeComChannel::new(config, tx);
+    let ch = WeComChannel::new(config, tx, std::env::temp_dir());
     let body = serde_json::json!({
         "msgid": "m2",
         "aibotid": "bot1",
@@ -329,7 +329,7 @@ async fn check_media_delivery(reject_media: bool, missing_file: bool) {
             }
         }
     });
-    let channel = WeComChannel::new(config.clone(), mpsc::channel(1).0);
+    let channel = WeComChannel::new(config.clone(), mpsc::channel(1).0, std::env::temp_dir());
     let connection = tokio::spawn(async move { channel.connect_and_run_long_connection().await });
     tokio::time::timeout(Duration::from_secs(2), ready_rx)
         .await
@@ -339,10 +339,11 @@ async fn check_media_delivery(reject_media: bool, missing_file: bool) {
     if !missing_file {
         std::fs::write(&file, b"test image bytes").unwrap();
     }
-    let manager = crate::manager::ChannelManager::new(
+    let manager = crate::manager::ChannelManager::assemble(
         config.clone(),
         blockcell_core::Paths::with_base(std::env::temp_dir()),
         mpsc::channel(1).0,
+        &["wecom"],
     );
     let mut msg = blockcell_core::OutboundMessage::new("wecom", "chat", "中文 caption");
     msg.media.push(file.to_string_lossy().into_owned());

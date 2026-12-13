@@ -1,170 +1,29 @@
-use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 
 use crate::agent_prompts::{
     CODER_SYSTEM_PROMPT, EXPLORE_SYSTEM_PROMPT, GENERAL_SYSTEM_PROMPT, PLAN_SYSTEM_PROMPT,
     REVIEWER_SYSTEM_PROMPT, TESTER_SYSTEM_PROMPT, VERIFICATION_SYSTEM_PROMPT, VIPER_SYSTEM_PROMPT,
 };
 
-/// Agent 定义来源
-///
-/// 标识 Agent 定义从何处加载:
-/// - `BuiltIn`: Rust 源码中硬编码
-/// - `UserLevel`: 从 `~/.blockcell/workspace/agents/*.md` 加载
-/// - `ProjectLevel`: 从 `<project>/.blockcell/agents/*.md` 加载
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
-pub enum AgentSource {
-    /// 内置 Agent (Rust 源码硬编码)
-    #[default]
-    BuiltIn,
-    /// 用户级 Agent (~/.blockcell/workspace/agents/)
-    UserLevel,
-    /// 项目级 Agent (<project>/.blockcell/agents/)
-    ProjectLevel,
+pub use blockcell_runtime_api::agent_definition::{
+    AgentSource, AgentTypeDefinition, IsolationMode, PermissionMode,
+};
+
+/// Agent-owned prompt constructors for the shared definition DTO.
+pub trait AgentTypeDefinitionTemplates: Sized {
+    fn explore() -> Self;
+    fn plan() -> Self;
+    fn coder() -> Self;
+    fn reviewer() -> Self;
+    fn tester() -> Self;
+    fn verification() -> Self;
+    fn viper() -> Self;
+    fn general() -> Self;
 }
 
-/// Agent 类型的权限模式
-///
-/// 决定父子 Agent 之间的权限流转方式:
-/// - `Inherit`: 子 Agent 继承父 Agent 的权限 (默认)
-/// - `Bubble`: 权限请求向上冒泡到父 Agent
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-pub enum PermissionMode {
-    /// 继承父 Agent 的权限
-    #[default]
-    Inherit,
-    /// 权限请求向上冒泡到父 Agent
-    Bubble,
-}
-
-/// Agent 执行隔离模式
-///
-/// 决定 Agent 是否在隔离环境中运行:
-/// - `None`: 无隔离，共享工作目录 (默认)
-/// - `Worktree`: Git worktree 隔离，适用于代码编写类 Agent
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-pub enum IsolationMode {
-    /// 无隔离，共享工作目录
-    #[default]
-    None,
-    /// Git worktree 隔离，适用于代码编写类 Agent
-    Worktree,
-}
-
-/// Agent 类型定义
-///
-/// 定义 Agent 类型的完整配置，包括:
-/// - 类型标识符和使用场景描述
-/// - 禁止的工具列表
-/// - 可选的最大轮次限制
-/// - 可选的系统提示模板
-/// - ONE_SHOT 标志 (完成后不能继续 SendMessage)
-/// - 父子 Agent 之间的权限流转模式
-/// - 可选的允许工具列表 (None = 所有工具)
-/// - 可选的模型覆盖
-/// - 预加载技能列表
-/// - MCP 服务器引用
-/// - 可选的首轮提示注入
-/// - 后台执行标志
-/// - UI 显示颜色
-/// - 定义来源和文件元数据
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct AgentTypeDefinition {
-    /// Agent 类型标识符
-    pub agent_type: String,
-
-    /// 使用场景描述 (注入到系统提示中)
-    pub when_to_use: String,
-
-    /// 禁止的工具列表
-    pub disallowed_tools: Vec<String>,
-
-    /// 最大轮次限制 (可选)
-    pub max_turns: Option<u32>,
-
-    /// 系统提示模板 (可选)
-    pub system_prompt_template: Option<String>,
-
-    /// ONE_SHOT 标志 — 为 true 时完成后不能继续 SendMessage
-    pub one_shot: bool,
-
-    /// 权限流转模式
-    pub permission_mode: PermissionMode,
-
-    /// 隔离模式 (可选) — 决定执行环境的隔离方式
-    pub isolation: Option<IsolationMode>,
-
-    // === 自定义 Agent 配置字段 ===
-    /// 允许的工具列表 (None = 所有工具, Some(["*"]) 也表示所有工具)
-    #[serde(default)]
-    pub tools: Option<Vec<String>>,
-
-    /// 模型覆盖 (None = 继承父 Agent 的模型)
-    #[serde(default)]
-    pub model: Option<String>,
-
-    /// 预加载技能列表
-    #[serde(default)]
-    pub skills: Vec<String>,
-
-    /// MCP 服务器引用 (必须在全局配置中存在)
-    #[serde(default)]
-    pub mcp_servers: Vec<String>,
-
-    /// 首轮提示注入 (在第一条用户消息之前)
-    #[serde(default)]
-    pub initial_prompt: Option<String>,
-
-    /// 是否始终后台运行
-    #[serde(default)]
-    pub background: bool,
-
-    /// UI 显示颜色
-    #[serde(default)]
-    pub color: Option<String>,
-
-    /// Agent 定义来源
-    #[serde(skip)]
-    pub source: AgentSource,
-
-    /// 原始文件名 (不含 .md 扩展名)
-    #[serde(skip)]
-    pub filename: Option<String>,
-
-    /// 定义文件所在目录
-    #[serde(skip)]
-    pub base_dir: Option<PathBuf>,
-}
-
-impl Default for AgentTypeDefinition {
-    fn default() -> Self {
-        Self {
-            agent_type: "general".to_string(),
-            when_to_use: String::new(),
-            disallowed_tools: vec![],
-            max_turns: None,
-            system_prompt_template: None,
-            one_shot: false,
-            permission_mode: PermissionMode::default(),
-            isolation: None,
-            tools: None,
-            model: None,
-            skills: vec![],
-            mcp_servers: vec![],
-            initial_prompt: None,
-            background: false,
-            color: None,
-            source: AgentSource::default(),
-            filename: None,
-            base_dir: None,
-        }
-    }
-}
-
-impl AgentTypeDefinition {
+impl AgentTypeDefinitionTemplates for AgentTypeDefinition {
     /// Create an explore agent type definition
-    pub fn explore() -> Self {
+    fn explore() -> Self {
         Self {
             agent_type: "explore".to_string(),
             when_to_use: "Fast agent specialized for exploring codebases. Use this when you need to quickly find files by patterns (eg. \"src/components/**/*.tsx\"), search code for keywords (eg. \"API endpoints\"), or answer questions about the codebase (eg. \"how do API endpoints work?\"). When calling this agent, specify the desired thoroughness level: \"quick\" for basic searches, \"medium\" for moderate exploration, or \"very thorough\" for comprehensive analysis across multiple locations and naming conventions.".to_string(),
@@ -188,7 +47,7 @@ impl AgentTypeDefinition {
     }
 
     /// Create a plan agent type definition
-    pub fn plan() -> Self {
+    fn plan() -> Self {
         Self {
             agent_type: "plan".to_string(),
             when_to_use: "Software architect agent for designing implementation plans. Use this when you need to plan the implementation strategy for a task. Returns step-by-step plans, identifies critical files, and considers architectural trade-offs.".to_string(),
@@ -212,7 +71,7 @@ impl AgentTypeDefinition {
     }
 
     /// Create a coding implementation agent type definition.
-    pub fn coder() -> Self {
+    fn coder() -> Self {
         Self {
             agent_type: "coder".to_string(),
             when_to_use: "Implementation specialist for a clearly bounded coding subtask and explicit file list. Writes code, runs focused verification, and returns a structured change summary.".to_string(),
@@ -246,7 +105,7 @@ impl AgentTypeDefinition {
     }
 
     /// Create a read-only code review agent type definition.
-    pub fn reviewer() -> Self {
+    fn reviewer() -> Self {
         Self {
             agent_type: "reviewer".to_string(),
             when_to_use: "Read-only code reviewer for checking a completed diff. Returns severity-ordered findings with file and line references.".to_string(),
@@ -272,7 +131,7 @@ impl AgentTypeDefinition {
     }
 
     /// Create a test execution agent type definition.
-    pub fn tester() -> Self {
+    fn tester() -> Self {
         Self {
             agent_type: "tester".to_string(),
             when_to_use: "Test execution specialist that runs requested tests, lint, and builds without modifying code. Returns structured pass/fail diagnostics.".to_string(),
@@ -293,7 +152,7 @@ impl AgentTypeDefinition {
     }
 
     /// Create a verification agent type definition
-    pub fn verification() -> Self {
+    fn verification() -> Self {
         Self {
             agent_type: "verification".to_string(),
             when_to_use: "Verification specialist for testing and validating implementations. Tries to break the implementation.".to_string(),
@@ -327,7 +186,7 @@ impl AgentTypeDefinition {
     }
 
     /// Create a viper agent type definition
-    pub fn viper() -> Self {
+    fn viper() -> Self {
         Self {
             agent_type: "viper".to_string(),
             when_to_use: "Implementation agent for writing production code, adding features, and refactoring.".to_string(),
@@ -351,7 +210,7 @@ impl AgentTypeDefinition {
     }
 
     /// Create a general agent type definition
-    pub fn general() -> Self {
+    fn general() -> Self {
         Self {
             agent_type: "general".to_string(),
             when_to_use: "General-purpose agent for complex multi-step tasks that don't fit specialized profiles.".to_string(),
@@ -496,7 +355,7 @@ impl Default for AgentTypeRegistry {
 
 /// 为 AgentTypeRegistry 实现 blockcell_tools 的 AgentTypeRegistryOps trait
 /// 避免循环依赖：tools crate 定义 trait，agent crate 实现 trait
-impl blockcell_tools::AgentTypeRegistryOps for AgentTypeRegistry {
+impl blockcell_runtime_api::AgentTypeRegistryOps for AgentTypeRegistry {
     fn type_names(&self) -> Vec<String> {
         let mut names: Vec<String> = self.types.keys().cloned().collect();
         names.sort();
@@ -562,6 +421,68 @@ macro_rules! built_in_agent_types_lazy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_registry_priority_override() {
+        let mut registry = AgentTypeRegistry::new();
+        // 内置 explore 存在
+        assert!(registry.get("explore").is_some());
+        // 加载自定义 explore (项目级，应覆盖)
+        let custom = AgentTypeDefinition {
+            agent_type: "explore".to_string(),
+            when_to_use: "自定义 explore".to_string(),
+            source: AgentSource::ProjectLevel,
+            ..Default::default()
+        };
+        registry.register(custom);
+        assert_eq!(
+            registry.get("explore").unwrap().when_to_use,
+            "自定义 explore"
+        );
+    }
+
+    #[test]
+    fn test_recursive_spawn_guard() {
+        let mut registry = AgentTypeRegistry::new_empty();
+        let def = AgentTypeDefinition {
+            agent_type: "custom".to_string(),
+            when_to_use: "自定义".to_string(),
+            disallowed_tools: vec![], // 未包含 agent/spawn
+            ..Default::default()
+        };
+        registry.register(def);
+        let registered = registry.get("custom").unwrap();
+        assert!(registered.disallowed_tools.contains(&"agent".to_string()));
+        assert!(registered.disallowed_tools.contains(&"spawn".to_string()));
+    }
+
+    #[test]
+    fn test_tools_whitelist_disallowed_conflict() {
+        // BUG-5: 白名单中的禁止工具应被移除
+        let mut registry = AgentTypeRegistry::new_empty();
+        let def = AgentTypeDefinition {
+            agent_type: "custom".to_string(),
+            when_to_use: "自定义".to_string(),
+            tools: Some(vec!["read_file".to_string(), "agent".to_string()]),
+            disallowed_tools: vec![],
+            ..Default::default()
+        };
+        registry.register(def);
+        let registered = registry.get("custom").unwrap();
+        // agent 应从白名单中移除
+        assert!(registered
+            .tools
+            .as_ref()
+            .unwrap()
+            .contains(&"read_file".to_string()));
+        assert!(!registered
+            .tools
+            .as_ref()
+            .unwrap()
+            .contains(&"agent".to_string()));
+        // agent 应在黑名单中
+        assert!(registered.disallowed_tools.contains(&"agent".to_string()));
+    }
 
     #[test]
     fn test_permission_mode_default_is_inherit() {
@@ -671,7 +592,7 @@ mod tests {
             .iter()
             .map(|(name, _)| name.as_str())
             .collect::<Vec<_>>();
-        let trait_names = blockcell_tools::AgentTypeRegistryOps::type_names(&registry);
+        let trait_names = blockcell_runtime_api::AgentTypeRegistryOps::type_names(&registry);
 
         assert_eq!(
             names,

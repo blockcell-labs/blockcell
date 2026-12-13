@@ -1,22 +1,9 @@
 use crate::file_lock::{lock_exclusive, write_atomically};
 use blockcell_core::{Paths, Result};
-use serde::{Deserialize, Serialize};
+pub use blockcell_runtime_api::contacts::ChannelContact;
+use blockcell_runtime_api::contacts::ChannelContactsOps;
 use std::collections::HashMap;
 use tracing::debug;
-
-/// A single known contact/chat entry for a channel.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ChannelContact {
-    pub channel: String,
-    pub chat_id: String,
-    pub sender_id: String,
-    /// Human-readable name (nick, username, group title, etc.)
-    pub name: String,
-    /// "private" or "group"
-    pub chat_type: String,
-    /// ISO-8601 timestamp of last activity
-    pub last_active: String,
-}
 
 /// Persistent registry of known channel contacts.
 /// Stored as a flat JSON array at `~/.blockcell/channel_contacts.json`.
@@ -129,6 +116,20 @@ impl ChannelContacts {
             map.entry(c.channel.clone()).or_default().push(label);
         }
         map
+    }
+}
+
+impl ChannelContactsOps for ChannelContacts {
+    fn upsert(&self, contact: ChannelContact) -> Result<()> {
+        ChannelContacts::upsert(self, contact)
+    }
+
+    fn list_by_channel(&self, channel: &str) -> Result<Vec<ChannelContact>> {
+        Ok(ChannelContacts::list_by_channel(self, channel))
+    }
+
+    fn lookup(&self, channel: &str, name: &str) -> Result<Vec<ChannelContact>> {
+        Ok(ChannelContacts::lookup(self, channel, name))
     }
 }
 

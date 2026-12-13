@@ -1,41 +1,17 @@
-use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use blockcell_core::path_policy::{
     expand_tilde, resolve_for_policy, PathOp, PathPolicy, PolicyAction,
 };
-use blockcell_core::{Error, Paths, Result};
+use blockcell_core::{Error, Paths};
 use serde_json::Value;
 
 use crate::ToolContext;
 
-/// Resource admission supplied by the host for each nested tool call.
-/// A callback must reject operations requiring a new interactive confirmation.
-pub type NestedToolAdmission = Arc<dyn Fn(&str, &Value) -> Result<()> + Send + Sync>;
-
-tokio::task_local! {
-    static NESTED_TOOL_ADMISSION: NestedToolAdmission;
-}
-
-/// Scope admission to one invocation rather than a process-wide default.
-pub async fn with_nested_tool_admission<F: Future>(
-    admission: NestedToolAdmission,
-    future: F,
-) -> F::Output {
-    NESTED_TOOL_ADMISSION.scope(admission, future).await
-}
-
-/// Capture before crossing spawn_blocking: Tokio task locals do not propagate there.
-pub fn current_nested_tool_admission() -> Option<NestedToolAdmission> {
-    NESTED_TOOL_ADMISSION.try_with(Arc::clone).ok()
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ToolPathAccess {
-    pub path: String,
-    pub op: PathOp,
-}
+pub use blockcell_tool_api::admission::{
+    current_nested_tool_admission, with_nested_tool_admission, NestedToolAdmission, ToolPathAccess,
+};
 
 fn push_path(accesses: &mut Vec<ToolPathAccess>, args: &Value, field: &str, op: PathOp) {
     if let Some(path) = args.get(field).and_then(Value::as_str) {
@@ -68,6 +44,14 @@ pub fn extract_file_tool_paths(tool_name: &str, args: &Value) -> Option<Vec<Tool
             push_path(&mut accesses, args, "path", PathOp::Read);
             push_paths(&mut accesses, args, "paths", PathOp::Read);
         }
+        "grep" => accesses.push(ToolPathAccess {
+            path: args
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or(".")
+                .into(),
+            op: PathOp::Read,
+        }),
         "write_file" => {
             push_path(&mut accesses, args, "path", PathOp::Write);
             if let Some(files) = args.get("files").and_then(Value::as_array) {
@@ -160,9 +144,32 @@ pub fn extract_file_tool_paths(tool_name: &str, args: &Value) -> Option<Vec<Tool
     Some(accesses)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grep_scope_is_a_read_operand_for_path_policy() {
+        assert_eq!(
+            extract_file_tool_paths("grep", &serde_json::json!({"path":"src"})),
+            Some(vec![ToolPathAccess {
+                path: "src".into(),
+                op: PathOp::Read
+            }])
+        );
+        assert_eq!(
+            extract_file_tool_paths("grep", &serde_json::json!({"pattern":"x"})),
+            Some(vec![ToolPathAccess {
+                path: ".".into(),
+                op: PathOp::Read
+            }])
+        );
+    }
+}
+
 /// Standalone tools have no session approval cache. Known file tools can use
 /// workspace resources and explicit policy grants; other tools need a host.
-pub(super) fn standalone_path_admission(ctx: &ToolContext) -> NestedToolAdmission {
+pub(crate) fn standalone_path_admission(ctx: &ToolContext) -> NestedToolAdmission {
     let config = &ctx.config.security.path_access;
     let policy = if config.enabled {
         let file = if config.policy_file.trim().is_empty() {

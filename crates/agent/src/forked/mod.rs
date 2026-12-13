@@ -54,8 +54,11 @@ pub use can_use_tool::{
     tool_names_from_schemas, CanUseToolFn, ReviewToolMode, ToolPermission,
 };
 pub use context::{
-    create_subagent_context, AbortController, ContentReplacementState, FileStateCache,
-    QueryTracking, SubagentContext, SubagentOverrides,
+    create_subagent_context, AbortController, FileStateCache, QueryTracking, SubagentContext,
+    SubagentOverrides,
 };
 // AbortToken 从 blockcell_core 导出
 pub use blockcell_core::AbortToken;
+pub use blockcell_runtime_api::fork_tools::{
+    ForkToolExecutor, ForkToolExecutorHandle, ForkToolRequest, ForkedAgentError,
+};

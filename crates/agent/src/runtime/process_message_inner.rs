@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) const CODING_VERIFICATION_HINT: &str = "Files may have changed without current verification evidence. Respect the user's constraints: never run prohibited or deferred checks. Only recognized runners or configured trusted commands with exit code 0 establish evidence, not PASS text or declared kinds. Built-in checks may pipe output to numeric tail/head filters with executor-confirmed pipefail; other pipes, redirections and status wrappers are rejected. Use one relevant check, not unrelated checks. Return a single complete final answer preserving the task findings and deliverables, with an honest verification scope; correct findings if checks reveal errors.";
+pub(super) const CODING_VERIFICATION_HINT: &str = "Files may have changed without current verification evidence. Before selecting a check, compare the patch against the original reported operation and every requested behavior, including alternate branches and related validation paths. Reproduce the original operation with its stated inputs; do not assume headers or setup absent from the report. A successful example tailored to the patch does not establish the original issue is fixed. Respect the user's constraints: never run prohibited or deferred checks. Only recognized runners or configured trusted commands with exit code 0 establish evidence, not PASS text or declared kinds. Built-in checks may pipe output to numeric tail/head filters with executor-confirmed pipefail; other pipes, redirections and status wrappers are rejected. Use relevant checks covering the issue, not unrelated checks. Return a single complete final answer preserving the task findings and deliverables, with an honest verification scope; correct findings if checks reveal errors.";
 
 pub(super) fn merge_verification_answer(
     original: &str,
@@ -254,10 +254,13 @@ fn verification_command(
     result: &str,
 ) -> Option<String> {
     let result: serde_json::Value = serde_json::from_str(result).ok()?;
-    if !blockcell_tools::evidence::completed_successfully(&result) {
+    if !blockcell_tool_api::evidence::completed_successfully(&result) {
         return None;
     }
-    blockcell_tools::verification::command_intent(args)?;
+    blockcell_tool_api::ToolRuntime::command_intent(
+        &blockcell_tools::runtime_adapter::LocalToolRuntime,
+        args,
+    )?;
     args.get("command")
         .or_else(|| args.get("cmd"))?
         .as_str()
@@ -279,19 +282,21 @@ pub(super) fn hide_runtime_handle_tools(
     runtime_handle_available: bool,
 ) {
     if !runtime_handle_available {
-        tool_names.retain(|name| name != "agent");
+        tool_names.retain(|name| !matches!(name.as_str(), "agent" | "spawn"));
     }
 }
 
 impl AgentRuntime {
     pub(crate) async fn process_message_inner(&mut self, msg: InboundMessage) -> Result<String> {
-        self.last_turn_llm_failed = None;
         let mut metrics = ProcessingMetrics::new();
         let session_key = msg.session_key();
         let cron_deliver_target = resolve_cron_deliver_target(&msg);
         let persist_session_key = persist_session_key_for(&msg);
-        let _job_turn =
-            blockcell_tools::exec_jobs::JobTurnGuard::new(&session_key, &persist_session_key);
+        let _history = self.session_state.claim_history(&persist_session_key).await;
+        let _job_turn = self
+            .services
+            .tool_runtime()
+            .job_turn_lease(&session_key, &persist_session_key);
         info!(session_key = %session_key, channel = %msg.channel, "Processing message");
         info!(target: "chat::user", content = %msg.content, "User input");
         self.prepare_turn_start(&msg, &persist_session_key).await;
@@ -321,10 +326,7 @@ impl AgentRuntime {
         let task_continues = task_context.observe_user(&msg.content);
         let is_new_session = history.is_empty();
 
-        self.current_turn_id = Some(uuid::Uuid::new_v4().to_string());
-        self.tool_search_calls_this_turn = 0;
-        self.current_step = None;
-        self.turn_step_counter = 0;
+        self.turn.id = Some(uuid::Uuid::new_v4().to_string());
         self.sync_tool_scope_view(&persist_session_key);
         self.dispatch_event(
             &msg,
@@ -336,109 +338,22 @@ impl AgentRuntime {
         )
         .await;
 
-        // Dream session count：使用独立 marker 文件 + create_new 实现原子计数
-        // 解决 metadata save 的 TOCTOU 竞态：两个 runtime 可能同时读到 dream_counted=false，
-        // 都执行 save_with_metadata（File::create 覆盖写），导致重复递增。
-        // mark_dream_counted 使用 create_new(true) 创建独立 marker 文件，只有一个调用者能成功。
-        if self.session_store.mark_dream_counted(&persist_session_key) {
-            if let Err(e) =
-                crate::dream_state::increment_dream_session_count(&self.paths.base).await
-            {
-                warn!(
-                    error = %e,
-                    session_key = %persist_session_key,
-                    "[dream] 会话计数递增失败，清除 marker 以便重试"
-                );
-                self.session_store
-                    .clear_dream_counted_marker(&persist_session_key);
-            }
-        }
-        if let Err(err) = self.apply_learned_skill_negative_feedback(&mut session_metadata, &msg) {
-            warn!(
-                error = %err,
-                session_key = %persist_session_key,
-                "Learned skill negative feedback handling failed"
-            );
-        }
+        self.prepare_loaded_session(&msg, &persist_session_key, &mut session_metadata)
+            .await;
 
-        // Layer 2: 时间触发的轻量压缩
-        // 检查会话最后更新时间，如果超过阈值则清理旧工具结果
-        // 注意：updated_at 存储在 session 文件外层 metadata 行中，不在 metadata 子对象内，
-        // 必须使用 load_timestamps() 而非从 session_metadata 读取
-        let time_config = TimeBasedMCConfig::from(self.config.memory.memory_system.layer2.clone());
-        if let Ok((_, Some(updated_at_str))) =
-            self.session_store.load_timestamps(&persist_session_key)
-        {
-            if let Ok(updated_at) = chrono::DateTime::parse_from_rfc3339(&updated_at_str) {
-                let last_assistant_timestamp = Some(updated_at.with_timezone(&chrono::Utc));
-                let projector = HistoryProjector::new(&history);
+        self.prepare_session_history(&msg, &persist_session_key, &mut history);
 
-                // 应用时间触发的轻量压缩
-                if let Some(compacted) = projector.time_based_microcompact(
-                    last_assistant_timestamp,
-                    None, // 主线程来源
-                    &time_config,
-                ) {
-                    tracing::info!(
-                        original_count = history.len(),
-                        compacted_count = compacted.len(),
-                        gap_threshold_minutes = time_config.gap_threshold_minutes,
-                        "[layer2] time-based microcompact applied"
-                    );
-                    history = compacted;
-                }
-            }
-        }
-
-        // Auto-set session display name from first user message
-        if history.is_empty() {
-            if let Some(new_name) = self
-                .session_store
-                .set_session_name_if_new(&persist_session_key, &msg.content)
-            {
-                if msg.channel == "ws" {
-                    if let Some(ref event_tx) = self.event_tx {
-                        let event = serde_json::json!({
-                            "type": "session_renamed",
-                            "channel": msg.channel,
-                            "agent_id": self.agent_id.clone().unwrap_or_else(|| "default".to_string()),
-                            "chat_id": msg.chat_id,
-                            "name": new_name,
-                        });
-                        let _ = event_tx.send(event.to_string());
-                    }
-                }
-            }
-        }
-
-        // 配置文件中有自定义意图规则时，叠加到内置规则上；否则使用全局单例（避免重复编译正则）
-        let config_intent_rules = self
-            .config
-            .intent_router
-            .as_ref()
-            .map(|r| r.intent_rules.as_slice())
-            .unwrap_or(&[]);
-        let _classifier_owned;
-        let classifier: &crate::intent::IntentClassifier = if config_intent_rules.is_empty()
-            || (uses_static_tool_scope(&self.config)
-                && !self
-                    .config
-                    .intent_router
-                    .as_ref()
-                    .is_some_and(|r| r.lexical_hints))
-        {
-            crate::intent::IntentClassifier::global()
-        } else {
-            _classifier_owned =
-                crate::intent::IntentClassifier::with_extra_rules(config_intent_rules);
-            &_classifier_owned
-        };
+        let classifier = self.services.intent_classifier(&self.config);
 
         // Load disabled toggles for filtering
-        let (disabled_tools, disabled_skills) =
-            load_disabled_toggles_pair(&self.paths, "tools", "skills");
+        let (disabled_tools, disabled_skills) = load_disabled_toggles_pair(
+            &self.services.toggle_settings(&self.paths),
+            "tools",
+            "skills",
+        );
         let recent_skill_name = continued_skill_name(&session_metadata, &history);
-        let _ = self.context_builder.reload_skills();
+        self.sync_skill_tools(&disabled_tools);
+        self.context_builder.reload_skills();
         self.context_builder.refresh_skill_index_summary();
         let skill_cards = self
             .context_builder
@@ -451,14 +366,18 @@ impl AgentRuntime {
             .decide_interaction(
                 &msg,
                 &disabled_skills,
-                classifier,
-                &history,
-                &session_metadata,
+                &classifier,
+                recent_skill_name.as_deref(),
             )
             .await?;
         metrics.record_decision(decision_timer.elapsed_ms());
         if let Some(result) = self
-            .execute_decided_skill_route(&decision, &msg, &persist_session_key)
+            .execute_decided_skill_route(
+                &decision,
+                &msg,
+                &persist_session_key,
+                recent_skill_name.as_deref(),
+            )
             .await
         {
             return result;
@@ -476,6 +395,7 @@ impl AgentRuntime {
         let routed_agent_id = self.agent_id.as_deref();
         let runtime_granted = self.runtime_granted_tools();
         let mut tool_names = resolve_effective_tool_names_with_grants(
+            self.services.tool_runtime().as_ref(),
             &self.config,
             decision.mode,
             routed_agent_id,
@@ -552,7 +472,9 @@ impl AgentRuntime {
 
         tool_names.sort();
         tool_names.dedup();
-        blockcell_tools::web::retain_configured_tools(&mut tool_names, &self.config);
+        self.services
+            .tool_runtime()
+            .retain_configured_web_tools(&mut tool_names, &self.config);
 
         // Collect tool-specific prompt rules from the registry for actually loaded tools.
         let mode_names: Vec<String> = match decision.mode {
@@ -565,7 +487,7 @@ impl AgentRuntime {
             InteractionMode::Coding => vec!["Coding".to_string()],
             InteractionMode::General => vec!["General".to_string()],
         };
-        let prompt_ctx = blockcell_tools::PromptContext {
+        let prompt_ctx = blockcell_runtime_api::PromptContext {
             channel: &msg.channel,
             intents: &mode_names,
             default_timezone: self.config.default_timezone.as_deref(),
@@ -577,7 +499,7 @@ impl AgentRuntime {
         // MCP meta-rule: inject if any loaded tool is an MCP tool (name contains "__")
         if tool_names
             .iter()
-            .any(|t| t.contains("__") || t == blockcell_tools::mcp::search::MCP_SEARCH_TOOL_NAME)
+            .any(|t| t.contains("__") || t == blockcell_tool_api::MCP_SEARCH_TOOL_NAME)
         {
             tool_prompt_rules.push("- **MCP (Model Context Protocol)**: blockcell **已内置 MCP 客户端支持**，可连接任意 MCP 服务器（SQLite、GitHub、文件系统、数据库等）。MCP 工具会以 `<serverName>__<toolName>` 格式出现在工具列表中。若用户询问 MCP 功能或当前工具列表中无 MCP 工具，说明尚未配置 MCP 服务器，请引导用户使用 `blockcell mcp add <template>` 快捷添加，或直接编辑 `~/.blockcell/mcp.json` / `~/.blockcell/mcp.d/*.json`。例如：`blockcell mcp add sqlite --db-path /tmp/test.db`，重启后即可使用。".to_string());
         }
@@ -655,7 +577,15 @@ impl AgentRuntime {
         .await;
 
         // Now add user message to history for session persistence
-        history.push(ChatMessage::user(&msg.content));
+        let mut user_message = ChatMessage::user(&msg.content);
+        let mut annotations = serde_json::Map::new();
+        if msg.channel == "ws" && !msg.media.is_empty() {
+            annotations.insert(
+                user_message.get_or_create_id().to_owned(),
+                serde_json::json!({"media": msg.media}),
+            );
+        }
+        history.push(user_message);
 
         let runtime_task_id = msg
             .metadata
@@ -673,9 +603,7 @@ impl AgentRuntime {
                 &persist_session_key,
                 task_origin.clone(),
             );
-            if let Err(e) =
-                crate::checkpoint::CheckpointManager::new(&self.paths.workspace()).save(&checkpoint)
-            {
+            if let Err(e) = self.checkpoint_store.save(&checkpoint) {
                 warn!(task_id = %task_id, error = %e, "Failed to save initial task checkpoint");
             }
         }
@@ -684,26 +612,8 @@ impl AgentRuntime {
         // 使用 persist_session_key（非 session_key）：cron delivery/转发场景下
         // Session Memory 文件、pending marker、.session_memory_state.json
         // 应写入目标会话目录，而非来源会话
-        let needs_memory_system_init = self
-            .memory_system
-            .as_ref()
-            .map(|memory_system| memory_system.session_id() != persist_session_key)
-            .unwrap_or(true);
-        if needs_memory_system_init {
-            if let Some(prev) = self.memory_system.take() {
-                self.return_memory_system_to_pool(prev);
-            }
-            let cached_ms = self
-                .session_memory_systems
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take(&persist_session_key);
-            if let Some(ms) = cached_ms {
-                self.memory_system = Some(ms);
-            } else if let Err(e) = self.init_memory_system(persist_session_key.clone()).await {
-                warn!(error = %e, "[layer4] Failed to initialize memory system");
-            }
-        }
+        self.ensure_session_memory_system(&persist_session_key)
+            .await;
 
         // Layer 5: Initialize memory injector if needed (load persistent memory files)
         if self.context_builder.memory_injector().is_none() {
@@ -723,7 +633,9 @@ impl AgentRuntime {
             .iter()
             .map(|entry| entry.name.clone())
             .collect();
-        blockcell_tools::tool_search::set_tool_search_catalog(&session_key, search_entries);
+        self.tool_registry
+            .tool_search()
+            .set_catalog(&session_key, search_entries);
 
         let mut tools = if tool_names.is_empty() {
             // Chat mode: no tools
@@ -747,10 +659,12 @@ impl AgentRuntime {
                 // 是核心集的三倍多，而每轮都要重发）。能力集不变，模型需要时用
                 // `tool_search` 发现；扩展工具与技能/用户点名的工具仍直接可见，
                 // 判据见 `should_expose_tool`。
-                let activated_tools: HashSet<String> =
-                    blockcell_tools::tool_search::activated_tool_schemas(&session_key)
-                        .into_iter()
-                        .collect();
+                let activated_tools: HashSet<String> = self
+                    .tool_registry
+                    .tool_search()
+                    .activated_schemas(&session_key)
+                    .into_iter()
+                    .collect();
                 let skill_tools: HashSet<String> = decision
                     .active_skill
                     .as_ref()
@@ -795,7 +709,11 @@ impl AgentRuntime {
                     !disabled_tools.contains(name)
                 });
             }
-            for activated in blockcell_tools::tool_search::activated_tool_schemas(&session_key) {
+            for activated in self
+                .tool_registry
+                .tool_search()
+                .activated_schemas(&session_key)
+            {
                 if !tool_names.contains(&activated) || disabled_tools.contains(&activated) {
                     continue;
                 }
@@ -877,12 +795,13 @@ impl AgentRuntime {
         let mut current_messages = messages;
         // Context saving for long answers happens on the model-facing copy only;
         // the persisted transcript keeps the delivered text intact.
-        crate::response_cache::ResponseCache::stub_long_answers_for_model(
+        blockcell_memory::response_cache::ResponseCache::stub_long_answers_for_model(
             &self.response_cache,
             &persist_session_key,
             &mut current_messages,
         );
-        let mut task_progress = super::task_progress::TaskProgress::default();
+        let mut task_progress = super::task_progress::TaskProgress::default()
+            .with_file_observation(self.services.tool_file_observation());
         task_progress.verification_policy = self.config.agents.defaults.verification.clone();
         if let Some(contract) = msg.metadata.get("task_contract").or_else(|| {
             task_continues
@@ -893,26 +812,26 @@ impl AgentRuntime {
         }
         let mut verification_gate_fired = false;
         let mut answer_before_verification: Option<(String, usize)> = None;
-        self.last_verification_command = None;
-        self.last_verification_reason = None;
 
         // Layer 1: 消息级别预算检查
         // 如果工具结果总和超过预算，持久化最大的结果
         if let Some(memory_system) = self.memory_system.as_ref() {
             let candidates =
-                crate::response_cache::collect_tool_result_candidates(&current_messages);
+                blockcell_memory::response_cache::collect_tool_result_candidates(&current_messages);
             if !candidates.is_empty() {
                 let total_size: usize = candidates.iter().map(|c| c.size).sum();
                 let budget = self
                     .memory_system
                     .as_ref()
                     .map(|ms| ms.config().layer1.max_tool_results_per_message_chars)
-                    .unwrap_or(crate::response_cache::MAX_TOOL_RESULTS_PER_MESSAGE_CHARS);
+                    .unwrap_or(
+                        blockcell_memory::response_cache::MAX_TOOL_RESULTS_PER_MESSAGE_CHARS,
+                    );
                 let preview_size_chars = self
                     .memory_system
                     .as_ref()
                     .map(|ms| ms.config().layer1.preview_size_chars)
-                    .unwrap_or(crate::response_cache::PREVIEW_SIZE_CHARS);
+                    .unwrap_or(blockcell_memory::response_cache::PREVIEW_SIZE_CHARS);
 
                 if total_size > budget {
                     debug!(
@@ -930,12 +849,12 @@ impl AgentRuntime {
                     // cleanup_tool_results 清理共用同一个根目录（base/workspace/.tool_results）
                     // 使用 persist_session_key：cron delivery 下 history 来自目标会话，
                     // 大工具结果也应写入目标会话目录，否则后续 session_recall 找不到
-                    current_messages = crate::response_cache::apply_budget_async(
+                    current_messages = blockcell_memory::response_cache::apply_budget_async(
                         &current_messages,
                         &candidates,
                         &mut state_mut,
                         budget,
-                        &self.paths.workspace(),
+                        self.tool_results.as_ref(),
                         &persist_session_key,
                         preview_size_chars,
                     )
@@ -951,34 +870,12 @@ impl AgentRuntime {
 
         // Layer 4 压缩阈值检查在每步的 agent/pre-step 中进行（含第一次 LLM 调用前）。
 
-        let recall_mode = match decision.mode {
-            InteractionMode::Chat => blockcell_core::config::MemoryRecallMode::Chat,
-            InteractionMode::General | InteractionMode::Coding => {
-                blockcell_core::config::MemoryRecallMode::General
-            }
-            InteractionMode::Skill => blockcell_core::config::MemoryRecallMode::Skill,
-        };
-        let ghost_recall_context_block =
-            if should_inject_ghost_recall(&self.config, &msg, recall_mode) {
-                if let Some(manager) = self.ghost_memory_lifecycle.as_ref() {
-                    let learning = &self.config.agents.ghost.learning;
-                    manager.prefetch_all_as_context_block(
-                        &msg.content,
-                        &session_key,
-                        learning.recall_max_items as usize,
-                        learning.recall_token_budget as usize,
-                    )
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
+        let ghost_recall_context_block = self.recall_for_turn(&msg, &session_key, decision.mode);
         let mut final_response = String::new();
         let mut llm_failed_after_retries = false;
         let mut message_tool_sent_media = false;
         let mut tool_fail_counts: HashMap<String, u32> = HashMap::new();
+        let mut turn_guidance = super::task_progress::TurnGuidance::default();
         let mut resource_missing_hints_sent: HashSet<String> = HashSet::new();
         // finish_reason=stop 却给出空内容且没有工具调用：模型"说完就停"（实测发生在
         // 长上下文任务里）。追问一次让它给结论；第二次仍为空则按原样结束。
@@ -999,27 +896,8 @@ impl AgentRuntime {
         // Only dynamic supplement (below) mutates the `tools` vec — no redundant reload.
         let mut _schema_cache_dirty = false;
 
-        // 延迟 Review 状态 (与 Hermes 一致: 在响应发送后触发后台 Review)
-        let mut deferred_review_mode: Option<ReviewMode> = None;
-        let mut deferred_review_snapshot: Vec<ChatMessage> = Vec::new();
-        let mut deferred_review_reservation: Option<LearningReviewReservationGuard> = None;
+        let mut deferred_review = self.begin_deferred_review(&current_messages);
         let mut last_served_model: Option<String> = None;
-
-        // Memory Nudge: check before LLM loop (replaces skill_nudge_engine.check_memory_nudge)
-        // Memory nudge is based on user turns, not tool iterations
-        {
-            let has_memory_store = self.memory_file_store.is_some();
-            if let Some(_memory_trigger) = self
-                .learning_coordinator
-                .check_memory_nudge(has_memory_store)
-            {
-                deferred_review_mode = Some(ReviewMode::Memory);
-                deferred_review_snapshot = current_messages.clone();
-                deferred_review_reservation = Some(LearningReviewReservationGuard::new(
-                    Arc::clone(&self.learning_coordinator),
-                ));
-            }
-        }
 
         loop {
             let step = self.begin_step();
@@ -1055,7 +933,7 @@ impl AgentRuntime {
                 serde_json::to_vec(&tools).map_or(0, |bytes| bytes.len()),
             );
             tracing::info!(target: "blockcell.routing", session_key = %persist_session_key,
-                turn_id = ?self.current_turn_id, stage = "inventory", resolved_scope_count = tool_names.len(),
+                turn_id = ?self.turn.id, stage = "inventory", resolved_scope_count = tool_names.len(),
                 catalog_count = routing_catalog_names.len(), exposed_count = tools.len(),
                 schema_bytes = metrics.routing.schema_bytes, "Tool routing inventory");
             debug!(
@@ -1083,6 +961,23 @@ impl AgentRuntime {
 
             // Call LLM with extracted sub-function (#15)
             let llm_timer = ScopedTimer::new();
+            let reservation = match self
+                .budget_tracker_for_session(&persist_session_key)
+                .try_reserve_request()
+            {
+                Ok(reservation) => reservation,
+                Err(error) => {
+                    self.audit_budget_snapshot(
+                        &persist_session_key,
+                        "admission_denied",
+                        &error.snapshot,
+                    );
+                    self.end_step(&msg, &persist_session_key, step, 0).await;
+                    final_response = format!("⚠️ {}", error.message);
+                    history.push(ChatMessage::assistant_with_reasoning(&final_response, None));
+                    break;
+                }
+            };
             let mut requests_sent = 0;
             let llm_result = self
                 .call_llm_with_retry(
@@ -1108,6 +1003,7 @@ impl AgentRuntime {
             let (response, served_by) = match llm_result {
                 Ok(served) => served,
                 Err(e) => {
+                    drop(reservation);
                     let mut error_event = request_error_event(&e);
                     self.dispatch_event(&msg, &persist_session_key, &mut error_event)
                         .await;
@@ -1138,21 +1034,10 @@ impl AgentRuntime {
                     llm_failed_after_retries = true;
                     let max_retries = self.config.agents.defaults.llm_max_retries;
                     let retry_count = requests_sent.saturating_sub(1);
-                    self.last_turn_llm_failed = Some(e.to_string());
+                    self.turn.llm_failure = Some(e.to_string());
                     warn!(error = %e, iteration = ?loop_guard.call_counts(), retries = retry_count, max_retries, "LLM call failed after all retries");
                     final_response = llm_exhausted_error(retry_count, &e);
-                    if let Some(evo_service) = self.context_builder.evolution_service() {
-                        if let Ok(report) = evo_service
-                            .report_error("__llm_provider__", &format!("{}", e), None, vec![])
-                            .await
-                        {
-                            if report.evolution_triggered.is_some() {
-                                if let Some(ref worker) = self.skill_evolution_worker {
-                                    worker.notify();
-                                }
-                            }
-                        }
-                    }
+                    self.report_provider_failure(&e.to_string()).await;
                     // Preserve reasoning_content: None here since this is a synthetic error
                     // message, not an LLM response. DeepSeek requires consistent reasoning_content
                     // across assistant messages, but this error fallback has no reasoning to preserve.
@@ -1197,11 +1082,12 @@ impl AgentRuntime {
                 break;
             }
 
+            drop(reservation);
             for call in &response.tool_calls {
                 let in_scope = self.tool_within_capability(&call.name, &call.arguments);
                 metrics.routing.record_selection(in_scope);
                 tracing::info!(target: "blockcell.routing", session_key = %persist_session_key,
-                    turn_id = ?self.current_turn_id, stage = "selection", tool = %call.name,
+                    turn_id = ?self.turn.id, stage = "selection", tool = %call.name,
                     in_scope, catalogued = routing_catalog_names.contains(&call.name),
                     advertised = tools.iter().any(|schema| schema["function"]["name"] == call.name),
                     "Model selected tool");
@@ -1319,20 +1205,11 @@ impl AgentRuntime {
                                         raw_skill_name
                                     ))
                                 })?;
-                        let skill_ctx = self
-                            .context_builder
-                            .resolve_active_skill_by_name(
-                                &skill_name,
-                                &disabled_skills,
-                                SkillInvocationSource::Model,
-                            )
-                            .map(|skill| {
-                                suppress_prompt_reinjection_for_continued_skill(
-                                    skill,
-                                    recent_skill_name.as_deref(),
-                                )
-                            })?;
-                        Ok(skill_ctx)
+                        self.context_builder.resolve_active_skill_by_name(
+                            &skill_name,
+                            &disabled_skills,
+                            SkillInvocationSource::Model,
+                        )
                     })();
                     let skill_ctx = match resolved_skill {
                         Ok(resolved) => resolved,
@@ -1348,20 +1225,13 @@ impl AgentRuntime {
                         }
                     };
 
-                    // Layer 4: Track skill activation for Post-Compact recovery
-                    if let Some(memory_system) = self.memory_system.as_mut() {
-                        memory_system.record_skill_load(&skill_ctx.name, &skill_ctx.prompt_md);
-                        debug!(skill_name = %skill_ctx.name, "[layer4] Tracked skill activation for recovery");
-                    }
-                    let mut skill_event = self.skill_activated_event(&skill_ctx.name);
-                    self.dispatch_event(&msg, &persist_session_key, &mut skill_event)
+                    self.record_skill_activation(&skill_ctx, &msg, &persist_session_key)
                         .await;
 
                     let assistant_turn_idx = history
                         .iter()
                         .rposition(|m| m.role == "assistant")
                         .unwrap_or_else(|| history.len().saturating_sub(1));
-                    let skill_history_seed = history[..assistant_turn_idx].to_vec();
                     let mut skill_msg = msg.clone();
                     skill_msg.metadata["task_contract"] =
                         serde_json::to_value(&task_progress.contract)?;
@@ -1369,17 +1239,18 @@ impl AgentRuntime {
                         .run_skill_for_turn(
                             &skill_ctx,
                             &skill_msg,
-                            &skill_history_seed,
+                            &history[..assistant_turn_idx],
                             &persist_session_key,
+                            recent_skill_name.as_deref(),
                         )
                         .await;
-                    metrics.routing.record_outcome(
-                        false,
-                        skill_outcome.is_ok(),
-                        skill_outcome.is_err(),
-                    );
+                    metrics.routing.record_outcome(if skill_outcome.is_ok() {
+                        ToolOutcome::Succeeded
+                    } else {
+                        ToolOutcome::Failed
+                    });
                     tracing::info!(target: "blockcell.routing", session_key = %persist_session_key,
-                        turn_id = ?self.current_turn_id, stage = "skill_outcome",
+                        turn_id = ?self.turn.id, stage = "skill_outcome",
                         tool = ACTIVATE_SKILL_TOOL_NAME, succeeded = skill_outcome.is_ok(),
                         "Skill execution outcome");
                     let (skill_result, updated_metadata, allowed_tools) = match skill_outcome {
@@ -1424,18 +1295,21 @@ impl AgentRuntime {
                 let mut tool_round_hints: Vec<ChatMessage> = Vec::new();
                 let mut wants_forced_answer = false;
                 let mut web_search_thin_results: Vec<String> = Vec::new(); // URLs from thin search results
-                                                                           // 只读预取：彼此独立的只读调用并发执行，主循环按原顺序消费结果（P2-2）。
-                let mut prefetched = self
-                    .prefetch_read_only_tools(
-                        &response.tool_calls,
-                        &msg,
-                        &tool_names,
-                        &loop_guard,
-                        &disabled_tools,
-                        &disabled_skills,
-                    )
-                    .await;
+                let mut batch = prefetch::PrefetchBatch::default();
                 for (call_index, tool_call) in response.tool_calls.iter().enumerate() {
+                    if call_index == batch.ends_at {
+                        batch = self
+                            .prefetch_read_only_tools(
+                                &response.tool_calls[call_index..],
+                                &msg,
+                                &tool_names,
+                                &loop_guard,
+                                &disabled_tools,
+                                &disabled_skills,
+                            )
+                            .await;
+                        batch.ends_at += call_index;
+                    }
                     if tool_call.name == "web_search" || tool_call.name == "web_fetch" {
                         wants_forced_answer = true;
                     }
@@ -1458,7 +1332,7 @@ impl AgentRuntime {
                         .is_some_and(|tool| tool.accepts_execution_annotations())
                     {
                         if let Ok(annotations) =
-                            blockcell_tools::evidence::ExecutionAnnotations::parse(
+                            blockcell_tool_api::evidence::ExecutionAnnotations::parse(
                                 &tool_call.arguments,
                             )
                         {
@@ -1473,14 +1347,19 @@ impl AgentRuntime {
                     let verification_forbidden =
                         !task_progress.contract.verification.permits_execution()
                             && self.tool_registry.get(&tool_call.name).is_some_and(|tool| {
-                                blockcell_tools::verification::violates_verification_prohibition(
-                                    tool.as_ref(),
-                                    &tool_call.arguments,
-                                )
+                                self.services
+                                    .tool_runtime()
+                                    .violates_verification_prohibition(
+                                        tool.as_ref(),
+                                        &tool_call.arguments,
+                                    )
                             });
                     let tool_output = if verification_forbidden {
-                        let denied =
-                            blockcell_tools::verification::PROHIBITED_EXECUTION_HINT.to_string();
+                        let denied = self
+                            .services
+                            .tool_runtime()
+                            .prohibited_execution_hint()
+                            .to_string();
                         self.record_unexecuted_tool_call(
                             tool_call,
                             &msg,
@@ -1494,7 +1373,7 @@ impl AgentRuntime {
                     {
                         match loop_guard.admit(&tool_call.name) {
                             Ok(()) => {
-                                let pre = prefetched.remove(&tool_call.id);
+                                let pre = batch.results.remove(&tool_call.id);
                                 self.execute_tool_call_with_verification_policy(
                                     tool_call,
                                     &msg,
@@ -1530,14 +1409,16 @@ impl AgentRuntime {
                     task_context
                         .record_tool(&tool_call.name, &format!("{:?}", tool_output.outcome));
                     let is_error = tool_call_failed(&tool_output);
-                    metrics.routing.record_outcome(
-                        matches!(tool_output.outcome, ToolOutcome::Rejected),
-                        matches!(tool_output.outcome, ToolOutcome::Succeeded),
-                        is_error,
-                    );
+                    let routing_outcome =
+                        if is_error && tool_output.outcome == ToolOutcome::Succeeded {
+                            ToolOutcome::Failed
+                        } else {
+                            tool_output.outcome
+                        };
+                    metrics.routing.record_outcome(routing_outcome);
                     tracing::info!(target: "blockcell.routing", session_key = %persist_session_key,
-                        turn_id = ?self.current_turn_id, stage = "outcome", tool = %tool_call.name,
-                        outcome = ?tool_output.outcome, "Tool routing outcome");
+                        turn_id = ?self.turn.id, stage = "outcome", tool = %tool_call.name,
+                        outcome = ?routing_outcome, "Tool routing outcome");
                     let evidence = tool_output.evidence;
                     let result = tool_output.text;
                     if let Some(contract) = &evidence.annotations.task_contract {
@@ -1547,20 +1428,23 @@ impl AgentRuntime {
                         &evidence,
                         matches!(tool_output.outcome, ToolOutcome::Succeeded),
                     );
-                    self.last_verification_command = task_progress
+                    self.turn.verification_command = task_progress
                         .last_verification
                         .as_ref()
                         .filter(|_| !task_progress.needs_verification())
                         .map(|(_, command)| command.clone());
-                    self.last_verification_reason =
+                    self.turn.verification_reason =
                         Some(task_progress.verification_reason().to_string());
                     if task_progress.duplicate_check {
                         tool_round_hints.push(ChatMessage::user("This identical check already succeeded with no intervening observed workspace change. Avoid another repetition unless there is a concrete need; use the existing result and state its verification scope. This is a reminder, not a tool restriction."));
                     }
+                    if let Some(feedback) = task_progress.take_failure_feedback() {
+                        tool_round_hints.push(ChatMessage::user(&feedback));
+                    }
 
                     metrics.record_tool_execution(&tool_call.name, tool_timer.elapsed_ms());
 
-                    if tool_call.name == blockcell_tools::mcp::search::MCP_SEARCH_TOOL_NAME {
+                    if tool_call.name == blockcell_tool_api::MCP_SEARCH_TOOL_NAME {
                         let revealed_tools = extract_mcp_search_revealed_tools(&result);
                         for revealed_tool in revealed_tools {
                             if disabled_tools.contains(&revealed_tool)
@@ -1604,10 +1488,9 @@ impl AgentRuntime {
                             else {
                                 continue;
                             };
-                            blockcell_tools::tool_search::activate_tool_schema(
-                                &session_key,
-                                &revealed_tool,
-                            );
+                            self.tool_registry
+                                .tool_search()
+                                .activate_schema(&session_key, &revealed_tool);
                             tools.retain(|current| current["function"]["name"] != revealed_tool);
                             tools.push(schema);
                             _schema_cache_dirty = true;
@@ -1688,10 +1571,9 @@ impl AgentRuntime {
                             });
                             if !already_full {
                                 if tool_names.iter().any(|name| name == &tool_call.name) {
-                                    blockcell_tools::tool_search::activate_tool_schema(
-                                        &session_key,
-                                        &tool_call.name,
-                                    );
+                                    self.tool_registry
+                                        .tool_search()
+                                        .activate_schema(&session_key, &tool_call.name);
                                 }
                                 // Replace lightweight schema with full schema
                                 tools.retain(|t| {
@@ -1748,10 +1630,9 @@ impl AgentRuntime {
                             if let Some(schema) =
                                 self.tool_registry.full_model_schema(&tool_call.name)
                             {
-                                blockcell_tools::tool_search::activate_tool_schema(
-                                    &session_key,
-                                    &tool_call.name,
-                                );
+                                self.tool_registry
+                                    .tool_search()
+                                    .activate_schema(&session_key, &tool_call.name);
                                 tools.retain(|current| {
                                     current["function"]["name"] != tool_call.name
                                 });
@@ -1846,6 +1727,12 @@ impl AgentRuntime {
 
                     let mut tool_msg = ChatMessage::tool_result(&tool_call.id, &result);
                     tool_msg.name = Some(tool_call.name.clone());
+                    if msg.channel == "ws" {
+                        annotations.insert(
+                            tool_msg.get_or_create_id().to_owned(),
+                            serde_json::json!({"outcome": routing_outcome}),
+                        );
+                    }
                     tool_results.push(tool_msg);
                 }
 
@@ -1922,10 +1809,7 @@ impl AgentRuntime {
                         &persist_session_key,
                         task_origin.clone(),
                     );
-                    if let Err(e) =
-                        crate::checkpoint::CheckpointManager::new(&self.paths.workspace())
-                            .save(&checkpoint)
-                    {
+                    if let Err(e) = self.checkpoint_store.save(&checkpoint) {
                         warn!(task_id = %task_id, error = %e, "Failed to save task checkpoint after tool round");
                     }
                 }
@@ -1962,11 +1846,7 @@ impl AgentRuntime {
 
                 // Fallback hint: when a tool has failed 2+ times, tell the LLM to switch
                 // to alternative tools. This prevents infinite retry loops (e.g. qveris without API key).
-                let repeated_failures: Vec<String> = tool_fail_counts
-                    .iter()
-                    .filter(|(_, count)| **count >= 2)
-                    .map(|(name, count)| format!("{} ({}x)", name, count))
-                    .collect();
+                let repeated_failures = turn_guidance.new_failures(&tool_fail_counts);
                 if !repeated_failures.is_empty() {
                     let hint = format!(
                         "⚠️ 以下工具连续失败: {}。请不要继续重试，改用其他可用工具完成任务。对于金融数据查询失败，可降级使用 `web_search` 搜索相关新闻。",
@@ -1978,26 +1858,7 @@ impl AgentRuntime {
 
                 // Layer 4 压缩由下一步的 agent/pre-step 在发起请求前处理。
 
-                // Skill Nudge: check after each iteration (replaces skill_nudge_engine.check_skill_nudge)
-                // If memory nudge already triggered, upgrade to Combined
-                let has_skill_tool = self.tool_registry.get("skill_manage").is_some();
-                let existing_memory = matches!(deferred_review_mode, Some(ReviewMode::Memory));
-                if let Some(_skill_trigger) = self
-                    .learning_coordinator
-                    .check_skill_nudge(has_skill_tool, existing_memory)
-                {
-                    if matches!(deferred_review_mode, Some(ReviewMode::Memory)) {
-                        deferred_review_mode = Some(ReviewMode::Combined);
-                        // Use latest messages snapshot (updated during iteration)
-                        deferred_review_snapshot = current_messages.clone();
-                    } else if deferred_review_mode.is_none() {
-                        deferred_review_mode = Some(ReviewMode::Skill);
-                        deferred_review_snapshot = current_messages.clone();
-                        deferred_review_reservation = Some(LearningReviewReservationGuard::new(
-                            Arc::clone(&self.learning_coordinator),
-                        ));
-                    }
-                }
+                self.consider_skill_review(&mut deferred_review, &current_messages);
 
                 if !over_iteration && !short_circuit_after_tools {
                     should_throttle_next_tool_round = true;
@@ -2017,7 +1878,7 @@ impl AgentRuntime {
                     );
                     let mut final_messages = current_messages.clone();
                     final_messages.push(ChatMessage::user(
-                        "请基于以上工具调用的结果，直接给出最终答案。不要再调用任何工具，也不要输出类似[Called: ...]的过程信息。",
+                        "本轮工具循环已停止。请基于已获得的结果给出最终答案，明确说明已完成、未完成的部分，以及工具返回的实际停止原因（例如调用次数上限或重复失败保护）。不要将调用上限误报为文件读取失败，不要声称未完成的工作已完成。不要再调用任何工具，也不要输出类似[Called: ...]的过程信息。",
                     ));
                     let final_messages = append_ephemeral_context_to_latest_user_message(
                         &final_messages,
@@ -2138,8 +1999,7 @@ impl AgentRuntime {
                     Some((original, revision)) => merge_verification_answer(
                         &original,
                         &response_content,
-                        revision == task_progress.revision()
-                            && !task_progress.verification_failed(),
+                        task_progress.can_reuse_answer(revision),
                         task_progress.verification_reason(),
                     ),
                     None => response_content,
@@ -2158,72 +2018,31 @@ impl AgentRuntime {
             final_response = merge_verification_answer(
                 &original,
                 &final_response,
-                revision == task_progress.revision() && !task_progress.verification_failed(),
+                task_progress.can_reuse_answer(revision),
                 task_progress.verification_reason(),
             );
             history.push(ChatMessage::assistant_with_reasoning(&final_response, None));
         }
-        self.current_step = None;
 
         // ── 等待运行中的子agent任务并汇总结果 ──
         // 主LLM循环结束后，检查是否还有类型化子agent任务在运行。
         // 如果有，等待其完成，然后做一次额外的LLM调用来生成汇总。
         {
-            let running_tasks = self
-                .task_manager
-                .list_tasks_for_origin(&task_origin, Some(&TaskStatus::Running))
-                .await;
-            let typed_running: Vec<_> = running_tasks
-                .iter()
-                .filter(|t| t.agent_type.is_some())
-                .collect();
-
-            if !typed_running.is_empty()
+            let group = self.turn.delegations.snapshot();
+            if !group.is_empty()
                 && !self
                     .budget_tracker_for_session(&persist_session_key)
                     .is_exhausted()
             {
-                info!(
-                    running_count = typed_running.len(),
-                    "Waiting for sub-agent tasks to complete before summarizing"
-                );
-
-                // 等待所有运行中的类型化任务完成（带超时）
-                let max_wait_secs = 300; // 最大等待5分钟
-                let deadline =
-                    tokio::time::Instant::now() + tokio::time::Duration::from_secs(max_wait_secs);
-
-                for task in &typed_running {
-                    let task_id = &task.id;
-                    let agent_type = task.agent_type.as_deref().unwrap_or("unknown");
-                    info!(task_id = %task_id, agent_type = agent_type, "Waiting for sub-agent task");
-
-                    // 轮询直到任务完成或超时
-                    loop {
-                        if tokio::time::Instant::now() >= deadline {
-                            warn!(task_id = %task_id, "Timeout waiting for sub-agent task");
-                            break;
-                        }
-                        if let Some(task) = self.task_manager.get_task(task_id).await {
-                            match task.status {
-                                TaskStatus::Completed
-                                | TaskStatus::Failed
-                                | TaskStatus::Cancelled => {
-                                    info!(task_id = %task_id, status = ?task.status, "Sub-agent task finished");
-                                    break;
-                                }
-                                TaskStatus::Running | TaskStatus::Queued => {
-                                    tokio::time::sleep(tokio::time::Duration::from_millis(500))
-                                        .await;
-                                }
-                            }
-                        } else {
-                            warn!(task_id = %task_id, "Task disappeared from TaskManager");
-                            break;
-                        }
-                    }
+                if tokio::time::timeout(
+                    std::time::Duration::from_secs(300),
+                    self.task_manager.wait_for_group(&group),
+                )
+                .await
+                .is_err()
+                {
+                    warn!(count = group.len(), "Timed out waiting for delegated tasks");
                 }
-
                 // 收集已完成的结果，做一次汇总LLM调用
                 let completed_tasks = self
                     .task_manager
@@ -2231,7 +2050,12 @@ impl AgentRuntime {
                     .await;
                 let uninject_completed: Vec<_> = completed_tasks
                     .iter()
-                    .filter(|t| t.agent_type.is_some() && !t.result_injected && t.result.is_some())
+                    .filter(|t| {
+                        group.contains(&t.id)
+                            && t.agent_type.is_some()
+                            && !t.result_injected
+                            && t.result.is_some()
+                    })
                     .collect();
 
                 if !uninject_completed.is_empty() {
@@ -2294,7 +2118,7 @@ impl AgentRuntime {
                     if !summary_injected {
                         // 最后一条消息不是user或content非字符串，添加合成用户消息
                         current_messages.push(ChatMessage::user(&format!(
-                            "All sub-agent tasks have completed. Please summarize and integrate their results for the user.{}",
+                            "Please summarize and integrate their results for the user.{}",
                             summary_section
                         )));
                     }
@@ -2303,7 +2127,7 @@ impl AgentRuntime {
                     let summary_result = self
                         .run_final_model_step(&msg, &persist_session_key, &current_messages)
                         .await;
-                    self.current_step = None;
+                    self.turn.current_step = None;
 
                     match summary_result {
                         Ok(r) => {
@@ -2353,53 +2177,24 @@ impl AgentRuntime {
             }
         }
 
-        // ── 延迟后台 Review (与 Hermes 一致: 在响应发送后触发) ──
-        // 与 Hermes 一致: 只在有完整响应时才触发后台审查
-        // Hermes: `if final_response and not interrupted`
         if !final_response.is_empty() {
-            if let Some(mode) = deferred_review_mode.take() {
-                if self.learning_coordinator.is_self_improve_enabled() {
-                    // Counter already incremented by try_start_review() in
-                    // check_memory_nudge()/check_skill_nudge() — do NOT call
-                    // review_started() here to avoid double increment.
-                    let notify = Some((msg.channel.clone(), msg.chat_id.clone()));
-                    if let Some(reservation) = deferred_review_reservation.take() {
-                        // 使用当前回合结束时的完整 current_messages（并补入本轮最终 assistant 回复），
-                        // 确保 Memory/Skill/Combined Review 都能看到本轮完整工具轨迹与最终回答，
-                        // 且避免末尾两条连续 user 消息在 Anthropic 转换时被合并导致缓存断点错位。
-                        let mut review_snapshot =
-                            if current_messages.len() >= deferred_review_snapshot.len() {
-                                current_messages.clone()
-                            } else {
-                                deferred_review_snapshot
-                            };
-                        if review_snapshot.last().map(|m| m.role.as_str()) != Some("assistant") {
-                            let final_assistant = history
-                                .last()
-                                .filter(|m| m.role == "assistant")
-                                .cloned()
-                                .unwrap_or_else(|| ChatMessage::assistant(&final_response));
-                            review_snapshot.push(final_assistant);
-                        }
-                        self.spawn_review(
-                            mode,
-                            &persist_session_key,
-                            review_snapshot,
-                            tools.clone(),
-                            last_served_model.clone(),
-                            notify,
-                            reservation,
-                        );
-                    }
-                }
-            }
+            self.dispatch_deferred_review(
+                deferred_review,
+                &msg,
+                &persist_session_key,
+                &current_messages,
+                &history,
+                &final_response,
+                &tools,
+                last_served_model,
+            );
         }
 
         if is_im_channel(&msg.channel)
             && user_wants_send_image(&msg.content)
             && !message_tool_sent_media
         {
-            if let Some(image_path) = pick_image_path(&self.paths, &history).await {
+            if let Some(image_path) = self.host_resources.select_image(&history).await {
                 info!(
                     image_path = %image_path,
                     channel = %msg.channel,
@@ -2417,439 +2212,36 @@ impl AgentRuntime {
             }
         }
 
-        let _ghost_learning_episode_id = match self.capture_turn_end_learning_boundary(
+        if let Err(error) = self.capture_turn_end_learning_boundary(
             &msg,
             &history,
             &final_response,
             loop_guard.call_counts(),
             !llm_failed_after_retries,
         ) {
-            Ok(episode_id) => episode_id,
-            Err(e) => {
-                warn!(error = %e, session_key = %session_key, "Ghost learning turn-end capture failed");
-                None
-            }
-        };
-
-        // Post-Sampling Hooks: Layer 3 & Layer 5
-        // 在主循环结束后执行 Session Memory 和 Auto Memory 提取
-        // 使用 tokio::spawn 非阻塞执行，不延迟用户响应
-        // 预先获取共享引用（避免借用冲突）
-        let reload_flag = self.memory_injector_reload_flag();
-        let cursor_reload_flag = self
-            .memory_system
-            .as_ref()
-            .map(|ms| ms.cursor_reload_flag());
-
-        if let Some(memory_system) = self.memory_system.as_mut() {
-            let current_tokens = estimate_messages_tokens(&history);
-            let mut actions = crate::memory_system::evaluate_memory_hooks(
-                memory_system,
-                &history,
-                current_tokens,
-            )
-            .await;
-
-            // Post-Sampling 动作处理：Session Memory → Auto Memory → Compact
-            // 使用 PostSamplingActions struct 支持同一轮返回多个动作，
-            // 避免 Session/Auto/Compact 同时到期时互相跳过。
-            // 执行顺序：先 spawn 提取任务（clone 历史），再同步执行 Compact。
-
-            // 1. Session Memory 提取
-            if self.background_tasks_enabled && actions.session_memory {
-                info!("[post-sampling] Spawning Session Memory extraction task");
-
-                // 先确保 session memory 文件存在于磁盘上，
-                // 必须在 mark_extraction_started() 之前完成，
-                // 否则模板写入的 mtime 会晚于 extraction_start_system，
-                // 导致 compact 等待时误判提取已完成
-                let memory_path = crate::session_memory::get_session_memory_path(
-                    memory_system.workspace_dir(),
-                    memory_system.session_id(),
-                );
-                let template = crate::session_memory::DEFAULT_SESSION_MEMORY_TEMPLATE;
-                match crate::session_memory::setup_session_memory_file(&memory_path, template).await
-                {
-                    Ok(_) => {
-                        info!(
-                            path = %memory_path.display(),
-                            "[layer3] Session memory file ensured on disk"
-                        );
-                    }
-                    Err(e) => {
-                        warn!(
-                            path = %memory_path.display(),
-                            error = %e,
-                            "[layer3] Failed to initialize session memory file"
-                        );
-                    }
-                }
-
-                // 标记提取开始（设置 extraction_started_at + has_pending_extraction）
-                // 在模板写入之后，这样 mtime 基准不会被模板写入干扰
-                // 原子创建 pending marker：如果另一个 runtime 已在提取，跳过 spawn
-                if !memory_system.mark_extraction_started() {
-                    info!("[layer3] 另一个 runtime 已在提取 Session Memory，跳过");
-                } else {
-                    // 落盘 journal：记录任务元数据，用于 stale marker 检测
-                    // 后台任务完成时清除 journal；不是可靠恢复队列
-                    memory_system.write_session_memory_journal(history.len());
-
-                    // 克隆必要的数据用于异步任务
-                    let provider_pool = Arc::clone(&self.provider_pool);
-                    let history_clone = history.clone();
-                    let model = self.config.agents.defaults.model.clone();
-                    let max_section_length = memory_system.config().layer3.max_section_length;
-                    // 获取提取结果发送端（用于后台任务完成后通知主线程更新状态）
-                    let result_sender = memory_system.session_memory_result_sender();
-
-                    // 获取已提取历史的最后一条消息的 ID 和索引（用于更新状态游标）
-                    // 使用最后一条消息（而非最后一条 user），避免 count_tool_calls_since
-                    // 重复统计已被本次提取覆盖的 assistant tool calls
-                    let last_msg_id = history_clone.last().and_then(|m| m.id.clone());
-                    let last_msg_index = history_clone.len().saturating_sub(1);
-                    let current_token_count =
-                        crate::token::estimate_messages_tokens(&history_clone);
-
-                    // 获取状态文件和标记文件路径（用于后台任务直接落盘）
-                    // 在短生命周期 runtime 下（如 gateway 模式），runtime 可能
-                    // 在后台提取完成前被 drop，导致 watch channel 结果无法应用。
-                    // 后台任务直接写状态文件可确保下次 runtime 能恢复提取进度。
-                    let session_state_path = memory_path
-                        .parent()
-                        .map(|p| p.join(".session_memory_state.json"))
-                        .unwrap_or_else(|| memory_path.with_extension("session_memory_state.json"));
-                    let session_marker_path = memory_path
-                        .parent()
-                        .map(|p| p.join(".extraction_pending"))
-                        .unwrap_or_else(|| memory_path.with_extension("extraction_pending"));
-                    // journal 路径：后台任务完成时清除
-                    let session_journal_path = memory_path
-                        .parent()
-                        .map(|p| p.join(".extraction_journal"))
-                        .unwrap_or_else(|| memory_path.with_extension("extraction_journal"));
-
-                    // 非阻塞执行（不追踪 handle，避免 runtime drop 时被 abort）
-                    // 可靠性说明：journal 仅用于 stale marker 检测，不是可靠恢复队列。
-                    // 进程退出时正在运行的任务会丢失，只能通过 stale 机制清理。
-                    // 原子 pending marker 防止并发重复提取。
-                    self.background_task_handles.push(tokio::spawn(async move {
-                        let _marker_guard = crate::memory_system::ExtractionMarkerGuard::new(
-                            session_marker_path,
-                            session_journal_path,
-                        );
-                        let system_prompt = Arc::new(
-                            "你是一个会话记忆提取助手。请从对话中提取关键信息并更新 Session Memory 文件。"
-                                .to_string(),
-                        );
-
-                        let current_memory = tokio::fs::read_to_string(&memory_path)
-                            .await
-                            .unwrap_or_else(|_| template.to_string());
-
-                        let result = crate::session_memory::extract_session_memory(
-                            provider_pool,
-                            &system_prompt,
-                            &model,
-                            history_clone,
-                            &memory_path,
-                            &current_memory,
-                            template,
-                            max_section_length,
-                        )
-                        .await;
-
-                        // 通过 watch channel 发送提取结果给主线程
-                        let extraction_result = match result {
-                            Ok(_) => {
-                                info!("[layer3] Session Memory extraction completed");
-                                crate::memory_system::SessionMemoryExtractionResult {
-                                    last_message_id: last_msg_id.clone(),
-                                    last_message_index: last_msg_index,
-                                    token_count: current_token_count,
-                                    success: true,
-                                }
-                            }
-                            Err(e) => {
-                                warn!(error = %e, "[layer3] Session Memory extraction failed");
-                                crate::memory_system::SessionMemoryExtractionResult {
-                                    success: false,
-                                    ..Default::default()
-                                }
-                            }
-                        };
-                        let _ = result_sender.send(extraction_result.clone());
-
-                        // 直接持久化状态到文件，确保短生命周期 runtime 下状态不丢失
-                        // 即使当前 runtime 已被 drop，下次 runtime 也能从文件恢复提取进度
-                        if extraction_result.success {
-                            let json = serde_json::json!({
-                                "tokens_at_last_extraction": current_token_count,
-                                "initialized": true,
-                                "last_memory_message_id": last_msg_id,
-                                "last_memory_message_index": last_msg_index,
-                            });
-                            if let Ok(content) = serde_json::to_string_pretty(&json) {
-                                if let Some(parent) = session_state_path.parent() {
-                                    let _ = std::fs::create_dir_all(parent);
-                                }
-                                // 使用原子写入，防止崩溃或并发读取时得到半截 JSON
-                                if let Err(e) = crate::fs_util::atomic_write(
-                                    &session_state_path,
-                                    content.as_bytes(),
-                                ) {
-                                    tracing::warn!(
-                                        error = %e,
-                                        path = %session_state_path.display(),
-                                        "[layer3] 直接持久化状态文件失败"
-                                    );
-                                }
-                            }
-                        }
-                    }));
-
-                    // 注意：不将提取句柄加入 background_tasks，避免 runtime drop 时 abort
-                    // 导致状态永远无法落盘。后台任务自行写状态文件 + 清标记，对 runtime
-                    // 生命周期无依赖。tokio::spawn 的任务会持续运行直到完成。
-                } // else: mark_extraction_started 成功
-            }
-
-            // 2. Auto Memory 提取
-            if self.background_tasks_enabled && !actions.auto_memory_types.is_empty() {
-                info!(
-                    memory_types = ?actions.auto_memory_types,
-                    "[post-sampling] Spawning Auto Memory extraction tasks"
-                );
-
-                // 克隆必要的数据
-                let provider_pool = Arc::clone(&self.provider_pool);
-                let config_dir = memory_system.config_dir().to_path_buf();
-                let model = self.config.agents.defaults.model.clone();
-                let layer5_config = memory_system.config().layer5.clone();
-                // 使用预先获取的 cursor_reload_flag
-                let cursor_reload_flag = cursor_reload_flag
-                    .clone()
-                    .unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
-
-                // 为每种记忆类型创建独立的异步任务
-                for memory_type in actions.auto_memory_types.drain(..) {
-                    let provider_pool_for_type = Arc::clone(&provider_pool);
-                    let history_for_type = history.clone();
-                    let config_dir_for_type = config_dir.clone();
-                    let model_for_type = model.clone();
-                    let layer5_config_for_type = layer5_config.clone();
-                    let reload_flag_for_type = Arc::clone(&reload_flag);
-                    let cursor_reload_flag_for_type = Arc::clone(&cursor_reload_flag);
-
-                    // 获取最后一条用户消息的 UUID（用于游标更新）
-                    let last_user_uuid = history_for_type
-                        .iter()
-                        .rev()
-                        .find(|m| m.role == "user")
-                        .and_then(|m| m.id.clone())
-                        .and_then(|s| uuid::Uuid::parse_str(&s).ok())
-                        .unwrap_or_else(uuid::Uuid::new_v4);
-
-                    let message_count = history_for_type.len();
-
-                    // per-memory-type pending marker 路径
-                    let auto_marker_path = config_dir_for_type
-                        .join(format!(".extraction_pending.{}", memory_type.name()));
-                    // per-memory-type journal 路径
-                    let auto_journal_path = config_dir_for_type
-                        .join(format!(".extraction_journal.{}", memory_type.name()));
-
-                    // 在 spawn 前同步、原子创建 pending marker，防止快连续消息重复 spawn
-                    // create_new(true) 保证只有一个调用者能成功创建文件
-                    // 已存在的 marker 说明该 memory type 的提取正在运行，应跳过
-                    if let Some(parent) = auto_marker_path.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    let marker_created = std::fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&auto_marker_path)
-                        .is_ok();
-                    if !marker_created {
-                        tracing::debug!(
-                            memory_type = memory_type.name(),
-                            "[layer5] 跳过已标记 pending 的 memory type 提取"
-                        );
-                        continue;
-                    }
-
-                    // 落盘 journal：记录任务元数据，用于 stale marker 检测
-                    // 包含 owner_pid 用于检测任务所属进程是否存活，避免误删长耗时任务
-                    {
-                        let journal = serde_json::json!({
-                            "task_type": "auto_memory",
-                            "memory_type": memory_type.name(),
-                            "message_count": message_count,
-                            "started_at": chrono::Utc::now().to_rfc3339(),
-                            "owner_pid": std::process::id(),
-                        });
-                        if let Ok(content) = serde_json::to_string_pretty(&journal) {
-                            if let Err(e) =
-                                crate::fs_util::atomic_write(&auto_journal_path, content.as_bytes())
-                            {
-                                tracing::debug!(
-                                    error = %e,
-                                    memory_type = memory_type.name(),
-                                    "[layer5] 写入 Auto Memory journal 失败"
-                                );
-                            }
-                        }
-                    }
-
-                    self.background_task_handles.push(tokio::spawn(async move {
-                        // marker 已在 spawn 前原子创建；守卫确保错误和 panic 路径也会清理。
-                        let mut marker_guard = crate::memory_system::ExtractionMarkerGuard::new(
-                            auto_marker_path,
-                            auto_journal_path,
-                        );
-
-                        // 创建提取器（会加载持久化的游标状态）
-                        let extractor_config =
-                            crate::auto_memory::AutoMemoryConfig::from(layer5_config_for_type);
-                        let mut extractor =
-                            match crate::auto_memory::AutoMemoryExtractor::with_config(
-                                &config_dir_for_type,
-                                extractor_config,
-                            )
-                            .await
-                            {
-                                Ok(e) => e,
-                                Err(e) => {
-                                    warn!(error = %e, "[layer5] Failed to create AutoMemoryExtractor");
-                                    return;
-                                }
-                            };
-
-                        let system_prompt = Arc::new(
-                                "你是一个记忆提取助手。请从对话中提取用户偏好、项目信息、反馈和外部资源引用。"
-                                    .to_string(),
-                            );
-
-                        // 使用 ExtractionParams 和 extract() 方法
-                        // 这样游标状态会被正确更新和保存
-                        let params = crate::auto_memory::ExtractionParams {
-                            provider_pool: provider_pool_for_type,
-                            memory_type,
-                            system_prompt,
-                            model: model_for_type,
-                            messages: history_for_type,
-                            last_message_uuid: last_user_uuid,
-                            message_count,
-                        };
-
-                        let result = extractor.extract(params).await;
-
-                        // 游标保存失败时保留 marker/journal，避免游标未推进导致重复写入；
-                        // 其余路径由守卫统一清理，包括 panic unwind。
-                        if result.success && result.cursor_save_failed {
-                            marker_guard.preserve();
-                            warn!(
-                                memory_type = result.memory_type.name(),
-                                "[layer5] 游标保存失败，保留 pending marker 以便重试"
-                            );
-                        }
-
-                        if result.success {
-                            if result.cursor_save_failed {
-                                // 游标保存失败：记忆文件已更新但游标未推进
-                                // 不设置 reload flag，避免刷新不完整的游标状态
-                                // pending marker 已保留，下次交互会重试提取
-                                warn!(
-                                        memory_type = memory_type.name(),
-                                        "[layer5] Auto Memory 提取完成但游标保存失败，不刷新缓存，等待重试"
-                                    );
-                            } else {
-                                info!(
-                                    memory_type = memory_type.name(),
-                                    input_tokens = result.input_tokens,
-                                    output_tokens = result.output_tokens,
-                                    "[layer5] Auto Memory extraction completed"
-                                );
-                                // 标记需要刷新缓存
-                                reload_flag_for_type
-                                    .store(true, std::sync::atomic::Ordering::Release);
-                                // 标记需要重新加载游标状态（通知主线程）
-                                cursor_reload_flag_for_type
-                                    .store(true, std::sync::atomic::Ordering::Release);
-                            }
-                        } else {
-                            warn!(
-                                memory_type = memory_type.name(),
-                                error = ?result.error,
-                                "[layer5] Auto Memory extraction failed"
-                            );
-                        }
-                    }));
-
-                    // 注意：不将 Auto Memory 提取句柄加入 background_tasks，
-                    // 避免短生命周期 runtime drop 时 abort 导致游标状态无法保存。
-                    // AutoMemoryExtractor::extract() 内部已自行持久化游标状态。
-                }
-            }
-
-            // 3. Compact（在 spawn 之后执行，确保提取任务已拿到完整历史快照）
-            if actions.compact {
-                // Post-Sampling 中的 Compact - 同步执行压缩
-                // Compact 应在当前交互结束前同步执行
-                // 这样下次交互时历史已经是压缩后的状态，用户无感知
-                info!(
-                    current_tokens,
-                    token_budget = memory_system.config().token_budget,
-                    "[post-sampling] Executing synchronous compact before response delivery"
-                );
-
-                if let Err(e) = self
-                    .capture_pre_compress_learning_boundary(&persist_session_key, &history)
-                    .await
-                {
-                    warn!(error = %e, session_key = %persist_session_key, "Ghost learning pre-compress capture failed");
-                }
-                let compact_result = self
-                    .execute_layer4_compact(
-                        &history,
-                        &msg,
-                        &persist_session_key,
-                        "post-sampling",
-                        true, // is_auto for automatic compact
-                    )
-                    .await;
-                if compact_result.success {
-                    // 压缩成功，替换历史
-                    Self::rebuild_messages_after_compact(&mut history, &compact_result);
-
-                    info!(
-                        post_compact_tokens = estimate_messages_tokens(&history),
-                        "[post-sampling] Compact completed, history replaced"
-                    );
-                    metrics.record_compression();
-
-                    self.finalize_trackers_after_compact(&history);
-                } else {
-                    warn!(
-                        error = ?compact_result.error,
-                        "[post-sampling] Compact failed, continuing without compression"
-                    );
-                }
-            }
-
-            // 清理已完成的后台任务
-            if let Some(ms) = self.memory_system.as_mut() {
-                let cleaned = ms.cleanup_completed_tasks();
-                if cleaned > 0 {
-                    debug!(
-                        cleaned_count = cleaned,
-                        "Cleaned up completed background tasks"
-                    );
-                }
-            }
+            warn!(%error, session_key = %session_key, "Ghost learning turn-end capture failed");
         }
 
+        self.run_post_sampling(&msg, &persist_session_key, &mut history, &mut metrics)
+            .await;
+
         if let Some(metadata) = session_metadata.as_object_mut() {
+            if !annotations.is_empty() || metadata.contains_key("message_annotations") {
+                let mut retained = serde_json::Map::new();
+                let mut previous = metadata.remove("message_annotations").unwrap_or_default();
+                for id in history.iter().filter_map(|message| message.id.as_ref()) {
+                    if let Some(value) = annotations
+                        .remove(id)
+                        .or_else(|| previous.as_object_mut()?.remove(id))
+                    {
+                        retained.insert(id.clone(), value);
+                    }
+                }
+                metadata.insert(
+                    "message_annotations".into(),
+                    serde_json::Value::Object(retained),
+                );
+            }
             metadata.insert(
                 "runtime_task_contract".into(),
                 serde_json::to_value(
@@ -2876,16 +2268,7 @@ impl AgentRuntime {
             }
         }
 
-        // cron 投递场景下 Ghost sync/prefetch 使用 persist_session_key（目标会话），
-        // 确保学习/召回归属到目标会话而非源会话
-        if self.background_tasks_enabled {
-            if let Some(manager) = self.ghost_memory_lifecycle.as_ref() {
-                manager.sync_all(&msg.content, &delivered_response, &persist_session_key);
-                manager.queue_prefetch_all(&msg.content, &persist_session_key);
-            }
-        }
-
-        self.spawn_pending_ghost_background_reviews();
+        self.learning_after_delivery(&msg, &delivered_response, &persist_session_key);
 
         Ok(delivered_response)
     }
@@ -2897,6 +2280,14 @@ mod tests {
         coding_workspace_snapshot, should_auto_add_activate_skill, verification_command,
         InteractionMode,
     };
+
+    #[test]
+    fn verification_reminder_audits_original_behavior_before_selecting_checks() {
+        let hint = super::CODING_VERIFICATION_HINT;
+        assert!(hint.contains("original reported operation"));
+        assert!(hint.contains("alternate branches and related validation paths"));
+        assert!(hint.contains("do not assume headers or setup absent from the report"));
+    }
 
     #[test]
     fn efficiency_regression_shell_checks_prevent_redundant_verification() {

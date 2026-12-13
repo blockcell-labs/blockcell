@@ -1,10 +1,51 @@
 //! Turn-scoped completion evidence. No natural-language requirements are inferred here.
 use blockcell_core::task_contract::{TaskContract, VerificationPolicy};
-use blockcell_tools::evidence::{
+use blockcell_tool_api::evidence::{
     CommandOperation, ExecutionAnnotations, VerificationIntent, VerificationKind, WorkspaceEffect,
 };
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+
+#[derive(Default)]
+pub(crate) struct TurnGuidance {
+    notified_failures: HashSet<String>,
+}
+
+impl TurnGuidance {
+    pub fn new_failures(&mut self, failures: &HashMap<String, u32>) -> Vec<String> {
+        self.notified_failures
+            .retain(|name| failures.get(name).is_some_and(|count| *count >= 2));
+        let mut fresh: Vec<_> = failures
+            .iter()
+            .filter(|(name, count)| **count >= 2 && self.notified_failures.insert((*name).clone()))
+            .map(|(name, count)| format!("{name} ({count}x)"))
+            .collect();
+        fresh.sort();
+        fresh
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct CheckContext {
+    executor: String,
+    session: Option<String>,
+    working_dir: Option<String>,
+    sandbox_policy: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct CheckIdentity {
+    command: String,
+    context: Option<CheckContext>,
+}
+
+#[derive(Default)]
+struct FailedCheck {
+    attempts: usize,
+    revision: usize,
+    workspace_revision: usize,
+    regression_revision: Option<usize>,
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct ToolEvidence {
@@ -12,10 +53,12 @@ pub(crate) struct ToolEvidence {
     pub annotations: ExecutionAnnotations,
     pub effect: WorkspaceEffect,
     pub command: Option<String>,
+    check_context: Option<CheckContext>,
     pub process: Option<String>,
     pub running: bool,
     pub completed: bool,
     pub failed: bool,
+    check_exit_failed: bool,
     pub rejection: Option<&'static str>,
     pub check_candidate: bool,
 }
@@ -27,10 +70,12 @@ impl Default for ToolEvidence {
             annotations: ExecutionAnnotations::default(),
             effect: WorkspaceEffect::None,
             command: None,
+            check_context: None,
             process: None,
             running: false,
             completed: false,
             failed: false,
+            check_exit_failed: false,
             rejection: None,
             check_candidate: false,
         }
@@ -39,21 +84,39 @@ impl Default for ToolEvidence {
 
 impl ToolEvidence {
     #[cfg(test)]
-    pub fn from_execution(tool: &dyn blockcell_tools::Tool, args: &Value, result: &Value) -> Self {
-        Self::from_execution_with_policy(tool, args, result, &Default::default())
-    }
-
     pub fn from_execution_with_policy(
-        tool: &dyn blockcell_tools::Tool,
+        tool: &dyn blockcell_tool_api::Tool,
         args: &Value,
         result: &Value,
         policy: &blockcell_core::config::VerificationConfig,
     ) -> Self {
-        let intent = blockcell_tools::verification::command_intent_with_policy(
+        Self::from_execution_with_runtime(
+            &blockcell_tools::runtime_adapter::LocalToolRuntime,
+            tool,
             args,
+            result,
             policy,
-            result["pipefail"] == true,
-        );
+        )
+    }
+
+    #[cfg(test)]
+    pub fn from_execution(
+        tool: &dyn blockcell_tool_api::Tool,
+        args: &Value,
+        result: &Value,
+    ) -> Self {
+        Self::from_execution_with_policy(tool, args, result, &Default::default())
+    }
+
+    pub fn from_execution_with_runtime(
+        tool_runtime: &dyn blockcell_tool_api::ToolRuntime,
+        tool: &dyn blockcell_tool_api::Tool,
+        args: &Value,
+        result: &Value,
+        policy: &blockcell_core::config::VerificationConfig,
+    ) -> Self {
+        let intent =
+            tool_runtime.command_intent_with_policy(args, policy, result["pipefail"] == true);
         let process = ["job_id", "session_id"].into_iter().find_map(|field| {
             result
                 .get(field)
@@ -71,7 +134,7 @@ impl ToolEvidence {
         let rejection = (intent.is_none()
             && operation == CommandOperation::Launch
             && tool.supports_verification())
-        .then(|| blockcell_tools::verification::command_rejection_reason(args))
+        .then(|| tool_runtime.command_rejection_reason(args))
         .flatten();
         // Keep task requirements, but never turn an unchecked declaration into
         // successful verification evidence. Poll/input arguments are not launches.
@@ -99,13 +162,38 @@ impl ToolEvidence {
                         .map(str::to_owned)
                 })
                 .flatten(),
+            check_context: (operation == CommandOperation::Launch).then(|| {
+                let session = result["session_id"]
+                    .as_str()
+                    .or_else(|| args["session_id"].as_str())
+                    .map(str::to_owned);
+                let working_dir = result["working_dir"]
+                    .as_str()
+                    .or_else(|| args["working_dir"].as_str())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        let path = tool_runtime.session_cwd(session.as_deref()?)??;
+                        Some(path.to_string_lossy().into_owned())
+                    });
+                CheckContext {
+                    executor: tool.schema().name,
+                    session,
+                    working_dir,
+                    sandbox_policy: result["sandbox_policy"]
+                        .as_str()
+                        .or_else(|| args["sandbox_policy"].as_str())
+                        .map(str::to_owned),
+                }
+            }),
             process,
             running: result["running"] == true || result["status"] == "running",
-            completed: blockcell_tools::evidence::completed_successfully(result),
+            completed: blockcell_tool_api::evidence::completed_successfully(result),
             // A tool can successfully return a failed process result as JSON.
             // Transport-level success must not hide a failed verification.
             failed: result["exit_code"].as_i64().is_some_and(|code| code != 0)
                 || result["timed_out"] == true,
+            check_exit_failed: matches!(result["exit_code"].as_i64(), Some(1..=123))
+                && result["timed_out"] != true,
             rejection,
             check_candidate,
         }
@@ -138,19 +226,24 @@ fn docs_only_paths(args: &Value, policy: &blockcell_core::config::VerificationCo
 }
 
 pub(crate) struct TaskProgress {
+    file_observation: Option<blockcell_tool_api::file_observation::ToolFileObservationHandle>,
     pub verification_policy: blockcell_core::config::VerificationConfig,
     pub contract: TaskContract,
     revision: usize,
+    workspace_revision: usize,
     delivery_revision: usize,
-    verification_failed: bool,
+    failed_checks: HashMap<CheckIdentity, FailedCheck>,
+    baseline_passes: HashSet<CheckIdentity>,
+    notified_failed_checks: HashSet<CheckIdentity>,
+    failure_feedback: Option<String>,
     changed: bool,
     uncertain_effects: bool,
     verified_revision: Option<usize>,
-    pending: HashMap<String, (VerificationIntent, String, usize)>,
+    pending: HashMap<String, (VerificationIntent, CheckIdentity, usize, usize)>,
     pub last_verification: Option<(VerificationIntent, String)>,
     last_rejection: Option<(&'static str, bool)>,
     test_required: bool,
-    successful_check: Option<(String, usize)>,
+    successful_check: Option<(CheckIdentity, usize)>,
     pub duplicate_check: bool,
     initial_outputs: HashMap<String, Option<super::FileVersion>>,
     /// 本轮开始时间。`must_update` 的语义是「本轮更新」，所以基线必须是轮次起点，
@@ -162,11 +255,27 @@ pub(crate) struct TaskProgress {
 impl Default for TaskProgress {
     fn default() -> Self {
         Self {
+            file_observation: {
+                #[cfg(test)]
+                {
+                    Some(std::sync::Arc::new(
+                        blockcell_tools::file_observation::LocalToolFileObservation,
+                    ))
+                }
+                #[cfg(not(test))]
+                {
+                    None
+                }
+            },
             verification_policy: Default::default(),
             contract: TaskContract::default(),
             revision: 0,
+            workspace_revision: 0,
             delivery_revision: 0,
-            verification_failed: false,
+            failed_checks: HashMap::new(),
+            baseline_passes: HashSet::new(),
+            notified_failed_checks: HashSet::new(),
+            failure_feedback: None,
             changed: false,
             uncertain_effects: false,
             verified_revision: None,
@@ -183,6 +292,24 @@ impl Default for TaskProgress {
 }
 
 impl TaskProgress {
+    pub fn with_file_observation(
+        mut self,
+        observer: blockcell_tool_api::file_observation::ToolFileObservationHandle,
+    ) -> Self {
+        self.file_observation = Some(observer);
+        self
+    }
+
+    fn observed_file_version(
+        &self,
+        path: &std::path::Path,
+    ) -> std::io::Result<Option<super::FileVersion>> {
+        let observer = self.file_observation.as_ref().ok_or_else(|| {
+            std::io::Error::other("Tool file observation backend is not configured")
+        })?;
+        super::tool_pipeline::file_version(observer.as_ref(), path)
+    }
+
     pub fn register_contract_value(
         &mut self,
         value: &Value,
@@ -228,7 +355,7 @@ impl TaskProgress {
                 if let Some(path) =
                     blockcell_core::task_contract::resolve_workspace_output(workspace, &item.path)
                 {
-                    if let Ok(version) = super::tool_pipeline::file_version(&path) {
+                    if let Ok(version) = self.observed_file_version(&path) {
                         self.initial_outputs.insert(item.path.clone(), version);
                     }
                 }
@@ -241,7 +368,7 @@ impl TaskProgress {
         else {
             return false;
         };
-        let Ok(Some(after)) = super::tool_pipeline::file_version(&path) else {
+        let Ok(Some(after)) = self.observed_file_version(&path) else {
             return false;
         };
         // 本轮开始后被写过的文件本身就是「本轮更新」。这条判据覆盖了「先写文件、
@@ -282,14 +409,19 @@ impl TaskProgress {
     }
 
     pub fn observe(&mut self, evidence: &ToolEvidence, succeeded: bool) {
+        let check = evidence.command.as_ref().map(|command| CheckIdentity {
+            command: command.clone(),
+            context: evidence.check_context.clone(),
+        });
         self.duplicate_check = succeeded
+            && !evidence.failed
             && evidence.completed
             && evidence.check_candidate
-            && evidence.command.as_ref().is_some_and(|command| {
+            && check.as_ref().is_some_and(|check| {
                 self.successful_check
                     .as_ref()
                     .is_some_and(|(previous, revision)| {
-                        previous == command && *revision == self.revision
+                        previous == check && *revision == self.revision
                     })
             });
         // Failed commands can have partially modified files too. Unknown effects
@@ -299,12 +431,12 @@ impl TaskProgress {
                 || evidence.annotations.verification.is_none()
             {
                 self.delivery_revision = self.delivery_revision.saturating_add(1);
-                self.verification_failed = false;
             }
             self.revision = self.revision.saturating_add(1);
             self.last_verification = None;
             self.last_rejection = None;
             if evidence.effect == WorkspaceEffect::Changed {
+                self.workspace_revision = self.workspace_revision.saturating_add(1);
                 self.changed = true;
             }
             if evidence.effect == WorkspaceEffect::Unknown {
@@ -324,16 +456,12 @@ impl TaskProgress {
                 self.test_required = true;
             }
             if succeeded && evidence.completed && evidence.check_candidate {
-                if let Some(command) = &evidence.command {
-                    self.successful_check = Some((command.clone(), self.revision));
+                if let Some(check) = &check {
+                    self.successful_check = Some((check.clone(), self.revision));
                 }
             }
         }
-        let verification = evidence
-            .annotations
-            .verification
-            .clone()
-            .zip(evidence.command.clone());
+        let verification = evidence.annotations.verification.clone().zip(check);
         if matches!(
             evidence.operation,
             CommandOperation::Input | CommandOperation::Close
@@ -349,9 +477,11 @@ impl TaskProgress {
                 if evidence.operation == CommandOperation::Launch {
                     self.pending.remove(process);
                     if succeeded {
-                        if let Some((intent, command)) = verification {
-                            self.pending
-                                .insert(process.clone(), (intent, command, self.revision));
+                        if let Some((intent, check)) = verification {
+                            self.pending.insert(
+                                process.clone(),
+                                (intent, check, self.revision, self.workspace_revision),
+                            );
                         }
                     }
                 }
@@ -365,7 +495,8 @@ impl TaskProgress {
                 if let Some(process) = &evidence.process {
                     self.pending.remove(process);
                 }
-                verification.map(|(intent, command)| (intent, command, self.revision))
+                verification
+                    .map(|(intent, check)| (intent, check, self.revision, self.workspace_revision))
             }
             CommandOperation::Poll => evidence
                 .process
@@ -373,16 +504,53 @@ impl TaskProgress {
                 .and_then(|process| self.pending.remove(process)),
             _ => None,
         };
-        if verification.is_some() && !evidence.running && (!succeeded || evidence.failed) {
-            self.verification_failed = true;
-        }
-        if succeeded && evidence.completed && self.contract.verification.permits_execution() {
-            if let Some((intent, command, revision)) =
-                verification.filter(|(_, _, revision)| *revision == self.revision)
+        if let Some((intent, check, revision, workspace_revision)) = verification {
+            if !succeeded || evidence.failed {
+                let failure = self.failed_checks.entry(check.clone()).or_default();
+                failure.attempts = failure.attempts.saturating_add(1);
+                failure.revision = failure.revision.max(revision);
+                failure.workspace_revision = failure.workspace_revision.max(workspace_revision);
+                if revision == self.revision {
+                    self.verified_revision = None;
+                    self.last_verification = None;
+                }
+                let baseline_regression = succeeded
+                    && evidence.check_exit_failed
+                    && workspace_revision > 0
+                    && workspace_revision == self.workspace_revision
+                    && self.baseline_passes.contains(&check);
+                if baseline_regression {
+                    failure.regression_revision = Some(workspace_revision);
+                }
+                if (baseline_regression || failure.attempts >= 2)
+                    && self.notified_failed_checks.len() < 3
+                    && self.notified_failed_checks.insert(check.clone())
+                {
+                    let observation = if baseline_regression {
+                        "This check passed before the edit and now fails. Compare the failing cases under the same environment. Correct or narrow the candidate if it introduced a regression, then rerun this exact check."
+                    } else {
+                        "This check failed repeatedly. Reassess the candidate and try a discriminating alternative, or explain a concrete environment blocker."
+                    };
+                    self.failure_feedback = Some(format!(
+                        "Check {}. {observation} An unrelated passing subset does not resolve this failure. Do not reapply the same failing approach without new evidence or edit merely to satisfy this reminder. This is feedback, not a tool restriction.",
+                        serde_json::to_string(&check.command.chars().take(240).collect::<String>()).unwrap_or_default(),
+                    ));
+                }
+            } else if revision == self.revision
+                && evidence.completed
+                && self.contract.verification.permits_execution()
             {
+                if self.workspace_revision == 0
+                    && intent.kind == VerificationKind::Test
+                    && self.baseline_passes.len() < 32
+                {
+                    self.baseline_passes.insert(check.clone());
+                }
+                // Only the same command's observed success resolves its failure.
+                // Edits and unrelated successful checks cannot erase counterevidence.
+                self.failed_checks.remove(&check);
                 self.verified_revision = Some(revision);
-                self.last_verification = Some((intent, command));
-                self.verification_failed = false;
+                self.last_verification = Some((intent, check.command));
             }
         }
     }
@@ -393,7 +561,8 @@ impl TaskProgress {
             && (self.changed
                 || self.uncertain_effects
                 || self.contract.verification == VerificationPolicy::Required)
-            && (self.verified_revision != Some(self.revision)
+            && (self.verification_failed()
+                || self.verified_revision != Some(self.revision)
                 || (self.test_required
                     && !self
                         .last_verification
@@ -413,7 +582,7 @@ impl TaskProgress {
             {
                 "recognized syntax check succeeded; semantic correctness is not established"
             } else {
-                "recognized check succeeded for the current revision"
+                "recognized check succeeded for the current revision within the command's scope; full task correctness is not established"
             };
         }
         if self.test_required
@@ -424,7 +593,13 @@ impl TaskProgress {
         {
             return "only non-test evidence is current; syntax/build/lint checks do not replace an attempted semantic test";
         }
-        if self.verification_failed {
+        if self.verification_failed()
+            || (self.last_verification.is_none()
+                && self
+                    .failed_checks
+                    .values()
+                    .any(|failure| failure.workspace_revision == self.workspace_revision))
+        {
             return "the recognized verification command failed";
         }
         if let Some((reason, _)) = self.last_rejection {
@@ -442,20 +617,80 @@ impl TaskProgress {
         } else {
             "For a wrapped check, run the recognized runner directly once without wrappers."
         };
-        format!("Reason: {}. {} Use a relevant recognized runner (pytest/unittest for semantic tests) or configured commands: {:?}. Piped output to numeric tail/head filters is fine only with executor-confirmed pipefail. Otherwise report the custom check's scope as unconfirmed. Syntax evidence proves parsing only, not semantic correctness.", self.verification_reason(), repeat, self.verification_policy.commands)
+        let mut failed: Vec<_> = self.failed_checks.iter().collect();
+        failed.sort_by(|(left, left_failure), (right, right_failure)| {
+            (right_failure.regression_revision == Some(self.workspace_revision))
+                .cmp(&(left_failure.regression_revision == Some(self.workspace_revision)))
+                .then_with(|| left.cmp(right))
+        });
+        let unresolved: Vec<_> = failed
+            .into_iter()
+            .take(3)
+            .map(|(check, failure)| {
+                let command = check.command.chars().take(240).collect::<String>();
+                let revision = failure.workspace_revision;
+                if let Some(session) = check
+                    .context
+                    .as_ref()
+                    .and_then(|context| context.session.as_deref())
+                {
+                    let session = session.chars().take(120).collect::<String>();
+                    format!("{command} (session {session}, workspace revision {revision})")
+                } else {
+                    format!("{command} (workspace revision {revision})")
+                }
+            })
+            .collect();
+        format!("Reason: {}. {} Failed commands (up to three, current regressions first): {:?}. Compare pre-existing or stale failures with current evidence. Rerun a current regression in the same context; a passing subset does not resolve it. Report concrete blockers rather than retrying indefinitely. Use a relevant recognized runner (pytest/unittest for semantic tests) or configured commands: {:?}. Piped output to numeric tail/head filters is fine only with executor-confirmed pipefail. Otherwise report the custom check's scope as unconfirmed. Syntax evidence proves parsing only, not semantic correctness. Match checks to each requested behavior and related entry point, including return and exception types. Report test filters and exclusions with their reasons and alternative reproduction evidence; a passing subset does not establish full task correctness.", self.verification_reason(), repeat, unresolved, self.verification_policy.commands)
     }
 
     pub fn revision(&self) -> usize {
         self.delivery_revision
     }
 
-    pub fn verification_failed(&self) -> bool {
-        self.verification_failed
+    pub fn can_reuse_answer(&self, revision: usize) -> bool {
+        revision == self.delivery_revision
+            && !self.verification_failed()
+            && !self
+                .failed_checks
+                .values()
+                .any(|failure| failure.revision == self.revision)
+    }
+
+    fn verification_failed(&self) -> bool {
+        self.failed_checks
+            .values()
+            .any(|failure| failure.regression_revision == Some(self.workspace_revision))
+    }
+
+    pub fn take_failure_feedback(&mut self) -> Option<String> {
+        self.failure_feedback.take()
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn guidance_reports_each_failure_episode_once_in_sorted_order() {
+        let mut guidance = super::TurnGuidance::default();
+        let mut failures =
+            std::collections::HashMap::from([("web_fetch".to_owned(), 2), ("grep".to_owned(), 3)]);
+        assert_eq!(
+            guidance.new_failures(&failures),
+            vec!["grep (3x)", "web_fetch (2x)"]
+        );
+        for _ in 0..30 {
+            *failures.get_mut("web_fetch").unwrap() += 1;
+            assert!(guidance.new_failures(&failures).is_empty());
+        }
+        failures.remove("web_fetch");
+        assert!(guidance.new_failures(&failures).is_empty());
+        failures.insert("web_fetch".into(), 1);
+        assert!(guidance.new_failures(&failures).is_empty());
+        failures.insert("web_fetch".into(), 2);
+        assert_eq!(guidance.new_failures(&failures), vec!["web_fetch (2x)"]);
+    }
+
     use super::*;
     use blockcell_tools::{exec_jobs::JobOutputTool, shell_actions::ShellActionTool};
     use serde_json::json;
@@ -514,6 +749,546 @@ mod tests {
             &json!({"command":command}),
             &json!({"exit_code":exit_code,"running":false,"output":"PASS"}),
         )
+    }
+
+    fn mark_edit(progress: &mut TaskProgress) {
+        progress.observe(
+            &ToolEvidence {
+                effect: WorkspaceEffect::Changed,
+                ..ToolEvidence::default()
+            },
+            true,
+        );
+    }
+
+    #[test]
+    fn shell_exploration_does_not_prevent_a_baseline() {
+        for command in ["pwd", "git status", "python3 custom.py"] {
+            let mut progress = TaskProgress::default();
+            progress.observe(&check(command, 0), true);
+            assert!(!progress.can_reuse_answer(0));
+            assert!(progress.uncertain_effects);
+            progress.observe(&check("pytest", 0), true);
+            mark_edit(&mut progress);
+            progress.observe(&check("pytest", 1), true);
+            assert!(progress
+                .take_failure_feedback()
+                .unwrap()
+                .contains("passed before"));
+            assert!(progress.verification_failed());
+        }
+    }
+
+    #[test]
+    fn a_check_after_a_known_edit_is_not_an_initial_baseline() {
+        let mut progress = TaskProgress::default();
+        mark_edit(&mut progress);
+        progress.observe(&check("pytest", 0), true);
+        mark_edit(&mut progress);
+        progress.observe(&check("pytest", 1), true);
+        assert!(progress.take_failure_feedback().is_none());
+        assert!(progress.baseline_passes.is_empty());
+    }
+
+    fn exec_context(workspace: &std::path::Path) -> blockcell_runtime_api::ToolContext {
+        blockcell_runtime_api::ToolContext {
+            workspace: workspace.to_owned(),
+            base: workspace.to_owned(),
+            sandbox_writable_roots: None,
+            builtin_skills_dir: None,
+            active_skill_dir: None,
+            session_key: "cli:review-cwd".into(),
+            channel: "cli".into(),
+            account_id: None,
+            sender_id: None,
+            sender_role: None,
+            chat_id: "review-cwd".into(),
+            config: Default::default(),
+            permissions: Default::default(),
+            task_manager: None,
+            memory_store: None,
+            memory_file_store: None,
+            ghost_memory_lifecycle: None,
+            skill_file_store: None,
+            session_search: None,
+            outbound_tx: None,
+            capability_registry: None,
+            core_evolution: None,
+            event_emitter: None,
+            channel_contacts_file: None,
+            channel_contacts: None,
+            response_cache: None,
+            tool_results: None,
+            runtime_handle: None,
+            agent_identity: None,
+            skill_mutex: None,
+            agent_type_registry: None,
+            evolution_workflow_store: None,
+        }
+    }
+
+    struct DirectExecutor;
+
+    struct RemoteExecutor(std::path::PathBuf);
+
+    #[async_trait::async_trait]
+    impl blockcell_tools::shell_executor::ShellExecutor for RemoteExecutor {
+        async fn execute(
+            &self,
+            request: blockcell_tools::shell_executor::ShellRequest,
+        ) -> blockcell_core::Result<blockcell_tools::shell_executor::ShellResult> {
+            assert_eq!(request.working_dir.as_os_str(), self.0.as_os_str());
+            Ok(blockcell_tools::shell_executor::ShellResult {
+                pipefail: false,
+                exit_code: Some(0),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                truncated: false,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn exec_metadata_falls_back_without_requiring_a_local_directory() {
+        use blockcell_tools::{exec::ExecTool, Tool};
+        let workspace = tempfile::tempdir().unwrap();
+        let resolved = workspace.path().join("remote-only/.");
+        let tool = ExecTool::new(std::sync::Arc::new(RemoteExecutor(resolved.clone())));
+        let args = json!({"command":"pytest","working_dir":"remote-only/."});
+        let result = tool
+            .execute(exec_context(workspace.path()), args.clone())
+            .await
+            .unwrap();
+        assert_eq!(result["exit_code"], 0);
+        let evidence = ToolEvidence::from_execution(&tool, &args, &result);
+        assert_eq!(
+            evidence.check_context.unwrap().working_dir,
+            Some(resolved.to_string_lossy().into_owned())
+        );
+    }
+
+    #[async_trait::async_trait]
+    impl blockcell_tools::shell_executor::ShellExecutor for DirectExecutor {
+        async fn execute(
+            &self,
+            request: blockcell_tools::shell_executor::ShellRequest,
+        ) -> blockcell_core::Result<blockcell_tools::shell_executor::ShellResult> {
+            blockcell_tools::shell_executor::LocalShellExecutor::default()
+                .execute(request)
+                .await
+        }
+    }
+
+    #[tokio::test]
+    async fn exec_resolved_cwd_matches_omitted_dot_and_absolute_but_not_other_directories() {
+        assert_exec_cwd_identity(std::sync::Arc::new(DirectExecutor), false).await;
+    }
+
+    #[tokio::test]
+    async fn exec_job_completed_result_preserves_cwd_identity() {
+        assert_exec_cwd_identity(
+            std::sync::Arc::new(blockcell_tools::shell_executor::LocalShellExecutor::default()),
+            false,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn exec_job_background_result_preserves_cwd_identity() {
+        assert_exec_cwd_identity(
+            std::sync::Arc::new(blockcell_tools::shell_executor::LocalShellExecutor::default()),
+            true,
+        )
+        .await;
+    }
+
+    async fn assert_exec_cwd_identity(
+        executor: std::sync::Arc<dyn blockcell_tools::shell_executor::ShellExecutor>,
+        background: bool,
+    ) {
+        use blockcell_tools::{exec::ExecTool, sandbox::SandboxPolicy, Tool};
+        let workspace = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let tool = ExecTool::with_policy(executor, SandboxPolicy::FullAccess);
+        let command = "python3 -m unittest test_review";
+        let passing = "import unittest\nclass TestReview(unittest.TestCase):\n def test_review(self): self.assertTrue(True)\n";
+        let failing = passing.replace("True)", "False)");
+        std::fs::write(other.path().join("test_review.py"), passing).unwrap();
+        let mut progress = TaskProgress::default();
+        for (dir, source, exit) in [
+            (None, passing, 0),
+            (None, failing.as_str(), 1),
+            (Some(other.path().to_str().unwrap()), failing.as_str(), 0),
+            (Some("."), passing, 0),
+            (Some(workspace.path().to_str().unwrap()), passing, 0),
+        ] {
+            let _ = std::fs::remove_dir_all(workspace.path().join("__pycache__"));
+            std::fs::write(workspace.path().join("test_review.py"), source).unwrap();
+            let mut args = json!({"command":command});
+            if let Some(dir) = dir {
+                args["working_dir"] = json!(dir);
+            }
+            let mut ctx = exec_context(workspace.path());
+            if background {
+                ctx.config.tools.exec.timeout = 0;
+            }
+            let result = tool.execute(ctx.clone(), args.clone()).await.unwrap();
+            let expected = if dir == Some(other.path().to_str().unwrap()) {
+                other.path()
+            } else {
+                workspace.path()
+            }
+            .canonicalize()
+            .unwrap();
+            let evidence = ToolEvidence::from_execution(&tool, &args, &result);
+            progress.observe(&evidence, true);
+            if background {
+                assert_eq!(result["status"], "running");
+                let poll_args = json!({"job_id":result["job_id"],"wait_secs":5});
+                let polled = JobOutputTool.execute(ctx, poll_args.clone()).await.unwrap();
+                assert_eq!(polled["exit_code"], exit, "{polled}");
+                progress.observe(
+                    &ToolEvidence::from_execution(&JobOutputTool, &poll_args, &polled),
+                    true,
+                );
+            } else {
+                assert_eq!(result["exit_code"], exit, "{result}");
+            }
+            if dir.is_none() && exit == 0 {
+                mark_edit(&mut progress);
+            } else if exit == 1 || dir == Some(other.path().to_str().unwrap()) {
+                assert!(progress.verification_failed());
+            } else {
+                assert!(!progress.verification_failed());
+                assert!(progress.failed_checks.is_empty());
+                assert_eq!(result["working_dir"], json!(expected));
+            }
+        }
+    }
+
+    #[test]
+    fn pre_edit_failure_is_diagnostic_when_current_checks_pass() {
+        let mut progress = TaskProgress::default();
+        progress.observe(&check("pytest tests/original_repro.py", 1), true);
+        mark_edit(&mut progress);
+        progress.observe(&check("pytest tests/current.py", 0), true);
+        assert!(!progress.needs_verification());
+        assert!(progress
+            .verification_hint()
+            .contains("tests/original_repro.py"));
+    }
+
+    #[test]
+    fn timeout_or_tool_failure_is_not_a_regression() {
+        for (result, succeeded) in [
+            (json!({"timed_out":true,"exit_code":1}), true),
+            (json!({}), false),
+            (json!({"exit_code":127}), true),
+        ] {
+            let mut progress = TaskProgress::default();
+            progress.observe(&check("pytest", 0), true);
+            mark_edit(&mut progress);
+            let evidence = ToolEvidence::from_execution(
+                &ShellActionTool::run(),
+                &json!({"command":"pytest"}),
+                &result,
+            );
+            progress.observe(&evidence, succeeded);
+            assert!(progress.take_failure_feedback().is_none());
+            assert!(progress.needs_verification());
+            progress.observe(&check("pytest tests/current.py", 0), true);
+            assert!(!progress.needs_verification());
+        }
+    }
+
+    #[test]
+    fn auto_created_shell_session_matches_explicit_reuse() {
+        let mut progress = TaskProgress::default();
+        let command = "pytest";
+        let baseline = ToolEvidence::from_execution(
+            &ShellActionTool::run(),
+            &json!({"command":command}),
+            &json!({"session_id":"created","exit_code":0,"working_dir":"/repo"}),
+        );
+        let rerun = |session: &str, working_dir: &str, exit_code: i32| {
+            ToolEvidence::from_execution(
+                &ShellActionTool::run(),
+                &json!({"command":command,"session_id":session}),
+                &json!({"session_id":"created","exit_code":exit_code,"working_dir":working_dir}),
+            )
+        };
+        progress.observe(&baseline, true);
+        mark_edit(&mut progress);
+        progress.observe(&rerun("requested", "/repo", 1), true);
+        assert!(progress
+            .take_failure_feedback()
+            .unwrap()
+            .contains("passed before"));
+        progress.observe(&rerun("created", "/other", 0), true);
+        assert!(progress.needs_verification());
+        progress.observe(&rerun("created", "/repo", 0), true);
+        assert!(!progress.needs_verification());
+    }
+
+    #[test]
+    fn filtered_test_success_reports_its_limited_scope() {
+        let mut progress = TaskProgress::default();
+        progress.observe(
+            &check("pytest tests/test_blueprints.py -k 'not dotted_names'", 0),
+            true,
+        );
+        assert!(!progress.needs_verification());
+        assert!(progress.verification_reason().contains("scope"));
+        assert!(progress.verification_reason().contains("task correctness"));
+    }
+
+    #[test]
+    fn unrelated_passing_test_does_not_erase_failed_regression() {
+        let mut progress = TaskProgress::default();
+        progress.observe(&check("pytest tests/regression", 0), true);
+        mark_edit(&mut progress);
+        progress.observe(&check("pytest tests/regression", 1), true);
+        progress.observe(&check("pytest tests/reproduction.py", 0), true);
+        assert!(progress.verification_failed());
+        assert!(progress.needs_verification());
+        assert!(progress
+            .verification_hint()
+            .contains("pytest tests/regression"));
+        progress.observe(&check("pytest tests/regression", 0), true);
+        assert!(!progress.verification_failed());
+        assert!(!progress.needs_verification());
+    }
+
+    #[test]
+    fn old_regression_is_diagnostic_after_another_observed_edit() {
+        let mut progress = TaskProgress::default();
+        let command = "pytest tests/regression";
+        progress.observe(&check(command, 0), true);
+        mark_edit(&mut progress);
+        progress.observe(&check(command, 1), true);
+        assert!(progress.verification_failed());
+        mark_edit(&mut progress);
+        assert!(progress.needs_verification());
+        progress.observe(&check("pytest tests/reproduction.py", 0), true);
+        assert!(!progress.verification_failed());
+        assert!(!progress.needs_verification());
+        assert!(progress.verification_hint().contains(command));
+        progress.observe(&check(command, 1), true);
+        assert!(progress.needs_verification());
+    }
+
+    #[test]
+    fn failed_commands_must_be_resolved_individually() {
+        let mut progress = TaskProgress::default();
+        progress.observe(&check("pytest tests/first.py", 0), true);
+        progress.observe(&check("pytest tests/second.py", 0), true);
+        mark_edit(&mut progress);
+        progress.observe(&check("pytest tests/first.py", 1), true);
+        progress.observe(&check("pytest tests/second.py", 1), true);
+        progress.observe(&check("pytest tests/first.py", 0), true);
+        assert!(progress.verification_failed());
+        assert!(progress
+            .verification_hint()
+            .contains("pytest tests/second.py"));
+        progress.observe(&check("pytest tests/second.py", 0), true);
+        assert!(!progress.verification_failed());
+        assert!(!progress.needs_verification());
+    }
+
+    #[test]
+    fn a_parallel_check_cannot_hide_background_failure() {
+        let run = ToolEvidence::from_execution(
+            &ShellActionTool::run(),
+            &json!({"command":"pytest tests/regression"}),
+            &json!({"session_id":"background","running":true}),
+        );
+        let poll = ToolEvidence::from_execution(
+            &ShellActionTool::poll(),
+            &json!({"session_id":"background"}),
+            &json!({"session_id":"background","exit_code":1}),
+        );
+        let mut progress = TaskProgress::default();
+        let in_background_session = |exit_code| {
+            ToolEvidence::from_execution(
+                &ShellActionTool::run(),
+                &json!({"command":"pytest tests/regression","session_id":"background"}),
+                &json!({"session_id":"background","exit_code":exit_code}),
+            )
+        };
+        progress.observe(&in_background_session(0), true);
+        mark_edit(&mut progress);
+        progress.observe(&run, true);
+        progress.observe(&check("pytest tests/reproduction.py", 0), true);
+        progress.observe(&poll, true);
+        assert!(progress.verification_failed());
+        assert!(progress.needs_verification());
+        progress.observe(&in_background_session(0), true);
+        assert!(!progress.needs_verification());
+    }
+
+    #[test]
+    fn identical_checks_in_different_sessions_do_not_resolve_each_other() {
+        let in_session = |session: &str, exit_code: i32| {
+            ToolEvidence::from_execution(
+                &ShellActionTool::run(),
+                &json!({"command":"pytest","session_id":session}),
+                &json!({"session_id":session,"exit_code":exit_code}),
+            )
+        };
+        let mut progress = TaskProgress::default();
+        progress.observe(&in_session("first", 0), true);
+        mark_edit(&mut progress);
+        progress.observe(&in_session("first", 1), true);
+        progress.observe(&in_session("second", 0), true);
+        assert!(progress.needs_verification());
+        progress.observe(&in_session("first", 0), true);
+        assert!(!progress.needs_verification());
+    }
+
+    #[test]
+    fn stale_background_failure_remains_visible_with_its_revision() {
+        let run = ToolEvidence::from_execution(
+            &ShellActionTool::run(),
+            &json!({"command":"pytest tests/old.py"}),
+            &json!({"session_id":"old-check","running":true}),
+        );
+        let poll = ToolEvidence::from_execution(
+            &ShellActionTool::poll(),
+            &json!({"session_id":"old-check"}),
+            &json!({"session_id":"old-check","running":false,"exit_code":1}),
+        );
+        let mut progress = TaskProgress::default();
+        progress.observe(&run, true);
+        progress.observe(
+            &ToolEvidence {
+                effect: WorkspaceEffect::Changed,
+                ..ToolEvidence::default()
+            },
+            true,
+        );
+        progress.observe(&check("pytest tests/current.py", 0), true);
+        let answer_revision = progress.revision();
+        progress.observe(&poll, true);
+        assert!(!progress.verification_failed());
+        assert!(!progress.needs_verification());
+        assert!(progress.can_reuse_answer(answer_revision));
+        assert!(progress
+            .verification_hint()
+            .contains("workspace revision 0"));
+    }
+
+    #[test]
+    fn passing_baseline_reports_first_post_edit_failure() {
+        let mut progress = TaskProgress::default();
+        let command = "pytest tests/regression.py";
+        progress.observe(&check(command, 0), true);
+        progress.observe(
+            &ToolEvidence {
+                effect: WorkspaceEffect::Changed,
+                ..ToolEvidence::default()
+            },
+            true,
+        );
+        progress.observe(&check(command, 1), true);
+        let feedback = progress
+            .take_failure_feedback()
+            .expect("regression feedback");
+        assert!(feedback.contains(command));
+        assert!(feedback.contains("passed before"));
+        progress.observe(&check("pytest tests/regression.py -k passing", 0), true);
+        assert!(progress.needs_verification());
+        progress.observe(&check(command, 0), true);
+        assert!(!progress.needs_verification());
+    }
+
+    #[test]
+    fn baseline_failure_is_not_labeled_a_new_regression() {
+        let mut progress = TaskProgress::default();
+        let command = "pytest tests/regression.py";
+        progress.observe(&check(command, 1), true);
+        progress.observe(
+            &ToolEvidence {
+                effect: WorkspaceEffect::Changed,
+                ..ToolEvidence::default()
+            },
+            true,
+        );
+        progress.observe(&check(command, 1), true);
+        let feedback = progress
+            .take_failure_feedback()
+            .expect("repeated failure feedback");
+        assert!(!feedback.contains("passed before"));
+        assert!(progress.needs_verification());
+    }
+
+    #[test]
+    fn repeated_failure_feedback_is_consumed_once_and_bounded_per_turn() {
+        let mut progress = TaskProgress::default();
+        for index in 0..5 {
+            let command = format!("pytest tests/case{index}.py");
+            progress.observe(&check(&command, 1), true);
+            assert!(progress.take_failure_feedback().is_none());
+            progress.observe(&check(&command, 1), true);
+            let feedback = progress.take_failure_feedback();
+            assert_eq!(feedback.is_some(), index < 3);
+            if let Some(feedback) = feedback {
+                assert!(feedback.contains(&command));
+                assert!(feedback.contains("alternative"));
+                assert!(feedback.contains("environment blocker"));
+            }
+            assert!(progress.take_failure_feedback().is_none());
+            progress.observe(
+                &ToolEvidence {
+                    effect: WorkspaceEffect::Changed,
+                    ..ToolEvidence::default()
+                },
+                true,
+            );
+            progress.observe(&check(&command, 1), true);
+            assert!(progress.take_failure_feedback().is_none());
+        }
+    }
+
+    #[test]
+    fn filtered_success_does_not_resolve_unfiltered_failure() {
+        let mut progress = TaskProgress::default();
+        progress.observe(&check("pytest tests/regression", 0), true);
+        mark_edit(&mut progress);
+        progress.observe(&check("pytest tests/regression", 1), true);
+        progress.observe(&check("pytest tests/regression -k passing", 0), true);
+        assert!(progress.verification_failed());
+        assert!(progress.needs_verification());
+        progress.observe(&check("pytest tests/regression", 0), true);
+        assert!(!progress.verification_failed());
+    }
+
+    #[test]
+    fn failure_ledger_respects_deferred_and_forbidden_verification() {
+        for policy in [VerificationPolicy::Deferred, VerificationPolicy::Forbidden] {
+            let mut progress = TaskProgress::default();
+            progress.observe(&check("pytest", 0), true);
+            mark_edit(&mut progress);
+            progress.observe(&check("pytest", 1), true);
+            progress.contract.verification = policy;
+            assert!(!progress.needs_verification());
+            assert!(progress
+                .verification_reason()
+                .contains("prohibited or deferred"));
+            assert!(progress.verification_failed());
+        }
+    }
+
+    #[test]
+    fn failed_process_with_successful_transport_is_never_a_duplicate_success() {
+        let mut progress = TaskProgress::default();
+        let mut evidence = check("pytest", 0);
+        evidence.effect = WorkspaceEffect::None;
+        progress.observe(&evidence, true);
+        let mut failure = check("pytest", 1);
+        failure.effect = WorkspaceEffect::None;
+        progress.observe(&failure, true);
+        assert!(!progress.duplicate_check);
+        assert!(progress.verification_reason().contains("failed"));
     }
 
     #[test]

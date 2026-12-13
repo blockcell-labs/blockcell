@@ -67,11 +67,11 @@ pub struct WhatsAppChannel {
 }
 
 impl WhatsAppChannel {
-    pub fn new(config: Config, inbound_tx: mpsc::Sender<InboundMessage>) -> Self {
-        let media_dir = std::env::var("BLOCKCELL_WORKSPACE")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from("workspace"))
-            .join("media");
+    pub fn new(
+        config: Config,
+        inbound_tx: mpsc::Sender<InboundMessage>,
+        media_dir: std::path::PathBuf,
+    ) -> Self {
         Self {
             config,
             inbound_tx,

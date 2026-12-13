@@ -1,128 +1,156 @@
+use async_trait::async_trait;
+use blockcell_core::plugin::{Contribution, Descriptor, Scope};
 use blockcell_core::{Error, Result};
+use blockcell_runtime_api::tool_execution::{
+    dispatch_prepared_tool, PreparedToolCall, ToolOperation,
+};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tracing::{debug, warn};
 
-use crate::agent::AgentTool;
-use crate::agent_status::AgentStatusTool;
-use crate::alert_rule::AlertRuleTool;
-use crate::app_control::AppControlTool;
-use crate::audio_transcribe::AudioTranscribeTool;
-use crate::browser::BrowseTool;
-use crate::camera::CameraCaptureTool;
-use crate::chart_generate::ChartGenerateTool;
-use crate::code_search::{GlobTool, GrepTool};
-use crate::community_hub::CommunityHubTool;
-use crate::context_remaining::GetContextRemainingTool;
-use crate::cron::CronTool;
-use crate::data_process::DataProcessTool;
-use crate::email::EmailTool;
-use crate::encrypt::EncryptTool;
-use crate::evolution_workflow::EvolutionWorkflowTool;
-use crate::exec::ExecTool;
-use crate::exec_jobs::{JobKillTool, JobOutputTool};
-use crate::exec_local::ExecLocalTool;
-use crate::exec_skill_script::ExecSkillScriptTool;
-use crate::file_ops::FileOpsTool;
-use crate::fs::{EditFileTool, ListDirTool, ReadFileTool, WriteFileTool};
-use crate::http_request::HttpRequestTool;
-use crate::image_understand::ImageUnderstandTool;
-use crate::knowledge_forget::KnowledgeForgetTool;
-use crate::knowledge_graph::KnowledgeGraphTool;
-use crate::memory::{MemoryForgetTool, MemoryManageTool, MemoryQueryTool, MemoryUpsertTool};
-use crate::memory_maintenance::MemoryMaintenanceTool;
-use crate::message::MessageTool;
-use crate::network_monitor::NetworkMonitorTool;
-use crate::ocr::OcrTool;
-use crate::office_write::OfficeWriteTool;
-use crate::plan::UpdatePlanTool;
-use crate::send_message::SendMessageTool;
-use crate::session_recall::SessionRecallTool;
-use crate::session_search::SessionSearchTool;
-use crate::shell_actions::ShellActionTool;
-use crate::shell_session::ShellTool;
-use crate::skills::{ListSkillsTool, SkillManageTool, SkillViewTool};
-use crate::spawn::SpawnTool;
-use crate::stream_subscribe::StreamSubscribeTool;
-use crate::system_info::{CapabilityEvolveTool, SystemInfoTool};
-use crate::tasks::{CancelTaskTool, ListTasksTool};
-use crate::termux_api::TermuxApiTool;
-use crate::toggle_manage::ToggleManageTool;
+use crate::builtin_plugins::{
+    install_packages, BuiltinToolContext, BuiltinToolPackage, BUILTIN_PACKAGES,
+};
 use crate::tool_search::{ToolSearchEntry, ToolSearchTool};
-use crate::tts::TtsTool;
-use crate::video_process::VideoProcessTool;
-use crate::web::{WebFetchTool, WebSearchTool};
 use crate::{
     Tool, ToolContext, ToolDefinition, ToolPresentation, ToolPresentationConfig, ToolVisibility,
 };
-use blockcell_core::scope::{ScopeGuard, ScopeId, ScopeTarget, ScopeView, ScopedRegistry};
+use blockcell_core::scope::{ScopeGuard, ScopeId, ScopeTarget, ScopedRegistry};
 
-pub const GLOBAL_CORE_TOOL_NAMES: &[&str] = &[
-    "memory_query",
-    "memory_manage",
-    "memory_upsert",
-    "memory_forget",
-    "knowledge_forget",
-    "spawn",
-    "agent",
-    "list_tasks",
-    "cancel_task",
-    "agent_status",
-    "list_skills",
-    "skill_view",
-    "skill_manage",
-    "session_search",
-    "cron",
-    "toggle_manage",
-    "web_fetch",
-    "session_recall",
-];
+pub use blockcell_tool_api::registry::GLOBAL_CORE_TOOL_NAMES;
 
-/// 全局核心工具名称列表。
-///
-/// 已废弃：请直接使用 `GLOBAL_CORE_TOOL_NAMES` 常量。
-#[deprecated(note = "直接使用 GLOBAL_CORE_TOOL_NAMES 常量")]
-pub fn global_core_tool_names() -> &'static [&'static str] {
-    GLOBAL_CORE_TOOL_NAMES
-}
-
-/// 查询作用域工具时的视图（拥有所有权的 [`ScopeView`]）。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ToolScopeView {
-    pub agent_id: String,
-    pub session_id: String,
-    /// 正在评估的进化候选；生产视图为 `None`。
-    pub candidate_id: Option<String>,
-}
-
-impl ToolScopeView {
-    fn as_view(&self) -> ScopeView<'_> {
-        ScopeView {
-            agent_id: &self.agent_id,
-            session_id: &self.session_id,
-            candidate_id: self.candidate_id.as_deref(),
-        }
-    }
-}
+pub use blockcell_tool_api::{ToolCapabilityOrigin, ToolScopeView};
+mod adapter;
+mod execution_profile;
+use execution_profile::ExecutionProfile;
 
 /// 注册在非全局作用域中的工具及其注册时的展示。
 #[derive(Clone)]
 pub struct ScopedTool {
     tool: Arc<dyn Tool>,
     presentation: ToolPresentation,
+    uses_registry_search: bool,
 }
 
-/// Provenance established by host code, never by a tool name or skill manifest.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ToolCapabilityOrigin {
-    HostGrant,
-    ScopedRegistration,
-    McpAllowlist,
+#[derive(Debug, Clone, Default)]
+pub struct BuiltinToolCatalog {
+    profile: ExecutionProfile,
+    selected_packages: Option<Arc<HashSet<&'static str>>>,
+}
+
+impl BuiltinToolCatalog {
+    pub(crate) fn for_independent_child(mut self, grant: &HashSet<String>) -> Self {
+        let allowed = grant
+            .iter()
+            .filter(|name| self.profile.allows(name))
+            .cloned()
+            .collect();
+        self.profile.independent_child = Some(Arc::new(allowed));
+        self
+    }
+
+    pub(crate) fn for_background_review(mut self) -> Self {
+        self.profile.background_review = true;
+        self
+    }
+
+    pub(crate) fn includes_factory(&self, package: &BuiltinToolPackage) -> bool {
+        self.includes_package(package.id)
+            && (package.names.is_empty()
+                || package.names.iter().any(|name| self.profile.allows(name)))
+    }
+
+    pub fn plugin_descriptors() -> Result<Vec<Descriptor>> {
+        Self::descriptors_for(BUILTIN_PACKAGES)
+    }
+
+    pub(crate) fn descriptors_for(packages: &[BuiltinToolPackage]) -> Result<Vec<Descriptor>> {
+        ToolRegistry::validate_packages(packages)?;
+        Ok(packages.iter().map(|package| package.descriptor).collect())
+    }
+
+    pub fn without_packages(mut self, excluded: &[&str]) -> Self {
+        let selected = self
+            .selected_package_ids()
+            .into_iter()
+            .filter(|id| !excluded.contains(id))
+            .collect();
+        self.selected_packages = Some(Arc::new(selected));
+        self
+    }
+
+    pub fn known_tool_names() -> impl Iterator<Item = &'static str> {
+        BUILTIN_PACKAGES
+            .iter()
+            .flat_map(|package| package.names.iter().copied())
+    }
+
+    /// Select exactly these statically linked packages. An empty slice installs none.
+    /// This does not grant tool permissions or select external MCP servers.
+    pub fn from_package_ids(ids: &[&str]) -> Result<Self> {
+        Self::from_package_ids_in(ids, BUILTIN_PACKAGES)
+    }
+
+    pub(crate) fn from_package_ids_in(
+        ids: &[&str],
+        packages: &[BuiltinToolPackage],
+    ) -> Result<Self> {
+        let available: HashSet<_> = packages.iter().map(|package| package.id).collect();
+        let mut selected = HashSet::new();
+        for &id in ids {
+            let &package_id = available
+                .get(id)
+                .ok_or_else(|| Error::Validation(format!("Unknown builtin tool package: {id}")))?;
+            if !selected.insert(package_id) {
+                return Err(Error::Validation(format!(
+                    "Duplicate builtin tool package: {id}"
+                )));
+            }
+        }
+        Ok(Self {
+            profile: ExecutionProfile::default(),
+            selected_packages: Some(Arc::new(selected)),
+        })
+    }
+
+    pub fn selected_package_ids(&self) -> Vec<&'static str> {
+        BUILTIN_PACKAGES
+            .iter()
+            .filter(|package| self.includes_factory(package))
+            .map(|package| package.id)
+            .collect()
+    }
+
+    pub(crate) fn includes_package(&self, id: &str) -> bool {
+        self.selected_packages
+            .as_ref()
+            .is_none_or(|selected| selected.contains(id))
+    }
+
+    pub fn empty(&self) -> ToolRegistry {
+        ToolRegistry {
+            builtin_catalog: self.clone(),
+            tool_search: Arc::default(),
+            tools: HashMap::new(),
+            registered_presentation: HashMap::new(),
+            presentation_overrides: HashMap::new(),
+            scoped: ScopedRegistry::new(),
+            view: ToolScopeView::default(),
+            capability_origins: HashMap::new(),
+        }
+    }
+
+    pub fn build(&self) -> ToolRegistry {
+        ToolRegistry::build_catalog(self, None, BUILTIN_PACKAGES)
+            .expect("the static builtin tool package directory must be valid")
+    }
 }
 
 #[derive(Clone)]
 pub struct ToolRegistry {
+    builtin_catalog: BuiltinToolCatalog,
+    tool_search: Arc<ToolSearchTool>,
     /// 全局工具（构建 registry 时注册，对所有视图可见）。
     tools: HashMap<String, Arc<dyn Tool>>,
     /// 注册时确定的展示：工具自身声明，或以 discoverable 方式注册。
@@ -136,190 +164,173 @@ pub struct ToolRegistry {
     capability_origins: HashMap<String, ToolCapabilityOrigin>,
 }
 
+struct RegisteredToolOperation {
+    tool: Arc<dyn Tool>,
+    catalog: blockcell_tool_api::ToolCatalog,
+}
+
+#[async_trait]
+impl ToolOperation for RegisteredToolOperation {
+    async fn execute(&self, ctx: ToolContext, arguments: Value) -> Result<Value> {
+        self.tool
+            .execute_in_catalog(ctx, arguments, self.catalog.clone())
+            .await
+    }
+}
+
 impl ToolRegistry {
     pub fn new() -> Self {
-        Self {
-            tools: HashMap::new(),
-            registered_presentation: HashMap::new(),
-            presentation_overrides: HashMap::new(),
-            scoped: ScopedRegistry::new(),
-            view: ToolScopeView::default(),
-            capability_origins: HashMap::new(),
+        BuiltinToolCatalog::default().empty()
+    }
+
+    /// True only for a built-in explicitly excluded when this catalog was constructed.
+    pub fn is_excluded_builtin(&self, name: &str) -> bool {
+        BUILTIN_PACKAGES.iter().any(|package| {
+            package.names.contains(&name)
+                && (!self.builtin_catalog.includes_package(package.id)
+                    || !self.builtin_catalog.profile.allows(name))
+        })
+    }
+
+    pub fn builtin_catalog(&self) -> BuiltinToolCatalog {
+        self.builtin_catalog.clone()
+    }
+
+    pub fn tool_search(&self) -> &ToolSearchTool {
+        &self.tool_search
+    }
+
+    pub fn evaluation_view(&self) -> Self {
+        self.evaluation_without(&[])
+    }
+
+    pub fn evaluation_without(&self, excluded: &[&str]) -> Self {
+        let mut view = self.clone();
+        if !excluded.is_empty() {
+            view.builtin_catalog = view.builtin_catalog.without_packages(excluded);
+            for name in BUILTIN_PACKAGES
+                .iter()
+                .filter(|package| excluded.contains(&package.id))
+                .flat_map(|package| package.names)
+            {
+                view.tools.remove(*name);
+                view.registered_presentation.remove(*name);
+                view.presentation_overrides.remove(*name);
+                view.capability_origins.remove(*name);
+            }
         }
+        view.tool_search = Arc::default();
+        if let Some(tool) = view.tools.get_mut("tool_search") {
+            if self.is_registry_search(tool) {
+                *tool = view.tool_search.clone();
+            }
+        }
+        view
+    }
+
+    fn is_registry_search(&self, tool: &Arc<dyn Tool>) -> bool {
+        let builtin: Arc<dyn Tool> = self.tool_search.clone();
+        Arc::ptr_eq(tool, &builtin)
     }
 
     pub fn with_defaults() -> Self {
-        let mut registry = Self::new();
+        BuiltinToolCatalog::default().build()
+    }
 
-        // File system tools
-        registry.register(Arc::new(ReadFileTool::default()));
-        registry.register(Arc::new(WriteFileTool::default()));
-        registry.register(Arc::new(EditFileTool::default()));
-        registry.register(Arc::new(ListDirTool::default()));
-        registry.register(Arc::new(GrepTool));
-        registry.register(Arc::new(GlobTool));
-        registry.register(Arc::new(UpdatePlanTool));
-        registry.register(Arc::new(GetContextRemainingTool));
+    pub fn with_configured_exec_and_catalog(
+        config: &blockcell_core::config::ExecConfig,
+        catalog: BuiltinToolCatalog,
+    ) -> Self {
+        Self::build_catalog(&catalog, Some(config), BUILTIN_PACKAGES)
+            .expect("the static builtin tool package directory must be valid")
+    }
 
-        // Exec tool
-        registry.register(Arc::new(ExecTool::default()));
-        registry.register(Arc::new(ShellTool));
-        registry.register(Arc::new(JobOutputTool));
-        registry.register(Arc::new(JobKillTool));
-        registry.register(Arc::new(ShellActionTool::run()));
-        registry.register(Arc::new(ShellActionTool::poll()));
-        registry.register(Arc::new(ShellActionTool::input()));
-        registry.register(Arc::new(ShellActionTool::close()));
-        registry.register(Arc::new(ToolSearchTool));
-        registry.register(Arc::new(ExecLocalTool::default()));
-        registry.register(Arc::new(ExecSkillScriptTool::default()));
+    #[cfg(test)]
+    pub(crate) fn with_catalog_and_packages(
+        catalog: BuiltinToolCatalog,
+        packages: &[BuiltinToolPackage],
+    ) -> Result<Self> {
+        Self::build_catalog(&catalog, None, packages)
+    }
 
-        // Web tools
-        registry.register(Arc::new(WebSearchTool));
-        registry.register(Arc::new(WebFetchTool));
-
-        // Communication tools
-        registry.register(Arc::new(MessageTool));
-        registry.register(Arc::new(SpawnTool));
-
-        // Agent tool (typed agents and fork mode)
-        registry.register(Arc::new(AgentTool));
-
-        // Task management
-        registry.register(Arc::new(ListTasksTool));
-        registry.register(Arc::new(CancelTaskTool));
-        registry.register(Arc::new(SendMessageTool));
-
-        // Browser tools
-        registry.register(Arc::new(BrowseTool::default()));
-
-        // Scheduler tools
-        registry.register(Arc::new(CronTool));
-
-        // Memory tools
-        registry.register(Arc::new(MemoryQueryTool));
-        registry.register(Arc::new(MemoryManageTool));
-        registry.register(Arc::new(MemoryUpsertTool));
-        registry.register(Arc::new(MemoryForgetTool));
-        registry.register(Arc::new(KnowledgeForgetTool));
-        registry.register(Arc::new(SessionSearchTool));
-
-        // Skill evolution tools
-        registry.register(Arc::new(ListSkillsTool));
-        registry.register(Arc::new(SkillViewTool));
-        registry.register(Arc::new(SkillManageTool));
-
-        // System info & capability evolution tools
-        registry.register(Arc::new(SystemInfoTool));
-        registry.register(Arc::new(AgentStatusTool));
-        registry.register(Arc::new(CapabilityEvolveTool));
-        registry.register(Arc::new(EvolutionWorkflowTool::new()));
-
-        // Camera tools
-        registry.register(Arc::new(CameraCaptureTool));
-
-        // General app control (any macOS app)
-        registry.register(Arc::new(AppControlTool));
-
-        // File operations (delete, rename, move, copy, compress, decompress, PDF)
-        registry.register(Arc::new(FileOpsTool));
-
-        // Structured data processing (CSV, stats, query, transform)
-        registry.register(Arc::new(DataProcessTool));
-
-        // Generic HTTP/REST API requests
-        registry.register(Arc::new(HttpRequestTool));
-
-        // Email (SMTP/IMAP)
-        registry.register(Arc::new(EmailTool));
-
-        // Audio transcription (Whisper CLI / API)
-        registry.register(Arc::new(AudioTranscribeTool));
-
-        // Chart generation (matplotlib / plotly)
-        registry.register(Arc::new(ChartGenerateTool));
-
-        // Office document generation (PPTX / DOCX / XLSX)
-        registry.register(Arc::new(OfficeWriteTool));
-
-        // Text-to-speech
-        registry.register(Arc::new(TtsTool));
-
-        // OCR (image text recognition)
-        registry.register(Arc::new(OcrTool));
-
-        // Multimodal image understanding
-        registry.register(Arc::new(ImageUnderstandTool));
-
-        // Video processing (ffmpeg)
-        registry.register(Arc::new(VideoProcessTool));
-
-        // Encryption and security utilities
-        registry.register(Arc::new(EncryptTool));
-
-        // Network monitoring and diagnostics
-        registry.register(Arc::new(NetworkMonitorTool));
-
-        // Knowledge graph (SQLite-backed)
-        registry.register(Arc::new(KnowledgeGraphTool));
-
-        // Real-time data streams (WebSocket/SSE)
-        registry.register(Arc::new(StreamSubscribeTool));
-
-        // Conditional alert rules
-        registry.register(Arc::new(AlertRuleTool));
-
-        // Community Hub (social interactions, skill discovery)
-        registry.register(Arc::new(CommunityHubTool));
-
-        // Memory maintenance (Ghost Agent memory gardening)
-        registry.register(Arc::new(MemoryMaintenanceTool));
-
-        // Toggle management (enable/disable skills and capabilities)
-        registry.register(Arc::new(ToggleManageTool));
-
-        // Termux API (Android device control via Termux)
-        registry.register(Arc::new(TermuxApiTool));
-
-        // Session response cache recall
-        registry.register(Arc::new(SessionRecallTool));
-
-        // NapCatQQ tools (conditional)
-        #[cfg(feature = "napcat")]
-        {
-            crate::napcat::group::register_group_tools(&mut registry);
-            crate::napcat::user::register_user_tools(&mut registry);
-            crate::napcat::message::register_message_tools(&mut registry);
-            crate::napcat::extend::register_extend_tools(&mut registry);
+    fn validate_packages(packages: &[BuiltinToolPackage]) -> Result<()> {
+        let mut ids = HashSet::new();
+        let mut owners = HashMap::new();
+        for package in packages {
+            if !ids.insert(package.id) {
+                return Err(Error::Validation(format!(
+                    "Duplicate builtin tool package directory ID: {}",
+                    package.id
+                )));
+            }
+            let descriptor = package.descriptor;
+            for &name in package.names {
+                if let Some(owner) = owners.insert(name, package.id) {
+                    return Err(Error::Validation(format!(
+                        "Tool '{name}' contributed by both '{owner}' and '{}'",
+                        package.id
+                    )));
+                }
+            }
+            if descriptor.scope != Scope::Agent {
+                return Err(Error::Validation(format!(
+                    "Builtin tool plugin '{}' must have Agent scope",
+                    descriptor.id
+                )));
+            }
+            if descriptor.id != package.id {
+                return Err(Error::Validation(format!(
+                    "Builtin tool plugin '{}' does not match package '{}'",
+                    descriptor.id, package.id
+                )));
+            }
+            let mut expected: std::collections::BTreeSet<_> = package
+                .names
+                .iter()
+                .copied()
+                .map(Contribution::Tool)
+                .collect();
+            if expected.len() != package.names.len()
+                || descriptor.contributions.len() != expected.len()
+                || !descriptor
+                    .contributions
+                    .iter()
+                    .all(|item| expected.remove(item))
+            {
+                return Err(Error::Validation(format!(
+                    "Builtin tool plugin '{}' contributions must match package tool names {:?}",
+                    descriptor.id, package.names
+                )));
+            }
         }
+        Ok(())
+    }
 
-        registry
+    fn build_catalog(
+        catalog: &BuiltinToolCatalog,
+        config: Option<&blockcell_core::config::ExecConfig>,
+        packages: &[BuiltinToolPackage],
+    ) -> Result<Self> {
+        Self::validate_packages(packages)?;
+        let mut registry = catalog.empty();
+        let context = BuiltinToolContext::configured(config, registry.tool_search.clone());
+        install_packages(&mut registry, &context, packages)?;
+        Ok(registry)
     }
 
     pub fn register(&mut self, tool: Arc<dyn Tool>) {
-        let presentation = tool.presentation();
-        self.insert_tool(tool, presentation);
+        self.insert_tool(tool, false, None);
     }
 
     /// Register an extension and explicitly grant it to this agent registry.
     /// Runtime deny, scope, toggle and execution policies still apply.
     pub fn register_host_granted(&mut self, tool: Arc<dyn Tool>) {
-        let name = tool.schema().name;
-        self.register(tool);
-        self.capability_origins
-            .insert(name, ToolCapabilityOrigin::HostGrant);
+        self.insert_tool(tool, false, Some(ToolCapabilityOrigin::HostGrant));
     }
 
     /// Register a genuine MCP implementation; runtime rechecks the agent allowlist.
     pub fn register_mcp(&mut self, tool: Arc<dyn Tool>, model_hidden: bool) {
-        let name = tool.schema().name;
-        if model_hidden {
-            self.register_model_hidden(tool);
-        } else {
-            self.register(tool);
-        }
-        self.capability_origins
-            .insert(name, ToolCapabilityOrigin::McpAllowlist);
+        self.insert_tool(tool, model_hidden, Some(ToolCapabilityOrigin::McpAllowlist));
     }
 
     pub fn capability_grants(&self) -> HashMap<String, ToolCapabilityOrigin> {
@@ -334,17 +345,29 @@ impl ToolRegistry {
     /// model-visible tool list. Progressive MCP discovery uses this so tools
     /// can be revealed after `mcp_search_tools` returns their schema.
     pub fn register_model_hidden(&mut self, tool: Arc<dyn Tool>) {
-        let presentation = ToolPresentation {
-            visibility: ToolVisibility::Discoverable,
-            ..tool.presentation()
-        };
-        self.insert_tool(tool, presentation);
+        self.insert_tool(tool, true, None);
     }
 
-    fn insert_tool(&mut self, tool: Arc<dyn Tool>, presentation: ToolPresentation) {
+    fn insert_tool(
+        &mut self,
+        tool: Arc<dyn Tool>,
+        model_hidden: bool,
+        origin: Option<ToolCapabilityOrigin>,
+    ) {
         let name = tool.schema().name;
+        if !self.builtin_catalog.profile.allows(&name) || self.is_excluded_builtin(&name) {
+            return;
+        }
+        let mut presentation = tool.presentation();
+        if model_hidden {
+            presentation.visibility = ToolVisibility::Discoverable;
+        }
         // A replacement implementation cannot inherit a previous host grant.
-        self.capability_origins.remove(&name);
+        if let Some(origin) = origin {
+            self.capability_origins.insert(name.clone(), origin);
+        } else {
+            self.capability_origins.remove(&name);
+        }
         debug!(name = %name, visibility = ?presentation.visibility, "Registering tool");
         self.registered_presentation
             .insert(name.clone(), presentation);
@@ -360,17 +383,21 @@ impl ToolRegistry {
         target: ScopeTarget,
         tool: Arc<dyn Tool>,
     ) -> ScopeGuard<ScopedTool> {
-        let presentation = tool.presentation();
         debug!(name = %tool.schema().name, scope = ?target, "Registering scoped tool");
-        self.scoped
-            .register(target, ScopedTool { tool, presentation })
+        self.scoped.register(target, self.scoped_entry(tool))
     }
 
     /// 与 [`Self::register_scoped`] 相同，但长期存在，需用 [`Self::unregister_scoped`] 显式注销。
     pub fn insert_scoped(&self, target: ScopeTarget, tool: Arc<dyn Tool>) -> ScopeId {
-        let presentation = tool.presentation();
-        self.scoped
-            .insert(target, ScopedTool { tool, presentation })
+        self.scoped.insert(target, self.scoped_entry(tool))
+    }
+
+    fn scoped_entry(&self, tool: Arc<dyn Tool>) -> ScopedTool {
+        ScopedTool {
+            uses_registry_search: self.is_registry_search(&tool),
+            presentation: tool.presentation(),
+            tool,
+        }
     }
 
     pub fn unregister_scoped(&self, id: ScopeId) -> bool {
@@ -400,12 +427,18 @@ impl ToolRegistry {
             return HashMap::new();
         }
         let mut chosen: HashMap<String, (u8, ScopedTool)> = HashMap::new();
-        for (target, entry) in self.scoped.visible_with_target(self.view.as_view()) {
+        for (target, mut entry) in self.scoped.visible_with_target(self.view.as_view()) {
             let specificity = target.specificity();
             let name = entry.tool.schema().name;
+            if !self.builtin_catalog.profile.allows(&name) || self.is_excluded_builtin(&name) {
+                continue;
+            }
             match chosen.get(&name) {
                 Some((existing, _)) if *existing > specificity => {}
                 _ => {
+                    if entry.uses_registry_search {
+                        entry.tool = self.tool_search.clone();
+                    }
                     chosen.insert(name, (specificity, entry));
                 }
             }
@@ -700,7 +733,14 @@ impl ToolRegistry {
             .unwrap_or(false)
     }
 
-    pub async fn execute(&self, name: &str, ctx: ToolContext, params: Value) -> Result<Value> {
+    /// Resolve the current scope and complete validation and permission admission
+    /// before the call can be handed to an executor.
+    pub fn prepare_execution(
+        &self,
+        name: &str,
+        ctx: ToolContext,
+        params: Value,
+    ) -> Result<PreparedToolCall> {
         let tool = self
             .get(name)
             .ok_or_else(|| Error::Tool(format!("Unknown tool: {}", name)))?;
@@ -722,7 +762,24 @@ impl ToolRegistry {
         }
 
         debug!(tool = name, "Executing tool");
-        tool.execute(ctx, params).await
+        Ok(PreparedToolCall::new(
+            name.to_string(),
+            ctx,
+            params,
+            Arc::new(RegisteredToolOperation {
+                catalog: if tool.requires_parent_registry() {
+                    blockcell_tool_api::ToolCatalog::bind(self.clone())
+                } else {
+                    blockcell_tool_api::ToolCatalog::bind(self.builtin_catalog())
+                },
+                tool,
+            }),
+        ))
+    }
+
+    pub async fn execute(&self, name: &str, ctx: ToolContext, params: Value) -> Result<Value> {
+        let call = self.prepare_execution(name, ctx, params)?;
+        dispatch_prepared_tool(call).await
     }
 }
 
@@ -794,6 +851,20 @@ mod tests {
         let reg = ToolRegistry::new();
         assert!(reg.tool_names().is_empty());
         assert!(reg.get("read_file").is_none());
+    }
+
+    #[test]
+    fn implicit_default_matches_the_builtin_catalog_not_an_empty_registry() {
+        let implicit: ToolRegistry = Default::default();
+        let explicit = ToolRegistry::with_defaults();
+        assert!(implicit.get("data_process").is_some());
+        assert_eq!(implicit.tool_names(), explicit.tool_names());
+        assert_eq!(
+            implicit.model_visible_tool_names(),
+            explicit.model_visible_tool_names()
+        );
+        assert_eq!(implicit.get_tool_schemas(), explicit.get_tool_schemas());
+        assert_eq!(implicit.capability_grants(), explicit.capability_grants());
     }
 
     #[test]
@@ -1145,6 +1216,55 @@ mod tests {
         assert_eq!(
             reg.capability_grants().get("custom"),
             Some(&ToolCapabilityOrigin::HostGrant)
+        );
+    }
+
+    /// T2：注册、隐藏注册与展示覆盖都只改变"有没有这个实现"和"模型是否先看到"，
+    /// 不产生任何能力来源。只有宿主显式授权、作用域注册与 MCP 白名单才写 grant 表。
+    #[test]
+    fn registration_and_visibility_never_create_capability_grants() {
+        let mut reg = ToolRegistry::with_defaults();
+        assert!(
+            reg.capability_grants().is_empty(),
+            "内置目录自带授权，后续断言无从区分"
+        );
+
+        reg.register(Arc::new(NamedTool("plain", "ordinary")));
+        reg.register_model_hidden(Arc::new(NamedTool("discoverable", "hidden")));
+        assert!(reg.is_model_hidden("discoverable"));
+        assert!(!reg.is_model_hidden("plain"));
+        assert!(
+            reg.capability_grants().is_empty(),
+            "普通/隐藏注册不应产生 grant: {:?}",
+            reg.capability_grants()
+        );
+
+        // 把 discoverable 覆盖成 visible 只改变曝光，仍然不是授权。
+        reg.set_presentation_overrides(HashMap::from([(
+            "discoverable".to_string(),
+            ToolPresentationConfig {
+                visibility: Some(ToolVisibility::Visible),
+                ..Default::default()
+            },
+        )]));
+        assert!(!reg.is_model_hidden("discoverable"));
+        assert!(reg.capability_grants().is_empty());
+
+        // 作用域注册的 grant 与注册生命周期同寿命：注销后回到空表。
+        reg.set_scope_view(scope_view("ops", "cli:1", None));
+        let id = reg.insert_scoped(
+            ScopeTarget::Session("cli:1".into()),
+            Arc::new(NamedTool("session_tool", "scoped")),
+        );
+        assert_eq!(
+            reg.capability_grants().get("session_tool"),
+            Some(&ToolCapabilityOrigin::ScopedRegistration)
+        );
+        assert!(reg.unregister_scoped(id));
+        assert!(
+            reg.capability_grants().is_empty(),
+            "注销作用域工具后仍留有 grant: {:?}",
+            reg.capability_grants()
         );
     }
 

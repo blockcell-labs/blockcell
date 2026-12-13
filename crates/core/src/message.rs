@@ -58,8 +58,14 @@ impl InboundMessage {
     }
 }
 
+type DeliveryResult = Result<(), String>;
+type DeliveryAck =
+    std::sync::Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<DeliveryResult>>>>;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OutboundMessage {
+    #[serde(skip)]
+    delivery_ack: Option<DeliveryAck>,
     pub channel: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_id: Option<String>,
@@ -83,8 +89,34 @@ pub struct OutboundMessage {
 }
 
 impl OutboundMessage {
+    pub fn to_account(
+        channel: &str,
+        account_id: Option<&str>,
+        chat_id: &str,
+        content: &str,
+    ) -> Self {
+        let mut message = Self::new(channel, chat_id, content);
+        message.account_id = account_id.map(str::to_owned);
+        message
+    }
+
+    pub fn request_delivery_ack(&mut self) -> tokio::sync::oneshot::Receiver<DeliveryResult> {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        self.delivery_ack = Some(std::sync::Arc::new(std::sync::Mutex::new(Some(sender))));
+        receiver
+    }
+
+    pub fn acknowledge_delivery(&self, result: DeliveryResult) {
+        if let Some(ack) = &self.delivery_ack {
+            if let Some(sender) = ack.lock().unwrap_or_else(|error| error.into_inner()).take() {
+                let _ = sender.send(result);
+            }
+        }
+    }
+
     pub fn new(channel: &str, chat_id: &str, content: &str) -> Self {
         Self {
+            delivery_ack: None,
             channel: channel.to_string(),
             account_id: None,
             chat_id: chat_id.to_string(),

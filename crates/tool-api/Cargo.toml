@@ -1,0 +1,16 @@
+[package]
+name = "blockcell-tool-api"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+blockcell-core = { path = "../core" }
+blockcell-runtime-api = { path = "../runtime-api" }
+async-trait = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_path_to_error = "0.1"
+tokio = { workspace = true }

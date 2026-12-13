@@ -1,174 +1,145 @@
-//! TaskManager 的磁盘持久化与回收逻辑。
-//!
-//! 任务的落盘、重启恢复、文件清理、后台回收循环从 `task_manager.rs` 抽出，
-//! 作为 `TaskManager` 的独立 impl 块（子模块可访问父类型私有成员）。
-
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
-
-use chrono::Utc;
-use tokio::sync::broadcast;
-use tokio::task::JoinHandle;
-
+//! Task recovery and retention policy; physical records belong to the selected backend.
 use super::{is_terminal_status, TaskInfo, TaskManager, TaskStatus};
+use chrono::Utc;
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
+use std::{sync::Arc, time::Duration};
+use tokio::{sync::broadcast, task::JoinHandle};
 
 impl TaskManager {
-    /// 任务持久化目录
+    #[cfg(test)]
     pub(super) fn tasks_dir(workspace_dir: &Path) -> PathBuf {
-        workspace_dir.join(".blockcell").join("tasks")
+        workspace_dir.join(".blockcell/tasks")
     }
 
-    /// 持久化单个任务到 JSON 文件
-    ///
-    /// 在任务状态变更时调用：
-    /// - 创建任务时
-    /// - 状态变为 Running/Completed/Failed/Cancelled 时
-    pub(super) async fn persist_task_to_disk(&self, workspace_dir: &Path, task: &TaskInfo) {
-        let tasks_dir = Self::tasks_dir(workspace_dir);
-
-        // 确保目录存在
-        if let Err(e) = tokio::fs::create_dir_all(&tasks_dir).await {
-            tracing::warn!(path = %tasks_dir.display(), error = %e, "Failed to create tasks dir");
+    pub(super) async fn persist_task_record(&self, task: &TaskInfo) {
+        let Some(store) = self.record_store.clone() else {
             return;
-        }
-
-        let file_path = tasks_dir.join(format!("{}.json", task.id));
-        let content = serde_json::to_string_pretty(task);
-
-        match content {
-            Ok(json) => {
-                let write_path = file_path.clone();
-                let write_result = tokio::task::spawn_blocking(move || {
-                    crate::fs_util::atomic_write(&write_path, json.as_bytes())
-                })
-                .await;
-                match write_result {
-                    Ok(Ok(())) => {
-                        tracing::debug!(task_id = %task.id, path = %file_path.display(), "Task persisted to disk");
-                    }
-                    Ok(Err(e)) => {
-                        tracing::warn!(task_id = %task.id, path = %file_path.display(), error = %e, "Failed to persist task to disk");
-                    }
-                    Err(e) => {
-                        tracing::warn!(task_id = %task.id, path = %file_path.display(), error = %e, "Task persistence worker failed");
-                    }
-                }
+        };
+        let guard = self.supervisor.write_guard(&task.id).await;
+        let Some(task) = self.get_task(&task.id).await else {
+            return;
+        };
+        let id = task.id.clone();
+        match blockcell_core::blocking::spawn_blocking(move || {
+            let _guard = guard;
+            store.save(&task)
+        })
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(%error, task_id = %id, "Failed to persist task record")
             }
-            Err(e) => {
-                tracing::warn!(task_id = %task.id, path = %file_path.display(), error = %e, "Failed to serialize task");
-            }
+            Err(error) => tracing::warn!(%error, task_id = %id, "Task persistence worker failed"),
         }
     }
 
-    /// 从磁盘恢复未完成的任务
-    ///
-    /// agent 和 gateway 启动时都应调用。
-    /// 只恢复未达到终止状态的任务，恢复为 Queued 状态。
-    /// 限制最大恢复文件数，防止目录异常导致 OOM 或启动过慢。
+    pub(super) async fn remove_task_record(&self, task_id: &str) {
+        let Some(store) = self.record_store.clone() else {
+            return;
+        };
+        let guard = self.supervisor.write_guard(task_id).await;
+        let id = task_id.to_owned();
+        match blockcell_core::blocking::spawn_blocking(move || {
+            let _guard = guard;
+            store.remove(&id)
+        })
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(%error, task_id, "Failed to remove task record"),
+            Err(error) => tracing::warn!(%error, task_id, "Task removal worker failed"),
+        }
+    }
+
+    /// The selected backend owns resource location. The legacy workspace argument
+    /// remains for caller compatibility and never selects a filesystem fallback.
     pub async fn restore_from_disk(&self, workspace_dir: &Path) -> usize {
-        const MAX_RESTORE_TASKS: usize = 1000;
-        self.restore_from_disk_with_limit(workspace_dir, MAX_RESTORE_TASKS)
-            .await
+        self.restore_from_disk_with_limit(workspace_dir, 1000).await
     }
 
     pub(super) async fn restore_from_disk_with_limit(
         &self,
-        workspace_dir: &Path,
+        _workspace_dir: &Path,
         max_restore_tasks: usize,
     ) -> usize {
-        let tasks_dir = Self::tasks_dir(workspace_dir);
-        let mut count = 0;
-        let mut limit_warned = false;
-
-        // 目录不存在则跳过
-        if !tokio::fs::try_exists(&tasks_dir).await.unwrap_or(false) {
+        let Some(store) = self.record_store.clone() else {
+            tracing::warn!("Task record recovery requires an explicitly selected backend");
             return 0;
-        }
-
-        let mut entries = match tokio::fs::read_dir(&tasks_dir).await {
-            Ok(e) => e,
-            Err(e) => {
-                tracing::warn!(path = %tasks_dir.display(), error = %e, "Failed to read persisted tasks directory");
+        };
+        let mut records = match blockcell_core::blocking::spawn_blocking(move || store.list()).await
+        {
+            Ok(Ok(records)) => records,
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "Failed to list persisted tasks");
+                return 0;
+            }
+            Err(error) => {
+                tracing::warn!(%error, "Task recovery worker failed");
                 return 0;
             }
         };
-
-        while let Ok(Some(entry)) = entries.next_entry().await {
-            let path = entry.path();
-            if path.extension().map(|e| e == "json").unwrap_or(false) {
-                match tokio::fs::read_to_string(&path).await {
-                    Ok(content) => match serde_json::from_str::<TaskInfo>(&content) {
-                        Ok(task) => {
-                            if is_terminal_status(&task.status) {
-                                if let Err(e) = tokio::fs::remove_file(&path).await {
-                                    tracing::warn!(path = %path.display(), error = %e, "Failed to delete terminal persisted task");
-                                } else {
-                                    tracing::debug!(task_id = %task.id, path = %path.display(), "Deleted terminal persisted task during startup");
-                                }
-                            } else if count < max_restore_tasks {
-                                // 标记为 Failed 而非 Queued，因为没有机制重新执行恢复的任务
-                                // 避免僵尸任务永远停留在 Queued 状态
-                                let mut restored_task = task.clone();
-                                restored_task.status = TaskStatus::Failed;
-                                restored_task.started_at = None;
-                                restored_task.completed_at = Some(Utc::now());
-                                restored_task.progress = None;
-                                restored_task.result = None;
-                                restored_task.notified = false;
-                                restored_task.restored_after_restart = true;
-                                restored_task.error = Some(
-                                "Task restored from disk after restart; not re-executed automatically".to_string()
-                            );
-
-                                let restored_task_for_persist = restored_task.clone();
-                                self.tasks
-                                    .lock()
-                                    .await
-                                    .insert(task.id.clone(), restored_task);
-                                self.persist_task_to_disk(
-                                    workspace_dir,
-                                    &restored_task_for_persist,
-                                )
-                                .await;
-                                count += 1;
-
-                                tracing::info!(
-                                    task_id = %task.id,
-                                    agent_type = ?task.agent_type,
-                                    "Restored unfinished task"
-                                );
-                            } else if !limit_warned {
-                                limit_warned = true;
-                                tracing::warn!(
-                                    limit = max_restore_tasks,
-                                    "未完成任务恢复数量超过限制，额外任务保持在磁盘"
-                                );
-                            }
-                        }
-                        Err(e) => {
-                            tracing::warn!(path = %path.display(), error = %e, "Skipping invalid persisted task")
-                        }
-                    },
-                    Err(e) => {
-                        tracing::warn!(path = %path.display(), error = %e, "Failed to read persisted task")
-                    }
+        let mut count = 0;
+        let mut limit_warned = false;
+        loop {
+            let next = blockcell_core::blocking::spawn_blocking(move || {
+                let next = records.next();
+                (records, next)
+            })
+            .await;
+            let (remaining, record) = match next {
+                Ok((remaining, Some(Ok(record)))) => (remaining, record),
+                Ok((_, None)) => break,
+                Ok((_, Some(Err(error)))) => {
+                    tracing::warn!(%error, "Failed to enumerate task record");
+                    break;
                 }
+                Err(error) => {
+                    tracing::warn!(%error, "Task recovery worker failed");
+                    break;
+                }
+            };
+            records = remaining;
+            let task = record.task;
+            if is_terminal_status(&task.status) {
+                self.remove_task_record(&record.record_id).await;
+            } else if count < max_restore_tasks {
+                // Recovery has no execution scheduler; unfinished records must
+                // become visible Failed tasks rather than immortal queued work.
+                let mut restored_task = task.clone();
+                restored_task.status = TaskStatus::Failed;
+                restored_task.started_at = None;
+                restored_task.completed_at = Some(Utc::now());
+                restored_task.progress = None;
+                restored_task.result = None;
+                restored_task.notified = false;
+                restored_task.restored_after_restart = true;
+                restored_task.error = Some(
+                    "Task restored from disk after restart; not re-executed automatically"
+                        .to_owned(),
+                );
+                self.tasks
+                    .lock()
+                    .await
+                    .insert(task.id.clone(), restored_task.clone());
+                self.persist_task_record(&restored_task).await;
+                count += 1;
+                tracing::info!(task_id = %task.id, agent_type = ?task.agent_type, "Restored unfinished task");
+            } else if !limit_warned {
+                limit_warned = true;
+                tracing::warn!(
+                    limit = max_restore_tasks,
+                    "未完成任务恢复数量超过限制，额外任务保持在磁盘"
+                );
             }
-        }
-
-        if count > 0 {
-            tracing::info!(count = count, "Restored unfinished tasks from disk");
         }
         count
     }
 
-    /// 清理已完成的任务文件
-    pub async fn cleanup_task_file(&self, workspace_dir: &Path, task_id: &str) {
-        let file_path = Self::tasks_dir(workspace_dir).join(format!("{}.json", task_id));
-        if tokio::fs::remove_file(&file_path).await.is_ok() {
-            tracing::debug!(task_id = %task_id, "Cleaned up task file");
-        }
+    pub async fn cleanup_task_file(&self, _workspace_dir: &Path, task_id: &str) {
+        self.remove_task_record(task_id).await;
     }
 
     /// 启动定期清理循环
@@ -238,7 +209,7 @@ impl TaskManager {
             }
         }
         if !evicted_ids.is_empty() {
-            let mut tokens = match self.abort_tokens.lock() {
+            let mut tokens = match self.supervisor.tokens.lock() {
                 Ok(guard) => guard,
                 Err(poisoned) => poisoned.into_inner(),
             };

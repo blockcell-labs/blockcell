@@ -9,7 +9,9 @@ impl AgentRuntime {
         let config = self.config.clone();
         let capture_enabled = self.ghost_learning_enabled();
         let paths = self.paths.clone();
+        let ledger_factory = self.services.ghost_ledger_factory().clone();
         let event_bus = self.event_bus.clone();
+        let skill_catalog = self.context_builder.skill_manager().map(Arc::downgrade);
         let event_ctx = AgentEventContext {
             agent_id: self
                 .agent_id
@@ -20,7 +22,12 @@ impl AgentRuntime {
 
         let callback: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |skill_name: &str| {
             // Invalidate prompt snapshot so next skill prompt generation reads fresh content
-            if let Err(e) = blockcell_skills::SkillManager::invalidate_prompt_snapshot(&paths) {
+            if let Err(e) = skill_catalog
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade)
+                .map(|catalog| catalog.invalidate_prompt_snapshot(&paths))
+                .unwrap_or(Ok(()))
+            {
                 tracing::warn!(
                     skill = %skill_name,
                     error = %e,
@@ -42,24 +49,7 @@ impl AgentRuntime {
             if !capture_enabled {
                 return;
             }
-            let boundary = GhostLearningBoundary {
-                kind: GhostLearningBoundaryKind::EvolutionSuccess,
-                session_key: None,
-                subject_key: Some(format!("skill:{}", skill_name)),
-                user_intent_summary: format!(
-                    "Skill '{}' evolution deployed successfully",
-                    skill_name
-                ),
-                assistant_outcome_summary: String::new(),
-                tool_call_count: 0,
-                memory_write_count: 0,
-                correction_count: 0,
-                preference_correction_count: 0,
-                success: true,
-                complexity_score: 0,
-                reusable_lesson: None,
-                turn_facts: None,
-            };
+            let boundary = GhostLearningBoundary::evolution_success(skill_name);
             learning_coordinator.update_ghost_policy(&config.agents.ghost.learning);
             let decision = learning_coordinator.ghost_decide(&boundary);
             if let Err(e) = persist_ghost_learning_boundary_with_decision(
@@ -68,6 +58,7 @@ impl AgentRuntime {
                 boundary,
                 vec![],
                 decision,
+                &ledger_factory,
             ) {
                 tracing::warn!(
                     skill = %skill_name,
@@ -126,8 +117,8 @@ impl AgentRuntime {
                 // Use NapCat-specific permission builder
                 #[cfg(feature = "napcat")]
                 {
-                    perms = blockcell_tools::napcat::build_napcat_user_permissions(
-                        &self.config.channels.napcat,
+                    perms = self.services.tool_runtime().napcat_user_permissions(
+                        &self.config,
                         sender_id,
                         chat_id,
                     );
@@ -219,7 +210,7 @@ impl AgentRuntime {
     /// 让工具 registry 的作用域视图与当前 agent / 会话 / 进化候选保持一致，
     /// 使 agent、session、candidate 作用域注册的工具只在对应视图中可见、可执行。
     pub(crate) fn sync_tool_scope_view(&mut self, session_id: &str) {
-        let view = blockcell_tools::ToolScopeView {
+        let view = blockcell_tool_api::ToolScopeView {
             agent_id: self
                 .agent_id
                 .clone()
@@ -234,8 +225,8 @@ impl AgentRuntime {
     pub fn register_scoped_tool(
         &self,
         target: crate::runtime_kernel::ScopeTarget,
-        tool: Arc<dyn blockcell_tools::Tool>,
-    ) -> crate::runtime_kernel::ScopeGuard<blockcell_tools::ScopedTool> {
+        tool: Arc<dyn blockcell_tool_api::Tool>,
+    ) -> blockcell_tool_api::ToolScopeGuard {
         self.tool_registry.register_scoped(target, tool)
     }
 
@@ -273,15 +264,21 @@ impl AgentRuntime {
         self.context_compactor = compactor;
     }
 
+    pub fn command_tools(&self) -> Arc<[blockcell_tool_api::ToolSearchEntry]> {
+        let mut names = self.tool_registry.model_visible_tool_names();
+        self.filter_capability_tools(&mut names);
+        self.tool_registry.tool_search_entries(&names).into()
+    }
+
     pub fn agent_loop_name(&self) -> &'static str {
         self.agent_loop.name()
     }
 
     /// 开始新的 step：在整个 turn 内单调递增（包括嵌套技能循环），并设为当前 step。
     pub(crate) fn begin_step(&mut self) -> u32 {
-        self.turn_step_counter = self.turn_step_counter.saturating_add(1);
-        self.current_step = Some(self.turn_step_counter);
-        self.turn_step_counter
+        self.turn.step_counter = self.turn.step_counter.saturating_add(1);
+        self.turn.current_step = Some(self.turn.step_counter);
+        self.turn.step_counter
     }
 
     pub(crate) async fn end_step(
@@ -310,7 +307,7 @@ impl AgentRuntime {
         final_response: String,
         error: Option<String>,
     ) {
-        self.current_step = None;
+        self.turn.current_step = None;
         self.dispatch_event(
             msg,
             session_id,
@@ -320,7 +317,7 @@ impl AgentRuntime {
             },
         )
         .await;
-        self.current_turn_id = None;
+        self.turn.id = None;
     }
 
     pub(crate) async fn dispatch_event(
@@ -337,8 +334,8 @@ impl AgentRuntime {
             session_id: session_id.to_string(),
             channel: msg.channel.clone(),
             chat_id: msg.chat_id.clone(),
-            turn_id: self.current_turn_id.clone(),
-            step: self.current_step,
+            turn_id: self.turn.id.clone(),
+            step: self.turn.current_step,
             candidate_id: self.candidate_scope.clone(),
         };
         self.event_bus.dispatch(&ctx, event).await
@@ -370,15 +367,38 @@ impl AgentRuntime {
     ///
     /// This allows external code (like the CLI stdin loop) to share the same
     /// cache instance with the runtime, enabling cache clearing via `/clear` command.
-    pub fn set_response_cache(&mut self, cache: crate::response_cache::ResponseCache) {
+    pub fn set_response_cache(&mut self, cache: blockcell_memory::response_cache::ResponseCache) {
         self.response_cache = cache;
     }
 
     /// Get a reference to the ResponseCache.
     ///
     /// This is useful for external code to clear session caches.
-    pub fn response_cache(&self) -> &crate::response_cache::ResponseCache {
+    pub fn response_cache(&self) -> &blockcell_memory::response_cache::ResponseCache {
         &self.response_cache
+    }
+
+    pub(super) async fn ensure_session_memory_system(&mut self, session_key: &str) {
+        if self
+            .memory_system
+            .as_ref()
+            .is_some_and(|system| system.session_id() == session_key)
+        {
+            return;
+        }
+        if let Some(previous) = self.memory_system.take() {
+            self.return_memory_system_to_pool(previous);
+        }
+        let cached = self
+            .session_memory_systems
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take(session_key);
+        if let Some(system) = cached {
+            self.memory_system = Some(system);
+        } else if let Err(error) = self.init_memory_system(session_key.to_owned()).await {
+            warn!(%error, "[layer4] Failed to initialize memory system");
+        }
     }
 
     /// Initialize the 7-layer memory system for this session.
@@ -387,10 +407,9 @@ impl AgentRuntime {
     /// - Loads cursor state from disk
     /// - Marks session as active (creates `.active` file)
     pub async fn init_memory_system(&mut self, session_id: String) -> std::io::Result<()> {
-        use crate::memory_system::MemorySystem;
+        use blockcell_memory::engine::SessionInit;
 
-        let mut config = self.config.memory.memory_system.clone();
-        config.layer7 = self.config.memory.effective_forked_agent();
+        let config = self.config.memory.memory_system.clone();
         // Use paths.base as both workspace and config directory
         let base_dir = self.paths.base.clone();
 
@@ -399,29 +418,35 @@ impl AgentRuntime {
         // 避免 Gateway/异步消息模式下每条消息都错误推进 Dream 门控。
         // 参见 process_message 中 is_new_session 的判断逻辑。
 
-        let mut memory_system = MemorySystem::new(config, base_dir.clone(), base_dir, session_id);
-
-        // Perform async initialization: load cursor state + mark session active
-        memory_system.initialize().await?;
-
-        // 扫描并清理过期 journal（上次进程退出时遗留的未完成任务）
-        // 仅清理超过 stale 阈值的 journal 及其 pending marker，保留仍在运行的任务
-        memory_system.cleanup_orphaned_journals();
+        let memory_io = self
+            .services
+            .memory_io(&self.paths)
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        let memory_system = self
+            .services
+            .memory_engine()
+            .start(SessionInit {
+                config,
+                base: base_dir,
+                session_id,
+                io: memory_io,
+            })
+            .await?;
 
         // 仅当用户显式写了 circuitBreaker 时才覆盖分层默认值。
         {
-            use crate::session_metrics::CircuitBreakerConfig as AgentCBConfig;
+            use blockcell_memory::circuit_breaker::CircuitBreakerConfig;
             let cb_settings = &self.config.memory.memory_system.circuit_breaker;
             if cb_settings.is_configured() {
-                let cb_config = AgentCBConfig::from_memory_config(cb_settings);
-                crate::session_metrics::set_circuit_breaker_configs(&cb_config);
+                let cb_config = CircuitBreakerConfig::from_memory_config(cb_settings);
+                blockcell_memory::circuit_breaker::set_circuit_breaker_configs(&cb_config);
             }
         }
 
         // ========== Record config for all layers to metrics ==========
 
         // Layer 1: Tool Result Storage
-        crate::memory_event!(
+        blockcell_memory::memory_event!(
             layer1,
             config,
             memory_system.config().layer1.cache_max_per_session,
@@ -432,7 +457,7 @@ impl AgentRuntime {
         let layer2_config = crate::history_projector::TimeBasedMCConfig::from(
             memory_system.config().layer2.clone(),
         );
-        crate::memory_event!(
+        blockcell_memory::memory_event!(
             layer2,
             config,
             layer2_config.gap_threshold_minutes,
@@ -440,7 +465,7 @@ impl AgentRuntime {
         );
 
         // Layer 3: Session Memory
-        crate::memory_event!(
+        blockcell_memory::memory_event!(
             layer3,
             config,
             memory_system
@@ -457,7 +482,7 @@ impl AgentRuntime {
                 .config()
                 .layer4
                 .max_session_memory_recovery_tokens;
-        crate::memory_event!(
+        blockcell_memory::memory_event!(
             layer4,
             config,
             memory_system.config().token_budget,
@@ -466,7 +491,7 @@ impl AgentRuntime {
         );
 
         // Layer 5: Memory Extraction
-        crate::memory_event!(
+        blockcell_memory::memory_event!(
             layer5,
             config,
             memory_system.config().layer5.min_messages_for_extraction,
@@ -475,14 +500,18 @@ impl AgentRuntime {
         );
 
         // Layer 6: Auto Dream
-        crate::memory_event!(
+        blockcell_memory::memory_event!(
             layer6,
             config,
             memory_system.config().layer6.time_gate_threshold_hours
         );
 
         // Layer 7: Forked Agent
-        crate::memory_event!(layer7, config, memory_system.config().layer7.max_turns);
+        blockcell_memory::memory_event!(
+            layer7,
+            config,
+            self.config.memory.context_management.forked_agent.max_turns
+        );
 
         self.memory_system = Some(memory_system);
 
@@ -491,12 +520,14 @@ impl AgentRuntime {
     }
 
     /// Get the memory system (if initialized).
-    pub fn memory_system(&self) -> Option<&crate::memory_system::MemorySystem> {
+    pub fn memory_system(&self) -> Option<&blockcell_memory::memory_system::MemorySystem> {
         self.memory_system.as_ref()
     }
 
     /// Get mutable access to the memory system.
-    pub fn memory_system_mut(&mut self) -> Option<&mut crate::memory_system::MemorySystem> {
+    pub fn memory_system_mut(
+        &mut self,
+    ) -> Option<&mut blockcell_memory::memory_system::MemorySystem> {
         self.memory_system.as_mut()
     }
 
@@ -754,10 +785,7 @@ impl AgentRuntime {
     /// 设置独立的自进化 LLM provider（可选覆盖，不影响主 pool）
     pub fn set_evolution_provider(&mut self, provider: Box<dyn Provider>) {
         let provider_arc: Arc<dyn Provider> = Arc::from(provider);
-        let llm_adapter = Arc::new(ProviderLLMAdapter {
-            provider: provider_arc,
-        });
-        self.context_builder.set_evolution_llm_provider(llm_adapter);
+        self.context_builder.set_evolution_provider(provider_arc);
     }
 
     /// Set the memory store handle for tools and context builder.
@@ -768,23 +796,19 @@ impl AgentRuntime {
 
     pub fn init_memory_file_store(&mut self) -> Result<()> {
         // Explicit durable writes are independent of automatic Ghost shadow learning.
-        let mut store = MemoryFileStore::open(&self.paths)?;
-        {
-            let index = Arc::new(blockcell_storage::KnowledgeIndex::open(
-                &self.paths.knowledge_index_db(),
-            )?);
-            index.rebuild_from_files(&self.paths)?;
-            store.set_knowledge_index(index, "USER.md", "memory/MEMORY.md");
-        }
-        store.set_write_guard(Arc::clone(&self.write_guard));
-        self.memory_file_store = Some(Arc::new(store));
+        self.memory_file_store = Some(
+            self.services
+                .canonical_memory_file_store(&self.paths, Arc::clone(&self.write_guard))?,
+        );
         Ok(())
     }
 
     pub fn init_skill_file_store(&mut self) -> Result<()> {
-        let mut store = SkillFileStore::open(&self.paths)?;
-        store.set_write_guard(Arc::clone(&self.write_guard));
-        self.skill_file_store = Some(Arc::new(store));
+        self.skill_file_store = Some(self.services.skill_file_store(
+            &self.paths,
+            self.context_builder.skill_manager().cloned(),
+            Some(Arc::clone(&self.write_guard)),
+        )?);
         Ok(())
     }
 

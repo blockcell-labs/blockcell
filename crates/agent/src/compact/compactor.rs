@@ -5,9 +5,10 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use blockcell_core::types::ChatMessage;
-use blockcell_providers::ProviderPool;
+use blockcell_model_api::ProviderPool;
 
-use super::summary::{generate_compact_summary, CompactError};
+use super::generate_compact_summary;
+use blockcell_memory::compact::summary::CompactError;
 
 /// 一次压缩请求。
 pub struct CompactionRequest<'a> {

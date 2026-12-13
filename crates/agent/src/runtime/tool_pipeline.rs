@@ -20,35 +20,31 @@ use super::tool_exec::{
 use super::*;
 use blockcell_core::config::ApprovalPolicy;
 use blockcell_core::path_policy::{resolve_for_policy, PathOp, PolicyAction};
-use blockcell_tools::tool_guard::requires_human_confirmation;
+use blockcell_tool_api::file_observation::ToolFileObservationOps;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 
-pub(super) fn file_version(path: &Path) -> std::io::Result<Option<FileVersion>> {
-    match std::fs::metadata(path) {
-        Ok(metadata) => Ok(Some(FileVersion {
-            len: metadata.len(),
-            modified: metadata.modified()?,
-        })),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
+pub(super) fn file_version(
+    observer: &dyn ToolFileObservationOps,
+    path: &Path,
+) -> std::io::Result<Option<FileVersion>> {
+    observer.metadata(path).map(|metadata| {
+        metadata.map(|metadata| FileVersion {
+            len: metadata.version.len,
+            modified: metadata.version.modified,
+        })
+    })
+}
+
+fn observed_text(observer: &dyn ToolFileObservationOps, path: &Path) -> std::io::Result<String> {
+    String::from_utf8(observer.read_snapshot(path)?.content)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
 }
 
 /// A bounded diagnostic preview is not a complete, versioned read observation.
-fn file_observation_required(path: &Path) -> String {
-    use std::io::Read;
+fn file_observation_required(observer: &dyn ToolFileObservationOps, path: &Path) -> String {
     const PREVIEW_CHARS: usize = 8000;
-    const PREVIEW_BYTES: u64 = (PREVIEW_CHARS as u64) * 4;
-    let preview = std::fs::File::open(path).and_then(|file| {
-        let mut bytes = Vec::new();
-        file.take(PREVIEW_BYTES + 1).read_to_end(&mut bytes)?;
-        let text = String::from_utf8_lossy(&bytes);
-        let mut chars = text.chars();
-        let content: String = chars.by_ref().take(PREVIEW_CHARS).collect();
-        let truncated = chars.next().is_some() || bytes.len() as u64 > PREVIEW_BYTES;
-        Ok((content, truncated))
-    });
+    const PREVIEW_BYTES: usize = PREVIEW_CHARS * 4;
+    let preview = observer.preview(path, PREVIEW_BYTES, PREVIEW_CHARS);
     let mut error = serde_json::json!({
         "error": format!(
             "FS_NOT_OBSERVED: {} has no recorded read observation. Call read_file on this path, inspect the content, then retry. A diagnostic preview does not satisfy the read requirement.",
@@ -59,25 +55,34 @@ fn file_observation_required(path: &Path) -> String {
         "path": path.to_string_lossy(),
     });
     match preview {
-        Ok((content, truncated)) => {
-            error["current_content"] = serde_json::json!(content);
-            error["current_content_truncated"] = serde_json::json!(truncated);
+        Ok(preview) => {
+            error["current_content"] = serde_json::json!(preview.content);
+            error["current_content_truncated"] = serde_json::json!(preview.truncated);
         }
         Err(read_error) => error["preview_error"] = serde_json::json!(read_error.to_string()),
     }
     error.to_string()
 }
 
-fn canonicalize_shell_tool_call(call: &ToolCallRequest) -> ToolCallRequest {
-    let Some(args) =
-        blockcell_tools::shell_actions::canonical_shell_args(&call.name, &call.arguments)
-    else {
+fn canonicalize_shell_tool_call_with_runtime(
+    runtime: &dyn blockcell_tool_api::ToolRuntime,
+    call: &ToolCallRequest,
+) -> ToolCallRequest {
+    let Some(args) = runtime.canonical_shell_args(&call.name, &call.arguments) else {
         return call.clone();
     };
     let mut canonical = call.clone();
     canonical.name = "shell".to_string();
     canonical.arguments = args;
     canonical
+}
+
+#[cfg(test)]
+fn canonicalize_shell_tool_call(call: &ToolCallRequest) -> ToolCallRequest {
+    canonicalize_shell_tool_call_with_runtime(
+        &blockcell_tools::runtime_adapter::LocalToolRuntime,
+        call,
+    )
 }
 
 #[cfg(test)]
@@ -146,7 +151,7 @@ enum AdmissionStage {
     DangerousOperation,
     PathAccess,
     FileObservation,
-    /// 工具声明 [`blockcell_tools::Tool::requires_confirmation`] 时要求用户显式确认（P2-3）。
+    /// 工具声明 [`blockcell_tool_api::Tool::requires_confirmation`] 时要求用户显式确认（P2-3）。
     /// 判定依据是"是否需要确认"这一声明，而非执行环境，也不是硬编码的工具名。
     ExplicitConfirmation,
 }
@@ -163,7 +168,11 @@ const ADMISSION_STAGES: [AdmissionStage; 8] = [
     AdmissionStage::ExplicitConfirmation,
 ];
 
-fn workspace_auto_command(tool_name: &str, args: &serde_json::Value) -> Option<String> {
+fn workspace_auto_command(
+    runtime: &dyn blockcell_tool_api::ToolRuntime,
+    tool_name: &str,
+    args: &serde_json::Value,
+) -> Option<String> {
     let field = |key: &str| args.get(key).and_then(|value| value.as_str()).unwrap_or("");
     match tool_name {
         "exec" => args
@@ -179,10 +188,9 @@ fn workspace_auto_command(tool_name: &str, args: &serde_json::Value) -> Option<S
                 .get("command")
                 .and_then(|value| value.as_str())
                 .map(str::to_string),
-            "write_stdin" => Some(blockcell_tools::shell_session::preview_session_stdin(
-                field("session_id"),
-                field("input"),
-            )),
+            "write_stdin" => {
+                Some(runtime.preview_session_stdin(field("session_id"), field("input")))
+            }
             _ => None,
         },
         _ => None,
@@ -272,6 +280,7 @@ fn edit_old_texts_match_uniquely(content: &str, args: &serde_json::Value) -> boo
 }
 
 impl AgentRuntime {
+    #[cfg(test)]
     pub(crate) async fn execute_tool_call(
         &mut self,
         tool_call: &ToolCallRequest,
@@ -284,6 +293,7 @@ impl AgentRuntime {
 
     /// 与 [`Self::execute_tool_call`] 相同，但可携带只读预取结果；命中时跳过工具体执行，
     /// 仍完整走准入 / 事件 / 审计 / 归类流程。
+    #[cfg(test)]
     pub(crate) async fn execute_tool_call_prefetched(
         &mut self,
         tool_call: &ToolCallRequest,
@@ -323,7 +333,7 @@ impl AgentRuntime {
             return ToolCallOutput::rejected(denied);
         }
         if original_name == "tool_search" {
-            if self.tool_search_calls_this_turn >= 2 {
+            if self.turn.tool_search_calls >= 2 {
                 let denied = serde_json::json!({
                     "error": "Tool discovery budget exhausted for this user turn.",
                     "code": "DISCOVERY_BUDGET_EXHAUSTED", "tool": "tool_search",
@@ -333,7 +343,7 @@ impl AgentRuntime {
                     .await;
                 return ToolCallOutput::rejected(denied);
             }
-            self.tool_search_calls_this_turn += 1;
+            self.turn.tool_search_calls += 1;
         }
         // 预取阶段已触发过 tool/pre-execute：以（可能被 listener 改写后的）
         // 预取参数为准并跳过重复触发，保证 hook 每次调用只执行一次且
@@ -343,16 +353,21 @@ impl AgentRuntime {
             .as_ref()
             .map(|prefetched| prefetched.args.clone())
             .unwrap_or_else(|| tool_call.arguments.clone());
-        if let Some(canonical_args) =
-            blockcell_tools::shell_actions::canonical_shell_args(&original_name, &args)
+        if let Some(canonical_args) = self
+            .services
+            .tool_runtime()
+            .canonical_shell_args(&original_name, &args)
         {
             args = canonical_args;
         }
-        let mut canonical_call = canonicalize_shell_tool_call(tool_call);
+        let mut canonical_call = canonicalize_shell_tool_call_with_runtime(
+            self.services.tool_runtime().as_ref(),
+            tool_call,
+        );
         canonical_call.arguments = args.clone();
         let tool_call = &canonical_call;
         if tool_call.name == "shell" {
-            args = blockcell_tools::shell_session::normalize_shell_args(args);
+            args = self.services.tool_runtime().normalize_shell_args(args);
         }
         if tool_call.name == "shell"
             && args
@@ -363,18 +378,10 @@ impl AgentRuntime {
         {
             if let Some(object) = args.as_object_mut() {
                 if !object.contains_key("sandbox_policy") {
-                    if self.config.tools.exec.allow_unsandboxed_shell
-                        && self.config.tools.exec.sandbox_policy.is_none()
-                    {
+                    if let Some(policy) = self.config.tools.exec.shell_override() {
                         object.insert(
                             "sandbox_policy".to_string(),
-                            serde_json::Value::String("full-access".to_string()),
-                        );
-                    }
-                    if let Some(policy) = &self.config.tools.exec.sandbox_policy {
-                        object.insert(
-                            "sandbox_policy".to_string(),
-                            serde_json::Value::String(policy.clone()),
+                            serde_json::Value::String(policy.to_owned()),
                         );
                     }
                 }
@@ -394,19 +401,8 @@ impl AgentRuntime {
             self.record_rejected_tool_call(&inv, &denied).await;
             return ToolCallOutput::rejected(denied);
         }
-        self.dispatch_event(
-            msg,
-            &persist_session_key_for(msg),
-            &mut AgentEvent::ToolCall {
-                tool_name: tool_call.name.clone(),
-                call_id: tool_call.id.clone(),
-                arguments: inv.args.clone(),
-                environment: self
-                    .tool_registry
-                    .execution_environment(&tool_call.name, &inv.args),
-            },
-        )
-        .await;
+        self.record_tool_attempt(tool_call, &inv.args, msg, true)
+            .await;
 
         let mut ctx = self.build_tool_context(msg, active_skill_dir);
         if inv.call.name == "exec" {
@@ -427,7 +423,8 @@ impl AgentRuntime {
             .tool_registry
             .get(&inv.call.name)
             .map(|tool| {
-                super::task_progress::ToolEvidence::from_execution_with_policy(
+                super::task_progress::ToolEvidence::from_execution_with_runtime(
+                    self.services.tool_runtime().as_ref(),
                     tool.as_ref(),
                     &inv.args,
                     &outcome.result_json,
@@ -482,10 +479,10 @@ impl AgentRuntime {
             return Ok(());
         };
         let annotations = if tool.accepts_execution_annotations() {
-            blockcell_tools::evidence::ExecutionAnnotations::parse(&inv.args)
+            blockcell_tool_api::evidence::ExecutionAnnotations::parse(&inv.args)
                 .map_err(|error| error.to_string())?
         } else {
-            blockcell_tools::evidence::ExecutionAnnotations::default()
+            blockcell_tool_api::evidence::ExecutionAnnotations::default()
         };
         // Run immediately after PreExecute, before approvals or any file reads.
         // A listener may strengthen a contract but cannot erase a turn policy.
@@ -497,12 +494,16 @@ impl AgentRuntime {
                 .as_ref()
                 .is_some_and(|contract| !contract.verification.permits_execution());
         if forbidden
-            && blockcell_tools::verification::violates_verification_prohibition(
-                tool.as_ref(),
-                &inv.args,
-            )
+            && self
+                .services
+                .tool_runtime()
+                .violates_verification_prohibition(tool.as_ref(), &inv.args)
         {
-            return Err(blockcell_tools::verification::PROHIBITED_EXECUTION_HINT.into());
+            return Err(self
+                .services
+                .tool_runtime()
+                .prohibited_execution_hint()
+                .into());
         }
         Ok(())
     }
@@ -535,18 +536,7 @@ impl AgentRuntime {
         outcome: ToolOutcome,
         result_text: &str,
     ) {
-        // tool/call denotes an attempted invocation, not permission to execute.
-        self.dispatch_event(
-            msg,
-            &persist_session_key_for(msg),
-            &mut AgentEvent::ToolCall {
-                tool_name: call.name.clone(),
-                call_id: call.id.clone(),
-                arguments: args.clone(),
-                environment: self.tool_registry.execution_environment(&call.name, args),
-            },
-        )
-        .await;
+        self.record_tool_attempt(call, args, msg, false).await;
         let result = serde_json::from_str::<serde_json::Value>(result_text)
             .ok()
             .filter(serde_json::Value::is_object)
@@ -563,6 +553,28 @@ impl AgentRuntime {
                 duration_ms: 0,
                 outcome,
                 idempotency: self.tool_registry.idempotency(&call.name, args),
+            },
+        )
+        .await;
+    }
+
+    /// A tool/call event records an attempt, including calls denied before execution.
+    async fn record_tool_attempt(
+        &mut self,
+        call: &ToolCallRequest,
+        args: &serde_json::Value,
+        msg: &InboundMessage,
+        admitted: bool,
+    ) {
+        self.dispatch_event(
+            msg,
+            &persist_session_key_for(msg),
+            &mut AgentEvent::ToolCall {
+                admitted,
+                tool_name: call.name.clone(),
+                call_id: call.id.clone(),
+                arguments: args.clone(),
+                environment: self.tool_registry.execution_environment(&call.name, args),
             },
         )
         .await;
@@ -588,14 +600,14 @@ impl AgentRuntime {
         let logger = std::sync::Arc::clone(&self.audit_logger);
         let tool_name = call.name.clone();
         let params = args.clone();
-        let trace_id = self.current_turn_id.clone();
+        let trace_id = self.turn.id.clone();
         let call_id = call.id.clone();
         let outcome_str = outcome.as_str();
         let env_str = environment.as_str();
-        match tokio::task::spawn_blocking(move || {
+        match blockcell_core::blocking::spawn_blocking(move || {
             let mut logger = logger.lock().unwrap_or_else(|e| e.into_inner());
             logger.set_session_id(&session_key);
-            logger.log_tool_call_audit(blockcell_storage::ToolCallAudit {
+            logger.log_tool_call_audit(blockcell_runtime_api::audit::ToolCallAudit {
                 tool_name: &tool_name,
                 params,
                 result,
@@ -640,6 +652,7 @@ impl AgentRuntime {
                 msg.channel, msg.sender_id, msg.timestamp_ms, tool_name
             );
             let mut used = self
+                .session_state
                 .consumed_text_confirmations
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
@@ -657,13 +670,17 @@ impl AgentRuntime {
     /// Hard block: reject disabled tools at execution level (not just prompt filtering)
     fn guard_disabled_toggles(&self, inv: &ToolInvocation<'_>) -> GuardResult {
         let name = &inv.call.name;
-        let (disabled_tools, disabled_skills) =
-            load_disabled_toggles_pair(&self.paths, "tools", "skills");
-        if disabled_tools.contains(name) || disabled_tools.contains(inv.original_name) {
+        let disabled = self
+            .services
+            .toggle_settings(&self.paths)
+            .disabled_for_skill(name);
+        if blockcell_core::tool_policy::invocation_names(inv.original_name, &inv.args)
+            .any(|candidate| disabled.tools.contains(candidate))
+        {
             return Err(disabled_tool_result(name));
         }
         // Also block disabled skills invoked as tools (skill scripts registered as tools)
-        if disabled_skills.contains(name) {
+        if disabled.skills.contains(name) {
             return Err(disabled_skill_result(name));
         }
         Ok(())
@@ -671,11 +688,14 @@ impl AgentRuntime {
 
     async fn guard_tool_policy(&mut self, inv: &mut ToolInvocation<'_>) -> GuardResult {
         // Recheck after the hook: legacy shell actions can be rewritten.
+        if inv.call.name == "shell" {
+            self.guard_disabled_toggles(inv)?;
+        }
         if !self.tool_within_capability(&inv.call.name, &inv.args) {
             return Err(scoped_tool_denied_result(&inv.call.name));
         }
         match self
-            .check_tool_policy(inv.original_name, &inv.args, inv.msg)
+            .check_tool_policy(inv.original_name, &inv.call.name, &inv.args, inv.msg)
             .await
         {
             PolicyOutcome::Proceed => Ok(()),
@@ -704,11 +724,18 @@ impl AgentRuntime {
                 .map_err(|error| error.to_string())?;
         let workspace_auto = approval_policy == ApprovalPolicy::WorkspaceAuto
             && matches!(tool_name, "exec" | "shell" | "file_ops");
-        let mut items = dangerous_operation_items(tool_name, &inv.args);
+        let mut items = self
+            .services
+            .tool_runtime()
+            .dangerous_operation_items(tool_name, &inv.args);
         if workspace_auto {
-            if workspace_auto_command(tool_name, &inv.args)
+            if workspace_auto_command(self.services.tool_runtime().as_ref(), tool_name, &inv.args)
                 .as_deref()
-                .is_some_and(requires_human_confirmation)
+                .is_some_and(|command| {
+                    self.services
+                        .tool_runtime()
+                        .requires_human_confirmation(command)
+                })
                 || self.workspace_auto_deletes_root(inv)
             {
                 return Err(self.workspace_auto_denial(tool_name));
@@ -788,7 +815,17 @@ impl AgentRuntime {
 
     fn guard_file_observation_path(&self, inv: &ToolInvocation<'_>, path_str: &str) -> GuardResult {
         let path = self.resolve_observed_file_path(path_str);
-        let current = file_version(&path);
+        let observer = self.services.tool_file_observation();
+        let metadata = observer.metadata(&path);
+        let is_file = metadata
+            .as_ref()
+            .is_ok_and(|metadata| metadata.as_ref().is_some_and(|metadata| metadata.is_file));
+        let current = metadata.map(|metadata| {
+            metadata.map(|metadata| FileVersion {
+                len: metadata.version.len,
+                modified: metadata.version.modified,
+            })
+        });
         if inv.call.name == "write_file" && current.as_ref().is_ok_and(|version| version.is_none())
         {
             return Ok(());
@@ -796,6 +833,7 @@ impl AgentRuntime {
 
         let key = (inv.msg.session_key(), path.clone());
         let observed = self
+            .session_state
             .file_observations
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -803,19 +841,19 @@ impl AgentRuntime {
             .get(&key)
             .copied();
         match observed {
-            None if inv.call.name == "edit_file" && path.is_file() => {
-                let content = std::fs::read_to_string(&path).unwrap_or_default();
+            None if inv.call.name == "edit_file" && is_file => {
+                let content = observed_text(observer.as_ref(), &path).unwrap_or_default();
                 if edit_old_texts_match_uniquely(&content, &inv.args) {
                     return Ok(());
                 }
-                Err(file_observation_required(&path))
+                Err(file_observation_required(observer.as_ref(), &path))
             }
-            None => Err(file_observation_required(&path)),
+            None => Err(file_observation_required(observer.as_ref(), &path)),
             Some(observed)
                 if current.as_ref().ok().and_then(|version| *version) != Some(observed) =>
             {
                 let still_matches = inv.call.name == "edit_file"
-                    && std::fs::read_to_string(&path)
+                    && observed_text(observer.as_ref(), &path)
                         .is_ok_and(|content| edit_old_texts_match_uniquely(&content, &inv.args));
                 if still_matches {
                     Ok(())
@@ -836,7 +874,10 @@ impl AgentRuntime {
 
     fn resolve_observed_file_path(&self, path: &str) -> PathBuf {
         let path = self.resolve_path(path);
-        path.canonicalize().unwrap_or(path)
+        self.services
+            .tool_file_observation()
+            .canonicalize(&path)
+            .unwrap_or(path)
     }
 
     pub(super) fn record_file_observations(&self, session_key: &str, paths: &[String]) {
@@ -849,11 +890,13 @@ impl AgentRuntime {
         const MAX_FILE_OBSERVATIONS: usize = 4096;
 
         let path = self.resolve_observed_file_path(path);
-        let Ok(Some(version)) = file_version(&path) else {
+        let Ok(Some(version)) = file_version(self.services.tool_file_observation().as_ref(), &path)
+        else {
             return;
         };
         let key = (session_key.to_string(), path);
         let mut state = self
+            .session_state
             .file_observations
             .lock()
             .unwrap_or_else(|error| error.into_inner());
@@ -868,7 +911,7 @@ impl AgentRuntime {
     }
 
     /// 工具声明"本次调用需要用户显式确认"（如 `sandbox_policy=full-access` 的 shell）时，
-    /// 先确认再执行。判定依据来自工具自身的 [`blockcell_tools::Tool::requires_confirmation`]
+    /// 先确认再执行。判定依据来自工具自身的 [`blockcell_tool_api::Tool::requires_confirmation`]
     /// 声明，而非执行环境，也不是硬编码工具名——环境是描述性的，只有需要确认才拦截。
     async fn guard_explicit_confirmation(&mut self, inv: &mut ToolInvocation<'_>) -> GuardResult {
         if matches!(inv.call.name.as_str(), "exec_local" | "exec_skill_script")
@@ -881,16 +924,36 @@ impl AgentRuntime {
         if inv.policy_confirmed || inv.dangerous_confirmed {
             return Ok(());
         }
-        if matches!(inv.call.name.as_str(), "exec" | "shell")
-            && ApprovalPolicy::parse(self.config.tools.exec.approval_policy.as_deref())
+        let config = &self.config.tools.exec;
+        let mut escalation = None;
+        if inv.call.name == "shell"
+            && (shell_action_is_run(&inv.args) || inv.args["action"] == "write_stdin")
+        {
+            let configured = config.shell_policy().map_err(|error| error.to_string())?;
+            let requested = inv
+                .args
+                .get("session_id")
+                .and_then(Value::as_str)
+                .and_then(|id| self.services.tool_runtime().session_sandbox_policy(id))
+                .map(Ok)
+                .unwrap_or_else(|| {
+                    SandboxPolicy::parse(inv.args.get("sandbox_policy").and_then(Value::as_str))
+                })
+                .map_err(|error| error.to_string())?;
+            escalation = requested.exceeds(configured).then_some(requested);
+        }
+        if escalation.is_none()
+            && matches!(inv.call.name.as_str(), "exec" | "shell")
+            && ApprovalPolicy::parse(config.approval_policy.as_deref())
                 .map_err(|error| error.to_string())?
                 == ApprovalPolicy::WorkspaceAuto
         {
             return Ok(());
         }
-        if !self
-            .tool_registry
-            .requires_confirmation(&inv.call.name, &inv.args)
+        if escalation.is_none()
+            && !self
+                .tool_registry
+                .requires_confirmation(&inv.call.name, &inv.args)
         {
             return Ok(());
         }
@@ -905,12 +968,15 @@ impl AgentRuntime {
             .and_then(|value| value.as_str())
             .map(str::to_string)
             .unwrap_or_else(|| summarize_tool_args(&inv.args));
-        let items = vec![format!(
+        let mut items = vec![format!(
             "{} {}: {}",
             environment.as_str(),
             inv.call.name,
             detail
         )];
+        if let Some(policy) = escalation {
+            items.push(format!("sandbox_policy: {}", policy.as_str()));
+        }
         if self
             .approve_dangerous_operation(&inv.call.name, &inv.args, items, inv.msg)
             .await
@@ -952,26 +1018,35 @@ impl AgentRuntime {
             .get("path")
             .and_then(Value::as_str)
             .ok_or("FullAccess skill script requires a script path")?;
-        let path = blockcell_tools::exec_local::resolve_script_path(dir, relative)
+        let path = self
+            .services
+            .tool_runtime()
+            .resolve_script_path(dir, relative)
             .map_err(|error| error.to_string())?;
-        let content = std::fs::read(&path)
+        let observation = self
+            .services
+            .tool_file_observation()
+            .read_snapshot(&path)
             .map_err(|error| format!("Cannot read skill script for approval: {error}"))?;
-        let digest = format!("{:x}", Sha256::digest(&content));
-        let skill =
-            self.context_builder
-                .skill_manager()
-                .and_then(|manager| {
-                    manager.list_available().into_iter().find(|skill| {
-                        std::fs::canonicalize(&skill.path).is_ok_and(|path| path == *dir)
-                    })
+        let digest = observation.sha256;
+        let skill = self
+            .context_builder
+            .skill_manager()
+            .and_then(|manager| {
+                manager.list_available().into_iter().find(|skill| {
+                    self.services
+                        .tool_file_observation()
+                        .canonicalize(&skill.path)
+                        .is_ok_and(|path| path == *dir)
                 })
-                .map(|skill| skill.name.clone())
-                .unwrap_or_else(|| {
-                    dir.file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned()
-                });
+            })
+            .map(|skill| skill.name.clone())
+            .unwrap_or_else(|| {
+                dir.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            });
         let key = (
             persist_session_key_for(inv.msg),
             skill.clone(),
@@ -987,12 +1062,16 @@ impl AgentRuntime {
             );
         }
         let cached = self
+            .session_state
             .skill_script_approvals
             .lock()
             .map_err(|_| "Skill script approval cache unavailable")?
             .contains(&key);
-        if !cached {
-            let runner = blockcell_tools::exec_local::script_runner_description(&inv.args, &path);
+        if inv.msg.channel == "ws" || !cached {
+            let runner = self
+                .services
+                .tool_runtime()
+                .script_runner_description(&inv.args, &path);
             let args = inv.args.get("args").cloned().unwrap_or_else(|| json!([]));
             let detail = format!(
                 "[full-access] skill: {skill}; script: {}; runner: {runner}; args: {args}",
@@ -1023,8 +1102,10 @@ impl AgentRuntime {
                 );
             }
             match tokio::time::timeout(std::time::Duration::from_secs(120), response_rx).await {
+                Ok(Ok(true)) if inv.msg.channel == "ws" => {}
                 Ok(Ok(true)) => {
                     let mut approvals = self
+                        .session_state
                         .skill_script_approvals
                         .lock()
                         .map_err(|_| "Skill script approval cache unavailable")?;
@@ -1040,7 +1121,11 @@ impl AgentRuntime {
     }
 
     fn workspace_auto_can_approve(&self, inv: &ToolInvocation<'_>) -> bool {
-        let accesses = super::path_security::extract_path_accesses(&inv.call.name, &inv.args);
+        let accesses = super::path_security::extract_path_accesses_with_runtime(
+            self.services.tool_runtime().as_ref(),
+            &inv.call.name,
+            &inv.args,
+        );
         if accesses.is_empty() {
             return false;
         }
@@ -1072,7 +1157,11 @@ impl AgentRuntime {
                 }
             }
             "exec" | "shell" => {
-                let Some(command) = workspace_auto_command(tool_name, &inv.args) else {
+                let Some(command) = workspace_auto_command(
+                    self.services.tool_runtime().as_ref(),
+                    tool_name,
+                    &inv.args,
+                ) else {
                     return false;
                 };
                 for segment in command.split(['&', '|', ';', '\n']) {
@@ -1090,8 +1179,11 @@ impl AgentRuntime {
                         continue;
                     }
                     let segment_args = serde_json::json!({"command": segment});
-                    let accesses =
-                        super::path_security::extract_path_accesses(tool_name, &segment_args);
+                    let accesses = super::path_security::extract_path_accesses_with_runtime(
+                        self.services.tool_runtime().as_ref(),
+                        tool_name,
+                        &segment_args,
+                    );
                     targets.extend(accesses.into_iter().map(|access| (access.path, access.op)));
                 }
             }
@@ -1101,6 +1193,7 @@ impl AgentRuntime {
         let workspace_root = resolve_for_policy(&self.paths.workspace());
         let session_key = persist_session_key_for(inv.msg);
         let authorized_dirs = self
+            .session_state
             .authorized_dirs
             .lock()
             .unwrap_or_else(|error| error.into_inner());
@@ -1165,6 +1258,7 @@ impl AgentRuntime {
         let mut roots = vec![resolve_for_policy(&self.paths.workspace())];
         roots.extend(self.path_policy.allowed_write_roots());
         let authorized_dirs = self
+            .session_state
             .authorized_dirs
             .lock()
             .unwrap_or_else(|error| error.into_inner());
@@ -1192,44 +1286,18 @@ impl AgentRuntime {
         &self,
         msg: &InboundMessage,
         active_skill_dir: Option<PathBuf>,
-    ) -> blockcell_tools::ToolContext {
+    ) -> blockcell_runtime_api::ToolContext {
         // Build TaskManager handle for tools
         let tm_handle: TaskManagerHandle = Arc::new(OriginScopedTaskManager::new(
             self.task_manager.clone(),
             TaskOrigin::new(msg.session_key(), self.agent_id.as_deref()),
         ));
 
-        // Build spawn handle for tools
-        let mut child_config = self.config.clone();
-        if !self.background_tasks_enabled {
-            child_config.agents.ghost.learning.capture_enabled = Some(false);
-        }
-        let spawn_handle = Arc::new(RuntimeSpawnHandle {
-            memory_file_store: self.memory_file_store.clone(),
-            config: child_config,
-            paths: self.paths.clone(),
-            task_manager: self.task_manager.clone(),
-            outbound_tx: self.outbound_tx.clone(),
-            provider_pool: Arc::clone(&self.provider_pool),
-            agent_id: self.agent_id.clone(),
-            event_tx: self.event_tx.clone(),
-            origin_account_id: msg.account_id.clone(),
-            origin_session_key: msg.session_key(),
-            response_cache: self.response_cache.clone(),
-            event_emitter: self.system_event_emitter.clone(),
-            abort_token: Some(self.abort_token.clone()),
-            completion_reporter: super::subagent::SubagentCompletionReporter::new(
-                self.event_bus.clone(),
-                self.agent_id.clone(),
-                persist_session_key_for(msg),
-                &msg.channel,
-                &msg.chat_id,
-            ),
-            parent_budget: Some(self.budget_tracker_for_session(&persist_session_key_for(msg))),
-        });
-
-        blockcell_tools::ToolContext {
-            workspace: self.paths.workspace(),
+        let workspace = self.paths.workspace();
+        let mut config = self.config.clone();
+        config.agents.defaults.workspace = workspace.to_string_lossy().into_owned();
+        blockcell_runtime_api::ToolContext {
+            workspace,
             sandbox_writable_roots: Some(
                 self.sandbox_writable_roots_for_session(&persist_session_key_for(msg)),
             ),
@@ -1246,7 +1314,7 @@ impl AgentRuntime {
                 .and_then(|v| v.as_str())
                 .map(str::to_string),
             chat_id: msg.chat_id.clone(),
-            config: self.config.clone(),
+            config,
             permissions: self.build_tool_permissions(
                 &msg.channel,
                 Some(&msg.sender_id),
@@ -1256,21 +1324,22 @@ impl AgentRuntime {
             memory_store: self.memory_store.clone(),
             memory_file_store: self.memory_file_store.clone(),
             ghost_memory_lifecycle: self.ghost_memory_lifecycle.clone().map(|manager| {
-                manager as Arc<dyn blockcell_tools::GhostMemoryLifecycleOps + Send + Sync>
+                manager as Arc<dyn blockcell_runtime_api::GhostMemoryLifecycleOps + Send + Sync>
             }),
             skill_file_store: self.skill_file_store.clone(),
             session_search: Some(Arc::new(RuntimeSessionSearch::new(
-                self.paths.clone(),
+                self.session_store.clone(),
                 Some(msg.session_key()),
             ))),
             outbound_tx: self.outbound_tx.clone(),
-            spawn_handle: Some(spawn_handle),
             capability_registry: self.capability_registry.clone(),
             core_evolution: self.core_evolution.clone(),
             event_emitter: Some(self.system_event_emitter.clone()),
             channel_contacts_file: Some(self.paths.channel_contacts_file()),
+            channel_contacts: Some(self.channel_contacts.clone()),
+            tool_results: Some(self.tool_results.clone()),
             response_cache: Some(
-                Arc::new(self.response_cache.clone()) as blockcell_tools::ResponseCacheHandle
+                Arc::new(self.response_cache.clone()) as blockcell_runtime_api::ResponseCacheHandle
             ),
             runtime_handle: Some(Arc::new(
                 super::lightweight_handle::LightweightRuntimeHandle::for_invocation(self, msg),
@@ -1278,11 +1347,11 @@ impl AgentRuntime {
             agent_identity: blockcell_core::current_agent_context(),
             skill_mutex: Some(self.skill_mutex.clone()),
             agent_type_registry: Some(Arc::new(self.agent_type_registry.clone())
-                as blockcell_tools::AgentTypeRegistryHandle),
-            evolution_workflow_store: self.evolution_workflow_store.clone().map(|store| {
-                Arc::new(EvolutionWorkflowStoreAdapter::new((*store).clone()))
-                    as blockcell_tools::EvolutionWorkflowStoreHandle
-            }),
+                as blockcell_runtime_api::AgentTypeRegistryHandle),
+            evolution_workflow_store: self
+                .evolution_workflow_store
+                .clone()
+                .map(|store| store as blockcell_runtime_api::EvolutionWorkflowStoreHandle),
         }
     }
 
@@ -1293,7 +1362,7 @@ impl AgentRuntime {
     async fn execute_guarded_tool(
         &mut self,
         inv: &mut ToolInvocation<'_>,
-        ctx: blockcell_tools::ToolContext,
+        ctx: blockcell_runtime_api::ToolContext,
         prefetched: Option<super::prefetch::PrefetchedToolResult>,
     ) -> ToolExecution {
         let tool_name = &inv.call.name;
@@ -1430,7 +1499,7 @@ impl AgentRuntime {
                             .and_then(serde_json::Value::as_str)
                     })
                     .flatten()
-                    .and_then(blockcell_tools::shell_session::session_cwd);
+                    .and_then(|id| self.services.tool_runtime().session_cwd(id));
                 // Never resolve an unknown persistent cwd against the workspace.
                 if tracked_cwd == Some(None) {
                     return;
@@ -1496,12 +1565,18 @@ impl AgentRuntime {
                 let resolved = self.resolve_path(path_str);
                 let skills_dir = self.paths.skills_dir();
                 let in_skills = resolved.starts_with(&skills_dir)
-                    || resolved.canonicalize().ok().is_some_and(|c| {
-                        skills_dir
-                            .canonicalize()
-                            .ok()
-                            .is_some_and(|sd| c.starts_with(&sd))
-                    });
+                    || self
+                        .services
+                        .tool_file_observation()
+                        .canonicalize(&resolved)
+                        .ok()
+                        .is_some_and(|c| {
+                            self.services
+                                .tool_file_observation()
+                                .canonicalize(&skills_dir)
+                                .ok()
+                                .is_some_and(|sd| c.starts_with(&sd))
+                        });
                 if in_skills {
                     info!(path = %path_str, "🔄 Detected write to skills directory, reloading...");
                     let new_skills = self.context_builder.reload_skills();
@@ -1540,86 +1615,6 @@ impl AgentRuntime {
                 self.context_builder.refresh_skill_index_summary();
             }
         }
-    }
-
-    /// 结果归类：失败时上报自进化并生成学习提示，同时上报灰度统计。
-    async fn classify_tool_outcome(
-        &mut self,
-        tool_call: &ToolCallRequest,
-        outcome: &ToolExecution,
-    ) -> Option<String> {
-        let mut learning_hint: Option<String> = None;
-        let signal = evolution_signal(outcome.outcome);
-        if outcome.is_error() && outcome.result_str.contains("Unknown tool:") {
-            learning_hint = Some(format!(
-                "[系统] 工具 `{}` 未注册/不可用（Unknown tool）。这不是可通过技能自进化修复的问题。\
-                请改用已存在的工具完成任务，或提示用户安装/启用对应工具。",
-                tool_call.name
-            ));
-        } else if signal == Some(true) {
-            if let Some(evo_service) = self.context_builder.evolution_service() {
-                // OpenClaw skill 不触发自进化
-                let is_openclaw = self
-                    .context_builder
-                    .skill_manager()
-                    .is_some_and(|sm| sm.is_tool_from_openclaw(&tool_call.name));
-                if is_openclaw {
-                    debug!(
-                        tool = %tool_call.name,
-                        "Skipping evolution for OpenClaw skill"
-                    );
-                } else {
-                    // Preserve any legacy top-level Rhai asset as supplemental evolution context.
-                    let source_snippet = self
-                        .context_builder
-                        .skill_manager()
-                        .and_then(|sm| sm.get(&tool_call.name))
-                        .and_then(|skill| skill.load_rhai());
-                    match evo_service
-                        .report_error(&tool_call.name, &outcome.result_str, source_snippet, vec![])
-                        .await
-                    {
-                        Ok(report) => {
-                            if report.evolution_triggered.is_some() {
-                                if let Some(ref worker) = self.skill_evolution_worker {
-                                    worker.notify();
-                                }
-                                learning_hint = Some(format!(
-                                    "[系统] 技能 `{}` 执行失败，已自动触发进化学习。\
-                                请向用户坦诚说明：你暂时还不具备这个技能，但已经开始学习，\
-                                学会后会自动生效。同时尝试用其他方式帮助用户解决当前问题。",
-                                    tool_call.name
-                                ));
-                            } else if report.evolution_in_progress {
-                                learning_hint = Some(format!(
-                                    "[系统] 技能 `{}` 执行失败，该技能正在学习改进中。\
-                                请告诉用户：这个技能正在学习中，请稍后再试。",
-                                    tool_call.name
-                                ));
-                            }
-                        }
-                        Err(e) => {
-                            debug!(error = %e, "Evolution report_error failed");
-                        }
-                    }
-                }
-            }
-        }
-        // 报告调用结果给灰度统计（OpenClaw skill 跳过；非技能缺陷类结论不计入）
-        if let (Some(is_error), Some(evo_service)) =
-            (signal, self.context_builder.evolution_service())
-        {
-            let is_openclaw = self
-                .context_builder
-                .skill_manager()
-                .is_some_and(|sm| sm.is_tool_from_openclaw(&tool_call.name));
-            if !is_openclaw {
-                evo_service
-                    .report_skill_call(&tool_call.name, is_error)
-                    .await;
-            }
-        }
-        learning_hint
     }
 
     /// tool/result 事件、审计日志、学习计数与 Layer4 文件追踪。
@@ -1679,6 +1674,11 @@ impl AgentRuntime {
         }
         if is_memory_write_tool {
             self.learning_coordinator.reset_memory();
+        }
+        if is_memory_write_tool
+            || (inv.call.name == "knowledge_forget"
+                && inv.args.get("action").and_then(|action| action.as_str()) == Some("confirm"))
+        {
             self.context_builder.invalidate_file_memory_snapshots();
         }
 

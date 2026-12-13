@@ -6,28 +6,11 @@ use std::sync::{Arc, Mutex};
 use blockcell_core::{Error, Paths, Result};
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct KnowledgeIndexEntry {
-    pub id: String,
-    pub file: String,
-    pub anchor: String,
-    pub content: String,
-    pub content_hash: String,
-    pub scope: String,
-    pub source: String,
-    pub updated_at: String,
-    pub supersedes: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct KnowledgeIndexRebuildResult {
-    pub indexed: usize,
-    pub removed: usize,
-    pub unchanged_files: usize,
-}
+pub use blockcell_runtime_api::knowledge_index::{
+    KnowledgeIndexEntry, KnowledgeIndexRebuildResult,
+};
 
 #[derive(Clone)]
 pub struct KnowledgeIndex {
@@ -42,20 +25,54 @@ impl std::fmt::Debug for KnowledgeIndex {
     }
 }
 
+impl blockcell_runtime_api::knowledge_index::KnowledgeIndexOps for KnowledgeIndex {
+    fn rebuild_from_files(&self, paths: &Paths) -> Result<KnowledgeIndexRebuildResult> {
+        KnowledgeIndex::rebuild_from_files(self, paths)
+    }
+    fn rebuild_file(
+        &self,
+        file: &str,
+        path: &Path,
+        scope: &str,
+    ) -> Result<KnowledgeIndexRebuildResult> {
+        KnowledgeIndex::rebuild_file(self, file, path, scope)
+    }
+    fn search(&self, query: &str, limit: usize) -> Result<Vec<KnowledgeIndexEntry>> {
+        KnowledgeIndex::search(self, query, limit)
+    }
+    fn get_by_id(&self, id: &str) -> Result<Option<KnowledgeIndexEntry>> {
+        KnowledgeIndex::get_by_id(self, id)
+    }
+    fn record_forgotten_content(&self, content: &str, reason: &str) -> Result<String> {
+        KnowledgeIndex::record_forgotten_content(self, content, reason)
+    }
+    fn remove_forgotten_content(&self, content: &str) -> Result<()> {
+        KnowledgeIndex::remove_forgotten_content(self, content)
+    }
+    fn is_forgotten_content(&self, content: &str) -> Result<bool> {
+        KnowledgeIndex::is_forgotten_content(self, content)
+    }
+    fn parse_entries(&self, file: &str, content: &str, scope: &str) -> Vec<KnowledgeIndexEntry> {
+        parse_entries(file, content, scope)
+    }
+    fn remove_confirmed_entry(
+        &self,
+        file: &str,
+        text: &mut String,
+        scope: &str,
+        id: &str,
+        expected: &str,
+    ) -> Result<()> {
+        remove_confirmed_entry(file, text, scope, id, expected)
+    }
+}
+
 impl KnowledgeIndex {
     pub fn open(db_path: &Path) -> Result<Self> {
-        if let Some(parent) = db_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let conn = Connection::open(db_path)
-            .map_err(|error| Error::Storage(format!("Failed to open knowledge index: {error}")))?;
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;")
-            .map_err(map_sqlite_error)?;
-        let index = Self {
+        let conn = crate::sqlite::open(db_path, "knowledge index", Self::init_schema)?;
+        Ok(Self {
             inner: Arc::new(Mutex::new(conn)),
-        };
-        index.init_schema()?;
-        Ok(index)
+        })
     }
 
     pub fn rebuild_from_files(&self, paths: &Paths) -> Result<KnowledgeIndexRebuildResult> {
@@ -402,23 +419,19 @@ impl KnowledgeIndex {
         Ok(count > 0)
     }
 
-    fn init_schema(&self) -> Result<()> {
+    fn init_schema(conn: &Connection) -> Result<()> {
         const KNOWLEDGE_SCHEMA_VERSION: i64 = 2;
-        let conn = self
-            .inner
-            .lock()
-            .map_err(|_| Error::Storage("Knowledge index lock poisoned".to_string()))?;
-        // 版本戳门控：user_version >= 2 说明 FTS 已由本版本（或更新）创建，
-        // 直接跳过 DDL 子串嗅探——后者对空格/引号变体不匹配会导致每次开库
-        // DROP+重建。user_version < 2 的存量库仍走一次性嗅探迁移。
         let user_version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .map_err(map_sqlite_error)?;
-        let rebuild_fts = if user_version >= KNOWLEDGE_SCHEMA_VERSION {
-            false
+        if user_version > KNOWLEDGE_SCHEMA_VERSION {
+            return Err(Error::Storage(format!("Knowledge schema version {user_version} exceeds supported version {KNOWLEDGE_SCHEMA_VERSION}")));
+        }
+        let rebuild_fts = if user_version == KNOWLEDGE_SCHEMA_VERSION {
+            conn.query_row("SELECT NOT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='knowledge_fts')", [], |row| row.get(0)).map_err(map_sqlite_error)?
         } else {
             crate::fts::prepare_trigram_fts(
-                &conn,
+                conn,
                 "knowledge_fts",
                 &["knowledge_ai", "knowledge_ad", "knowledge_au"],
             )?
@@ -489,8 +502,10 @@ impl KnowledgeIndex {
             )
             .map_err(map_sqlite_error)?;
         }
-        conn.execute_batch(&format!("PRAGMA user_version={KNOWLEDGE_SCHEMA_VERSION}"))
-            .map_err(map_sqlite_error)?;
+        if user_version < KNOWLEDGE_SCHEMA_VERSION {
+            conn.pragma_update(None, "user_version", KNOWLEDGE_SCHEMA_VERSION)
+                .map_err(map_sqlite_error)?;
+        }
         Ok(())
     }
 }
@@ -538,34 +553,90 @@ fn entry_precedes(left: (&KnowledgeIndexEntry, f64), right: (&KnowledgeIndexEntr
         == Ordering::Greater
 }
 
-fn parse_entries(file: &str, content: &str, default_scope: &str) -> Vec<KnowledgeIndexEntry> {
+pub fn parse_entries(file: &str, content: &str, default_scope: &str) -> Vec<KnowledgeIndexEntry> {
+    knowledge_entries_with_ranges(file, content, default_scope)
+        .into_iter()
+        .map(|(_, entry)| entry)
+        .collect()
+}
+
+pub fn remove_confirmed_entry(
+    file: &str,
+    text: &mut String,
+    scope: &str,
+    id: &str,
+    expected: &str,
+) -> Result<()> {
+    let mut matched = knowledge_entries_with_ranges(file, text, scope)
+        .into_iter()
+        .filter(|(_, entry)| entry.id == id);
+    let (range, _) = matched
+        .next()
+        .filter(|(_, entry)| entry.content == expected)
+        .ok_or_else(|| Error::Validation("Previewed knowledge entry no longer matches".into()))?;
+    if matched.next().is_some() {
+        return Err(Error::Validation("Ambiguous knowledge entry ID".into()));
+    }
+    let separates_paragraphs = text[..range.start]
+        .lines()
+        .next_back()
+        .is_some_and(is_paragraph_line)
+        && text[range.end..]
+            .lines()
+            .next()
+            .is_some_and(is_paragraph_line);
+    let separator = if !separates_paragraphs {
+        ""
+    } else if text[range.clone()].ends_with("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    text.replace_range(range, separator);
+    Ok(())
+}
+
+fn is_paragraph_line(line: &str) -> bool {
+    !line.trim().is_empty() && !line.starts_with('#') && !line.trim_start().starts_with("- [")
+}
+
+fn knowledge_entries_with_ranges(
+    file: &str,
+    content: &str,
+    default_scope: &str,
+) -> Vec<(std::ops::Range<usize>, KnowledgeIndexEntry)> {
     let mut entries = Vec::new();
     let mut anchor = "root".to_string();
-    let mut paragraph = Vec::new();
-
-    let flush_paragraph =
-        |entries: &mut Vec<KnowledgeIndexEntry>, paragraph: &mut Vec<String>, anchor: &str| {
-            let content = paragraph.join("\n").trim().to_string();
-            paragraph.clear();
-            if !content.is_empty() && content != "---" {
-                entries.push(build_entry(file, anchor, &content, default_scope));
-            }
-        };
-
-    for line in content.lines() {
-        if line.starts_with('#') {
-            flush_paragraph(&mut entries, &mut paragraph, &anchor);
-            anchor = slugify(line.trim_start_matches('#').trim());
-        } else if line.trim().is_empty() {
-            flush_paragraph(&mut entries, &mut paragraph, &anchor);
-        } else if line.trim_start().starts_with("- [") {
-            flush_paragraph(&mut entries, &mut paragraph, &anchor);
-            entries.push(build_entry(file, &anchor, line.trim(), default_scope));
-        } else {
-            paragraph.push(line.to_string());
+    let mut paragraph_start = None;
+    let mut offset = 0;
+    let mut emit = |range: std::ops::Range<usize>, anchor: &str| {
+        let raw = content[range.clone()].trim();
+        if !raw.is_empty() && raw != "---" {
+            entries.push((
+                range,
+                build_entry(file, anchor, &raw.replace("\r\n", "\n"), default_scope),
+            ));
         }
+    };
+    for line in content.split_inclusive('\n') {
+        let end = offset + line.len();
+        if is_paragraph_line(line) {
+            paragraph_start.get_or_insert(offset);
+        } else {
+            if let Some(start) = paragraph_start.take() {
+                emit(start..offset, &anchor);
+            }
+            if line.starts_with('#') {
+                anchor = slugify(line.trim_start_matches('#').trim());
+            } else if !line.trim().is_empty() {
+                emit(offset..end, &anchor);
+            }
+        }
+        offset = end;
     }
-    flush_paragraph(&mut entries, &mut paragraph, &anchor);
+    if let Some(start) = paragraph_start {
+        emit(start..offset, &anchor);
+    }
     entries
 }
 

@@ -198,7 +198,7 @@ async fn action_encrypt_file(params: &Value, ctx: &ToolContext) -> Result<Value>
             )));
         }
         let path_c = resolved_path.clone();
-        let plaintext = tokio::task::spawn_blocking(move || std::fs::read(path_c))
+        let plaintext = blockcell_core::blocking::spawn_blocking(move || std::fs::read(path_c))
             .await
             .map_err(|e| Error::Tool(format!("Read task failed: {}", e)))?
             .map_err(|e| Error::Tool(format!("Failed to read {}: {}", resolved_path, e)))?;
@@ -210,7 +210,7 @@ async fn action_encrypt_file(params: &Value, ctx: &ToolContext) -> Result<Value>
         payload.extend_from_slice(iv_hex.as_bytes());
         payload.extend_from_slice(&ciphertext);
         let out_c = resolved_output.clone();
-        tokio::task::spawn_blocking(move || std::fs::write(out_c, payload))
+        blockcell_core::blocking::spawn_blocking(move || std::fs::write(out_c, payload))
             .await
             .map_err(|e| Error::Tool(format!("Write task failed: {}", e)))?
             .map_err(|e| Error::Tool(format!("Failed to write {}: {}", resolved_output, e)))?;
@@ -302,7 +302,7 @@ async fn action_decrypt_file(params: &Value, ctx: &ToolContext) -> Result<Value>
             )));
         }
         let path_c = resolved_path.clone();
-        let raw = tokio::task::spawn_blocking(move || std::fs::read(path_c))
+        let raw = blockcell_core::blocking::spawn_blocking(move || std::fs::read(path_c))
             .await
             .map_err(|e| Error::Tool(format!("Read task failed: {}", e)))?
             .map_err(|e| Error::Tool(format!("Failed to read {}: {}", resolved_path, e)))?;
@@ -320,7 +320,7 @@ async fn action_decrypt_file(params: &Value, ctx: &ToolContext) -> Result<Value>
         let plaintext = aes256_cbc_decrypt(k, iv_hex, &raw[header_len..])
             .map_err(|e| Error::Tool(format!("Decryption failed: {e}")))?;
         let out_c = resolved_output.clone();
-        tokio::task::spawn_blocking(move || std::fs::write(out_c, plaintext))
+        blockcell_core::blocking::spawn_blocking(move || std::fs::write(out_c, plaintext))
             .await
             .map_err(|e| Error::Tool(format!("Write task failed: {}", e)))?
             .map_err(|e| Error::Tool(format!("Failed to write {}: {}", resolved_output, e)))?;
@@ -639,7 +639,7 @@ async fn action_hash_file(params: &Value) -> Result<Value> {
 
     // 使用 spawn_blocking 在后台线程分块读取文件并计算哈希
     // 用 BufReader 分块处理，避免大文件一次性读入内存造成 OOM
-    let (hash, file_size) = tokio::task::spawn_blocking(move || {
+    let (hash, file_size) = blockcell_core::blocking::spawn_blocking(move || {
         let file =
             std::fs::File::open(&path_for_block).map_err(|e| format!("打开文件失败: {}", e))?;
         let file_size = file
@@ -1016,12 +1016,13 @@ mod tests {
             skill_file_store: None,
             session_search: None,
             outbound_tx: None,
-            spawn_handle: None,
             capability_registry: None,
             core_evolution: None,
             event_emitter: None,
             channel_contacts_file: None,
+            channel_contacts: None,
             response_cache: None,
+            tool_results: None,
             runtime_handle: None,
             agent_identity: None,
             skill_mutex: None,

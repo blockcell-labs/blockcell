@@ -10,10 +10,70 @@ use blockcell_core::types::PermissionSet;
 use blockcell_core::{Error, Result};
 use serde_json::Value;
 
-// Re-export from channels crate for adapter types
-pub use blockcell_channels::napcat::{ApiRequest, ApiResponse};
+use blockcell_channel_api::napcat::{resolve_account, NapCatHandle, NapCatRegistry};
+pub use blockcell_channel_api::napcat::{ApiRequest, ApiResponse};
 // Re-export NapCatConfig from core
 pub use blockcell_core::config::NapCatConfig;
+
+#[test]
+fn tool_cannot_override_bound_account() {
+    let params = serde_json::json!({"account_id": "other"});
+    assert!(requested_account(Some("bound"), &params).is_err());
+    assert_eq!(
+        requested_account(Some("bound"), &Value::Null).unwrap(),
+        Some("bound")
+    );
+    assert!(requested_account(None, &serde_json::json!({"account_id": 1})).is_err());
+}
+
+#[cfg(test)]
+mod routing_tests {
+    use super::*;
+    use blockcell_channel_api::napcat::NapCatApi;
+    use std::sync::Arc;
+
+    struct FakeApi(&'static str);
+
+    #[async_trait::async_trait]
+    impl NapCatApi for FakeApi {
+        async fn send(&self, _: ApiRequest) -> std::result::Result<(), String> {
+            unreachable!()
+        }
+
+        async fn call(&self, _: ApiRequest) -> std::result::Result<ApiResponse, String> {
+            Ok(serde_json::from_value(serde_json::json!({
+                "status": "ok", "retcode": 0, "data": self.0
+            }))
+            .unwrap())
+        }
+
+        async fn stream(&self, _: ApiRequest, _: usize) -> std::result::Result<Vec<u8>, String> {
+            Ok(self.0.as_bytes().to_vec())
+        }
+    }
+
+    #[tokio::test]
+    async fn regular_and_stream_calls_use_the_same_account_scope() {
+        let mut config = blockcell_core::Config::default();
+        config.agents.defaults.workspace = "napcat-tool-routing".into();
+        let registry = NapCatRegistry::for_config(&config);
+        let first = registry.register(Some("first".into()));
+        let second = registry.register(Some("second".into()));
+        let _first = first.connect(Arc::new(FakeApi("one"))).unwrap();
+        let _second = second.connect(Arc::new(FakeApi("two"))).unwrap();
+        let result = call_api(&config, Some("second"), ApiRequest::get_status(None))
+            .await
+            .unwrap();
+        assert_eq!(result.data, "two");
+        let bytes = call_stream_api(&config, Some("first"), "url", None, None)
+            .await
+            .unwrap();
+        assert_eq!(bytes, b"one");
+        assert!(call_api(&config, None, ApiRequest::get_status(None))
+            .await
+            .is_err());
+    }
+}
 
 /// Risk level for NapCatQQ tools.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -311,13 +371,25 @@ pub fn check_channel(ctx: &crate::ToolContext) -> Result<()> {
     Ok(())
 }
 
-/// Get account_id from params or context.
-pub fn resolve_account_id(ctx: &crate::ToolContext, params: &Value) -> Option<String> {
-    params
-        .get("account_id")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .or_else(|| ctx.account_id.clone())
+fn requested_account<'a>(bound: Option<&'a str>, params: &'a Value) -> Result<Option<&'a str>> {
+    let Some(value) = params.get("account_id") else {
+        return Ok(bound);
+    };
+    let id = value
+        .as_str()
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| Error::Tool("Invalid NapCat account_id".into()))?;
+    if bound.is_some_and(|account| account != id) {
+        return Err(Error::Tool(
+            "NapCat account differs from the current session".into(),
+        ));
+    }
+    Ok(Some(id))
+}
+
+pub fn resolve_account_id(ctx: &crate::ToolContext, params: &Value) -> Result<Option<String>> {
+    let requested = requested_account(ctx.account_id.as_deref(), params)?;
+    resolve_account(&ctx.config.channels.napcat, requested).map_err(Error::Tool)
 }
 
 /// Get sender_id from context.
@@ -335,9 +407,11 @@ pub fn build_description(base_description: &'static str, _risk_level: RiskLevel)
     base_description.to_string()
 }
 
-/// Check if WebSocket API is available for making calls.
-pub fn is_ws_api_available() -> bool {
-    blockcell_channels::napcat::is_ws_api_available()
+fn connection(config: &blockcell_core::Config, account: Option<&str>) -> Result<NapCatHandle> {
+    let id = resolve_account(&config.channels.napcat, account).map_err(Error::Channel)?;
+    NapCatRegistry::for_config(config)
+        .lookup(id.as_deref())
+        .map_err(Error::Channel)
 }
 
 /// Call an API via WebSocket.
@@ -347,21 +421,19 @@ pub fn is_ws_api_available() -> bool {
 /// # Arguments
 ///
 /// * `config` - NapCat configuration
-/// * `_account_id` - Optional account ID for multi-account scenarios (unused in WS mode)
+/// * `account_id` - Account bound to the tool invocation
 /// * `request` - The API request to make
 ///
 /// # Returns
 ///
 /// The API response on success, or an error.
 pub async fn call_api(
-    _config: &NapCatConfig,
-    _account_id: Option<&str>,
+    config: &blockcell_core::Config,
+    account_id: Option<&str>,
     request: ApiRequest,
 ) -> Result<ApiResponse> {
-    if !is_ws_api_available() {
-        return Err(Error::Channel("WebSocket is not connected".to_string()));
-    }
-    blockcell_channels::napcat::call_api_via_ws(request)
+    connection(config, account_id)?
+        .call(request)
         .await
         .map_err(|e| Error::Channel(format!("WebSocket API call failed: {}", e)))
 }
@@ -374,7 +446,7 @@ pub async fn call_api(
 /// # Arguments
 ///
 /// * `config` - NapCat configuration
-/// * `_account_id` - Optional account ID for multi-account scenarios (unused in WS mode)
+/// * `account_id` - Account bound to the tool invocation
 /// * `url` - The URL to download
 /// * `thread_count` - Optional number of threads for parallel download
 /// * `headers` - Optional custom headers
@@ -383,8 +455,8 @@ pub async fn call_api(
 ///
 /// The complete file data on success, or an error.
 pub async fn call_stream_api(
-    config: &NapCatConfig,
-    _account_id: Option<&str>,
+    config: &blockcell_core::Config,
+    account_id: Option<&str>,
     url: &str,
     thread_count: Option<i32>,
     headers: Option<&[&str]>,
@@ -392,13 +464,10 @@ pub async fn call_stream_api(
     // Build the streaming request
     let request = ApiRequest::download_file_stream(url, thread_count, headers, None);
 
-    if !blockcell_channels::napcat::is_ws_stream_available() {
-        return Err(Error::Channel(
-            "WebSocket stream caller is not available".to_string(),
-        ));
-    }
-    let max_bytes = usize::try_from(config.max_auto_download_size).unwrap_or(usize::MAX);
-    blockcell_channels::napcat::call_stream_api_via_ws_limited(request, max_bytes)
+    let max_bytes =
+        usize::try_from(config.channels.napcat.max_auto_download_size).unwrap_or(usize::MAX);
+    connection(config, account_id)?
+        .stream(request, max_bytes)
         .await
         .map_err(|e| Error::Channel(format!("WebSocket stream API call failed: {}", e)))
 }
@@ -422,7 +491,7 @@ pub async fn call_stream_api(
 ///
 /// The local file path on success, or an error.
 pub async fn download_media_to_workspace(
-    config: &NapCatConfig,
+    config: &blockcell_core::Config,
     account_id: Option<&str>,
     url: &str,
     filename: Option<&str>,
@@ -481,7 +550,7 @@ pub async fn download_media_to_workspace(
     };
 
     let downloads_dir = std::path::Path::new(&workspace_dir)
-        .join(&config.media_download_dir)
+        .join(&config.channels.napcat.media_download_dir)
         .join(&subdir_name);
 
     if !downloads_dir.exists() {
@@ -622,7 +691,7 @@ pub fn find_downloaded_media(config: &NapCatConfig, url: &str, workspace: &str) 
 /// A tuple of (local_path, was_already_downloaded).
 /// Returns None if not downloaded and auto_download_media is false.
 pub async fn download_media_if_needed(
-    config: &NapCatConfig,
+    config: &blockcell_core::Config,
     account_id: Option<&str>,
     url: &str,
     filename: Option<&str>,
@@ -630,13 +699,13 @@ pub async fn download_media_if_needed(
     chat_id: Option<&str>,
 ) -> Result<Option<(String, bool)>> {
     // First, check if already downloaded
-    if let Some(local_path) = find_downloaded_media(config, url, workspace) {
+    if let Some(local_path) = find_downloaded_media(&config.channels.napcat, url, workspace) {
         tracing::info!(url = url, local_path = %local_path, "Media already downloaded");
         return Ok(Some((local_path, true)));
     }
 
     // Not downloaded yet, check if auto_download is enabled
-    if !config.auto_download_media {
+    if !config.channels.napcat.auto_download_media {
         tracing::debug!(
             url = url,
             "Media not downloaded and auto_download_media is disabled"

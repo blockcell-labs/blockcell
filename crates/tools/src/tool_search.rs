@@ -1,52 +1,82 @@
 use async_trait::async_trait;
 use blockcell_core::{Error, Result};
-use once_cell::sync::Lazy;
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
 
 use crate::{Tool, ToolContext, ToolSchema};
 
-#[derive(Clone)]
-pub struct ToolSearchEntry {
-    pub name: String,
-    pub description: String,
+pub use blockcell_tool_api::ToolSearchEntry;
+
+const MAX_SESSIONS: usize = 256;
+const SESSION_TTL: std::time::Duration = std::time::Duration::from_secs(3600);
+
+struct SearchSession {
+    touched: std::time::Instant,
+    catalog: Vec<ToolSearchEntry>,
+    activated: BTreeSet<String>,
 }
 
 #[derive(Default)]
-struct ToolSearchState {
-    catalogs: HashMap<String, Vec<ToolSearchEntry>>,
-    activated: HashMap<String, Vec<String>>,
+pub struct ToolSearchTool {
+    state: Mutex<HashMap<String, SearchSession>>,
 }
 
-static TOOL_SEARCH_STATE: Lazy<Mutex<ToolSearchState>> =
-    Lazy::new(|| Mutex::new(ToolSearchState::default()));
-
-pub fn set_tool_search_catalog(session_key: &str, entries: Vec<ToolSearchEntry>) {
-    if let Ok(mut state) = TOOL_SEARCH_STATE.lock() {
-        state.catalogs.insert(session_key.to_string(), entries);
-    }
-}
-
-pub fn activate_tool_schema(session_key: &str, name: &str) {
-    if let Ok(mut state) = TOOL_SEARCH_STATE.lock() {
-        let names = state.activated.entry(session_key.to_string()).or_default();
-        if !names.iter().any(|current| current == name) {
-            names.push(name.to_string());
-            names.sort();
+impl ToolSearchTool {
+    fn update(&self, key: &str, change: impl FnOnce(&mut SearchSession)) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        state.retain(|_, session| now.duration_since(session.touched) < SESSION_TTL);
+        if state.len() >= MAX_SESSIONS && !state.contains_key(key) {
+            if let Some(oldest) = state
+                .iter()
+                .min_by_key(|(_, entry)| entry.touched)
+                .map(|(key, _)| key.clone())
+            {
+                state.remove(&oldest);
+            }
         }
+        let session = state
+            .entry(key.to_owned())
+            .or_insert_with(|| SearchSession {
+                touched: now,
+                catalog: Vec::new(),
+                activated: BTreeSet::new(),
+            });
+        session.touched = now;
+        change(session);
+    }
+
+    pub fn set_catalog(&self, session_key: &str, entries: Vec<ToolSearchEntry>) {
+        self.update(session_key, |session| {
+            session
+                .activated
+                .retain(|name| entries.iter().any(|entry| &entry.name == name));
+            session.catalog = entries;
+        });
+    }
+
+    pub fn activate_schema(&self, session_key: &str, name: &str) {
+        self.update(session_key, |session| {
+            session.activated.insert(name.to_owned());
+        });
+    }
+
+    pub fn activated_schemas(&self, session_key: &str) -> Vec<String> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|state| {
+                state
+                    .get(session_key)
+                    .filter(|session| session.touched.elapsed() < SESSION_TTL)
+                    .map(|session| session.activated.iter().cloned().collect())
+            })
+            .unwrap_or_default()
     }
 }
-
-pub fn activated_tool_schemas(session_key: &str) -> Vec<String> {
-    TOOL_SEARCH_STATE
-        .lock()
-        .ok()
-        .and_then(|state| state.activated.get(session_key).cloned())
-        .unwrap_or_default()
-}
-
-pub struct ToolSearchTool;
 
 #[async_trait]
 impl Tool for ToolSearchTool {
@@ -57,7 +87,7 @@ impl Tool for ToolSearchTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "tool_search".to_string(),
-            description: "Discover authorized tools by exact name or Chinese/English task description. Search before declaring an unexposed capability unavailable: agent (delegate), list_tasks (status/results), cancel_task (cancel), office_write (Office), data_process (data), memory_manage (durable memory). Results reveal schemas, never grant permissions. If no match, inspect the bounded catalog summary; stop after one reformulation. Never search to bypass a policy/user denial.".to_string(),
+            description: "Discover authorized tools by exact name or Chinese/English task description. Search before declaring an unexposed capability unavailable. Results reveal schemas, never grant permissions. If no match, inspect the bounded catalog summary; stop after one reformulation. Never search to bypass a policy/user denial.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {"query": {"type": "string"}},
@@ -77,14 +107,15 @@ impl Tool for ToolSearchTool {
 
     async fn execute(&self, ctx: ToolContext, params: Value) -> Result<Value> {
         let query = params["query"].as_str().unwrap().trim().to_lowercase();
-        let state = TOOL_SEARCH_STATE
+        let state = self
+            .state
             .lock()
             .map_err(|_| Error::Tool("Tool search catalog is unavailable".to_string()))?;
         Ok(search_catalog(
             state
-                .catalogs
                 .get(&ctx.session_key)
-                .map(Vec::as_slice)
+                .filter(|session| session.touched.elapsed() < SESSION_TTL)
+                .map(|session| session.catalog.as_slice())
                 .unwrap_or_default(),
             &query,
         ))
@@ -291,6 +322,27 @@ mod tests {
     }
 
     #[test]
+    fn discovery_guidance_does_not_assume_catalog_contents() {
+        let description = ToolSearchTool::default().schema().description;
+        assert!(description.contains("exact name or Chinese/English task description"));
+        assert!(description.contains("never grant permissions"));
+        assert!(description.contains("one reformulation"));
+        for name in [
+            "data_process",
+            "office_write",
+            "memory_manage",
+            "list_tasks",
+            "cancel_task",
+            "agent",
+        ] {
+            assert!(
+                !description.contains(name),
+                "unexpected recommendation: {name}"
+            );
+        }
+    }
+
+    #[test]
     fn search_ranks_multiword_english_by_relevance() {
         let entries = vec![
             entry("audio_transcribe", "Transcribe audio recordings into text"),
@@ -416,11 +468,113 @@ mod tests {
     }
 
     #[test]
+    fn session_limit_expiry_and_catalog_refresh_drop_stale_activations() {
+        let search = ToolSearchTool::default();
+        for index in 0..=MAX_SESSIONS {
+            search.activate_schema(&index.to_string(), "read_file");
+        }
+        assert!(search.activated_schemas("0").is_empty());
+        search.set_catalog("1", vec![]);
+        assert!(search.activated_schemas("1").is_empty());
+        search.state.lock().unwrap().get_mut("2").unwrap().touched -= SESSION_TTL;
+        assert!(search.activated_schemas("2").is_empty());
+    }
+
+    #[test]
     fn searched_tools_remain_activated_for_session() {
-        activate_tool_schema("tool-search-test-session", "video_process");
+        let search = ToolSearchTool::default();
+        search.activate_schema("tool-search-test-session", "video_process");
         assert_eq!(
-            activated_tool_schemas("tool-search-test-session"),
+            search.activated_schemas("tool-search-test-session"),
             vec!["video_process"]
         );
+    }
+
+    #[tokio::test]
+    async fn same_session_interleaved_search_and_activation_stay_with_registry() -> Result<()> {
+        use crate::{build_tool_registry_for_agent_config_with_catalog, ToolRegistry};
+
+        let session = "chat:registry-isolation";
+        let ctx = ToolContext {
+            workspace: Default::default(),
+            sandbox_writable_roots: None,
+            base: Default::default(),
+            builtin_skills_dir: None,
+            active_skill_dir: None,
+            session_key: session.into(),
+            channel: "chat".into(),
+            account_id: None,
+            sender_id: None,
+            sender_role: None,
+            chat_id: "registry-isolation".into(),
+            config: Default::default(),
+            permissions: blockcell_core::types::PermissionSet::new(),
+            task_manager: None,
+            memory_store: None,
+            memory_file_store: None,
+            ghost_memory_lifecycle: None,
+            skill_file_store: None,
+            session_search: None,
+            outbound_tx: None,
+            capability_registry: None,
+            core_evolution: None,
+            event_emitter: None,
+            channel_contacts_file: None,
+            channel_contacts: None,
+            response_cache: None,
+            tool_results: None,
+            runtime_handle: None,
+            agent_identity: None,
+            skill_mutex: None,
+            agent_type_registry: None,
+            evolution_workflow_store: None,
+        };
+        let enabled = ToolRegistry::with_defaults();
+        let excluded = build_tool_registry_for_agent_config_with_catalog(
+            &ctx.config,
+            None,
+            crate::BuiltinToolCatalog::default().without_packages(&["tools.data"]),
+        )
+        .await?;
+        let enabled_view = enabled.clone();
+        let excluded_view = excluded.clone();
+        enabled.tool_search().set_catalog(
+            session,
+            enabled.tool_search_entries(&["data_process".into()]),
+        );
+        let search = json!({"query": ""});
+        let first = enabled_view
+            .execute("tool_search", ctx.clone(), search.clone())
+            .await?;
+        enabled_view
+            .tool_search()
+            .activate_schema(session, first["matches"][0]["name"].as_str().unwrap());
+        excluded
+            .tool_search()
+            .set_catalog(session, excluded.tool_search_entries(&["read_file".into()]));
+        let from_enabled = enabled_view
+            .execute("tool_search", ctx.clone(), search.clone())
+            .await?;
+        let from_excluded = excluded_view.execute("tool_search", ctx, search).await?;
+        let enabled_name = from_enabled["matches"][0]["name"].as_str().unwrap();
+        let excluded_name = from_excluded["matches"][0]["name"].as_str().unwrap();
+        excluded_view
+            .tool_search()
+            .activate_schema(session, excluded_name);
+        assert_eq!(
+            (
+                enabled_name,
+                excluded_name,
+                enabled.tool_search().activated_schemas(session),
+                excluded.tool_search().activated_schemas(session)
+            ),
+            (
+                "data_process",
+                "read_file",
+                vec!["data_process".to_owned()],
+                vec!["read_file".to_owned()]
+            )
+        );
+        Ok(())
     }
 }

@@ -113,7 +113,7 @@ impl SlashCommand for ClearCommand {
 
         // 6. 重置 session metrics 的实时状态值
         // 这些是"当前状态"指标，清除会话后应该归零
-        let metrics = blockcell_agent::session_metrics::get_memory_metrics();
+        let metrics = blockcell_memory::metrics::get_memory_metrics();
         // Layer 1: 工具结果存储计数
         metrics.layer1.update_stored_count(0);
         // Layer 3: Session Memory 大小和章节数 (使用 update 方法避免增加计数)

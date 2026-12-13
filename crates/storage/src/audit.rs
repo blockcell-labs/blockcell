@@ -15,115 +15,8 @@ pub const GENESIS_HASH: &str = "000000000000000000000000000000000000000000000000
 
 static AUDIT_WRITE_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum AuditEvent {
-    SessionStart {
-        session_key: String,
-        provider: String,
-        model: String,
-        channel: String,
-        timestamp_ms: i64,
-    },
-    SessionEnd {
-        session_key: String,
-        turns: u32,
-        total_tokens: u64,
-        total_cost_cents: u64,
-        timestamp_ms: i64,
-    },
-    ToolCall {
-        tool_name: String,
-        params: serde_json::Value,
-        result: serde_json::Value,
-        timestamp_ms: i64,
-        session_key: String,
-        trace_id: Option<String>,
-        duration_ms: Option<u64>,
-        /// 与 Session Event Log 中同一调用的 `call_id` 对齐；旧记录没有该字段。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        call_id: Option<String>,
-        /// Runtime 判定的执行结论（`ToolOutcome`），被拒绝 / 未开始的调用同样记录。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        outcome: Option<String>,
-        /// 工具对本次调用声明的执行环境（与 `tool/call` 事件同名对齐）；旧记录没有该字段。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        environment: Option<String>,
-    },
-    PermissionDecision {
-        tool_name: String,
-        decision: String,
-        matched_rule: Option<String>,
-        description: Option<String>,
-        simulated: bool,
-        timestamp_ms: i64,
-        session_key: String,
-    },
-    ProviderCall {
-        provider: String,
-        model: String,
-        input_tokens: u64,
-        output_tokens: u64,
-        cost_cents: u64,
-        duration_ms: u64,
-        timestamp_ms: i64,
-        session_key: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        outcome: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        failure_kind: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        cost_known: Option<bool>,
-    },
-    HookExecution {
-        session_key: String,
-        hook_event: String,
-        tool_name: Option<String>,
-        success: bool,
-        timed_out: bool,
-        duration_ms: u64,
-        timestamp_ms: i64,
-    },
-    BudgetEvent {
-        event_kind: String,
-        usage_ratio: f64,
-        tokens_used: u64,
-        cost_cents: u64,
-        timestamp_ms: i64,
-        session_key: String,
-    },
-    SkillSwitch {
-        skill_name: String,
-        from_version: Option<String>,
-        to_version: String,
-        reason: String,
-        timestamp_ms: i64,
-        session_key: String,
-    },
-    UpgradeAction {
-        action: String,
-        from_version: Option<String>,
-        to_version: String,
-        result: String,
-        timestamp_ms: i64,
-        error: Option<String>,
-    },
-}
-
-/// 一次工具调用的审计内容。`trace_id`（回合 id）、`call_id` 与 `environment` 用于和
-/// Session Event Log 对齐。
-pub struct ToolCallAudit<'a> {
-    pub tool_name: &'a str,
-    pub params: serde_json::Value,
-    pub result: serde_json::Value,
-    pub session_key: &'a str,
-    pub trace_id: Option<String>,
-    pub duration_ms: Option<u64>,
-    pub call_id: Option<String>,
-    pub outcome: Option<&'a str>,
-    /// 工具声明的执行环境；嵌套调用等拿不到注册表的场景为 `None`。
-    pub environment: Option<&'a str>,
-}
+use blockcell_runtime_api::audit::AuditSink;
+pub use blockcell_runtime_api::audit::{AuditEvent, ToolCallAudit};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditRecord {
@@ -224,11 +117,7 @@ impl AuditLogger {
         })
     }
 
-    pub fn log_tool_call_audit(&mut self, mut call: ToolCallAudit<'_>) -> Result<()> {
-        // Tool params/results may carry credentials (api keys, tokens,
-        // passwords); mask secret-looking keys before they hit disk.
-        blockcell_core::config::mask_secret_values(&mut call.params);
-        blockcell_core::config::mask_secret_values(&mut call.result);
+    pub fn log_tool_call_audit(&mut self, call: ToolCallAudit<'_>) -> Result<()> {
         let event = AuditEvent::ToolCall {
             tool_name: call.tool_name.to_string(),
             params: call.params,
@@ -356,7 +245,11 @@ impl AuditLogger {
         self.write_event(event)
     }
 
-    fn write_event(&mut self, event: AuditEvent) -> Result<()> {
+    fn write_event(&mut self, mut event: AuditEvent) -> Result<()> {
+        if let AuditEvent::ToolCall { params, result, .. } = &mut event {
+            blockcell_core::config::mask_secret_values(params);
+            blockcell_core::config::mask_secret_values(result);
+        }
         let _guard = AUDIT_WRITE_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -572,6 +465,80 @@ impl AuditLogger {
     }
 }
 
+impl AuditSink for AuditLogger {
+    fn set_session_id(&mut self, session_id: &str) {
+        AuditLogger::set_session_id(self, session_id);
+    }
+
+    fn log_tool_call_audit(&mut self, call: ToolCallAudit<'_>) -> Result<()> {
+        AuditLogger::log_tool_call_audit(self, call)
+    }
+
+    fn log_permission_decision(
+        &mut self,
+        tool_name: &str,
+        decision: String,
+        matched_rule: Option<String>,
+        description: Option<String>,
+        simulated: bool,
+        session_key: &str,
+    ) -> Result<()> {
+        AuditLogger::log_permission_decision(
+            self,
+            tool_name,
+            decision,
+            matched_rule,
+            description,
+            simulated,
+            session_key,
+        )
+    }
+
+    fn log_provider_call(
+        &mut self,
+        session_key: &str,
+        provider: &str,
+        model: &str,
+        input_tokens: u64,
+        output_tokens: u64,
+        cost_cents: u64,
+        duration_ms: u64,
+    ) -> Result<()> {
+        AuditLogger::log_provider_call(
+            self,
+            session_key,
+            provider,
+            model,
+            input_tokens,
+            output_tokens,
+            cost_cents,
+            duration_ms,
+        )
+    }
+
+    fn log_observed_event(&mut self, session_key: &str, event: AuditEvent) -> Result<()> {
+        AuditLogger::log_observed_event(self, session_key, event)
+    }
+
+    fn log_budget_event(
+        &mut self,
+        session_key: &str,
+        event_kind: &str,
+        usage_ratio: f64,
+        tokens_used: u64,
+        cost_cents: u64,
+    ) -> Result<()> {
+        AuditLogger::log_budget_event(
+            self,
+            session_key,
+            event_kind,
+            usage_ratio,
+            tokens_used,
+            cost_cents,
+        )
+    }
+}
+
 fn compute_record_hash(
     event_id: &str,
     timestamp_ms: i64,
@@ -687,6 +654,34 @@ mod tests {
             }
             _ => panic!("Expected ToolCall event"),
         }
+    }
+
+    #[test]
+    fn observed_tool_events_are_masked_before_hashing() {
+        let dir = TempDir::new().unwrap();
+        let mut logger = AuditLogger::new(Paths::with_base(dir.path().to_owned()));
+        logger
+            .log_observed_event(
+                "cli:a",
+                AuditEvent::ToolCall {
+                    tool_name: "probe".into(),
+                    params: serde_json::json!({"password":"sensitive-value"}),
+                    result: serde_json::json!({"nested":[{"api_token":"sensitive-value"}]}),
+                    session_key: "cli:a".into(),
+                    timestamp_ms: 1,
+                    trace_id: None,
+                    duration_ms: None,
+                    call_id: None,
+                    outcome: None,
+                    environment: None,
+                },
+            )
+            .unwrap();
+        let path = logger.current_log_file_path();
+        assert!(!std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("sensitive-value"));
+        assert!(AuditLogger::verify_chain(&path).valid);
     }
 
     #[test]

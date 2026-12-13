@@ -1,85 +1,64 @@
-use blockcell_core::config::ToolCallMode;
+use blockcell_core::config::{
+    is_placeholder_api_key, provider_preset, ApiType, ProviderConfig, ToolCallMode,
+    PROVIDER_PRESETS,
+};
 use blockcell_core::Config;
 
-use crate::{
-    AnthropicProvider, GeminiProvider, OllamaProvider, OpenAIProvider, OpenAIResponsesProvider,
-    Provider,
-};
+use crate::Provider;
 
-/// 默认的 OpenAI 兼容 provider 的 api_base
-pub(crate) fn default_api_base(provider_name: &str) -> &'static str {
-    match provider_name {
-        "openrouter" => "https://openrouter.ai/api/v1",
-        "openai" => "https://api.openai.com/v1",
-        "deepseek" => "https://api.deepseek.com/v1",
-        "groq" => "https://api.groq.com/openai/v1",
-        "zhipu" | "glm" => "https://open.bigmodel.cn/api/paas/v4",
-        "gemini" => "https://generativelanguage.googleapis.com/v1beta/openai",
-        "kimi" | "moonshot" => "https://api.moonshot.cn/v1",
-        // 百炼 DashScope 的 OpenAI 兼容端点；api.qwen.ai 并非可用的兼容入口
-        "qwen" => "https://dashscope.aliyuncs.com/compatible-mode/v1",
-        "xai" => "https://api.x.ai/v1",
-        "mistral" => "https://api.mistral.ai/v1",
-        "minimax" => "https://api.minimaxi.com/v1",
-        "siliconflow" => "https://api.siliconflow.cn/v1",
-        _ => "https://api.openai.com/v1",
+mod plugins;
+
+pub(crate) fn endpoint<'a>(name: &str, config: &'a ProviderConfig) -> anyhow::Result<&'a str> {
+    let base = config
+        .api_base
+        .as_deref()
+        .map(str::trim)
+        .or_else(|| {
+            provider_preset(name)
+                .filter(|preset| {
+                    preset.api_type == config.api_type
+                        || matches!(
+                            (preset.api_type, config.api_type),
+                            (ApiType::OpenAI, ApiType::OpenAIResponses)
+                                | (ApiType::OpenAIResponses, ApiType::OpenAI)
+                        )
+                })
+                .map(|preset| preset.api_base)
+        })
+        .ok_or_else(|| {
+            anyhow::anyhow!("Provider '{name}' requires apiBase for the selected protocol")
+        })?;
+    if !reqwest::Url::parse(base).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && url.host().is_some()
+            && url.query().is_none()
+            && url.fragment().is_none()
+    }) {
+        anyhow::bail!("Provider '{name}' has an invalid apiBase");
     }
+    Ok(base.trim_end_matches('/'))
 }
 
-/// 从 model 字符串前缀推断 provider 名字
-/// 返回 None 表示无法从前缀推断（需要 fallback）
 pub fn infer_provider_from_model(model: &str) -> Option<&'static str> {
-    let model = model.trim();
-    let lower = model.to_ascii_lowercase();
-
-    if lower.starts_with("anthropic/") || lower.starts_with("claude-") {
-        Some("anthropic")
-    } else if lower.starts_with("gemini/") || lower.starts_with("gemini-") {
-        Some("gemini")
-    } else if lower.starts_with("ollama/") {
-        Some("ollama")
-    } else if lower.starts_with("kimi")
-        || (lower.starts_with("moonshot") && !lower.starts_with("moonshotai/"))
-    {
-        Some("kimi")
-    } else if lower.starts_with("openai/")
-        || lower.starts_with("gpt-")
-        || lower.starts_with("o1")
-        || lower.starts_with("o3")
-        || lower.starts_with("o4")
-    {
-        Some("openai")
-    } else if lower.starts_with("deepseek-ai/")
-        || lower.starts_with("zai-org/")
-        || lower.starts_with("moonshotai/")
-        || lower.starts_with("qwen/")
-    {
-        Some("siliconflow")
-    } else if lower.starts_with("deepseek") {
-        Some("deepseek")
-    } else if lower.starts_with("grok-") {
-        Some("xai")
-    } else if lower.starts_with("mistral") {
-        Some("mistral")
-    } else if lower.starts_with("glm-") {
-        Some("zhipu")
-    } else if lower.starts_with("qwen") {
-        Some("qwen")
-    } else if lower.starts_with("minimax") {
-        Some("minimax")
-    } else if lower.starts_with("groq/") {
-        Some("groq")
-    } else {
-        None
-    }
+    let model = model.trim().to_ascii_lowercase();
+    PROVIDER_PRESETS
+        .iter()
+        .flat_map(|preset| {
+            preset
+                .model_prefixes
+                .iter()
+                .map(move |prefix| (preset.name, *prefix))
+        })
+        .filter(|(_, prefix)| model.starts_with(prefix))
+        .max_by_key(|(_, prefix)| prefix.len())
+        .map(|(name, _)| name)
 }
 
-/// Only explicitly configured loopback OpenAI-compatible endpoints may omit auth.
-fn allows_anonymous_local_provider(
-    name: &str,
-    config: &blockcell_core::config::ProviderConfig,
-) -> bool {
-    if name == "anthropic" || !matches!(config.api_type.as_str(), "openai" | "openai_responses") {
+pub fn provider_has_credentials(config: &ProviderConfig) -> bool {
+    if config.api_type == ApiType::Ollama || !is_placeholder_api_key(&config.api_key) {
+        return true;
+    }
+    if !matches!(config.api_type, ApiType::OpenAI | ApiType::OpenAIResponses) {
         return false;
     }
     let Some(url) = config
@@ -103,40 +82,15 @@ fn allows_anonymous_local_provider(
 }
 
 /// 从 config 中找到第一个配置了 api_key 的 provider 名字作为 fallback
-/// 这比旧的 get_api_key() 更合理：先按 model 前缀确认优先 provider
 fn fallback_provider_name(config: &Config) -> Option<&str> {
-    let priority = [
-        "anthropic",
-        "openai",
-        "openrouter",
-        "deepseek",
-        "kimi",
-        "gemini",
-        "zhipu",
-        "qwen",
-        "xai",
-        "mistral",
-        "minimax",
-        "groq",
-        "siliconflow",
-        "vllm",
-        "ollama",
-    ];
-    for name in priority {
-        if let Some(p) = config.providers.get(name) {
-            // 免 key 只用于"用户显式指定"的本地端点：默认配置里 vllm 等条目本身就带
-            // localhost api_base，若让它参与隐式回退，一个 key 都没配的用户会被静默
-            // 指向本机 8000 端口，失败要等到请求时才暴露。
-            if !p.api_key.is_empty() && p.api_key != "dummy" {
-                return Some(name);
-            }
-        }
-    }
-    // ollama 特殊处理：不需要真实 api_key
-    if config.providers.contains_key("ollama") {
-        return Some("ollama");
-    }
-    None
+    config.get_api_key().map(|(name, _)| name).or_else(|| {
+        config
+            .providers
+            .iter()
+            .filter(|(_, provider)| provider.api_type == ApiType::Ollama)
+            .map(|(name, _)| name.as_str())
+            .min()
+    })
 }
 
 /// 统一的 provider 创建入口。
@@ -164,7 +118,7 @@ pub fn create_provider_with_tool_mode(
     tool_call_mode: Option<ToolCallMode>,
     temperature_override: Option<f32>,
 ) -> anyhow::Result<Box<dyn Provider>> {
-    create_provider_with_overrides(
+    create_resolved_provider(
         config,
         model,
         explicit_provider,
@@ -172,17 +126,18 @@ pub fn create_provider_with_tool_mode(
         temperature_override,
         None,
     )
+    .map(|(_, provider)| provider)
 }
 
 /// Pool callers pass their own resolved limit so duplicate entries retain their settings.
-pub(crate) fn create_provider_with_overrides(
+pub(crate) fn create_resolved_provider(
     config: &Config,
     model: &str,
     explicit_provider: Option<&str>,
     tool_call_mode: Option<ToolCallMode>,
     temperature_override: Option<f32>,
     max_tokens_override: Option<u32>,
-) -> anyhow::Result<Box<dyn Provider>> {
+) -> anyhow::Result<(String, Box<dyn Provider>)> {
     let temperature = temperature_override.unwrap_or(config.agents.defaults.temperature);
     let reasoning_effort = config.agents.defaults.reasoning_effort.as_deref();
 
@@ -231,33 +186,17 @@ pub(crate) fn create_provider_with_overrides(
         ));
     }
 
-    // 获取 provider 配置
-    let provider_cfg = config.providers.get(effective_provider);
-
-    // Cloud providers require credentials; configured loopback OpenAI endpoints may omit them.
-    if explicit_provider.is_some() && effective_provider != "ollama" {
-        match provider_cfg {
-            None => {
-                return Err(anyhow::anyhow!(
-                    "Provider '{}' is explicitly configured but not found in providers section",
-                    effective_provider
-                ));
-            }
-            Some(cfg)
-                if (cfg.api_key.is_empty() || cfg.api_key == "dummy")
-                    && !allows_anonymous_local_provider(effective_provider, cfg) =>
-            {
-                return Err(anyhow::anyhow!(
-                    "Provider '{}' is explicitly configured but has no API key",
-                    effective_provider
-                ));
-            }
-            _ => {}
+    let resolved_cfg = config.providers.get(effective_provider).ok_or_else(|| {
+        if explicit_provider.is_some() {
+            anyhow::anyhow!("Provider '{effective_provider}' is explicitly configured but not found in providers section")
+        } else {
+            anyhow::anyhow!("Provider '{effective_provider}' not found in providers section")
         }
+    })?;
+    if !provider_has_credentials(resolved_cfg) {
+        anyhow::bail!("Provider '{effective_provider}' has no API key");
     }
-
-    let empty_cfg = blockcell_core::config::ProviderConfig::default();
-    let resolved_cfg = provider_cfg.unwrap_or(&empty_cfg);
+    let api_base = endpoint(effective_provider, resolved_cfg)?;
 
     // 计算代理参数：
     //   provider_proxy = providers.<name>.proxy（None=未配置，Some("")=强制直连，Some(url)=该provider专用）
@@ -267,122 +206,20 @@ pub(crate) fn create_provider_with_overrides(
     let global_proxy = config.network.proxy.as_deref();
     let no_proxy = &config.network.no_proxy;
 
-    match effective_provider {
-        "anthropic" => Ok(Box::new(AnthropicProvider::new_with_proxy(
-            &resolved_cfg.api_key,
-            resolved_cfg.api_base.as_deref(),
-            model,
-            max_tokens,
-            temperature,
-            provider_proxy,
-            global_proxy,
-            no_proxy,
-        )?) as Box<dyn Provider>),
-        "gemini" if resolved_cfg.api_type == "gemini" => {
-            Ok(Box::new(GeminiProvider::new_with_proxy(
-                &resolved_cfg.api_key,
-                resolved_cfg.api_base.as_deref(),
-                model,
-                max_tokens,
-                temperature,
-                provider_proxy,
-                global_proxy,
-                no_proxy,
-            )?) as Box<dyn Provider>)
-        }
-        "ollama" => {
-            let api_base = resolved_cfg
-                .api_base
-                .as_deref()
-                .or(Some("http://localhost:11434"));
-            Ok(Box::new(OllamaProvider::new_with_proxy(
-                api_base,
-                model,
-                max_tokens,
-                temperature,
-                provider_proxy,
-                global_proxy,
-                no_proxy,
-            )?) as Box<dyn Provider>)
-        }
-        _ => {
-            // 对于自定义 provider 名（非内置），用 api_type 决定使用哪种协议实现
-            match resolved_cfg.api_type.as_str() {
-                "anthropic" => Ok(Box::new(AnthropicProvider::new_with_proxy(
-                    &resolved_cfg.api_key,
-                    resolved_cfg.api_base.as_deref(),
-                    model,
-                    max_tokens,
-                    temperature,
-                    provider_proxy,
-                    global_proxy,
-                    no_proxy,
-                )?) as Box<dyn Provider>),
-                "gemini" => Ok(Box::new(GeminiProvider::new_with_proxy(
-                    &resolved_cfg.api_key,
-                    resolved_cfg.api_base.as_deref(),
-                    model,
-                    max_tokens,
-                    temperature,
-                    provider_proxy,
-                    global_proxy,
-                    no_proxy,
-                )?) as Box<dyn Provider>),
-                "ollama" => {
-                    let api_base = resolved_cfg
-                        .api_base
-                        .as_deref()
-                        .or(Some("http://localhost:11434"));
-                    Ok(Box::new(OllamaProvider::new_with_proxy(
-                        api_base,
-                        model,
-                        max_tokens,
-                        temperature,
-                        provider_proxy,
-                        global_proxy,
-                        no_proxy,
-                    )?) as Box<dyn Provider>)
-                }
-                "openai_responses" => {
-                    let api_base = resolved_cfg
-                        .api_base
-                        .as_deref()
-                        .unwrap_or_else(|| default_api_base(effective_provider));
-                    Ok(Box::new(OpenAIResponsesProvider::new_with_proxy(
-                        &resolved_cfg.api_key,
-                        Some(api_base),
-                        model,
-                        max_tokens,
-                        temperature,
-                        provider_proxy,
-                        global_proxy,
-                        no_proxy,
-                        tool_call_mode.unwrap_or(ToolCallMode::Native),
-                    )?) as Box<dyn Provider>)
-                }
-                _ => {
-                    // 默认：OpenAI 兼容（openrouter, openai, deepseek, groq, zhipu, vllm, kimi 等）
-                    let api_base = resolved_cfg
-                        .api_base
-                        .as_deref()
-                        .unwrap_or_else(|| default_api_base(effective_provider));
-                    Ok(Box::new(OpenAIProvider::new_with_proxy(
-                        &resolved_cfg.api_key,
-                        Some(api_base),
-                        model,
-                        max_tokens,
-                        temperature,
-                        provider_proxy,
-                        global_proxy,
-                        no_proxy,
-                        tool_call_mode.unwrap_or(ToolCallMode::Native),
-                        effective_provider,
-                        reasoning_effort,
-                    )?) as Box<dyn Provider>)
-                }
-            }
-        }
-    }
+    let provider = plugins::create(plugins::ProviderFactoryContext {
+        provider_name: effective_provider,
+        resolved_cfg,
+        api_base,
+        model,
+        max_tokens,
+        temperature,
+        reasoning_effort,
+        provider_proxy,
+        global_proxy,
+        no_proxy,
+        tool_call_mode,
+    })?;
+    Ok((effective_provider.to_owned(), provider))
 }
 
 /// 为主对话创建 provider
@@ -416,6 +253,52 @@ pub fn create_evolution_provider(config: &Config) -> anyhow::Result<Box<dyn Prov
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protocol_controls_credentials_not_vendor_name() {
+        let mut config = Config::default();
+        for (name, kind, expected) in [
+            ("local-model", "ollama", true),
+            ("ollama", "anthropic", false),
+            ("anthropic", "openai", true),
+        ] {
+            config.providers.insert(
+                name.into(),
+                serde_json::from_value(serde_json::json!({
+                    "apiBase": "http://127.0.0.1:8080/v1", "apiType": kind
+                }))
+                .unwrap(),
+            );
+            assert_eq!(
+                create_provider(&config, "test", Some(name)).is_ok(),
+                expected,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn custom_credentials_never_use_an_unrelated_default_endpoint() {
+        let mut config = Config::default();
+        config.providers.insert(
+            "company".into(),
+            serde_json::from_value(serde_json::json!({
+                "apiKey": "fixture", "apiType": "openai"
+            }))
+            .unwrap(),
+        );
+        assert!(create_provider(&config, "model", Some("company")).is_err());
+    }
+
+    #[test]
+    fn unknown_protocol_is_not_an_openai_fallback() {
+        assert!(
+            serde_json::from_value::<blockcell_core::config::ProviderConfig>(
+                serde_json::json!({"apiType":"anthropicc"})
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn test_infer_provider_from_model() {
@@ -466,19 +349,18 @@ mod tests {
     }
 
     #[test]
-    fn test_default_api_base_endpoints() {
-        assert_eq!(
-            default_api_base("qwen"),
-            "https://dashscope.aliyuncs.com/compatible-mode/v1"
-        );
-        assert_eq!(default_api_base("openai"), "https://api.openai.com/v1");
-        assert_eq!(default_api_base("deepseek"), "https://api.deepseek.com/v1");
-        assert_eq!(default_api_base("kimi"), "https://api.moonshot.cn/v1");
-        assert_eq!(
-            default_api_base("zhipu"),
-            "https://open.bigmodel.cn/api/paas/v4"
-        );
-        assert_eq!(default_api_base("xai"), "https://api.x.ai/v1");
+    fn endpoints_are_derived_from_matching_presets_only() {
+        for preset in PROVIDER_PRESETS {
+            let config = ProviderConfig {
+                api_type: preset.api_type,
+                ..Default::default()
+            };
+            assert_eq!(
+                endpoint(preset.name, &config).unwrap(),
+                preset.api_base.trim_end_matches('/')
+            );
+        }
+        assert!(endpoint("anthropic", &ProviderConfig::default()).is_err());
     }
 
     #[test]
@@ -517,6 +399,16 @@ mod tests {
         config.providers.remove("ollama");
         let result = create_provider(&config, "some-unknown-model", None);
         assert!(result.is_err(), "没有任何配置时应报错");
+    }
+
+    #[test]
+    fn missing_explicit_evolution_provider_identifies_configuration_error() {
+        let mut config = Config::default();
+        config.agents.defaults.evolution_provider = Some("missing-evolution".into());
+        let error = create_evolution_provider(&config).err().unwrap();
+        assert!(error
+            .to_string()
+            .contains("Provider 'missing-evolution' is explicitly configured but not found"));
     }
 
     #[test]

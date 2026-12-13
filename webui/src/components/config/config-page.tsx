@@ -2,12 +2,13 @@ import { useEffect, useState } from 'react';
 import {
   Save, RefreshCw, FlaskConical, Loader2, Globe, Sun, Moon, Monitor,
   ExternalLink, LogOut, ChevronRight, Languages, FileCode, Info, X,
-  ToggleLeft, ToggleRight,
+  ToggleLeft, ToggleRight, Puzzle,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
-import { getConfig, getConfigRaw, updateConfig, updateConfigRaw, testProvider, getHealth, logout, reloadConfig } from '@/lib/api';
+import { getConfig, getConfigRaw, patchConfig, updateConfigRaw, testProvider, getHealth, logout, reloadConfig } from '@/lib/api';
 import { useThemeStore } from '@/lib/store';
 import { useI18nStore, useT, type Locale } from '@/lib/i18n';
+import { PluginSettings } from './plugin-settings';
 
 const INTENT_ROUTER_EXAMPLE = `{
   "agents": {
@@ -47,6 +48,7 @@ function ConfigEditor({ onBack, t }: { onBack: () => void; t: (k: string, p?: Re
   const [testing, setTesting] = useState(false);
   const [message, setMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [editJson, setEditJson] = useState('');
+  const [revision, setRevision] = useState('');
   const [restartNoticeOpen, setRestartNoticeOpen] = useState(false);
 
   function RestartNoticeDialog({
@@ -87,6 +89,7 @@ function ConfigEditor({ onBack, t }: { onBack: () => void; t: (k: string, p?: Re
     try {
       const data = await getConfigRaw();
       setEditJson(data.content);
+      setRevision(data.revision);
     } catch (e: any) {
       setMessage({ type: 'error', text: e.message });
     } finally {
@@ -98,7 +101,8 @@ function ConfigEditor({ onBack, t }: { onBack: () => void; t: (k: string, p?: Re
     setSaving(true);
     setMessage(null);
     try {
-      const result = await updateConfigRaw(editJson);
+      const result = await updateConfigRaw(editJson, revision);
+      setRevision(result.revision);
       setMessage({ type: 'success', text: result.message || t('settings.configSaved') });
       setRestartNoticeOpen(true);
     } catch (e: any) {
@@ -210,7 +214,7 @@ function ConfigEditor({ onBack, t }: { onBack: () => void; t: (k: string, p?: Re
 
 // ── Main Settings page ──
 export function ConfigPage() {
-  const [showEditor, setShowEditor] = useState(false);
+  const [view, setView] = useState<'settings' | 'editor' | 'plugins'>('settings');
   const [version, setVersion] = useState('');
   const [logoutConfirm, setLogoutConfirm] = useState(false);
   const { theme, setTheme } = useThemeStore();
@@ -219,6 +223,7 @@ export function ConfigPage() {
 
   // Network proxy state
   const [proxyEnabled, setProxyEnabled] = useState(false);
+  const [savedNetwork, setSavedNetwork] = useState<unknown>();
   const [proxyUrl, setProxyUrl] = useState('');
   const [noProxy, setNoProxy] = useState('');
   const [proxySaving, setProxySaving] = useState(false);
@@ -226,6 +231,7 @@ export function ConfigPage() {
 
   useEffect(() => {
     getConfig().then((cfg) => {
+      setSavedNetwork(cfg.network ?? null);
       const net = cfg.network || {};
       if (net.proxy) {
         setProxyEnabled(true);
@@ -241,11 +247,11 @@ export function ConfigPage() {
     setProxySaving(true);
     setProxyMsg(null);
     try {
-      const cfg = await getConfig();
       const networkConfig = proxyEnabled && proxyUrl
         ? { proxy: proxyUrl, noProxy: noProxy.split('\n').map(s => s.trim()).filter(Boolean) }
         : {};
-      await updateConfig({ ...cfg, network: networkConfig });
+      const result = await patchConfig({ domain: 'network', previous: savedNetwork, value: networkConfig });
+      setSavedNetwork(result.network);
       try { await reloadConfig(); } catch (_) {}
       setProxyMsg({ type: 'success', text: t('settings.proxySaved') });
     } catch (e: any) {
@@ -260,8 +266,11 @@ export function ConfigPage() {
     getHealth().then((h) => setVersion(h.version)).catch(() => {});
   }, []);
 
-  if (showEditor) {
-    return <ConfigEditor onBack={() => setShowEditor(false)} t={t} />;
+  if (view === 'plugins') {
+    return <PluginSettings onBack={() => setView('settings')} />;
+  }
+  if (view === 'editor') {
+    return <ConfigEditor onBack={() => setView('settings')} t={t} />;
   }
 
   const languages: { value: Locale; label: string }[] = [
@@ -341,6 +350,12 @@ export function ConfigPage() {
               </div>
             </div>
           </section>
+
+          <button onClick={() => setView('plugins')} className="flex w-full items-center gap-3 rounded-xl border border-border bg-card px-5 py-4 text-sm font-medium hover:bg-accent">
+            <Puzzle size={16} />
+            {t('plugins.title')}
+            <ChevronRight size={16} className="ml-auto text-muted-foreground" />
+          </button>
 
           {/* ── Network Proxy ── */}
           <section>
@@ -427,7 +442,7 @@ export function ConfigPage() {
             </h2>
             <div className="bg-card border border-border rounded-xl">
               <button
-                onClick={() => setShowEditor(true)}
+                onClick={() => setView('editor')}
                 className="w-full flex items-center justify-between px-5 py-4 hover:bg-accent/30 transition-colors rounded-xl"
               >
                 <div className="text-left">

@@ -5,7 +5,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-use super::{GhostConfig, ModelEntry, RoutingStrategy};
+use super::{GhostConfig, ModelEntry, PluginSelection, RoutingStrategy};
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -100,6 +100,8 @@ impl Default for LlmRetryPolicy {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentDefaults {
+    #[serde(default, skip_serializing_if = "PluginSelection::is_default")]
+    pub plugins: PluginSelection,
     #[serde(default)]
     pub verification: VerificationConfig,
     #[serde(default = "default_workspace")]
@@ -251,6 +253,7 @@ fn default_max_context_tokens() -> u32 {
 impl Default for AgentDefaults {
     fn default() -> Self {
         Self {
+            plugins: PluginSelection::default(),
             verification: VerificationConfig::default(),
             workspace: default_workspace(),
             model: default_model(),
@@ -293,6 +296,8 @@ pub struct AgentsConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentProfileConfig {
+    #[serde(default, skip_serializing_if = "PluginSelection::is_default")]
+    pub plugins: PluginSelection,
     pub id: String,
     #[serde(default = "default_agent_enabled")]
     pub enabled: bool,
@@ -344,6 +349,7 @@ fn default_agent_enabled() -> bool {
 impl Default for AgentProfileConfig {
     fn default() -> Self {
         Self {
+            plugins: PluginSelection::default(),
             id: String::new(),
             enabled: true,
             name: None,

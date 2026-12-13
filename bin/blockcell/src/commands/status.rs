@@ -1,10 +1,8 @@
 use blockcell_agent::intent::IntentToolResolver;
 use blockcell_channels::account::{channel_configured, listener_labels};
 use blockcell_core::{Config, Paths};
-use std::sync::Arc;
 
-use blockcell_tools::build_tool_registry_with_all_mcp;
-use blockcell_tools::mcp::manager::McpManager;
+use super::{agent_catalog::load_host_tools, plugin_plan::HostPluginPlan};
 
 fn agent_owner_bindings(config: &Config, agent_id: &str) -> Vec<String> {
     let mut owners: Vec<String> = config
@@ -114,14 +112,15 @@ pub async fn run() -> anyhow::Result<()> {
         let provider = &config.providers[name];
         let selected = active_provider == Some(name);
         let marker = if selected { "*" } else { " " };
-        let status =
-            if name == "ollama" && !provider_ready(&config, name, provider.api_key.as_str()) {
-                "not selected"
-            } else if provider_ready(&config, name, provider.api_key.as_str()) {
-                "✓ configured"
-            } else {
-                "✗ no key"
-            };
+        let status = if provider.api_type == blockcell_core::config::ApiType::Ollama
+            && !provider_ready(&config, name)
+        {
+            "not selected"
+        } else if provider_ready(&config, name) {
+            "✓ configured"
+        } else {
+            "✗ no key"
+        };
         println!("{} {:<12} {}", marker, name, status);
     }
 
@@ -129,8 +128,8 @@ pub async fn run() -> anyhow::Result<()> {
     println!();
     if let Some(entry) = pool_primary {
         let name = entry.provider.as_str();
-        if let Some(provider) = config.providers.get(name) {
-            if provider_ready(&config, name, provider.api_key.as_str()) {
+        if config.providers.contains_key(name) {
+            if provider_ready(&config, name) {
                 println!(
                     "Active provider: {} (from modelPool, model: {})",
                     name, entry.model
@@ -148,8 +147,8 @@ pub async fn run() -> anyhow::Result<()> {
             );
         }
     } else if let Some(name) = config.agents.defaults.provider.as_deref() {
-        if let Some(provider) = config.providers.get(name) {
-            if provider_ready(&config, name, provider.api_key.as_str()) {
+        if config.providers.contains_key(name) {
+            if provider_ready(&config, name) {
                 println!("Active provider: {} (from agents.defaults.provider)", name);
             } else {
                 println!(
@@ -189,8 +188,8 @@ pub async fn run() -> anyhow::Result<()> {
                 println!("  agent {} -> {}", agent.id, profile);
             }
 
-            let mcp_manager = Arc::new(McpManager::load(&paths).await?);
-            let registry = build_tool_registry_with_all_mcp(&config, Some(&mcp_manager)).await?;
+            let host_plan = HostPluginPlan::from_config(&config)?;
+            let (_mcp_manager, registry) = load_host_tools(&paths, &host_plan, &config).await?;
             let mcp = blockcell_core::mcp_config::McpResolvedConfig::load_merged(&paths)?;
             match IntentToolResolver::new(&config).validate_with_mcp(&registry, Some(&mcp)) {
                 Ok(_) => println!("  validate:  ✓ tools and MCP config ok"),
@@ -393,21 +392,19 @@ pub async fn run() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn provider_ready(config: &Config, name: &str, api_key: &str) -> bool {
-    // ollama has a built-in default entry, so consider it configured only when
-    // actually selected by modelPool or legacy single-model fields.
-    if name == "ollama" {
-        let in_pool = config
-            .agents
-            .defaults
+fn provider_ready(config: &Config, name: &str) -> bool {
+    let Some(provider) = config.providers.get(name) else {
+        return false;
+    };
+    if provider.api_type == blockcell_core::config::ApiType::Ollama {
+        let defaults = &config.agents.defaults;
+        return defaults
             .model_pool
             .iter()
-            .any(|e| e.provider == "ollama");
-        let selected_by_legacy = config.agents.defaults.provider.as_deref() == Some("ollama")
-            && !config.agents.defaults.model.trim().is_empty();
-        return in_pool || selected_by_legacy;
+            .any(|entry| entry.provider == name)
+            || (defaults.provider.as_deref() == Some(name) && !defaults.model.trim().is_empty());
     }
-    !blockcell_core::config::is_placeholder_api_key(api_key)
+    blockcell_providers::provider_has_credentials(provider)
 }
 
 fn resolved_agent_active_provider_and_model(
@@ -510,15 +507,8 @@ mod tests {
         config.agents.defaults.provider = Some("deepseek".to_string());
         config.agents.defaults.model = "deepseek-chat".to_string();
 
-        let ollama_key = config
-            .providers
-            .get("ollama")
-            .expect("ollama provider should exist")
-            .api_key
-            .clone();
-
-        assert!(!provider_ready(&config, "ollama", &ollama_key));
-        assert!(provider_ready(&config, "deepseek", "sk-test"));
+        assert!(!provider_ready(&config, "ollama"));
+        assert!(provider_ready(&config, "deepseek"));
     }
 
     #[test]
@@ -538,12 +528,6 @@ mod tests {
         config.agents.defaults.provider = Some("ollama".to_string());
         config.agents.defaults.model = "qwen3.6".to_string();
 
-        let ollama_key = config
-            .providers
-            .get("ollama")
-            .expect("ollama provider should exist")
-            .api_key
-            .clone();
-        assert!(provider_ready(&config, "ollama", &ollama_key));
+        assert!(provider_ready(&config, "ollama"));
     }
 }

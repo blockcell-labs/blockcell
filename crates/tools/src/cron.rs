@@ -1,8 +1,9 @@
 use async_trait::async_trait;
-use blockcell_core::file_store::{atomic_write, ExclusiveFileLock};
+use blockcell_core::cron::{
+    CronJob, CronRepository, JobPayload, JobSchedule, ScheduleInput, ScheduleKind,
+};
 use blockcell_core::{Error, Paths, Result};
 use chrono::Utc;
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -30,6 +31,18 @@ fn resolve_skill_payload_kind(paths: &Paths, skill_name: Option<&str>) -> &'stat
     }
 }
 
+fn parse_schedule(
+    params: &Value,
+    now_ms: i64,
+    default_timezone: Option<&str>,
+) -> Result<JobSchedule> {
+    let input = serde_json::from_value::<ScheduleInput>(params.clone())
+        .map_err(|error| Error::Validation(format!("Invalid schedule: {error}")))?;
+    let schedule = input.build(now_ms, default_timezone)?;
+    schedule.validate::<cron::Schedule>(now_ms)?;
+    Ok(schedule)
+}
+
 fn execute_cron_action_with_paths(
     paths: &Paths,
     action: &str,
@@ -39,14 +52,8 @@ fn execute_cron_action_with_paths(
     default_timezone: Option<&str>,
     origin_account_id: Option<&str>,
 ) -> Result<Value> {
-    let _store_lock = if matches!(action, "add" | "remove") {
-        Some(ExclusiveFileLock::acquire(&paths.cron_jobs_lock_file())?)
-    } else {
-        None
-    };
     match action {
         "add" => {
-            let mut store = load_store(paths)?;
             let now_ms = Utc::now().timestamp_millis();
             let name = params.get("name").and_then(|v| v.as_str()).ok_or_else(|| {
                 Error::Validation("Missing or invalid 'name' parameter".to_string())
@@ -62,99 +69,8 @@ fn execute_cron_action_with_paths(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
 
-            let (kind, schedule) = if let Some(delay) =
-                params.get("delay_seconds").and_then(|v| v.as_i64())
-            {
-                if delay <= 0 {
-                    return Err(Error::Validation(
-                        "delay_seconds must be a positive integer".to_string(),
-                    ));
-                }
-                let delay_ms = delay
-                    .checked_mul(1000)
-                    .ok_or_else(|| Error::Validation("delay_seconds is too large".to_string()))?;
-                let at_ms = now_ms.checked_add(delay_ms).ok_or_else(|| {
-                    Error::Validation("delay_seconds produces an invalid timestamp".to_string())
-                })?;
-                (
-                    "at",
-                    json!({
-                        "kind": "at",
-                        "atMs": at_ms
-                    }),
-                )
-            } else if let Some(at_ms) = params.get("at_ms").and_then(|v| v.as_i64()) {
-                // Validate at_ms: detect if it's likely a seconds timestamp (wrong unit)
-                // A milliseconds timestamp for year 2020-2030 should be in range 1577836800000 - 1893456000000
-                // If the value is less than 1e12 (1000000000000), it's likely in seconds, not milliseconds
-                if at_ms > 0 && at_ms < 1_000_000_000_000 {
-                    return Err(Error::Validation(format!(
-                            "at_ms value {} appears to be in seconds, not milliseconds. Multiply by 1000 or use delay_seconds instead.",
-                            at_ms
-                        )));
-                }
-                (
-                    "at",
-                    json!({
-                        "kind": "at",
-                        "atMs": at_ms
-                    }),
-                )
-            } else if let Some(every) = params.get("every_seconds").and_then(|v| v.as_i64()) {
-                if every <= 0 {
-                    return Err(Error::Validation(
-                        "every_seconds must be a positive integer".to_string(),
-                    ));
-                }
-                let every_ms = every
-                    .checked_mul(1000)
-                    .ok_or_else(|| Error::Validation("every_seconds is too large".to_string()))?;
-                let run_immediately = params
-                    .get("run_immediately")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                (
-                    "every",
-                    json!({
-                        "kind": "every",
-                        "everyMs": every_ms,
-                        "runImmediately": run_immediately
-                    }),
-                )
-            } else if let Some(expr) = params.get("cron_expr").and_then(|v| v.as_str()) {
-                // Validate cron expression
-                if expr.parse::<cron::Schedule>().is_err() {
-                    return Err(Error::Validation(format!(
-                            "Invalid cron expression '{}'. Use 6-field format: 'sec min hour day month weekday'",
-                            expr
-                        )));
-                }
-                // Use user-specified tz if provided, otherwise fall back to default_timezone
-                let tz = params
-                    .get("tz")
-                    .and_then(|v| v.as_str())
-                    .or(default_timezone);
-                // Validate timezone if provided
-                if let Some(tz_str) = tz {
-                    if tz_str.parse::<chrono_tz::Tz>().is_err() {
-                        return Err(Error::Validation(format!(
-                                "Invalid timezone '{}'. Use IANA timezone like 'Asia/Shanghai', 'America/New_York'",
-                                tz_str
-                            )));
-                    }
-                }
-                let mut schedule_json = json!({
-                    "kind": "cron",
-                    "expr": expr
-                });
-                if let Some(tz) = tz {
-                    schedule_json["tz"] = json!(tz);
-                }
-                ("cron", schedule_json)
-            } else {
-                return Err(Error::Validation("No schedule specified".to_string()));
-            };
-
+            let schedule = parse_schedule(params, now_ms, default_timezone)?;
+            let kind = schedule.kind.clone();
             let job_id = Uuid::new_v4().to_string();
 
             let mode = params.get("mode").and_then(|v| v.as_str());
@@ -178,61 +94,52 @@ fn execute_cron_action_with_paths(
             };
 
             let deliver = !matches!(origin_channel, "cli" | "cron" | "ghost" | "");
-            let mut payload = json!({
-                "kind": payload_kind,
-                "message": message,
-                "deliver": deliver,
-                "channel": origin_channel,
-                "to": origin_chat_id
-            });
-            if let Some(account_id) = origin_account_id {
-                payload["accountId"] = json!(account_id);
-            }
-            if let Some(kind) = script_kind {
-                payload["scriptKind"] = json!(kind);
-            }
-            if let Some(sn) = skill_name {
-                payload["skillName"] = json!(sn);
-            }
-
-            let job = json!({
-                "id": job_id,
-                "name": name,
-                "enabled": true,
-                "schedule": schedule,
-                "payload": payload,
-                "state": {},
-                "createdAtMs": now_ms,
-                "updatedAtMs": now_ms,
-                "deleteAfterRun": delete_after_run
-            });
-
-            store.jobs.push(job);
-            save_store(paths, &store)?;
+            let job = CronJob {
+                id: job_id.clone(),
+                name: name.into(),
+                enabled: true,
+                schedule,
+                payload: JobPayload {
+                    kind: payload_kind.into(),
+                    message: message.into(),
+                    deliver,
+                    channel: Some(origin_channel.into()),
+                    to: Some(origin_chat_id.into()),
+                    account_id: origin_account_id.map(str::to_owned),
+                    script_kind: script_kind.map(str::to_owned),
+                    skill_name: skill_name.map(str::to_owned),
+                },
+                state: Default::default(),
+                created_at_ms: now_ms,
+                updated_at_ms: now_ms,
+                delete_after_run,
+            };
+            let mut repository = CronRepository::begin(paths)?;
+            repository.upsert::<cron::Schedule>(job)?;
+            repository.persist()?;
 
             let schedule_desc = match kind {
-                "at" => {
+                ScheduleKind::At => {
                     if let Some(delay) = params.get("delay_seconds").and_then(|v| v.as_i64()) {
                         format!("{}秒后执行", delay)
                     } else {
                         "指定时间执行".to_string()
                     }
                 }
-                "every" => {
+                ScheduleKind::Every => {
                     let secs = params
                         .get("every_seconds")
                         .and_then(|v| v.as_i64())
                         .unwrap_or(0);
                     format!("每{}秒执行", secs)
                 }
-                "cron" => {
+                ScheduleKind::Cron => {
                     let expr = params
                         .get("cron_expr")
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
                     format!("cron: {}", expr)
                 }
-                _ => "unknown".to_string(),
             };
 
             // Don't return 'message' to prevent LLM from echoing/simulating the reminder content
@@ -244,17 +151,17 @@ fn execute_cron_action_with_paths(
             }))
         }
         "list" => {
-            let store = load_store(paths)?;
+            let store = CronRepository::read(paths)?;
             let jobs: Vec<Value> = store
                 .jobs
                 .iter()
-                .map(|j| {
+                .map(|job| {
                     json!({
-                        "id": j.get("id").and_then(|v| v.as_str()).unwrap_or(""),
-                        "name": j.get("name").and_then(|v| v.as_str()).unwrap_or(""),
-                        "enabled": j.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false),
-                        "schedule": j.get("schedule"),
-                        "state": j.get("state"),
+                        "id": job.id,
+                        "name": job.name,
+                        "enabled": job.enabled,
+                        "schedule": job.schedule,
+                        "state": job.state,
                     })
                 })
                 .collect();
@@ -265,7 +172,6 @@ fn execute_cron_action_with_paths(
             }))
         }
         "remove" => {
-            let mut store = load_store(paths)?;
             let job_id = params
                 .get("job_id")
                 .and_then(|v| v.as_str())
@@ -273,16 +179,14 @@ fn execute_cron_action_with_paths(
                     Error::Validation("Missing or invalid 'job_id' parameter".to_string())
                 })?;
 
-            let before = store.jobs.len();
-            store.jobs.retain(|j| {
-                let id = j.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                !id.starts_with(job_id)
-            });
-            let removed = before - store.jobs.len();
-
-            if removed > 0 {
-                save_store(paths, &store)?;
-            }
+            let mut repository = CronRepository::begin(paths)?;
+            let removed = if let Some(index) = repository.resolve_prefix(job_id)? {
+                repository.store.jobs.remove(index);
+                repository.persist()?;
+                1
+            } else {
+                0
+            };
 
             Ok(json!({
                 "removed": removed,
@@ -291,41 +195,6 @@ fn execute_cron_action_with_paths(
         }
         _ => Err(Error::Tool(format!("Unknown action: {}", action))),
     }
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct JobStore {
-    version: u32,
-    jobs: Vec<Value>,
-}
-
-impl Default for JobStore {
-    fn default() -> Self {
-        Self {
-            version: 1,
-            jobs: Vec::new(),
-        }
-    }
-}
-
-fn load_store(paths: &Paths) -> Result<JobStore> {
-    let path = paths.cron_jobs_file();
-    if !path.exists() {
-        return Ok(JobStore::default());
-    }
-    let content = std::fs::read_to_string(&path)?;
-    let store: JobStore = serde_json::from_str(&content)?;
-    Ok(store)
-}
-
-fn save_store(paths: &Paths, store: &JobStore) -> Result<()> {
-    let path = paths.cron_jobs_file();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let content = serde_json::to_string_pretty(store)?;
-    atomic_write(&path, content.as_bytes())?;
-    Ok(())
 }
 
 #[async_trait]
@@ -427,16 +296,7 @@ impl Tool for CronTool {
                         "Missing required parameter for add: message".to_string(),
                     ));
                 }
-                let has_schedule = params.get("at_ms").is_some()
-                    || params.get("delay_seconds").is_some()
-                    || params.get("every_seconds").is_some()
-                    || params.get("cron_expr").is_some();
-                if !has_schedule {
-                    return Err(Error::Validation(
-                        "Must specify one of: at_ms, delay_seconds, every_seconds, or cron_expr"
-                            .to_string(),
-                    ));
-                }
+                parse_schedule(params, Utc::now().timestamp_millis(), None)?;
                 let mode = params.get("mode").and_then(|v| v.as_str());
                 match mode {
                     Some("reminder") | Some("script") | Some("agent") | None => {}
@@ -485,7 +345,7 @@ impl Tool for CronTool {
         // 若只用 with_base，自定义 workspace 时 skills_dir() 会指向错误的默认路径，
         // 导致 resolve_skill_payload_kind 误判 Python 技能为 rhai。
         let paths = Paths::with_base_and_workspace(ctx.base.clone(), ctx.workspace.clone());
-        tokio::task::spawn_blocking(move || {
+        blockcell_core::blocking::spawn_blocking(move || {
             execute_cron_action_with_paths(
                 &paths,
                 &action,
@@ -531,12 +391,13 @@ mod tests {
                 skill_file_store: None,
                 session_search: None,
                 outbound_tx: None,
-                spawn_handle: None,
                 capability_registry: None,
                 core_evolution: None,
                 event_emitter: None,
                 channel_contacts_file: None,
+                channel_contacts: None,
                 response_cache: None,
+                tool_results: None,
                 runtime_handle: None,
                 agent_identity: None,
                 skill_mutex: None,
@@ -553,8 +414,8 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            let reloaded = load_store(&paths).unwrap();
-            let payload = &reloaded.jobs.last().unwrap()["payload"];
+            let reloaded = CronRepository::read(&paths).unwrap();
+            let payload = serde_json::to_value(&reloaded.jobs.last().unwrap().payload).unwrap();
             assert_eq!(payload["channel"], "telegram");
             assert_eq!(payload["to"], "same-chat");
             assert_eq!(payload.get("accountId").and_then(Value::as_str), account);
@@ -667,12 +528,8 @@ mod tests {
         );
         assert!(r.is_ok(), "unexpected error: {:?}", r.err());
 
-        let store = load_store(&paths).expect("load cron store");
-        let payload_kind = store.jobs[0]
-            .get("payload")
-            .and_then(|v| v.get("kind"))
-            .and_then(|v| v.as_str());
-        assert_eq!(payload_kind, Some("agent"));
+        let store = CronRepository::read(&paths).expect("load cron store");
+        assert_eq!(store.jobs[0].payload.kind, "agent");
 
         let _ = std::fs::remove_dir_all(paths.base);
     }
@@ -695,6 +552,19 @@ mod tests {
                 "action": "add", "message": "hi", "delay_seconds": 60
             }))
             .is_err());
+    }
+
+    #[test]
+    fn reject_invalid_or_ambiguous_schedule_before_execution() {
+        for fields in [
+            json!({"cron_expr":"bad"}),
+            json!({"delay_seconds":3,"every_seconds":5}),
+            json!({"every_seconds":0}),
+            json!({"at_ms":1700000000}),
+            json!({"delay_seconds":3,"run_immediately":true}),
+        ] {
+            assert!(parse_schedule(&fields, Utc::now().timestamp_millis(), None).is_err());
+        }
     }
 
     #[test]
@@ -767,11 +637,8 @@ mod tests {
         );
 
         // Verify the job was saved with user-specified timezone, not default
-        let store = load_store(&paths).expect("load cron store");
-        let saved_tz = store.jobs[0]
-            .get("schedule")
-            .and_then(|s| s.get("tz"))
-            .and_then(|v| v.as_str());
+        let store = CronRepository::read(&paths).expect("load cron store");
+        let saved_tz = store.jobs[0].schedule.tz.as_deref();
         assert_eq!(
             saved_tz,
             Some("America/New_York"),
@@ -874,11 +741,8 @@ mod tests {
         );
 
         // Verify the job was saved with correct timezone from default_timezone
-        let store = load_store(&paths).expect("load cron store");
-        let saved_tz = store.jobs[0]
-            .get("schedule")
-            .and_then(|s| s.get("tz"))
-            .and_then(|v| v.as_str());
+        let store = CronRepository::read(&paths).expect("load cron store");
+        let saved_tz = store.jobs[0].schedule.tz.as_deref();
         assert_eq!(saved_tz, Some("Asia/Shanghai"));
         let _ = std::fs::remove_dir_all(paths.base);
     }
@@ -903,12 +767,8 @@ mod tests {
         assert!(r.is_ok(), "Should accept run_immediately: {:?}", r.err());
 
         // Verify the job was saved with run_immediately
-        let store = load_store(&paths).expect("load cron store");
-        let run_immediately = store.jobs[0]
-            .get("schedule")
-            .and_then(|s| s.get("runImmediately"))
-            .and_then(|v| v.as_bool());
-        assert_eq!(run_immediately, Some(true));
+        let store = CronRepository::read(&paths).expect("load cron store");
+        assert!(store.jobs[0].schedule.run_immediately);
         let _ = std::fs::remove_dir_all(paths.base);
     }
 
@@ -919,7 +779,7 @@ mod tests {
         let path = paths.cron_jobs_file();
         std::fs::write(&path, "{partial json").expect("write invalid store");
 
-        let result = load_store(&paths);
+        let result = CronRepository::read(&paths);
 
         assert!(result.is_err(), "invalid JSON must be reported");
         assert_eq!(

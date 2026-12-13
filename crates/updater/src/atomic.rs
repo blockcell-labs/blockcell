@@ -1,3 +1,4 @@
+use blockcell_core::file_store::ExclusiveFileLock;
 use blockcell_core::{Error, Result};
 use chrono::Timelike;
 use std::path::{Path, PathBuf};
@@ -12,6 +13,24 @@ pub struct AtomicSwitcher {
     install_dir: PathBuf,
     current_binary: PathBuf,
     backup_dir: PathBuf,
+}
+
+pub(crate) struct PendingSwitch<'a> {
+    switcher: &'a AtomicSwitcher,
+    backup: PathBuf,
+    _lock: ExclusiveFileLock,
+}
+
+impl PendingSwitch<'_> {
+    pub(crate) fn restore(self) -> Result<()> {
+        self.switcher.restore_backup(&self.backup)
+    }
+
+    pub(crate) fn commit(self) {
+        if let Err(error) = self.switcher.cleanup_old_backups(5) {
+            warn!(%error, "Update installed; backup cleanup failed");
+        }
+    }
 }
 
 impl AtomicSwitcher {
@@ -39,8 +58,29 @@ impl AtomicSwitcher {
 
     /// 原子切换到新版本
     pub async fn switch_to_new(&self, new_binary: &Path, version: &str) -> Result<()> {
+        self.begin_switch(new_binary, version, None)?.commit();
+        Ok(())
+    }
+
+    fn lock_installation(&self) -> Result<ExclusiveFileLock> {
+        let path = self.install_dir.join(".blockcell-update.lock");
+        ExclusiveFileLock::try_acquire(&path).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::WouldBlock {
+                Error::Other("Another update or rollback is already running".to_string())
+            } else {
+                error.into()
+            }
+        })
+    }
+
+    pub(crate) fn begin_switch(
+        &self,
+        new_binary: &Path,
+        version: &str,
+        digest: Option<&str>,
+    ) -> Result<PendingSwitch<'_>> {
         info!(version = %version, "Starting atomic switch");
-        let _lock = UpdateLock::acquire(self.install_dir.join(".blockcell-update.lock"))?;
+        let _lock = self.lock_installation()?;
 
         // 在产生备份之前先拒绝明显无效的更新文件。
         self.verify_binary(new_binary)?;
@@ -56,34 +96,39 @@ impl AtomicSwitcher {
             unique_timestamp()
         ));
 
-        if current_binary.exists() {
-            copy_file_durable(&current_binary, &backup_path)?;
-            info!(backup = %backup_path.display(), "Current version backed up");
+        if !current_binary.is_file() || current_binary.metadata()?.len() == 0 {
+            return Err(Error::Validation(
+                "Cannot update without a recoverable current binary".into(),
+            ));
         }
+        publish_backup(&current_binary, &backup_path)?;
+        info!(backup = %backup_path.display(), "Current version backed up");
 
         // 3. 在目标目录创建唯一临时文件并原子替换。
-        replace_from_source(new_binary, &current_binary)?;
+        replace_from_source(new_binary, &current_binary, digest)?;
         info!("Binary replaced atomically");
-
-        // 6. 验证替换成功
-        if !current_binary.exists() {
-            return Err(Error::Other("Binary replacement failed".to_string()));
-        }
-
-        // 7. 清理旧备份（保留最近 N 个）
-        self.cleanup_old_backups(5)?;
-
-        info!("Atomic switch completed successfully");
-        Ok(())
+        Ok(PendingSwitch {
+            switcher: self,
+            backup: backup_path,
+            _lock,
+        })
     }
 
     /// 回滚到上一个版本
     pub async fn rollback(&self, version: Option<&str>) -> Result<()> {
         warn!("Rolling back to previous version");
-        let _lock = UpdateLock::acquire(self.install_dir.join(".blockcell-update.lock"))?;
+        let _lock = self.lock_installation()?;
 
         // 1. 找到最新的备份
         let latest_backup = self.find_backup(version)?;
+        self.restore_backup(&latest_backup)
+    }
+
+    fn restore_backup(&self, latest_backup: &Path) -> Result<()> {
+        let metadata = std::fs::symlink_metadata(latest_backup)?;
+        if !metadata.is_file() || metadata.len() == 0 {
+            return Err(Error::Validation("Invalid rollback backup".into()));
+        }
 
         // 2. 获取当前二进制路径
         let current_binary = self.get_current_binary_path()?;
@@ -93,11 +138,11 @@ impl AtomicSwitcher {
             .backup_dir
             .join(format!("blockcell-failed-{}", unique_timestamp()));
         if current_binary.exists() {
-            copy_file_durable(&current_binary, &failed_backup)?;
+            publish_backup(&current_binary, &failed_backup)?;
         }
 
         // 4. 恢复备份
-        replace_from_source(&latest_backup, &current_binary)?;
+        replace_from_source(latest_backup, &current_binary, None)?;
 
         info!(backup = %latest_backup.display(), "Rolled back successfully");
         Ok(())
@@ -172,9 +217,8 @@ impl AtomicSwitcher {
         let mut backups: Vec<_> = std::fs::read_dir(&self.backup_dir)?
             .filter_map(|e| e.ok())
             .filter(|e| {
-                let name = e.file_name();
-                let name = name.to_string_lossy();
-                name.starts_with("blockcell-") && !name.contains("-failed-")
+                e.file_type().is_ok_and(|kind| kind.is_file())
+                    && backup_version(&e.file_name().to_string_lossy()).is_some()
             })
             .collect();
 
@@ -191,12 +235,8 @@ impl AtomicSwitcher {
         let mut backups = self.list_backups_sorted()?;
 
         if let Some(version) = version {
-            let expected_prefix = format!("blockcell-{}-", version);
             backups.retain(|entry| {
-                entry
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with(&expected_prefix)
+                backup_version(&entry.file_name().to_string_lossy()) == Some(version)
             });
         }
 
@@ -207,7 +247,13 @@ impl AtomicSwitcher {
             }));
         }
 
-        Ok(backups.last().unwrap().path())
+        let path = backups.last().unwrap().path();
+        if std::fs::metadata(&path)?.len() == 0 {
+            return Err(Error::Validation(
+                "Refusing to restore an empty backup".into(),
+            ));
+        }
+        Ok(path)
     }
 
     fn cleanup_old_backups(&self, keep_count: usize) -> Result<()> {
@@ -230,98 +276,11 @@ impl AtomicSwitcher {
     }
 }
 
-struct UpdateLock {
-    path: PathBuf,
-}
-
-impl UpdateLock {
-    fn acquire(path: PathBuf) -> Result<Self> {
-        match Self::create(&path) {
-            Ok(()) => return Ok(Self { path }),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error.into()),
-        }
-
-        if !lock_owner_is_stale(&path)? {
-            return Err(Error::Other(
-                "Another update or rollback is already running".to_string(),
-            ));
-        }
-
-        std::fs::remove_file(&path)?;
-        Self::create(&path).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::AlreadyExists {
-                Error::Other("Another update or rollback is already running".to_string())
-            } else {
-                error.into()
-            }
-        })?;
-        Ok(Self { path })
-    }
-
-    fn create(path: &Path) -> std::io::Result<()> {
-        use std::io::Write;
-
-        let mut file = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(path)?;
-        writeln!(file, "{}", std::process::id())?;
-        file.sync_all()?;
-        Ok(())
-    }
-}
-
-fn lock_owner_is_stale(path: &Path) -> Result<bool> {
-    let contents = std::fs::read_to_string(path)?;
-    let pid = match contents.trim().parse::<u32>() {
-        Ok(pid) if pid > 0 => pid,
-        _ => return Ok(false),
-    };
-    Ok(!process_is_alive(pid))
-}
-
-#[cfg(unix)]
-fn process_is_alive(pid: u32) -> bool {
-    if pid > libc::pid_t::MAX as u32 {
-        return false;
-    }
-    // SAFETY: signal 0 does not deliver a signal; it only checks whether the PID exists
-    // and whether the caller may signal it.
-    let result = unsafe { libc::kill(pid as libc::pid_t, 0) };
-    result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-}
-
-#[cfg(windows)]
-fn process_is_alive(pid: u32) -> bool {
-    use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
-    use windows_sys::Win32::System::Threading::{
-        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
-
-    // SAFETY: the handle is checked for null, queried without mutation, and always closed.
-    unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if handle.is_null() {
-            return false;
-        }
-        let mut exit_code = 0;
-        let alive =
-            GetExitCodeProcess(handle, &mut exit_code) != 0 && exit_code == STILL_ACTIVE as u32;
-        CloseHandle(handle);
-        alive
-    }
-}
-
-#[cfg(not(any(unix, windows)))]
-fn process_is_alive(_pid: u32) -> bool {
-    true
-}
-
-impl Drop for UpdateLock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
+fn backup_version(name: &str) -> Option<&str> {
+    let (version, timestamp) = name.strip_prefix("blockcell-")?.rsplit_once('-')?;
+    semver::Version::parse(version).ok()?;
+    timestamp.parse::<u128>().ok()?;
+    Some(version)
 }
 
 fn unique_timestamp() -> u128 {
@@ -354,15 +313,28 @@ fn copy_file_durable(source: &Path, destination: &Path) -> Result<()> {
         .write(true)
         .open(destination)?;
     std::io::copy(&mut source_file, &mut destination_file)?;
+    destination_file.set_permissions(source_file.metadata()?.permissions())?;
     destination_file.sync_all()?;
-    std::fs::set_permissions(destination, std::fs::metadata(source)?.permissions())?;
     Ok(())
 }
 
-fn replace_from_source(source: &Path, target: &Path) -> Result<()> {
+fn publish_backup(source: &Path, target: &Path) -> Result<()> {
+    let temp = unique_replacement_temp_path(target);
+    let result = copy_file_durable(source, &temp).and_then(|_| {
+        std::fs::hard_link(&temp, target)?;
+        Ok(())
+    });
+    let _ = std::fs::remove_file(temp);
+    result
+}
+
+fn replace_from_source(source: &Path, target: &Path, digest: Option<&str>) -> Result<()> {
     let temp_path = unique_replacement_temp_path(target);
     let result = (|| {
         copy_file_durable(source, &temp_path)?;
+        if let Some(expected) = digest {
+            crate::verification::Sha256Verifier::verify_file(&temp_path, expected)?;
+        }
         replace_file_atomic(&temp_path, target)
     })();
     if result.is_err() {
@@ -482,6 +454,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rollback_does_not_match_prereleases_or_unrelated_backup_files() {
+        let temp = TempDir::new().unwrap();
+        let current = temp.path().join("blockcell");
+        std::fs::write(&current, b"current").unwrap();
+        let switcher = AtomicSwitcher::for_binary(current.clone());
+        std::fs::create_dir_all(&switcher.backup_dir).unwrap();
+        let unrelated = switcher.backup_dir.join("blockcell-user-data");
+        std::fs::write(&unrelated, b"user data").unwrap();
+        let prerelease = switcher.backup_dir.join("blockcell-1.0.0-rc.1-101");
+        std::fs::write(&prerelease, b"preview").unwrap();
+        assert!(switcher.rollback(Some("1.0.0")).await.is_err());
+        assert_eq!(std::fs::read(current).unwrap(), b"current");
+        switcher.cleanup_old_backups(0).unwrap();
+        assert_eq!(std::fs::read(unrelated).unwrap(), b"user data");
+        assert!(!prerelease.exists());
+    }
+
+    #[tokio::test]
+    async fn rollback_rejects_empty_backups_without_replacing_current() {
+        let temp = TempDir::new().unwrap();
+        let current = temp.path().join("blockcell");
+        std::fs::write(&current, b"current").unwrap();
+        let switcher = AtomicSwitcher::for_binary(current.clone());
+        std::fs::create_dir_all(&switcher.backup_dir).unwrap();
+        std::fs::write(switcher.backup_dir.join("blockcell-1.0.0-100"), b"").unwrap();
+        assert!(switcher.rollback(None).await.is_err());
+        assert_eq!(std::fs::read(current).unwrap(), b"current");
+    }
+
+    #[tokio::test]
     async fn rollback_restores_requested_version_atomically() {
         let temp = TempDir::new().unwrap();
         let current = temp.path().join("blockcell-test");
@@ -528,19 +530,17 @@ mod tests {
     }
 
     #[test]
-    fn stale_update_lock_is_recovered_but_live_lock_is_preserved() {
+    fn installation_lock_uses_os_ownership_and_keeps_a_stable_file() {
         let temp = TempDir::new().unwrap();
-        let path = temp.path().join("update.lock");
-        std::fs::write(&path, format!("{}\n", u32::MAX)).unwrap();
-
-        let recovered = UpdateLock::acquire(path.clone()).unwrap();
-        drop(recovered);
-
-        std::fs::write(&path, format!("{}\n", std::process::id())).unwrap();
-        let error = match UpdateLock::acquire(path) {
-            Ok(_) => panic!("live update lock must not be replaced"),
-            Err(error) => error,
-        };
-        assert!(error.to_string().contains("already running"), "{error}");
+        let switcher = AtomicSwitcher::new(temp.path().to_owned());
+        let path = temp.path().join(".blockcell-update.lock");
+        for contents in [String::new(), std::process::id().to_string()] {
+            std::fs::write(&path, contents).unwrap();
+            let held = switcher.lock_installation().unwrap();
+            assert!(switcher.lock_installation().is_err());
+            drop(held);
+            assert!(path.is_file());
+            assert!(switcher.lock_installation().is_ok());
+        }
     }
 }

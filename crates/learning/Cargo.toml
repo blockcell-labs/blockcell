@@ -1,0 +1,19 @@
+[package]
+name = "blockcell-learning"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+blockcell-core = { path = "../core" }
+blockcell-runtime-api = { path = "../runtime-api" }
+blockcell-memory = { path = "../memory" }
+blockcell-model-api = { path = "../model-api" }
+blockcell-tool-api = { path = "../tool-api" }
+tokio = { workspace = true }
+serde_json = { workspace = true }
+uuid = { workspace = true }
+serde = { workspace = true }
+tracing = { workspace = true }

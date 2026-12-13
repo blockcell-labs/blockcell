@@ -19,7 +19,7 @@ const PATH_ARG_KEYS: &[&str] = &[
     "working_dir",
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolPolicyDecision {
     Allow,
@@ -121,9 +121,46 @@ pub struct ToolPolicy {
     pub from_file: bool,
 }
 
+pub fn effective_tool_name<'a>(name: &'a str, args: &serde_json::Value) -> Option<&'a str> {
+    if name != "shell" {
+        return Some(name);
+    }
+    match args
+        .get("action")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("run")
+    {
+        "run" => Some("shell_run"),
+        "poll" => Some("shell_poll"),
+        "write_stdin" => Some("shell_input"),
+        "close" => Some("shell_close"),
+        _ => None,
+    }
+}
+
+pub fn invocation_names<'a>(
+    name: &'a str,
+    args: &serde_json::Value,
+) -> impl Iterator<Item = &'a str> {
+    let shell = matches!(
+        name,
+        "shell" | "shell_run" | "shell_poll" | "shell_input" | "shell_close"
+    );
+    let action = if shell && (name == "shell" || args.get("action").is_some()) {
+        effective_tool_name("shell", args).filter(|action| *action != name)
+    } else {
+        None
+    };
+    std::iter::once(name)
+        .chain((shell && name != "shell").then_some("shell"))
+        .chain(action)
+}
+
 impl ToolPolicy {
     pub fn load(policy_file: &Path) -> Self {
-        if !policy_file.exists() {
+        if std::fs::symlink_metadata(policy_file)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        {
             info!(
                 path = %policy_file.display(),
                 "Tool policy file not found; using permissive defaults"
@@ -133,14 +170,6 @@ impl ToolPolicy {
 
         match std::fs::read_to_string(policy_file) {
             Ok(content) => match serde_yaml::from_str::<ToolPolicyConfig>(&content) {
-                Ok(config) if config.version != 1 => {
-                    warn!(
-                        path = %policy_file.display(),
-                        version = config.version,
-                        "Unsupported tool policy version; denying all tool calls"
-                    );
-                    Self::fail_closed(true)
-                }
                 Ok(config) => Self::compile(config, true),
                 Err(e) => {
                     warn!(
@@ -185,6 +214,13 @@ impl ToolPolicy {
     }
 
     fn compile(config: ToolPolicyConfig, from_file: bool) -> Self {
+        if config.version != 1 {
+            warn!(
+                version = config.version,
+                "Unsupported tool policy version; denying all tool calls"
+            );
+            return Self::fail_closed(from_file);
+        }
         let mut compiled = Vec::new();
         let mut invalid = false;
         for rule in &config.rules {
@@ -317,6 +353,19 @@ impl ToolPolicy {
     }
 
     pub fn evaluate(&self, ctx: &ToolCallContext<'_>) -> PolicyEvalResult {
+        invocation_names(ctx.tool_name, ctx.tool_args)
+            .map(|tool_name| self.evaluate_name(&ToolCallContext { tool_name, ..*ctx }))
+            .reduce(|current, next| {
+                if next.decision > current.decision {
+                    next
+                } else {
+                    current
+                }
+            })
+            .expect("invocation always includes the requested name")
+    }
+
+    fn evaluate_name(&self, ctx: &ToolCallContext<'_>) -> PolicyEvalResult {
         // Deny outranks Ask, which outranks Allow: a broad `allow` rule can never
         // shadow a more specific `deny` no matter where it is declared (the classic
         // first-match-wins pitfall). Within one decision the first declared

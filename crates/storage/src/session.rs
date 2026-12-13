@@ -6,7 +6,7 @@ use serde_json::Value;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
-use tracing::{debug, warn};
+use tracing::debug;
 
 static SESSION_WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -59,10 +59,12 @@ fn replace_session_file(
 
 fn write_session_bytes_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     let temp_path = session_temp_path(path);
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let file = options.open(&temp_path)?;
     let result = (|| {
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        let file = options.open(&temp_path)?;
         if let Ok(metadata) = std::fs::metadata(path) {
             std::fs::set_permissions(&temp_path, metadata.permissions())?;
         }
@@ -110,6 +112,31 @@ pub struct SessionStore {
 impl SessionStore {
     pub fn new(paths: Paths) -> Self {
         Self { paths }
+    }
+
+    pub fn list_session_keys(&self) -> Result<Vec<String>> {
+        let entries = match std::fs::read_dir(self.paths.sessions_dir()) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        let mut keys = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|value| value.to_str()) != Some("jsonl") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|value| value.to_str()) else {
+                continue;
+            };
+            let id = blockcell_core::session_id_from_file_stem(stem);
+            if let Ok(key) = blockcell_core::resolve_session_key_from_id(&id, [stem]) {
+                keys.push(key);
+            }
+        }
+        keys.sort();
+        keys.dedup();
+        Ok(keys)
     }
 
     pub fn load(&self, session_key: &str) -> Result<Vec<ChatMessage>> {
@@ -315,64 +342,45 @@ impl SessionStore {
         }
         let _lock = lock_exclusive(&path)?;
 
-        // 使用 create_new 原子性地判断文件是否为首次创建，消除 TOCTOU 竞态
-        let is_new = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .map(|mut f| {
-                let now = chrono::Utc::now().to_rfc3339();
-                let metadata = SessionLine::Metadata {
+        let content = match std::fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(error) => return Err(error.into()),
+        };
+        let now = chrono::Utc::now().to_rfc3339();
+        let mut bytes = Vec::with_capacity(content.len() + 256);
+        let mut offset = 0;
+        for line in content.split_inclusive('\n') {
+            if let Ok(mut value) = serde_json::from_str::<Value>(line) {
+                if value.get("_type").and_then(Value::as_str) == Some("metadata") {
+                    value["updated_at"] = Value::String(now.clone());
+                    bytes.extend_from_slice(&content.as_bytes()[..offset]);
+                    serde_json::to_writer(&mut bytes, &value)?;
+                    bytes.push(b'\n');
+                    bytes.extend_from_slice(&content.as_bytes()[offset + line.len()..]);
+                    break;
+                }
+            }
+            offset += line.len();
+        }
+        if bytes.is_empty() {
+            serde_json::to_writer(
+                &mut bytes,
+                &SessionLine::Metadata {
                     created_at: now.clone(),
                     updated_at: now,
-                    metadata: serde_json::Value::Object(serde_json::Map::new()),
-                };
-                // 写入 metadata 行；若失败忽略（后续 append 仍可工作）
-                let _ = writeln!(
-                    f,
-                    "{}",
-                    serde_json::to_string(&metadata).unwrap_or_default()
-                );
-                true
-            })
-            .unwrap_or(false);
-        let _ = is_new; // 仅用于首次写入 metadata，无需后续使用
-
-        // Append message
-        let mut file = OpenOptions::new().append(true).open(&path)?;
-        writeln!(file, "{}", serde_json::to_string(message)?)?;
-        drop(file);
-
-        // 刷新 metadata 行的 updated_at：Layer-2 时间压缩把它当作"最后活跃时间"，
-        // 仅追加消息而不更新会导致会话被误判长期空闲。
-        self.touch_metadata_updated_at(&path)?;
-
-        Ok(())
-    }
-
-    fn touch_metadata_updated_at(&self, path: &std::path::Path) -> Result<()> {
-        let content = std::fs::read_to_string(path)?;
-        let mut lines: Vec<String> = content.lines().map(str::to_string).collect();
-        let now = chrono::Utc::now().to_rfc3339();
-        for line in &mut lines {
-            if let Ok(SessionLine::Metadata {
-                created_at,
-                metadata,
-                ..
-            }) = serde_json::from_str::<SessionLine>(line)
-            {
-                let updated = SessionLine::Metadata {
-                    created_at,
-                    updated_at: now,
-                    metadata,
-                };
-                *line = serde_json::to_string(&updated)?;
-                break;
-            }
+                    metadata: serde_json::json!({}),
+                },
+            )?;
+            bytes.push(b'\n');
+            bytes.extend_from_slice(content.as_bytes());
         }
-        let mut bytes = lines.join("\n").into_bytes();
+        if !bytes.ends_with(b"\n") {
+            bytes.push(b'\n');
+        }
+        serde_json::to_writer(&mut bytes, message)?;
         bytes.push(b'\n');
-        write_session_bytes_atomically(path, &bytes)?;
+        write_session_bytes_atomically(&path, &bytes)?;
         Ok(())
     }
 
@@ -406,31 +414,20 @@ impl SessionStore {
     pub fn clear(&self, session_key: &str) -> Result<bool> {
         let path = self.paths.session_file(session_key);
         let _lock = lock_exclusive(&path)?;
-        // 同步删除 sidecar marker 文件，避免会话清理后同 key 复用时 marker 残留
-        let marker_path = path.with_extension("dream_counted");
-        if marker_path.exists() {
-            let _ = std::fs::remove_file(&marker_path);
-        }
-
         // 持事件日志自身的锁删除，避免与并发追加交错。
         // 不删除锁文件：锁文件是长期存在的同步锚点，unlink 会让新的加锁者创建新 inode
         // 并立即获得锁，从而绕过仍持有旧 inode 的调用方，破坏互斥
         // （详见 file_lock::lock_path_for 的说明）。
         let events_path = self.paths.session_events_file(session_key);
-        if events_path.exists() {
-            let _events_lock = lock_exclusive(&events_path)?;
-            if let Err(error) = std::fs::remove_file(&events_path) {
-                warn!(path = %events_path.display(), error = %error, "Failed to delete session event log");
-            }
-        }
-
-        let mut deleted = false;
-        if path.exists() {
-            std::fs::remove_file(&path)?;
-            debug!(session_key = %session_key, path = %path.display(), "Session file deleted");
-            deleted = true;
-        }
-        Ok(deleted)
+        let _events_lock = lock_exclusive(&events_path)?;
+        let remove = |target: &std::path::Path| match std::fs::remove_file(target) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        };
+        remove(&events_path)?;
+        remove(&path.with_extension("dream_counted"))?;
+        Ok(remove(&path)?)
     }
 
     /// 原子标记会话已被 Dream 计数，使用独立 marker 文件 + create_new 实现并发安全。
@@ -444,6 +441,9 @@ impl SessionStore {
     /// 首次遇到旧会话时，检测 metadata 中的标记，自动创建 sidecar 并返回 false（不重复计数）。
     pub fn mark_dream_counted(&self, session_key: &str) -> bool {
         let path = self.paths.session_file(session_key);
+        let Ok(_lock) = lock_exclusive(&path) else {
+            return false;
+        };
         let marker_path = path.with_extension("dream_counted");
 
         if let Some(parent) = marker_path.parent() {
@@ -557,6 +557,59 @@ impl SessionStore {
     }
 }
 
+// Delegate to the inherent methods so file locks, marker lifecycle and atomic
+// replacement remain owned by the existing storage implementation.
+impl blockcell_runtime_api::session::SessionStoreOps for SessionStore {
+    fn list_session_keys(&self) -> Result<Vec<String>> {
+        SessionStore::list_session_keys(self)
+    }
+
+    fn load(&self, session_key: &str) -> Result<Vec<ChatMessage>> {
+        SessionStore::load(self, session_key)
+    }
+
+    fn load_timestamps(&self, session_key: &str) -> Result<(Option<String>, Option<String>)> {
+        SessionStore::load_timestamps(self, session_key)
+    }
+
+    fn load_metadata(&self, session_key: &str) -> Result<Value> {
+        SessionStore::load_metadata(self, session_key)
+    }
+
+    fn save(&self, session_key: &str, messages: &[ChatMessage]) -> Result<()> {
+        SessionStore::save(self, session_key, messages)
+    }
+
+    fn save_with_metadata(
+        &self,
+        session_key: &str,
+        messages: &[ChatMessage],
+        metadata: &Value,
+    ) -> Result<()> {
+        SessionStore::save_with_metadata(self, session_key, messages, metadata)
+    }
+
+    fn append(&self, session_key: &str, message: &ChatMessage) -> Result<()> {
+        SessionStore::append(self, session_key, message)
+    }
+
+    fn clear(&self, session_key: &str) -> Result<bool> {
+        SessionStore::clear(self, session_key)
+    }
+
+    fn mark_dream_counted(&self, session_key: &str) -> bool {
+        SessionStore::mark_dream_counted(self, session_key)
+    }
+
+    fn clear_dream_counted_marker(&self, session_key: &str) {
+        SessionStore::clear_dream_counted_marker(self, session_key)
+    }
+
+    fn set_session_name_if_new(&self, session_key: &str, content: &str) -> Option<String> {
+        SessionStore::set_session_name_if_new(self, session_key, content)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -571,6 +624,52 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         let paths = Paths::with_base(dir.path().to_path_buf());
         (SessionStore::new(paths), dir)
+    }
+
+    #[test]
+    fn failed_append_preserves_invalid_history() {
+        let (store, _dir) = test_store();
+        store.save("key", &[]).unwrap();
+        let path = store.paths.session_file("key");
+        std::fs::write(&path, [0xff]).unwrap();
+        assert!(store.append("key", &ChatMessage::user("new")).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), [0xff]);
+    }
+
+    #[test]
+    fn append_repairs_missing_line_break_and_preserves_metadata_extensions() {
+        let (store, _dir) = test_store();
+        store.save("key", &[]).unwrap();
+        let path = store.paths.session_file("key");
+        let header = json!({"_type":"metadata","created_at":"start","updated_at":"old","extra":42});
+        let message = serde_json::to_string(&ChatMessage::user("first")).unwrap();
+        std::fs::write(&path, format!("{header}\n{message}")).unwrap();
+        store.append("key", &ChatMessage::user("next")).unwrap();
+        assert_eq!(store.load("key").unwrap().len(), 2);
+        let raw = std::fs::read_to_string(path).unwrap();
+        let header: Value = serde_json::from_str(raw.lines().next().unwrap()).unwrap();
+        assert_eq!(header["extra"], 42);
+        assert_eq!(header["created_at"], "start");
+        assert_ne!(header["updated_at"], "old");
+    }
+
+    #[test]
+    fn clear_fails_before_deleting_history_when_event_cleanup_fails() {
+        let (store, _dir) = test_store();
+        store.append("key", &ChatMessage::user("keep")).unwrap();
+        std::fs::create_dir_all(store.paths.session_events_file("key")).unwrap();
+        assert!(store.clear("key").is_err());
+        assert_eq!(store.load("key").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn same_session_key_is_isolated_across_agents() {
+        let (store, _dir) = test_store();
+        let other = SessionStore::new(store.paths.for_agent("ops"));
+        store.append("key", &ChatMessage::user("original")).unwrap();
+        other.append("key", &ChatMessage::user("other")).unwrap();
+        assert!(other.clear("key").unwrap());
+        assert_eq!(store.load("key").unwrap()[0].content, json!("original"));
     }
 
     #[test]

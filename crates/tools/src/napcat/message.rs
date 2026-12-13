@@ -67,11 +67,10 @@ impl Tool for NapcatDeleteMsgTool {
         check_channel(&ctx)?;
 
         let message_id = params.get("message_id").and_then(|v| v.as_i64()).unwrap();
-        let account_id = resolve_account_id(&ctx, &params);
+        let account_id = resolve_account_id(&ctx, &params)?;
 
         let request = ApiRequest::delete_msg(message_id, None);
-        let response =
-            call_api(&ctx.config.channels.napcat, account_id.as_deref(), request).await?;
+        let response = call_api(&ctx.config, account_id.as_deref(), request).await?;
 
         if !response.is_success() {
             return Err(Error::Tool(format!(
@@ -135,11 +134,10 @@ impl Tool for NapcatGetMsgTool {
         check_channel(&ctx)?;
 
         let message_id = params.get("message_id").and_then(|v| v.as_i64()).unwrap();
-        let account_id = resolve_account_id(&ctx, &params);
+        let account_id = resolve_account_id(&ctx, &params)?;
 
         let request = ApiRequest::get_msg(message_id, None);
-        let response =
-            call_api(&ctx.config.channels.napcat, account_id.as_deref(), request).await?;
+        let response = call_api(&ctx.config, account_id.as_deref(), request).await?;
 
         if !response.is_success() {
             return Err(Error::Tool(format!(
@@ -215,11 +213,10 @@ impl Tool for NapcatSetFriendAddRequestTool {
         let flag = params.get("flag").and_then(|v| v.as_str()).unwrap();
         let approve = params.get("approve").and_then(|v| v.as_bool()).unwrap();
         let remark = params.get("remark").and_then(|v| v.as_str());
-        let account_id = resolve_account_id(&ctx, &params);
+        let account_id = resolve_account_id(&ctx, &params)?;
 
         let request = ApiRequest::set_friend_add_request(flag, approve, remark, None);
-        let response =
-            call_api(&ctx.config.channels.napcat, account_id.as_deref(), request).await?;
+        let response = call_api(&ctx.config, account_id.as_deref(), request).await?;
 
         if !response.is_success() {
             return Err(Error::Tool(format!(
@@ -307,11 +304,10 @@ impl Tool for NapcatSetGroupAddRequestTool {
         let sub_type = params.get("sub_type").and_then(|v| v.as_str()).unwrap();
         let approve = params.get("approve").and_then(|v| v.as_bool()).unwrap();
         let reason = params.get("reason").and_then(|v| v.as_str());
-        let account_id = resolve_account_id(&ctx, &params);
+        let account_id = resolve_account_id(&ctx, &params)?;
 
         let request = ApiRequest::set_group_add_request(flag, sub_type, approve, reason, None);
-        let response =
-            call_api(&ctx.config.channels.napcat, account_id.as_deref(), request).await?;
+        let response = call_api(&ctx.config, account_id.as_deref(), request).await?;
 
         if !response.is_success() {
             return Err(Error::Tool(format!(
@@ -376,11 +372,10 @@ impl Tool for NapcatGetCookiesTool {
         check_channel(&ctx)?;
 
         let domain = params.get("domain").and_then(|v| v.as_str()).unwrap();
-        let account_id = resolve_account_id(&ctx, &params);
+        let account_id = resolve_account_id(&ctx, &params)?;
 
         let request = ApiRequest::get_cookies(domain, None);
-        let response =
-            call_api(&ctx.config.channels.napcat, account_id.as_deref(), request).await?;
+        let response = call_api(&ctx.config, account_id.as_deref(), request).await?;
 
         if !response.is_success() {
             return Err(Error::Tool(format!(
@@ -433,11 +428,10 @@ impl Tool for NapcatGetCsrfTokenTool {
     async fn execute(&self, ctx: ToolContext, params: Value) -> Result<Value> {
         check_channel(&ctx)?;
 
-        let account_id = resolve_account_id(&ctx, &params);
+        let account_id = resolve_account_id(&ctx, &params)?;
 
         let request = ApiRequest::get_csrf_token(None);
-        let response =
-            call_api(&ctx.config.channels.napcat, account_id.as_deref(), request).await?;
+        let response = call_api(&ctx.config, account_id.as_deref(), request).await?;
 
         if !response.is_success() {
             return Err(Error::Tool(format!(
@@ -455,10 +449,18 @@ impl Tool for NapcatGetCsrfTokenTool {
 
 /// Register all message tools into the registry.
 pub fn register_message_tools(registry: &mut crate::ToolRegistry) {
-    registry.register(std::sync::Arc::new(NapcatDeleteMsgTool));
-    registry.register(std::sync::Arc::new(NapcatGetMsgTool));
-    registry.register(std::sync::Arc::new(NapcatSetFriendAddRequestTool));
-    registry.register(std::sync::Arc::new(NapcatSetGroupAddRequestTool));
-    registry.register(std::sync::Arc::new(NapcatGetCookiesTool));
-    registry.register(std::sync::Arc::new(NapcatGetCsrfTokenTool));
+    for tool in builtin_tools() {
+        registry.register(tool);
+    }
+}
+
+pub(crate) fn builtin_tools() -> Vec<std::sync::Arc<dyn crate::Tool>> {
+    vec![
+        std::sync::Arc::new(NapcatDeleteMsgTool),
+        std::sync::Arc::new(NapcatGetMsgTool),
+        std::sync::Arc::new(NapcatSetFriendAddRequestTool),
+        std::sync::Arc::new(NapcatSetGroupAddRequestTool),
+        std::sync::Arc::new(NapcatGetCookiesTool),
+        std::sync::Arc::new(NapcatGetCsrfTokenTool),
+    ]
 }

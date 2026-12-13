@@ -358,7 +358,7 @@ async fn action_create_docx(ctx: &ToolContext, params: &Value) -> Result<Value> 
     info!(format = "docx", output = %output_path, items = item_count, "📄 Generating Office document");
 
     let path = output_path.clone();
-    let file_size = tokio::task::spawn_blocking(move || -> Result<u64> {
+    let file_size = blockcell_core::blocking::spawn_blocking(move || -> Result<u64> {
         let bytes = build_docx(&title, &sections, &style, &workspace)?;
         if let Some(parent) = std::path::Path::new(&path).parent() {
             std::fs::create_dir_all(parent)?;

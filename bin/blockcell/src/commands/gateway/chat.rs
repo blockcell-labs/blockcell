@@ -227,6 +227,19 @@ pub(super) async fn handle_chat(
         None => "default".to_string(),
     };
 
+    if !req.media.is_empty() {
+        let workspace = state.paths.for_agent(&resolved_agent_id).workspace();
+        if let Err(message) = validate_chat_media(&workspace, &req.media).await {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ChatResponse {
+                    status: "error".into(),
+                    message,
+                    session_id: String::new(),
+                }),
+            );
+        }
+    }
     let session_id = assign_session_id(&req.chat_id, &resolved_agent_id);
 
     let inbound = InboundMessage {
@@ -323,6 +336,91 @@ pub(super) async fn handle_tasks(
         tasks: tasks_json,
     })
     .into_response()
+}
+
+async fn scoped_task(
+    state: &GatewayState,
+    query: &AgentScopedQuery,
+    id: &str,
+) -> Result<blockcell_agent::task_manager::TaskInfo, Response> {
+    let agent =
+        resolve_requested_agent_id(&state.config, query.agent.as_deref()).map_err(|error| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": error})),
+            )
+                .into_response()
+        })?;
+    state
+        .task_manager
+        .get_task(id)
+        .await
+        .filter(|task| task.agent_id.as_deref().unwrap_or("default") == agent)
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error": "Task not found"})),
+            )
+                .into_response()
+        })
+}
+
+/// GET /v1/tasks/:id —— 单个任务详情（桌面端任务页点开时用，避免拉全量列表再筛）。
+pub(super) async fn handle_task_get(
+    State(state): State<GatewayState>,
+    Query(agent): Query<AgentScopedQuery>,
+    AxumPath(task_id): AxumPath<String>,
+) -> impl IntoResponse {
+    match scoped_task(&state, &agent, &task_id).await {
+        Ok(task) => Json(serde_json::json!({ "task": task })).into_response(),
+        Err(error) => error,
+    }
+}
+
+/// POST /v1/tasks/:id/cancel —— 取消排队/运行中的任务。
+///
+/// 之前网关只有 `GET /v1/tasks`，任务页只能看不能停，桌面端与 WebUI 都被迫留一个
+/// 死按钮。取消走 TaskManager 的 abort token，和 WS 的 `cancel` 是同一套语义。
+pub(super) async fn handle_task_cancel(
+    State(state): State<GatewayState>,
+    Query(agent): Query<AgentScopedQuery>,
+    AxumPath(task_id): AxumPath<String>,
+) -> impl IntoResponse {
+    if let Err(error) = scoped_task(&state, &agent, &task_id).await {
+        return error;
+    }
+    match state.task_manager.cancel_task(&task_id).await {
+        Ok(()) => Json(serde_json::json!({ "status": "ok", "task_id": task_id })).into_response(),
+        Err(error) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": format!("{}", error) })),
+        )
+            .into_response(),
+    }
+}
+
+/// DELETE /v1/tasks/:id —— 从任务列表里移除（仅终态任务，避免把运行中的任务删掉后
+/// 它还在后台跑）。
+pub(super) async fn handle_task_delete(
+    State(state): State<GatewayState>,
+    Query(agent): Query<AgentScopedQuery>,
+    AxumPath(task_id): AxumPath<String>,
+) -> impl IntoResponse {
+    let task = match scoped_task(&state, &agent, &task_id).await {
+        Ok(task) => task,
+        Err(error) => return error,
+    };
+    if !blockcell_agent::task_manager::is_terminal_status(&task.status) {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": "Task is still active; cancel it before deleting"
+            })),
+        )
+            .into_response();
+    }
+    state.task_manager.remove_task(&task_id).await;
+    Json(serde_json::json!({ "status": "ok", "task_id": task_id })).into_response()
 }
 
 #[cfg(test)]

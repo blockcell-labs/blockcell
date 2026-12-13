@@ -1,10 +1,10 @@
 //! Metrics Summary - Snapshot and formatting for CLI output.
 
-use super::circuit_breaker::{
+use blockcell_memory::circuit_breaker::{
     get_compact_circuit_breaker, get_dream_circuit_breaker, get_memory_extraction_circuit_breaker,
     reset_all_circuit_breakers, CircuitState,
 };
-use super::memory::get_memory_metrics;
+use blockcell_memory::metrics::get_memory_metrics;
 use serde::Serialize;
 
 /// Summary of a single circuit breaker.
@@ -297,7 +297,7 @@ pub fn get_metrics_summary() -> MetricsSummary {
     }
 }
 
-/// Reset all metrics to zero.
+/// Reset process-wide memory counters and close all memory circuit breakers.
 pub fn reset_metrics() {
     let m = get_memory_metrics();
 

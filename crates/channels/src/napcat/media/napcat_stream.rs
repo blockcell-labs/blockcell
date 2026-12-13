@@ -119,15 +119,13 @@ pub async fn download_via_napcat_stream(url: &str, config: &NapCatConfig) -> Res
 /// Download via WebSocket streaming API.
 async fn download_via_ws_stream(url: &str, max_bytes: usize) -> Result<Vec<u8>> {
     use crate::napcat::types::ApiRequest;
-    use crate::napcat::websocket::{call_stream_api_via_ws_limited, is_ws_stream_available};
-
-    if !is_ws_stream_available() {
-        return Err(Error::Channel("WebSocket stream not available".to_string()));
-    }
+    use crate::napcat::websocket::sender::media_api;
 
     let request = ApiRequest::download_file_stream(url, Some(3), None, None);
 
-    call_stream_api_via_ws_limited(request, max_bytes)
+    media_api()
+        .map_err(Error::Channel)?
+        .stream(request, max_bytes)
         .await
         .map_err(|e| Error::Channel(format!("WebSocket stream download failed: {}", e)))
 }

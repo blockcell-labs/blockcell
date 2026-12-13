@@ -112,7 +112,7 @@ pub(super) async fn handle_sessions_list(
         Err(err) => return Json(serde_json::json!({"error": err})),
     };
     let sessions_dir = state.paths.for_agent(&agent_id).sessions_dir();
-    let result = tokio::task::spawn_blocking(move || {
+    let result = blockcell_core::blocking::spawn_blocking(move || {
         let meta = std::fs::read_to_string(sessions_dir.join("_meta.json")).ok()
             .and_then(|text| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&text).ok()).unwrap_or_default();
         let stems = session_file_stems(&sessions_dir);
@@ -171,12 +171,23 @@ pub(super) async fn handle_session_get(
         Ok(key) => key,
         Err(error) => return session_resolution_error(error),
     };
-    match SessionStore::new(paths).load(&key) {
+    let store = SessionStore::new(paths);
+    match store.load(&key) {
         Ok(messages) if !messages.is_empty() => {
-            let messages: Vec<_> = messages.iter().map(|message| serde_json::json!({
-                "role": message.role, "content": message.content, "tool_calls": message.tool_calls,
-                "tool_call_id": message.tool_call_id, "reasoning_content": message.reasoning_content,
-            })).collect();
+            let metadata = store.load_metadata(&key).unwrap_or_default();
+            let annotations = metadata.get("message_annotations");
+            let messages: Vec<_> = messages
+                .iter()
+                .map(|message| {
+                    let annotation = message.id.as_deref().and_then(|id| annotations?.get(id));
+                    serde_json::json!({
+                        "role": message.role, "content": message.content, "tool_calls": message.tool_calls,
+                        "tool_call_id": message.tool_call_id, "reasoning_content": message.reasoning_content,
+                        "media": annotation.and_then(|entry| entry.get("media")),
+                        "outcome": annotation.and_then(|entry| entry.get("outcome")),
+                    })
+                })
+                .collect();
             let (channel, account_id, chat_id) =
                 session_identity(&key).expect("resolver returns a complete session key");
             Json(serde_json::json!({
@@ -221,7 +232,7 @@ pub(super) async fn handle_session_delete(
         Err(error) => return session_resolution_error(error),
     };
     let session_id = session_id_from_file_stem(&session_file_stem(&key));
-    let result = tokio::task::spawn_blocking(move || {
+    let result = blockcell_core::blocking::spawn_blocking(move || {
         match SessionStore::new(paths).clear(&key) {
             Ok(deleted) => serde_json::json!({"status": if deleted {"deleted"} else {"not_found"}, "session_id": session_id}),
             Err(error) => serde_json::json!({"status": "error", "message": error.to_string(), "session_id": session_id}),
@@ -265,7 +276,7 @@ pub(super) async fn handle_session_rename(
     let stem = session_file_stem(&key);
     let session_id = session_id_from_file_stem(&stem);
     let meta_path = paths.sessions_dir().join("_meta.json");
-    let result = tokio::task::spawn_blocking(move || {
+    let result = blockcell_core::blocking::spawn_blocking(move || {
         let mut meta = std::fs::read_to_string(&meta_path)
             .ok()
             .and_then(|text| {
@@ -310,10 +321,11 @@ mod tests {
             let config = Config::default();
             let (inbound_tx, _) = mpsc::channel(4);
             let (ws_broadcast, _) = broadcast::channel(4);
-            let channel_manager = Arc::new(blockcell_channels::ChannelManager::new(
+            let channel_manager = Arc::new(blockcell_channels::ChannelManager::assemble(
                 config.clone(),
                 paths.clone(),
                 inbound_tx.clone(),
+                &[],
             ));
             let evolution_service = Arc::new(Mutex::new(EvolutionService::new(
                 paths.skills_dir(),
@@ -327,18 +339,19 @@ mod tests {
                 paths,
                 api_token: None,
                 ws_broadcast,
-                pending_confirms: Arc::new(Mutex::new(HashMap::new())),
+                pending_confirms: Default::default(),
                 pending_channel_confirms: Arc::new(Mutex::new(HashMap::new())),
                 memory_store: None,
                 memory_stores: Arc::new(HashMap::new()),
                 cron_services: Arc::new(HashMap::new()),
                 tool_registry: Arc::new(ToolRegistry::with_defaults()),
+                evaluation: test_evaluation(),
+                command_tools: Default::default(),
                 web_password: "test".into(),
                 login_rate_limiter: Arc::new(Mutex::new(LoginRateLimiter::default())),
                 channel_manager,
                 evolution_service,
                 response_caches: Arc::new(RwLock::new(HashMap::new())),
-                active_steering: Arc::new(Mutex::new(HashMap::new())),
             };
             Self { state, directory }
         }

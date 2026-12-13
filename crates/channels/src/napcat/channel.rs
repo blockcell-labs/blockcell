@@ -26,6 +26,11 @@ impl NapCatChannel {
         Self { config, inbound_tx }
     }
 
+    pub fn with_account_id(mut self, id: impl Into<String>) -> Self {
+        self.config.channels.napcat.default_account_id = Some(id.into());
+        self
+    }
+
     /// Get the connection mode from config.
     fn get_mode(&self) -> String {
         self.config.channels.napcat.mode.clone()

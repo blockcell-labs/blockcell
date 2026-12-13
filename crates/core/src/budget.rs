@@ -1,9 +1,17 @@
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 const MICRO_USD_PER_CENT: u64 = 10_000;
 const MICRO_USD_PER_USD: u64 = 1_000_000;
+const MAX_ACTIVE_SUBAGENTS: usize = 4;
+
+#[derive(Debug)]
+#[must_use]
+pub struct BudgetReservation {
+    _permit: Option<OwnedSemaphorePermit>,
+}
 
 /// Snapshot of current token and cost budget usage.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -82,6 +90,8 @@ impl Default for BudgetConfig {
 /// 记录用量时同时累加到自身与所有祖先，从而让"总预算"同时约束父与所有子 Agent，
 /// 同时子 tracker 自身的计数仍然保留，可用于按子任务归因。
 pub struct BudgetTracker {
+    subagents: Arc<Semaphore>,
+    request_gate: Option<Arc<Semaphore>>,
     max_tokens: u64,
     max_cost_micro_usd: u64,
     input_tokens: AtomicU64,
@@ -120,7 +130,20 @@ impl BudgetTracker {
                 default_warning_threshold()
             };
 
+        let subagents = parent
+            .as_ref()
+            .map(|tracker| tracker.subagents.clone())
+            .unwrap_or_else(|| Arc::new(Semaphore::new(MAX_ACTIVE_SUBAGENTS)));
+        let request_gate = parent
+            .as_ref()
+            .and_then(|tracker| tracker.request_gate.clone())
+            .or_else(|| {
+                (config.max_tokens_per_session > 0 || config.max_cost_cents_per_session > 0)
+                    .then(|| Arc::new(Semaphore::new(1)))
+            });
         Self {
+            subagents,
+            request_gate,
             max_tokens: config.max_tokens_per_session,
             max_cost_micro_usd: config
                 .max_cost_cents_per_session
@@ -139,6 +162,32 @@ impl BudgetTracker {
     /// 该 tracker 是否归并到上级预算。
     pub fn has_parent(&self) -> bool {
         self.parent.is_some()
+    }
+
+    pub fn try_acquire_subagent(&self) -> Result<OwnedSemaphorePermit, BudgetExhaustedError> {
+        self.subagents
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| BudgetExhaustedError {
+                message: format!(
+                    "Session subagent concurrency limit reached ({MAX_ACTIVE_SUBAGENTS})"
+                ),
+                snapshot: self.snapshot(),
+            })
+    }
+
+    pub fn try_reserve_request(&self) -> Result<BudgetReservation, BudgetExhaustedError> {
+        let permit = self
+            .request_gate
+            .as_ref()
+            .map(|gate| gate.clone().try_acquire_owned())
+            .transpose()
+            .map_err(|_| BudgetExhaustedError {
+                message: "Remaining session budget is reserved by another request".into(),
+                snapshot: self.snapshot(),
+            })?;
+        self.check_budget()?;
+        Ok(BudgetReservation { _permit: permit })
     }
 
     /// Record usage for one LLM call and return the current snapshot.
@@ -297,6 +346,50 @@ impl BudgetTracker {
 
 /// Shareable budget tracker handle.
 pub type BudgetTrackerHandle = Arc<BudgetTracker>;
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+
+    #[test]
+    fn siblings_share_remaining_budget_and_release_on_drop() {
+        for config in [
+            BudgetConfig {
+                max_tokens_per_session: 100,
+                ..Default::default()
+            },
+            BudgetConfig {
+                max_cost_cents_per_session: 1,
+                ..Default::default()
+            },
+        ] {
+            let parent = Arc::new(BudgetTracker::new(&config));
+            let child = BudgetTracker::with_parent(&BudgetConfig::default(), Some(parent.clone()));
+            let pending = child.try_reserve_request().unwrap();
+            assert!(parent.try_reserve_request().is_err());
+            assert_eq!(parent.snapshot().total_tokens_used, 0);
+            drop(pending);
+            let active = parent.try_reserve_request().unwrap();
+            parent.record_usage(90, 10, MICRO_USD_PER_CENT);
+            drop(active);
+            assert!(child.try_reserve_request().is_err());
+        }
+    }
+
+    #[test]
+    fn unlimited_requests_still_share_a_bounded_child_pool() {
+        let root = Arc::new(BudgetTracker::new(&BudgetConfig::default()));
+        let child = BudgetTracker::with_parent(&BudgetConfig::default(), Some(root.clone()));
+        let _first = root.try_reserve_request().unwrap();
+        let _second = child.try_reserve_request().unwrap();
+        let permits: Vec<_> = (0..MAX_ACTIVE_SUBAGENTS)
+            .map(|_| root.try_acquire_subagent().unwrap())
+            .collect();
+        assert!(child.try_acquire_subagent().is_err());
+        drop(permits);
+        assert!(child.try_acquire_subagent().is_ok());
+    }
+}
 
 fn format_micro_usd(value: u64) -> String {
     let usd = value / MICRO_USD_PER_USD;

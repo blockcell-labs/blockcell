@@ -8,6 +8,7 @@ use std::time::Instant;
 use tokio::sync::oneshot;
 
 pub const MESSAGE_RECEIPT_ID: &str = "message_receipt_id";
+pub const DELIVERY_FAILED: &str = "delivery_failed: ";
 
 type ReceiptResult = std::result::Result<(), String>;
 type ReceiptSender = oneshot::Sender<ReceiptResult>;
@@ -59,8 +60,25 @@ pub fn complete_message_receipt(receipt_id: &str, result: ReceiptResult) -> bool
 #[derive(Default)]
 struct ClaimState {
     active: AtomicBool,
+    ever_claimed: AtomicBool,
     cancelled: AtomicBool,
     notify: tokio::sync::Notify,
+}
+
+/// A durable in-process observation of dispatch ownership. It remains valid
+/// after registry cleanup and does not claim, complete, or cancel the work.
+pub struct ReceiptObservation(Arc<ClaimState>);
+impl ReceiptObservation {
+    pub fn was_claimed(&self) -> bool {
+        self.0.ever_claimed.load(Ordering::SeqCst)
+    }
+}
+pub fn observe_message_receipt(id: &str) -> Option<ReceiptObservation> {
+    receipt_registry()
+        .lock()
+        .expect("receipt registry")
+        .get(id)
+        .map(|(_, _, state)| ReceiptObservation(state.clone()))
 }
 pub struct ReceiptClaim {
     id: String,
@@ -98,6 +116,7 @@ pub fn claim_message_receipt(id: &str) -> Option<ReceiptClaim> {
     {
         return None;
     }
+    state.ever_claimed.store(true, Ordering::SeqCst);
     Some(ReceiptClaim {
         id: id.to_string(),
         state: state.clone(),
@@ -106,6 +125,9 @@ pub fn claim_message_receipt(id: &str) -> Option<ReceiptClaim> {
 /// A cancellation acknowledgement remains valid even after registry cleanup.
 pub struct ReceiptCancellation(Arc<ClaimState>);
 impl ReceiptCancellation {
+    pub fn was_claimed(&self) -> bool {
+        self.0.ever_claimed.load(Ordering::SeqCst)
+    }
     pub fn is_finished(&self) -> bool {
         !self.0.active.load(Ordering::SeqCst)
     }
@@ -153,6 +175,56 @@ impl Drop for MessageReceiptGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ownership_observation_survives_revocation_and_registry_cleanup() {
+        let (id, _receiver) = register_message_receipt();
+        let observed = observe_message_receipt(&id).unwrap();
+        assert!(!observed.was_claimed());
+        let claim = claim_message_receipt(&id).unwrap();
+        assert!(observed.was_claimed());
+        let cancelled = cancel_message_receipt_with_ack(&id).unwrap();
+        assert!(cancelled.was_claimed());
+        drop(claim);
+        assert!(observe_message_receipt(&id).is_none());
+        assert!(observed.was_claimed());
+    }
+
+    #[test]
+    fn observing_and_revoking_queued_work_never_claims_it() {
+        let (id, _receiver) = register_message_receipt();
+        let observed = observe_message_receipt(&id).unwrap();
+        let cancelled = cancel_message_receipt_with_ack(&id).unwrap();
+        assert!(!observed.was_claimed());
+        assert!(!cancelled.was_claimed());
+        assert!(claim_message_receipt(&id).is_none());
+    }
+
+    #[test]
+    fn revoke_before_observing_makes_concurrent_claim_classification_stable() {
+        for _ in 0..64 {
+            let (id, _receiver) = register_message_receipt();
+            let observed = observe_message_receipt(&id).unwrap();
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let contender = std::thread::spawn({
+                let id = id.clone();
+                let barrier = barrier.clone();
+                move || {
+                    barrier.wait();
+                    claim_message_receipt(&id)
+                }
+            });
+            barrier.wait();
+            let cancellation = cancel_message_receipt_with_ack(&id).unwrap();
+            let classified = observed.was_claimed();
+            let claim = contender.join().unwrap();
+            assert_eq!(classified, claim.is_some());
+            assert_eq!(classified, cancellation.was_claimed());
+            assert!(claim_message_receipt(&id).is_none());
+            assert_eq!(classified, observed.was_claimed());
+            drop(claim);
+        }
+    }
 
     #[tokio::test]
     async fn active_receipt_keeps_acknowledgement_after_repeated_revocation() {

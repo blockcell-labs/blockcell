@@ -15,9 +15,11 @@ use std::path::Path;
 #[derive(Deserialize)]
 struct OpenClawFrontmatter {
     name: Option<String>,
-    #[allow(dead_code)]
+    #[serde(default, deserialize_with = "crate::manager::metadata_version")]
     version: Option<String>,
+    updated_at: Option<String>,
     description: Option<String>,
+    requires: Option<SkillRequires>,
     tools: Option<Vec<String>>,
     capabilities: Option<Vec<String>>,
     #[serde(rename = "allowed-tools")]
@@ -152,71 +154,9 @@ struct OpenClawInstallSpecRaw {
 ///
 /// 返回空字符串表示无描述。
 pub fn read_skill_description(skill_dir: &Path) -> String {
-    // 1. meta.yaml（BlockCell 原生格式优先）
-    let meta_yaml = skill_dir.join("meta.yaml");
-    if meta_yaml.exists() {
-        if let Ok(content) = std::fs::read_to_string(&meta_yaml) {
-            if let Ok(val) = serde_yaml::from_str::<serde_json::Value>(&content) {
-                if let Some(desc) = val.get("description").and_then(|v| v.as_str()) {
-                    if !desc.is_empty() {
-                        return desc.to_string();
-                    }
-                }
-            }
-        }
-    }
-
-    // 2. meta.json
-    let meta_json = skill_dir.join("meta.json");
-    if meta_json.exists() {
-        if let Ok(content) = std::fs::read_to_string(&meta_json) {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
-                if let Some(desc) = val.get("description").and_then(|v| v.as_str()) {
-                    if !desc.is_empty() {
-                        return desc.to_string();
-                    }
-                }
-            }
-        }
-    }
-
-    // 3. SKILL.md（OpenClaw frontmatter 或纯 Markdown fallback）
-    let skill_md = skill_dir.join("SKILL.md");
-    if skill_md.exists() {
-        if let Ok(content) = std::fs::read_to_string(&skill_md) {
-            let content = content.strip_prefix('\u{feff}').unwrap_or(&content);
-            let content = content.replace("\r\n", "\n");
-
-            // OpenClaw 格式：用 serde_yaml 解析 frontmatter
-            if let Some(rest) = content.strip_prefix("---") {
-                if let Some(end) = rest.find("\n---") {
-                    let yaml = rest[..end].trim();
-                    if let Ok(val) = serde_yaml::from_str::<serde_json::Value>(yaml) {
-                        if let Some(desc) = val.get("description").and_then(|v| v.as_str()) {
-                            if !desc.is_empty() {
-                                return desc.to_string();
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 非 frontmatter：取第一个非标题非空行
-            for line in content.lines() {
-                let trimmed = line.trim();
-                if trimmed.is_empty() || trimmed.starts_with('#') {
-                    continue;
-                }
-                let char_count = trimmed.chars().count();
-                if char_count > 40 {
-                    return trimmed.chars().take(40).collect();
-                }
-                return trimmed.to_string();
-            }
-        }
-    }
-
-    String::new()
+    crate::load_skill_meta(skill_dir)
+        .map(|meta| meta.description)
+        .unwrap_or_default()
 }
 
 /// 解析 OpenClaw SKILL.md 的 YAML frontmatter，返回 (SkillMeta, prompt 正文)。
@@ -284,7 +224,24 @@ fn parse_skill(skill_dir: &Path, content: &str, standard: bool) -> Result<(Skill
         fm.triggers.as_deref().unwrap_or(&[]),
     );
 
+    let mut requirements = fm.requires.unwrap_or_default();
+    if let Some(required) = requires {
+        requirements
+            .bins
+            .extend(required.bins.clone().unwrap_or_default());
+        requirements
+            .env
+            .extend(required.env.clone().unwrap_or_default());
+        requirements
+            .any_bins
+            .extend(required.any_bins.clone().unwrap_or_default());
+        requirements
+            .config
+            .extend(required.config.clone().unwrap_or_default());
+    }
     let meta = SkillMeta {
+        version: fm.version,
+        updated_at: fm.updated_at,
         name: fm.name.unwrap_or(dir_name),
         description: fm.description.unwrap_or_default(),
         source: if standard {
@@ -292,14 +249,7 @@ fn parse_skill(skill_dir: &Path, content: &str, standard: bool) -> Result<(Skill
         } else {
             SkillSource::OpenClaw
         },
-        requires: SkillRequires {
-            bins: requires.and_then(|r| r.bins.clone()).unwrap_or_default(),
-            env: requires.and_then(|r| r.env.clone()).unwrap_or_default(),
-            any_bins: requires
-                .and_then(|r| r.any_bins.clone())
-                .unwrap_or_default(),
-            config: requires.and_then(|r| r.config.clone()).unwrap_or_default(),
-        },
+        requires: requirements,
         always: fm
             .always
             .or_else(|| oc.as_ref().and_then(|o| o.always))

@@ -43,6 +43,9 @@ fn collect_script_assets(root: &Path, dir: &Path, assets: &mut Vec<PathBuf>) {
 
     for entry in entries.flatten() {
         let path = entry.path();
+        if path.is_symlink() {
+            continue;
+        }
         if path.is_dir() {
             collect_script_assets(root, &path, assets);
             continue;
@@ -266,16 +269,31 @@ impl ListSkillsTool {
         skills_dir: &std::path::Path,
         external_dirs: &[PathBuf],
     ) -> Result<Value> {
-        let mut skills = Vec::new();
-        let mut seen_names = std::collections::HashSet::new();
-
-        // Scan workspace skills first (higher priority)
-        self.scan_skills_dir(skills_dir, &mut skills, &mut seen_names);
-
-        // Scan external and builtin skills (lower priority, skip duplicates)
-        for builtin in external_dirs {
-            self.scan_skills_dir(builtin, &mut skills, &mut seen_names);
-        }
+        let mut roots = external_dirs.to_vec();
+        roots.push(skills_dir.to_owned());
+        let skills = blockcell_core::blocking::spawn_blocking(move || {
+            let resources = blockcell_skills::discover_skills(&roots)?;
+            let mut skills = Vec::with_capacity(resources.len());
+            for skill in resources {
+                let assets = ListSkillsTool.detect_skill_assets(&skill.path);
+                skills.push(json!({
+                    "name": skill.name,
+                    "id": skill.id,
+                    "category": skill.category(),
+                    "description": skill.meta.description,
+                    "always": skill.meta.always,
+                    "has_rhai": assets.has_rhai,
+                    "has_py": assets.has_py,
+                    "has_md": assets.has_md,
+                    "has_script_assets": !assets.script_assets.is_empty(),
+                    "script_assets": assets.script_assets,
+                    "path": skill.path,
+                }));
+            }
+            Ok::<_, Error>(skills)
+        })
+        .await
+        .map_err(|error| Error::Tool(error.to_string()))??;
 
         Ok(json!({
             "learned_skills": skills,
@@ -286,170 +304,6 @@ impl ListSkillsTool {
                 "Installed learned skills available to this assistant."
             }
         }))
-    }
-
-    /// Scan a directory for skill subdirectories (recursive, supports category dirs).
-    ///
-    /// Mirrors the discovery logic in `SkillIndex::scan_dir`:
-    /// - A dir with skill markers (SKILL.md / meta.yaml / meta.json / SKILL.rhai / SKILL.py)
-    ///   is a skill, keyed by `category/name` (or just `name` when category is empty).
-    /// - A dir with `manifest.json` is a skill pack; recurse into it.
-    /// - Any other dir is treated as a category; recurse into it looking for skills.
-    fn scan_skills_dir(
-        &self,
-        dir: &std::path::Path,
-        skills: &mut Vec<Value>,
-        seen: &mut std::collections::HashSet<String>,
-    ) {
-        self.scan_skills_dir_recursive(dir, "", skills, seen);
-    }
-
-    fn scan_skills_dir_recursive(
-        &self,
-        dir: &std::path::Path,
-        category: &str,
-        skills: &mut Vec<Value>,
-        seen: &mut std::collections::HashSet<String>,
-    ) {
-        if !dir.exists() || !dir.is_dir() {
-            return;
-        }
-
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if entry
-                    .file_type()
-                    .map_or(true, |kind| kind.is_symlink() || !kind.is_dir())
-                {
-                    continue;
-                }
-                let dir_name = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("unknown")
-                    .to_string();
-
-                if blockcell_skills::manager::is_internal_skill_directory_name(&dir_name) {
-                    continue;
-                }
-
-                // 统一构造 sub_category，确保深层 category 路径累积完整
-                let sub_category = if category.is_empty() {
-                    dir_name.clone()
-                } else {
-                    format!("{}/{}", category, dir_name)
-                };
-
-                let is_skill = path.join("SKILL.md").exists()
-                    || path.join("meta.yaml").exists()
-                    || path.join("meta.json").exists()
-                    || path.join("SKILL.rhai").exists()
-                    || path.join("SKILL.py").exists();
-
-                if is_skill {
-                    let standard = blockcell_skills::SkillManager::new()
-                        .load_standard_skill(&path)
-                        .ok()
-                        .flatten();
-                    let composite_name = standard
-                        .as_ref()
-                        .map(|skill| skill.name.clone())
-                        .unwrap_or_else(|| sub_category.clone());
-
-                    // Skip if already seen (workspace overrides builtin)
-                    if !seen.insert(composite_name.clone()) {
-                        // 仍需递归扫描 skill 包子目录，使用 sub_category 保持路径完整
-                        if path.join("manifest.json").exists() {
-                            self.scan_skills_dir_recursive(&path, &sub_category, skills, seen);
-                        }
-                        continue;
-                    }
-
-                    let meta = standard
-                        .map(|skill| {
-                            json!({
-                                "description": skill.meta.description,
-                                "always": skill.meta.always,
-                            })
-                        })
-                        .unwrap_or_else(|| self.read_skill_meta(&path));
-                    let assets = self.detect_skill_assets(&path);
-
-                    skills.push(json!({
-                        "name": composite_name,
-                        "id": sub_category,
-                        "category": category,
-                        "description": meta.get("description").unwrap_or(&Value::Null),
-                        "always": meta.get("always").unwrap_or(&json!(false)),
-                        "has_rhai": assets.has_rhai,
-                        "has_py": assets.has_py,
-                        "has_md": assets.has_md,
-                        "has_script_assets": !assets.script_assets.is_empty(),
-                        "script_assets": assets.script_assets,
-                        "path": path.display().to_string(),
-                    }));
-
-                    // 若同时是 skill 包（含 manifest.json），也递归扫描子目录
-                    // 使用 sub_category 保持路径完整，确保子 skill 可被 SkillFileStore 解析
-                    if path.join("manifest.json").exists() {
-                        self.scan_skills_dir_recursive(&path, &sub_category, skills, seen);
-                    }
-                    continue;
-                }
-
-                // 非 skill 目录但含 manifest.json：作为 skill 包递归扫描子目录
-                // pack 目录本身是路径的一部分，需要计入 category
-                if path.join("manifest.json").exists() {
-                    self.scan_skills_dir_recursive(&path, &sub_category, skills, seen);
-                    continue;
-                }
-
-                // 否则：视为 category 目录，递归扫描子目录
-                // 使用 sub_category 累积路径，避免深层 category 截断
-                self.scan_skills_dir_recursive(&path, &sub_category, skills, seen);
-            }
-        }
-    }
-
-    /// Read skill meta.yaml or meta.json
-    fn read_skill_meta(&self, skill_dir: &std::path::Path) -> Value {
-        // Try meta.json first (simpler to parse)
-        let json_path = skill_dir.join("meta.json");
-        if json_path.exists() {
-            if let Ok(content) = std::fs::read_to_string(&json_path) {
-                if let Ok(meta) = serde_json::from_str::<Value>(&content) {
-                    return meta;
-                }
-            }
-        }
-
-        // Try meta.yaml (parse key: value lines manually to avoid serde_yaml dependency)
-        let yaml_path = skill_dir.join("meta.yaml");
-        if yaml_path.exists() {
-            if let Ok(content) = std::fs::read_to_string(&yaml_path) {
-                let mut meta = serde_json::Map::new();
-                for line in content.lines() {
-                    if let Some((key, val)) = line.split_once(':') {
-                        let key = key.trim().to_string();
-                        let val = val.trim();
-                        // Handle boolean
-                        if val == "true" {
-                            meta.insert(key, Value::Bool(true));
-                        } else if val == "false" {
-                            meta.insert(key, Value::Bool(false));
-                        } else {
-                            meta.insert(key, Value::String(val.to_string()));
-                        }
-                    }
-                }
-                if !meta.is_empty() {
-                    return Value::Object(meta);
-                }
-            }
-        }
-
-        json!({})
     }
 }
 
@@ -498,7 +352,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn standard_catalog_uses_loader_identity_and_preserves_legacy_entries() {
+    async fn catalog_uses_loader_identity_and_skips_invalid_metadata() {
         let root = tempfile::tempdir().unwrap();
         let workspace = root.path().join("workspace");
         let builtin = root.path().join("builtin");
@@ -523,14 +377,13 @@ mod tests {
             if let Some(meta) = meta { std::fs::write(dir.join("meta.yaml"), meta).unwrap(); }
         }
         let result = tool.execute(ctx, json!({"query":"all"})).await.unwrap();
-        assert_eq!(result["count"], 5);
+        assert_eq!(result["count"], 4);
         let entries = result["learned_skills"].as_array().unwrap();
         for (name, description) in [
             ("csv-stats", json!("CSV statistics")),
             ("builtin-stats", json!("Builtin statistics")),
-            ("native-folder", json!("Native description")),
-            ("openclaw-folder", Value::Null),
-            ("invalid", Value::Null),
+            ("native-name", json!("Native description")),
+            ("openclaw-name", json!("OpenClaw description")),
         ] {
             let entry = entries.iter().find(|entry| entry["name"] == name).unwrap();
             assert_eq!(entry["description"], description, "{name}");
@@ -633,12 +486,13 @@ mod tests {
             skill_file_store: Some(store),
             session_search: None,
             outbound_tx: None,
-            spawn_handle: None,
             capability_registry: None,
             core_evolution: None,
             event_emitter: None,
             channel_contacts_file: None,
+            channel_contacts: None,
             response_cache: None,
+            tool_results: None,
             skill_mutex: None,
             agent_type_registry: None,
             evolution_workflow_store: None,
@@ -672,12 +526,13 @@ mod tests {
             skill_file_store: store,
             session_search: None,
             outbound_tx: None,
-            spawn_handle: None,
             capability_registry: None,
             core_evolution: None,
             event_emitter: None,
             channel_contacts_file: None,
+            channel_contacts: None,
             response_cache: None,
+            tool_results: None,
             skill_mutex: None,
             agent_type_registry: None,
             evolution_workflow_store: None,
@@ -890,10 +745,9 @@ mod tests {
 
     #[test]
     fn test_read_skill_meta_missing() {
-        let tool = ListSkillsTool;
-        let meta = tool.read_skill_meta(std::path::Path::new("/nonexistent"));
-        assert!(meta.is_object());
-        assert!(meta.as_object().unwrap().is_empty());
+        let meta = blockcell_skills::load_skill_meta(Path::new("/nonexistent")).unwrap();
+        assert!(meta.name.is_empty());
+        assert!(meta.tools.is_empty());
     }
 
     #[tokio::test]

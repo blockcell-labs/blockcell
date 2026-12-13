@@ -16,183 +16,6 @@ use crossterm::{
 use tokio::sync::mpsc;
 use unicode_segmentation::UnicodeSegmentation;
 
-/// Built-in tools grouped by category for /tools display.
-/// This must include ALL tools registered in ToolRegistry::with_defaults().
-const BUILTIN_TOOLS: &[(&str, &[(&str, &str)])] = &[
-    (
-        "📁 Filesystem",
-        &[
-            ("read_file", "Read files (text/Office/PDF)"),
-            ("write_file", "Create and write files"),
-            ("edit_file", "Precise file content editing"),
-            ("list_dir", "Browse directory structure"),
-            ("file_ops", "Delete/move/copy/compress/decompress/PDF"),
-        ],
-    ),
-    (
-        "⚡ Commands & System",
-        &[
-            ("exec", "Execute shell commands"),
-            ("system_info", "Hardware/software/network detection"),
-        ],
-    ),
-    (
-        "🌐 Web & Browser",
-        &[
-            ("web_search", "Search engine queries"),
-            ("web_fetch", "Fetch web page content"),
-            (
-                "browse",
-                "CDP browser automation (35+ actions, tabs/screenshots/PDF/network)",
-            ),
-            ("http_request", "Generic HTTP/REST API calls"),
-        ],
-    ),
-    (
-        "🖥️ GUI Automation",
-        &[("app_control", "macOS app control (System Events)")],
-    ),
-    (
-        "🎨 Media",
-        &[
-            ("camera_capture", "Camera capture"),
-            ("audio_transcribe", "Speech-to-text (Whisper/API)"),
-            ("tts", "Text-to-speech (say/piper/edge-tts/OpenAI)"),
-            ("ocr", "Image text recognition (Tesseract/Vision/API)"),
-            (
-                "image_understand",
-                "Multimodal image understanding (GPT-5.5/Claude/Gemini)",
-            ),
-            (
-                "video_process",
-                "Video processing (ffmpeg cut/merge/subtitle/watermark/compress)",
-            ),
-            ("chart_generate", "Chart generation (matplotlib/plotly)"),
-        ],
-    ),
-    (
-        "📊 Data Processing",
-        &[
-            ("data_process", "CSV read/write/stats/query/transform"),
-            ("office_write", "Generate PPTX/DOCX/XLSX documents"),
-            (
-                "knowledge_graph",
-                "Knowledge graph (entities/relations/paths/export DOT/Mermaid)",
-            ),
-        ],
-    ),
-    (
-        "📬 Communication",
-        &[
-            ("email", "Email send/receive (SMTP/IMAP, attachments)"),
-            ("message", "Channel messaging (Telegram/Slack/Discord)"),
-        ],
-    ),
-    (
-        "💬 NapCatQQ - User",
-        &[
-            ("napcat_get_login_info", "Get bot login account info"),
-            ("napcat_get_status", "Get bot online status"),
-            ("napcat_get_version_info", "Get NapCat version info"),
-            ("napcat_get_stranger_info", "Get stranger user info"),
-            ("napcat_get_friend_list", "Get friend list"),
-            ("napcat_send_like", "Send like to user"),
-            ("napcat_set_friend_remark", "Set friend remark"),
-            ("napcat_delete_friend", "Delete friend"),
-            ("napcat_set_qq_profile", "Set bot profile"),
-        ],
-    ),
-    (
-        "💬 NapCatQQ - Group",
-        &[
-            ("napcat_get_group_list", "Get list of joined groups"),
-            ("napcat_get_group_info", "Get group detailed info"),
-            ("napcat_get_group_member_list", "Get group member list"),
-            ("napcat_get_group_member_info", "Get group member info"),
-            ("napcat_set_group_kick", "Kick group member"),
-            ("napcat_set_group_ban", "Ban group member"),
-            ("napcat_set_group_whole_ban", "Set group whole ban"),
-            ("napcat_set_group_admin", "Set group admin"),
-            ("napcat_set_group_card", "Set group card"),
-            ("napcat_set_group_name", "Set group name"),
-            ("napcat_set_group_special_title", "Set group special title"),
-            ("napcat_set_group_leave", "Leave group"),
-        ],
-    ),
-    (
-        "💬 NapCatQQ - Message",
-        &[
-            ("napcat_delete_msg", "Recall/delete message"),
-            ("napcat_get_msg", "Get message by ID"),
-            ("napcat_set_friend_add_request", "Handle friend add request"),
-            ("napcat_set_group_add_request", "Handle group add request"),
-            ("napcat_get_cookies", "Get cookies"),
-            ("napcat_get_csrf_token", "Get CSRF token"),
-        ],
-    ),
-    (
-        "💬 NapCatQQ - Extend",
-        &[
-            ("napcat_get_forward_msg", "Get forwarded message content"),
-            ("napcat_set_msg_emoji_like", "Set emoji reaction"),
-            ("napcat_mark_msg_as_read", "Mark message as read"),
-            ("napcat_set_essence_msg", "Set essence message"),
-            ("napcat_delete_essence_msg", "Delete essence message"),
-            ("napcat_get_essence_msg_list", "Get essence message list"),
-            (
-                "napcat_get_group_at_all_remain",
-                "Get group @all remain count",
-            ),
-            ("napcat_get_image", "Get image from message"),
-            ("napcat_get_record", "Get voice record from message"),
-            ("napcat_download_file", "Download file"),
-        ],
-    ),
-    ("📅 Business Integration", &[]),
-    (
-        "💰 Finance",
-        &[
-            (
-                "stream_subscribe",
-                "Real-time data streams (WebSocket/SSE, CEX feeds)",
-            ),
-            (
-                "alert_rule",
-                "Conditional monitoring alerts (price/indicator/change rate)",
-            ),
-        ],
-    ),
-    ("⛓️ Blockchain", &[]),
-    (
-        "🔒 Security & Network",
-        &[
-            ("encrypt", "Encrypt/decrypt/password/hash/encode"),
-            (
-                "network_monitor",
-                "Network diagnostics (ping/traceroute/port scan/SSL/DNS/WHOIS)",
-            ),
-        ],
-    ),
-    (
-        "🧠 Memory & Cognition",
-        &[
-            ("memory_query", "Full-text memory search (SQLite FTS5)"),
-            ("memory_upsert", "Structured memory storage"),
-            ("memory_forget", "Memory delete and restore"),
-        ],
-    ),
-    (
-        "🤖 Autonomy & Evolution",
-        &[
-            ("spawn", "Spawn sub-agents for parallel execution"),
-            ("list_tasks", "View task status"),
-            ("cron", "Scheduled task management"),
-            ("list_skills", "Skill learning status query"),
-            ("capability_evolve", "Self-learn new tools via evolution"),
-        ],
-    ),
-];
-
 /// 计算字符串在终端中的总显示宽度（列数）。
 /// 使用 unicode-width 库的字符串级宽度计算，正确处理多码点序列。
 fn str_display_width(s: &str) -> usize {
@@ -217,6 +40,7 @@ fn grapheme_to_byte_index(s: &str, grapheme_idx: usize) -> usize {
 /// Supports backspace to delete, left/right cursor movement, and escape to cancel picker.
 pub(super) fn read_line_with_command_picker(
     paths: &Paths,
+    tools: &[blockcell_tool_api::ToolSearchEntry],
     stdout: &mut std::io::Stdout,
     _session: &str,
     _stdin_tx: &mpsc::Sender<InboundMessage>,
@@ -229,7 +53,7 @@ pub(super) fn read_line_with_command_picker(
         shared.0.clear();
         shared.1 = 0;
     }
-    let all_items = collect_command_items(paths);
+    let all_items = collect_command_items(paths, tools);
     let mut selected_index: usize = 0;
     let mut showing_picker = false;
     let mut visible_count: usize = 0;
@@ -253,12 +77,13 @@ pub(super) fn read_line_with_command_picker(
         use std::io::{self, BufRead};
         let stdin = io::stdin();
         let mut line = String::new();
-        if stdin.lock().read_line(&mut line).is_ok() {
+        if matches!(stdin.lock().read_line(&mut line), Ok(count) if count > 0) {
             return line
                 .trim_end_matches('\n')
                 .trim_end_matches('\r')
                 .to_string();
         }
+        shutdown_flag.store(true, std::sync::atomic::Ordering::Release);
         return String::new();
     }
 
@@ -271,6 +96,19 @@ pub(super) fn read_line_with_command_picker(
     );
 
     loop {
+        if shutdown_flag.load(std::sync::atomic::Ordering::Acquire) {
+            let _ = terminal::disable_raw_mode();
+            return String::new();
+        }
+        match event::poll(std::time::Duration::from_millis(100)) {
+            Ok(false) => continue,
+            Err(_) => {
+                let _ = terminal::disable_raw_mode();
+                shutdown_flag.store(true, std::sync::atomic::Ordering::Release);
+                return String::new();
+            }
+            Ok(true) => {}
+        }
         match event::read() {
             Ok(Event::Key(key)) => {
                 // On Windows, we receive both Press and Release events.
@@ -694,7 +532,8 @@ pub(super) fn read_line_with_command_picker(
             }
             Err(_) => {
                 let _ = terminal::disable_raw_mode();
-                return input;
+                shutdown_flag.store(true, std::sync::atomic::Ordering::Release);
+                return String::new();
             }
         }
     }
@@ -994,131 +833,6 @@ fn clear_suggestions(
     let _ = stdout.flush();
 }
 
-/// 判断目录是否包含 skill 标识文件
-fn is_skill_dir(path: &std::path::Path) -> bool {
-    path.join("SKILL.md").exists()
-        || path.join("meta.yaml").exists()
-        || path.join("meta.json").exists()
-        || path.join("SKILL.rhai").exists()
-        || path.join("SKILL.py").exists()
-}
-
-/// 排除的目录名
-const SKILL_EXCLUDED_DIRS: &[&str] = &[".git", ".github", ".hub", "__pycache__", "node_modules"];
-
-/// Scan a directory for skill subdirectories and collect (name, description) pairs.
-/// Supports skill packs (manifest.json) and category directories with recursive scanning.
-fn scan_skill_dirs(dir: &std::path::Path) -> Vec<(String, String)> {
-    let mut skills = Vec::new();
-    if !dir.is_dir() {
-        return skills;
-    }
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if !p.is_dir() {
-                continue;
-            }
-
-            let dir_name = p
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("")
-                .to_string();
-            if SKILL_EXCLUDED_DIRS.contains(&dir_name.as_str()) {
-                continue;
-            }
-
-            // 目录本身是 skill：优先加载自身
-            if is_skill_dir(&p) {
-                let name = dir_name;
-                let desc = read_skill_description_from_dir(&p);
-                skills.push((name, desc));
-                // 若同时是 skill 包（含 manifest.json），也递归扫描子目录
-                if p.join("manifest.json").exists() {
-                    skills.extend(scan_skill_dirs(&p));
-                }
-                continue;
-            }
-
-            // 非 skill 目录但含 manifest.json：作为 skill 包递归扫描子目录
-            if p.join("manifest.json").exists() {
-                skills.extend(scan_skill_dirs(&p));
-                continue;
-            }
-
-            // 普通 category 目录：递归扫描其子目录寻找 skill
-            skills.extend(scan_skill_dirs(&p));
-        }
-    }
-    skills.sort_by(|a, b| a.0.cmp(&b.0));
-    skills
-}
-
-/// 从技能目录读取描述（SKILL.md frontmatter / meta.yaml / meta.json）
-fn read_skill_description_from_dir(path: &std::path::Path) -> String {
-    // 1. 尝试 meta.yaml
-    let meta_yaml = path.join("meta.yaml");
-    if meta_yaml.exists() {
-        if let Ok(content) = std::fs::read_to_string(&meta_yaml) {
-            for line in content.lines() {
-                let trimmed = line.trim();
-                if trimmed.starts_with("description:") {
-                    let val = trimmed.trim_start_matches("description:").trim();
-                    let val = val.trim_matches('"').trim_matches('\'');
-                    if !val.is_empty() {
-                        return val.to_string();
-                    }
-                }
-            }
-        }
-    }
-
-    // 2. 尝试 meta.json
-    let meta_json = path.join("meta.json");
-    if meta_json.exists() {
-        if let Ok(content) = std::fs::read_to_string(&meta_json) {
-            if let Ok(meta) = serde_json::from_str::<serde_json::Value>(&content) {
-                if let Some(desc) = meta.get("description").and_then(|v| v.as_str()) {
-                    if !desc.is_empty() {
-                        return desc.to_string();
-                    }
-                }
-            }
-        }
-    }
-
-    // 3. 尝试 SKILL.md frontmatter
-    let skill_md = path.join("SKILL.md");
-    if let Ok(content) = std::fs::read_to_string(&skill_md) {
-        // Extract frontmatter description
-        let content = content.strip_prefix('\u{feff}').unwrap_or(&content);
-        let content_normalized = content.replace("\r\n", "\n");
-        let trimmed = content_normalized.trim_start();
-        if let Some(rest) = trimmed.strip_prefix("---") {
-            if let Some(end_idx) = rest.find("\n---") {
-                let frontmatter = rest[..end_idx].trim();
-                if let Ok(yaml) = serde_yaml::from_str::<serde_yaml::Value>(frontmatter) {
-                    if let Some(desc) = yaml.get("description").and_then(|v| v.as_str()) {
-                        if !desc.is_empty() {
-                            return desc.trim().to_string();
-                        }
-                    }
-                }
-            }
-        }
-        // Fallback: first heading
-        for line in content.lines() {
-            let line = line.trim();
-            if let Some(heading) = line.strip_prefix("# ") {
-                return heading.to_string();
-            }
-        }
-    }
-
-    String::new()
-}
-
 /// A command item for the interactive picker
 #[derive(Clone)]
 struct CommandItem {
@@ -1128,32 +842,34 @@ struct CommandItem {
 }
 
 /// Collect all available tools and skills as command items
-fn collect_command_items(paths: &Paths) -> Vec<CommandItem> {
-    let mut items = Vec::new();
-
-    // Collect built-in tools
-    for (_category, tools) in BUILTIN_TOOLS {
-        for (name, desc) in *tools {
-            items.push(CommandItem {
-                name: name.to_string(),
-                description: desc.to_string(),
-                kind: "tool".to_string(),
-            });
-        }
-    }
-
-    // Collect skills from workspace
-    let skills = scan_skill_dirs(&paths.skills_dir());
-    for (name, desc) in skills {
-        items.push(CommandItem {
-            name,
-            description: if desc.is_empty() {
-                "Skill".to_string()
-            } else {
-                desc
-            },
-            kind: "skill".to_string(),
-        });
+fn collect_command_items(
+    paths: &Paths,
+    tools: &[blockcell_tool_api::ToolSearchEntry],
+) -> Vec<CommandItem> {
+    use blockcell_runtime_api::toggle_settings::ToggleSettingsOps;
+    let disabled =
+        blockcell_storage::toggle_settings::JsonToggleSettings::for_paths(paths).disabled();
+    let mut items: Vec<_> = tools
+        .iter()
+        .filter(|tool| !disabled.tools.contains(&tool.name))
+        .map(|tool| CommandItem {
+            name: tool.name.clone(),
+            description: tool.description.clone(),
+            kind: "tool".into(),
+        })
+        .collect();
+    match blockcell_skills::discover_skills(&[paths.builtin_skills_dir(), paths.skills_dir()]) {
+        Ok(skills) => items.extend(
+            skills
+                .into_iter()
+                .filter(|skill| !disabled.skills.contains(&skill.name))
+                .map(|skill| CommandItem {
+                    name: skill.name,
+                    description: skill.meta.description,
+                    kind: "skill".into(),
+                }),
+        ),
+        Err(error) => tracing::warn!(%error, "Skill picker unavailable"),
     }
 
     // Sort by kind (tools first) then by name

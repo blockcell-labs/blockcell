@@ -1,8 +1,6 @@
-import { memo, useState } from 'react';
+import { lazy, memo, Suspense, useMemo, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter';
-import { oneDark } from 'react-syntax-highlighter/dist/esm/styles/prism';
 import { Copy, Check } from 'lucide-react';
 import { useAgentStore } from '@/lib/store';
 import { useAuthenticatedFileUrl } from '@/lib/use-authenticated-file-url';
@@ -13,13 +11,36 @@ function LocalMarkdownImage({ path, alt, agentId }: { path: string; alt: string;
   return <img src={url} alt={alt} className="my-2 max-h-[300px] max-w-full rounded-xl border border-border/70 object-contain shadow-sm" loading="lazy" />;
 }
 
+function PlainCode({ code }: { code: string }) {
+  return (
+    <pre className="m-0 overflow-x-auto rounded-b-xl bg-[#282c34] p-4 text-[0.8rem] text-[#abb2bf]">
+      <code>{code}</code>
+    </pre>
+  );
+}
+
 function CodeBlock({ language, code }: { language: string; code: string }) {
   const [copied, setCopied] = useState(false);
+  const Highlight = useMemo(() => {
+    if (/^(text|txt|plaintext|plain|none)$/i.test(language)) return PlainCode;
+    return lazy(async () => {
+      try {
+        const { highlighterFor } = await import('./code-highlight');
+        return { default: await highlighterFor(language) ?? PlainCode };
+      } catch {
+        return { default: PlainCode };
+      }
+    });
+  }, [language]);
 
-  function handleCopy() {
-    navigator.clipboard.writeText(code);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
+  async function handleCopy() {
+    try {
+      await navigator.clipboard.writeText(code);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    } catch {
+      setCopied(false);
+    }
   }
 
   return (
@@ -34,18 +55,9 @@ function CodeBlock({ language, code }: { language: string; code: string }) {
           <span>{copied ? 'Copied' : 'Copy'}</span>
         </button>
       </div>
-      <SyntaxHighlighter
-        language={language}
-        style={oneDark}
-        customStyle={{
-          margin: 0,
-          borderTopLeftRadius: 0,
-          borderTopRightRadius: 0,
-          fontSize: '0.8rem',
-        }}
-      >
-        {code}
-      </SyntaxHighlighter>
+      <Suspense fallback={<PlainCode code={code} />}>
+        <Highlight code={code} />
+      </Suspense>
     </div>
   );
 }
@@ -91,13 +103,15 @@ export const MarkdownContent = memo(function MarkdownContent({ content }: { cont
           strong({ children }) {
             return <strong className="font-semibold text-foreground">{children}</strong>;
           },
-          code({ node, className, children, ...props }) {
-            const match = /language-(\w+)/.exec(className || '');
-            const codeStr = String(children).replace(/\n$/, '');
-
-            if (match) {
-              return <CodeBlock language={match[1]} code={codeStr} />;
-            }
+          pre({ node, children }) {
+            const block = node?.children[0];
+            if (block?.type !== 'element' || block.tagName !== 'code') return <pre>{children}</pre>;
+            const language = /(?:^|\s)language-(\S+)/.exec(String(block.properties.className ?? ''))?.[1];
+            const text = block.children[0];
+            if (text && text.type !== 'text') return <pre>{children}</pre>;
+            return <CodeBlock language={language || 'text'} code={(text?.value ?? '').replace(/\n$/, '')} />;
+          },
+          code({ node, children, ...props }) {
             return (
               <code className="rounded-md border border-border/60 bg-muted/70 px-1.5 py-0.5 text-[0.8em] font-mono text-primary/90" {...props}>
                 {children}

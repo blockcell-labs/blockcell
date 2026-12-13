@@ -13,21 +13,22 @@
 use super::{
     create_subagent_context, CacheSafeParams, CanUseToolFn, SubagentOverrides, ToolPermission,
 };
-use crate::memory_event;
 use blockcell_core::types::ChatMessage;
 use blockcell_core::UsageMetrics;
-use blockcell_providers::ProviderPool;
-use blockcell_tools::fuzzy_match::fuzzy_find_and_replace;
-use blockcell_tools::security_scan::{scan_skill_content, scan_skill_dir_with_trust};
-use blockcell_tools::skill_manage::{atomic_write_text, extract_frontmatter};
+use blockcell_memory::memory_event;
+use blockcell_model_api::ProviderPool;
+use blockcell_runtime_api::audit::AuditSinkHandle;
+use blockcell_runtime_api::fork_tools::ForkToolExecutorHandle;
+pub use blockcell_runtime_api::fork_tools::{ForkedAgentError, WorkspaceScopeEntry};
+use blockcell_runtime_api::session_event::SessionEventLogHandle;
 #[allow(deprecated)]
-pub(crate) use blockcell_tools::SkillMutexHandle;
-use blockcell_tools::{MemoryFileStoreHandle, MemoryStoreHandle, SkillFileStoreHandle};
-use regex::Regex;
+pub(crate) use blockcell_runtime_api::SkillMutexHandle;
+use blockcell_runtime_api::{MemoryFileStoreHandle, MemoryStoreHandle, SkillFileStoreHandle};
 use serde_json::json;
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 // --- submodules extracted from the original monolithic forked/agent.rs ---
@@ -42,33 +43,6 @@ pub(crate) use tool_exec::*;
 const PROVIDER_RETRY_MAX_ATTEMPTS: usize = 3;
 const PROVIDER_RETRY_INITIAL_DELAY_MS: u64 = 100;
 const PROVIDER_RETRY_MAX_DELAY_MS: u64 = 2000;
-
-/// A file or directory that a typed agent is allowed to modify.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WorkspaceScopeEntry {
-    pub path: PathBuf,
-    pub recursive: bool,
-}
-
-impl WorkspaceScopeEntry {
-    pub fn file(path: PathBuf) -> Self {
-        Self {
-            path,
-            recursive: false,
-        }
-    }
-
-    pub fn directory(path: PathBuf) -> Self {
-        Self {
-            path,
-            recursive: true,
-        }
-    }
-
-    pub fn allows(&self, path: &Path) -> bool {
-        path == self.path || (self.recursive && path.starts_with(&self.path))
-    }
-}
 
 /// Forked Agent 参数
 ///
@@ -105,8 +79,14 @@ pub struct ForkedAgentParams {
     pub provider_pool: Option<Arc<ProviderPool>>,
     /// Optional origin-scoped observation and shared budget for user delegation.
     pub observation: Option<ForkObservation>,
+    /// Independent host sink, required when observation is configured.
+    pub audit_sink: Option<AuditSinkHandle>,
+    /// Host event backend, required when observation is configured.
+    pub session_event_log: Option<SessionEventLogHandle>,
     /// 权限检查函数
     pub can_use_tool: CanUseToolFn,
+    /// Host-supplied restricted tool implementation; permissions remain separate.
+    pub tool_executor: ForkToolExecutorHandle,
     /// 来源标识符
     pub query_source: &'static str,
     /// 分析标签
@@ -170,6 +150,23 @@ pub struct ForkedAgentParams {
 }
 
 impl ForkedAgentParams {
+    pub fn with_session_event_log(mut self, log: SessionEventLogHandle) -> Self {
+        self.session_event_log = Some(log);
+        self
+    }
+
+    /// Explicit audit backend, used only when observation is configured.
+    pub fn with_audit_sink(mut self, sink: AuditSinkHandle) -> Self {
+        self.audit_sink = Some(sink);
+        self
+    }
+
+    /// Use a host-supplied backend without changing the fork's permission policy.
+    pub fn with_tool_executor(mut self, executor: ForkToolExecutorHandle) -> Self {
+        self.tool_executor = executor;
+        self
+    }
+
     /// 创建新的 ForkedAgentParams（推荐方式）
     ///
     /// 必须参数通过构造函数强制设置，可选参数通过方法链设置。
@@ -186,12 +183,15 @@ impl ForkedAgentParams {
         Self {
             provider_pool: Some(provider_pool),
             observation: None,
+            audit_sink: None,
+            session_event_log: None,
             prompt_messages,
             cache_safe_params,
             // Fail closed: a forked agent must be given an explicit policy (roster or
             // allowlist). The old allow-all default made "forgot to configure" equal to
             // "everything permitted".
             can_use_tool: crate::forked::create_allowlist_can_use_tool(Vec::new()),
+            tool_executor: default_fork_tool_executor(),
             query_source: "forked",
             fork_label: "forked",
             overrides: None,
@@ -344,7 +344,10 @@ pub struct ForkedAgentParamsBuilder {
     cache_safe_params: CacheSafeParams,
     provider_pool: Option<Arc<ProviderPool>>,
     observation: Option<ForkObservation>,
+    audit_sink: Option<AuditSinkHandle>,
+    session_event_log: Option<SessionEventLogHandle>,
     can_use_tool: Option<CanUseToolFn>,
+    tool_executor: Option<ForkToolExecutorHandle>,
     query_source: &'static str,
     fork_label: &'static str,
     overrides: Option<SubagentOverrides>,
@@ -393,6 +396,22 @@ pub struct ForkObservation {
 }
 
 impl ForkedAgentParamsBuilder {
+    pub fn session_event_log(mut self, log: SessionEventLogHandle) -> Self {
+        self.session_event_log = Some(log);
+        self
+    }
+
+    /// Supply a fresh sink for this observed invocation, preserving session isolation.
+    pub fn audit_sink(mut self, sink: AuditSinkHandle) -> Self {
+        self.audit_sink = Some(sink);
+        self
+    }
+
+    pub fn tool_executor(mut self, executor: ForkToolExecutorHandle) -> Self {
+        self.tool_executor = Some(executor);
+        self
+    }
+
     pub fn observation(mut self, observation: ForkObservation) -> Self {
         self.observation = Some(observation);
         self
@@ -615,14 +634,15 @@ impl ForkedAgentParamsBuilder {
         }
 
         let tool_schemas = self.tool_schemas.unwrap_or_default();
+        let disallowed_tools = self.disallowed_tools.unwrap_or_default();
         // Fail closed: without an explicit policy, allow exactly the tools this fork
         // declares to the model and deny everything else. The previous allow-all
         // default let an unconfigured fork execute any tool the executor supported —
         // including ones never advertised in its schema list.
         let can_use_tool = self.can_use_tool.unwrap_or_else(|| {
-            crate::forked::create_allowlist_can_use_tool(crate::forked::tool_names_from_schemas(
-                &tool_schemas,
-            ))
+            let mut names = crate::forked::tool_names_from_schemas(&tool_schemas);
+            names.retain(|name| run::tool_in_scope(name, self.tools.as_deref(), &disallowed_tools));
+            crate::forked::create_allowlist_can_use_tool(names)
         });
 
         Ok(ForkedAgentParams {
@@ -630,7 +650,12 @@ impl ForkedAgentParamsBuilder {
             cache_safe_params: self.cache_safe_params,
             provider_pool: self.provider_pool,
             observation: self.observation,
+            audit_sink: self.audit_sink,
+            session_event_log: self.session_event_log,
             can_use_tool,
+            tool_executor: self
+                .tool_executor
+                .unwrap_or_else(|| default_fork_tool_executor()),
             query_source: self.query_source,
             fork_label: self.fork_label,
             overrides: self.overrides,
@@ -640,7 +665,7 @@ impl ForkedAgentParamsBuilder {
             skip_cache_write: self.skip_cache_write,
             system_prompt: self.system_prompt,
             agent_type: self.agent_type,
-            disallowed_tools: self.disallowed_tools.unwrap_or_default(),
+            disallowed_tools,
             one_shot: self.one_shot,
             working_dir: self.working_dir,
             workspace_scope: self.workspace_scope,
@@ -687,84 +712,6 @@ pub struct ForkedAgentResult {
     pub had_tool_error: bool,
 }
 
-/// Forked Agent 错误
-#[derive(Debug, thiserror::Error)]
-pub enum ForkedAgentError {
-    #[error("LLM provider error: {0}")]
-    ProviderError(String),
-
-    #[error("Tool execution error: {0}")]
-    ToolError(String),
-
-    #[error("Max turns exceeded")]
-    MaxTurnsExceeded,
-
-    #[error("No provider available")]
-    NoProviderAvailable,
-
-    #[error("Aborted: {0}")]
-    Aborted(String),
-
-    #[error("IO error: {0}")]
-    Io(#[from] std::io::Error),
-
-    #[error("JSON error: {0}")]
-    Json(#[from] serde_json::Error),
-
-    #[error("Tool not supported in forked mode: {0}")]
-    ToolNotSupported(String),
-}
-
-/// 执行 Forked Agent 工具
-///
-/// 内容大小限制常量
-const MAX_FILE_SIZE: usize = 10 * 1024 * 1024; // 10MB
-const MAX_EDIT_SIZE: usize = 100 * 1024; // 100KB for new_string
-const MAX_SKILL_CONTENT_CHARS: usize = 100_000; // 100K chars for skill content (与主工具一致)
-const MAX_OUTPUT_CHARS: usize = 50000;
-
-/// Skill 名称正则 (与主 skill_manage 工具一致): 小写字母、数字、点、下划线、连字符
-static VALID_SKILL_NAME_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new("^[a-z0-9][a-z0-9._-]*$").expect("VALID_SKILL_NAME_RE"));
-static DANGEROUS_COMMAND_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
-    [
-        r"rm\s+-rf\s+/",
-        r"rm\s+-rf\s+~",
-        r"rm\s+-rf\s+\*",
-        r"\bdd\b.*\bif=",
-        r"\bformat\b",
-        r"\bshutdown\b",
-        r"\breboot\b",
-        r":\(\)\s*\{\s*:\|:\s*&\s*\}\s*;",
-        r">\s*/dev/sd",
-        r"mkfs\.",
-    ]
-    .iter()
-    .map(|pattern| Regex::new(pattern).expect("dangerous command regex"))
-    .collect()
-});
-
-/// 验证路径安全性（防御性检查）
-///
-/// 即使 can_use_tool 已经验证过，这里再次检查作为 fail-safe。
-///
-/// ## 检查项
-///
-/// 1. 路径不能包含 `..`（路径遍历）
-/// 2. 路径不能包含空字节
-///
-/// ## 不检查绝对路径
-///
-/// 此函数**不检查绝对路径**，原因：
-/// - `can_use_tool` 回调（如 `create_auto_mem_can_use_tool`）已限制路径范围
-/// - `is_path_within_directory` 和 `is_auto_mem_path` 会解析符号链接并验证目录边界
-/// - 此层仅作为 fail-safe，不应过度限制合法用例
-///
-/// ## 安全模型
-///
-/// ```text
-/// 用户输入 -> can_use_tool 回调（主要防护） -> validate_path_safety（fail-safe）
-/// ```
 /// Forked Agent 事件
 ///
 /// 用于遥测和日志记录
@@ -803,4 +750,17 @@ impl ForkAgentEvent {
 }
 
 #[cfg(test)]
+mod execution_tests;
+#[cfg(test)]
 mod tests;
+
+fn default_fork_tool_executor() -> blockcell_runtime_api::fork_tools::ForkToolExecutorHandle {
+    #[cfg(test)]
+    {
+        Arc::new(blockcell_tools::fork_executor::LocalForkToolExecutor)
+    }
+    #[cfg(not(test))]
+    {
+        Arc::new(blockcell_runtime_api::fork_tools::UnavailableForkToolExecutor)
+    }
+}

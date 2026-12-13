@@ -41,8 +41,8 @@ impl SubagentCompletionReporter {
 /// This is separate from `AgentRuntime` methods to break the recursive async type
 /// chain that would otherwise prevent the future from being `Send`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_subagent_task(
-    parent_memory_file_store: Option<blockcell_tools::MemoryFileStoreHandle>,
+pub(super) async fn run_subagent_task(
+    child_factory: services::ChildRuntimeFactory,
     config: Config,
     paths: Paths,
     provider_pool: Arc<ProviderPool>,
@@ -59,99 +59,69 @@ pub(crate) async fn run_subagent_task(
     origin_history_seed: Vec<ChatMessage>,
     origin_session_key: String,
     event_emitter: EventEmitterHandle,
-    agent_type: Option<String>,
     abort_token: Option<AbortToken>,
     reporter: Option<SubagentCompletionReporter>,
     // 发起会话的预算 tracker；挂到子运行时后，子消耗归并到父预算。
     parent_budget: Option<BudgetTrackerHandle>,
 ) {
-    // Create the task entry and mark it running atomically.
-    // This eliminates the race condition where a concurrent cleanup could
-    // remove the task between create_task and set_running.
-    task_manager
-        .create_and_start_task_with_route(
-            &task_id,
-            &label,
-            &task_str,
-            &origin_channel,
-            &origin_chat_id,
-            origin_account_id.as_deref(),
-            Some(&origin_session_key),
-            agent_id.as_deref(),
-            true,
-            agent_type.as_deref(), // agent_type
-            false,                 // one_shot
-        )
-        .await;
-    task_manager.set_progress(&task_id, "Processing...").await;
-
-    // 发送开始进度
-    task_manager
-        .send_progress(crate::agent_progress::AgentProgress::Delta {
-            task_id: task_id.clone(),
-            tokens_added: 0,
-            tools_added: 0,
-            total_tokens: 0,
-            total_tools: 0,
-        })
-        .await;
-
-    // Create isolated runtime with restricted tools
-    let tool_registry = AgentRuntime::subagent_tool_registry();
-    let paths_for_persist = paths.clone();
+    let token = abort_token.unwrap_or_default();
     let learning_config = config.clone();
     let learning_paths = paths.clone();
-    // runtime 构建 + 文件存储初始化含同步 IO（sqlite open、知识索引重建、
-    // 目录扫描），移入 blocking 线程池避免阻塞 async worker——并发 spawn
-    // 多个子代理时该路径会重复全量执行。
-    let mut sub_runtime = match tokio::task::spawn_blocking(move || {
-        let mut runtime = AgentRuntime::new(config, paths, provider_pool, tool_registry)?;
-        runtime.memory_file_store = parent_memory_file_store;
-        if runtime.memory_file_store.is_none() {
-            if let Err(e) = runtime.init_memory_file_store() {
-                tracing::warn!(error = %e, "Failed to initialize subagent file memory store");
+    let startup = async {
+        task_manager.set_progress(&task_id, "Processing...").await;
+        task_manager
+            .send_progress(crate::agent_progress::AgentProgress::Delta {
+                task_id: task_id.clone(),
+                tokens_added: 0,
+                tools_added: 0,
+                total_tokens: 0,
+                total_tools: 0,
+            })
+            .await;
+        blockcell_core::blocking::spawn_blocking(move || {
+            child_factory.build(config, paths, provider_pool)
+        })
+        .await
+    };
+    let built = tokio::select! {
+        biased;
+        _ = token.cancelled() => {
+            let _ = task_manager.set_cancelled(&task_id, "Cancelled during startup").await;
+            if let Some(reporter) = &reporter {
+                reporter.report(&task_id, false, "cancelled").await;
             }
+            return;
         }
-        if let Err(e) = runtime.init_skill_file_store() {
-            tracing::warn!(error = %e, "Failed to initialize subagent skill file store");
-        }
-        Ok::<AgentRuntime, blockcell_core::Error>(runtime)
-    })
-    .await
-    {
-        Ok(Ok(r)) => r,
+        result = startup => result,
+    };
+    let (mut sub_runtime, delivery_store, ledger_factory) = match built {
+        Ok(Ok(runtime)) => runtime,
         outcome => {
-            let msg = match outcome {
-                Ok(Err(e)) => format!("{}", e),
-                Err(e) => format!("subagent runtime init task failed: {}", e),
+            let message = match outcome {
+                Ok(Err(error)) => error.to_string(),
+                Err(error) => format!("subagent runtime init task failed: {error}"),
                 Ok(Ok(_)) => unreachable!(),
             };
-            task_manager.set_failed(&task_id, &msg).await;
-            if let Some(reporter) = &reporter {
-                reporter.report(&task_id, false, &msg).await;
+            if task_manager.try_fail(&task_id, &message).await {
+                if let Some(reporter) = &reporter {
+                    reporter.report(&task_id, false, &message).await;
+                }
             }
             return;
         }
     };
-    sub_runtime.set_task_manager(task_manager.clone());
     sub_runtime.set_agent_id(agent_id.clone());
     // 子 Agent 的 LLM 消耗归并到发起会话的总预算，避免父预算看不到子消耗。
     sub_runtime.set_parent_budget(parent_budget);
     sub_runtime.set_event_emitter(event_emitter);
+    sub_runtime.set_task_manager(task_manager.clone());
     if let Some(tx) = event_tx.clone() {
         sub_runtime.event_tx = Some(tx);
     }
     if let Some(tx) = outbound_tx.clone() {
         sub_runtime.outbound_tx = Some(tx);
     }
-    let cancellation_token = abort_token.clone();
-    if let Some(at) = abort_token {
-        sub_runtime.abort_token = at.clone();
-        // Register the AbortToken with the task manager so that /tasks cancel
-        // can trigger chain cancellation. Without this registration, cancelling
-        // a task via TaskManager would not propagate to the subagent runtime.
-        task_manager.register_abort_token(&task_id, at);
-    }
+    sub_runtime.abort_token = token.clone();
 
     // Create a unique session key for this subagent
     let session_key = format!("subagent:{}", task_id);
@@ -186,38 +156,36 @@ pub(crate) async fn run_subagent_task(
         &subagent_metadata,
         &session_key,
     );
-    let result = if let Some(token) = cancellation_token {
-        tokio::select! {
-            biased;
-            _ = token.cancelled() => {
-                info!(task_id = %task_id, "Subagent stopped after cancellation");
-                // 父任务取消也必须写入终态，不能只注销 token 后留下 Running 记录。
-                if let Err(e) = task_manager
-                    .set_cancelled(&task_id, "父任务已取消")
-                    .await
-                {
-                    warn!(task_id = %task_id, error = %e, "Failed to finalize cancelled subagent task");
-                }
-                if let Some(reporter) = &reporter {
-                    reporter.report(&task_id, false, "cancelled").await;
-                }
-                return;
+    let result = tokio::select! {
+        biased;
+        _ = token.cancelled() => {
+            let _ = task_manager.set_cancelled(&task_id, "Cancelled by parent").await;
+            if let Some(reporter) = &reporter {
+                reporter.report(&task_id, false, "cancelled").await;
             }
-            result = sub_runtime.process_message(inbound) => result,
+            return;
         }
-    } else {
-        sub_runtime.process_message(inbound).await
+        result = sub_runtime.process_message(inbound) => result,
     };
+    if token.is_cancelled() {
+        let _ = task_manager
+            .set_cancelled(&task_id, "Cancelled by parent")
+            .await;
+        return;
+    }
 
     match result {
         Ok(result) => {
-            task_manager.set_completed(&task_id, &result).await;
+            if !task_manager.try_complete(&task_id, &result).await {
+                return;
+            }
             info!(task_id = %task_id, label = %label, "Subagent completed");
             if let Some(reporter) = &reporter {
                 reporter.report(&task_id, true, &result).await;
             }
 
             if let Err(err) = capture_delegation_end_learning_boundary_with_config(
+                sub_runtime.services.learning_policy.as_ref(),
                 &learning_config,
                 &learning_paths,
                 &origin_session_key,
@@ -226,6 +194,7 @@ pub(crate) async fn run_subagent_task(
                 &task_str,
                 &result,
                 true,
+                &ledger_factory,
             ) {
                 warn!(
                     task_id = %task_id,
@@ -240,19 +209,22 @@ pub(crate) async fn run_subagent_task(
             deliver_subagent_result_to_origin(
                 &origin_channel,
                 &origin_chat_id,
+                origin_account_id.as_deref(),
                 &result,
                 &task_id,
                 agent_id.as_deref(),
                 outbound_tx.clone(),
                 event_tx.clone(),
-                Some(&SessionStore::new(paths_for_persist.clone())),
+                Some(delivery_store.as_ref()),
                 Some(&origin_session_key),
             )
             .await;
         }
         Err(e) => {
             let err_msg = format!("{}", e);
-            task_manager.set_failed(&task_id, &err_msg).await;
+            if !task_manager.try_fail(&task_id, &err_msg).await {
+                return;
+            }
             error!(task_id = %task_id, error = %e, "Subagent failed");
             if let Some(reporter) = &reporter {
                 reporter.report(&task_id, false, &err_msg).await;
@@ -260,6 +232,7 @@ pub(crate) async fn run_subagent_task(
 
             // 失败的 delegation 也是重要的学习机会
             if let Err(ghost_err) = capture_delegation_end_learning_boundary_with_config(
+                sub_runtime.services.learning_policy.as_ref(),
                 &learning_config,
                 &learning_paths,
                 &origin_session_key,
@@ -268,6 +241,7 @@ pub(crate) async fn run_subagent_task(
                 &task_str,
                 &err_msg,
                 false,
+                &ledger_factory,
             ) {
                 warn!(
                     task_id = %task_id,
@@ -284,17 +258,19 @@ pub(crate) async fn run_subagent_task(
             deliver_subagent_result_to_origin(
                 &origin_channel,
                 &origin_chat_id,
+                origin_account_id.as_deref(),
                 &failure_message,
                 &task_id,
                 agent_id.as_deref(),
                 outbound_tx.clone(),
                 event_tx.clone(),
-                Some(&SessionStore::new(paths_for_persist.clone())),
+                Some(delivery_store.as_ref()),
                 Some(&origin_session_key),
             )
             .await;
         }
     }
+    sub_runtime.wait_for_background_tasks().await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -302,12 +278,13 @@ pub(crate) async fn run_subagent_task(
 pub(crate) async fn deliver_subagent_result_to_origin(
     origin_channel: &str,
     origin_chat_id: &str,
+    origin_account_id: Option<&str>,
     content: &str,
     task_id: &str,
     agent_id: Option<&str>,
     outbound_tx: Option<mpsc::Sender<OutboundMessage>>,
     event_tx: Option<broadcast::Sender<String>>,
-    session_store: Option<&SessionStore>,
+    session_store: Option<&dyn SessionStoreOps>,
     session_key: Option<&str>,
 ) {
     // 将子agent结果持久化到 SessionStore，使 WebUI 恢复会话时能看到。
@@ -330,6 +307,7 @@ pub(crate) async fn deliver_subagent_result_to_origin(
             let event = serde_json::json!({
                 "type": "message_done",
                 "channel": "ws",
+                "account_id": origin_account_id,
                 "chat_id": origin_chat_id,
                 "content": content,
                 "is_markdown": true,
@@ -347,7 +325,8 @@ pub(crate) async fn deliver_subagent_result_to_origin(
     }
 
     if let Some(tx) = outbound_tx {
-        let notification = OutboundMessage::new(origin_channel, origin_chat_id, content);
+        let notification =
+            OutboundMessage::to_account(origin_channel, origin_account_id, origin_chat_id, content);
         let _ = tx.send(notification).await;
     }
 }
@@ -456,6 +435,45 @@ pub(crate) fn extract_reply_metadata(msg: &InboundMessage) -> serde_json::Value 
 #[cfg(test)]
 mod ephemeral_context_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn background_delivery_preserves_account_on_channel_and_ws() {
+        let (tx, mut rx) = mpsc::channel(1);
+        deliver_subagent_result_to_origin(
+            "telegram",
+            "chat",
+            Some("second"),
+            "done",
+            "task",
+            None,
+            Some(tx),
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(
+            rx.recv().await.unwrap().account_id.as_deref(),
+            Some("second")
+        );
+        let (events, mut receiver) = broadcast::channel(1);
+        deliver_subagent_result_to_origin(
+            "ws",
+            "chat",
+            Some("second"),
+            "done",
+            "task",
+            None,
+            None,
+            Some(events),
+            None,
+            None,
+        )
+        .await;
+        let event: serde_json::Value =
+            serde_json::from_str(&receiver.recv().await.unwrap()).unwrap();
+        assert_eq!(event["account_id"], "second");
+    }
 
     #[test]
     fn ephemeral_context_preserves_multimodal_parts_and_message_identity() {

@@ -432,12 +432,13 @@ async fn patch_skill(
         old_string.to_string(),
         new_string.to_string(),
     );
-    let (new_content, match_count, strategy) = tokio::task::spawn_blocking(move || {
-        fuzzy_find_and_replace(&content_c, &old_c, &new_c, replace_all)
-    })
-    .await
-    .map_err(|e| blockcell_core::Error::Tool(format!("Patch task failed: {}", e)))?
-    .map_err(|e| blockcell_core::Error::Skill(format!("Fuzzy match failed: {}", e)))?;
+    let (new_content, match_count, strategy) =
+        blockcell_core::blocking::spawn_blocking(move || {
+            fuzzy_find_and_replace(&content_c, &old_c, &new_c, replace_all)
+        })
+        .await
+        .map_err(|e| blockcell_core::Error::Tool(format!("Patch task failed: {}", e)))?
+        .map_err(|e| blockcell_core::Error::Skill(format!("Fuzzy match failed: {}", e)))?;
 
     // 4. 备份原内容 (用于回滚)
     let original_content = content.clone();

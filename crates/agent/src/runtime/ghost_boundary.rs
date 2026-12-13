@@ -1,24 +1,20 @@
 use super::*;
 
-pub(crate) fn persist_ghost_learning_boundary_with_config(
-    config: &Config,
-    paths: &Paths,
-    boundary: GhostLearningBoundary,
-    sources: Vec<GhostEpisodeSource>,
-) -> Result<Option<String>> {
-    let decision =
-        GhostLearningPolicy::from_config(&config.agents.ghost.learning).decide(&boundary);
-    persist_ghost_learning_boundary_with_decision(config, paths, boundary, sources, decision)
-}
-
 pub(crate) fn persist_ghost_learning_boundary_with_decision(
     config: &Config,
     paths: &Paths,
     boundary: GhostLearningBoundary,
     sources: Vec<GhostEpisodeSource>,
     decision: LearningDecision,
+    ledger_factory: &services::GhostLedgerFactory,
 ) -> Result<Option<String>> {
-    if !crate::ghost_learning::ghost_capture_enabled(config) {
+    if !blockcell_learning::ghost_learning::ghost_capture_enabled(config)
+        || boundary.session_key.as_deref().is_some_and(|key| {
+            !blockcell_learning::learning_coordinator::LearningCoordinator::allows_session_capture(
+                key,
+            )
+        })
+    {
         return Ok(None);
     }
 
@@ -36,14 +32,15 @@ pub(crate) fn persist_ghost_learning_boundary_with_decision(
         sources,
     };
 
-    let ledger = GhostLedger::open(&paths.ghost_ledger_db())?;
+    let ledger = ledger_factory(paths)?;
     let episode_id = ledger.insert_episode(episode)?;
-    crate::ghost_metrics::get_ghost_metrics(paths).record_episode_captured();
+    blockcell_learning::ghost_metrics::get_ghost_metrics(paths).record_episode_captured();
     Ok(Some(episode_id))
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn capture_delegation_end_learning_boundary_with_config(
+    policy: &dyn blockcell_learning::LearningPolicy,
     config: &Config,
     paths: &Paths,
     origin_session_key: &str,
@@ -52,6 +49,7 @@ pub(crate) fn capture_delegation_end_learning_boundary_with_config(
     task_goal: &str,
     child_summary: &str,
     success: bool,
+    ledger_factory: &services::GhostLedgerFactory,
 ) -> Result<Option<String>> {
     let task_goal = task_goal.trim();
     let child_summary = child_summary.trim();
@@ -95,7 +93,15 @@ pub(crate) fn capture_delegation_end_learning_boundary_with_config(
         turn_facts: None,
     };
 
-    persist_ghost_learning_boundary_with_config(config, paths, boundary, sources)
+    let decision = LearningCoordinator::ghost_decide_with_policy(config, &boundary, policy);
+    persist_ghost_learning_boundary_with_decision(
+        config,
+        paths,
+        boundary,
+        sources,
+        decision,
+        ledger_factory,
+    )
 }
 
 #[cfg(test)]
@@ -109,6 +115,7 @@ mod tests {
         let mut config = Config::default();
         let capture = |config: &Config, msg: &InboundMessage| {
             capture_delegation_end_learning_boundary_with_config(
+                &blockcell_learning::DefaultLearningPolicy,
                 config,
                 &paths,
                 &msg.session_key(),
@@ -117,13 +124,18 @@ mod tests {
                 "task",
                 "done",
                 true,
+                crate::AgentServices::local_filesystem().ghost_ledger_factory(),
             )
             .unwrap()
         };
         config.memory.learning_system.enabled = Some(false);
         let mut msg = InboundMessage::cli("delegate");
         assert!(capture(&config, &msg).is_none());
-        if let Some(callback) = create_evolution_deploy_callback(&config, &paths) {
+        if let Some(callback) = create_evolution_deploy_callback(
+            &config,
+            &paths,
+            crate::AgentServices::local_filesystem(),
+        ) {
             callback("test-skill");
         }
         assert!(!paths.ghost_ledger_db().exists());

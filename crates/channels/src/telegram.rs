@@ -93,7 +93,11 @@ pub struct TelegramChannel {
 }
 
 impl TelegramChannel {
-    pub fn new(config: Config, inbound_tx: mpsc::Sender<InboundMessage>) -> Self {
+    pub fn new(
+        config: Config,
+        inbound_tx: mpsc::Sender<InboundMessage>,
+        media_dir: std::path::PathBuf,
+    ) -> Self {
         let mut builder = Client::builder().timeout(Duration::from_secs(60));
 
         if let Some(proxy) = config.channels.telegram.proxy.as_deref() {
@@ -109,16 +113,6 @@ impl TelegramChannel {
         }
 
         let client = builder.build().expect("Failed to create HTTP client");
-
-        // 从 BLOCKCELL_WORKSPACE 环境变量读取 media 目录，支持自定义 workspace
-        let media_dir = std::env::var("BLOCKCELL_WORKSPACE")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| {
-                dirs::home_dir()
-                    .map(|h| h.join(".blockcell").join("workspace"))
-                    .unwrap_or_else(|| PathBuf::from(".blockcell/workspace"))
-            })
-            .join("media");
 
         // Ensure media directory exists
         let _ = std::fs::create_dir_all(&media_dir);

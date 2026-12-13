@@ -1,6 +1,4 @@
-#[cfg(feature = "napcat")]
 use blockcell_core::config::NapCatAccountConfig;
-#[cfg(feature = "qq")]
 use blockcell_core::config::QQAccountConfig;
 use blockcell_core::config::{
     DingTalkAccountConfig, DiscordAccountConfig, FeishuAccountConfig, LarkAccountConfig,
@@ -10,6 +8,19 @@ use blockcell_core::config::{
 use blockcell_core::Config;
 use std::collections::HashMap;
 
+#[cfg(any(
+    test,
+    feature = "telegram",
+    feature = "slack",
+    feature = "feishu",
+    feature = "discord",
+    feature = "dingtalk",
+    feature = "wecom",
+    feature = "whatsapp",
+    feature = "lark",
+    feature = "qq",
+    feature = "weixin",
+))]
 fn resolve_account_id<T>(
     accounts: &HashMap<String, T>,
     is_enabled: impl Fn(&T) -> bool,
@@ -46,6 +57,7 @@ fn resolve_account_id<T>(
     None
 }
 
+#[cfg(any(test, feature = "telegram"))]
 pub(crate) fn telegram_account_id(config: &Config) -> Option<String> {
     let telegram = &config.channels.telegram;
     resolve_account_id(
@@ -55,6 +67,7 @@ pub(crate) fn telegram_account_id(config: &Config) -> Option<String> {
     )
 }
 
+#[cfg(any(test, feature = "slack"))]
 pub(crate) fn slack_account_id(config: &Config) -> Option<String> {
     let slack = &config.channels.slack;
     resolve_account_id(
@@ -67,6 +80,7 @@ pub(crate) fn slack_account_id(config: &Config) -> Option<String> {
     )
 }
 
+#[cfg(any(test, feature = "feishu"))]
 pub(crate) fn feishu_account_id(config: &Config) -> Option<String> {
     let feishu = &config.channels.feishu;
     resolve_account_id(
@@ -76,6 +90,7 @@ pub(crate) fn feishu_account_id(config: &Config) -> Option<String> {
     )
 }
 
+#[cfg(any(test, feature = "discord"))]
 pub(crate) fn discord_account_id(config: &Config) -> Option<String> {
     let discord = &config.channels.discord;
     resolve_account_id(
@@ -85,6 +100,7 @@ pub(crate) fn discord_account_id(config: &Config) -> Option<String> {
     )
 }
 
+#[cfg(any(test, feature = "dingtalk"))]
 pub(crate) fn dingtalk_account_id(config: &Config) -> Option<String> {
     let dingtalk = &config.channels.dingtalk;
     resolve_account_id(
@@ -94,6 +110,7 @@ pub(crate) fn dingtalk_account_id(config: &Config) -> Option<String> {
     )
 }
 
+#[cfg(any(test, feature = "wecom"))]
 pub(crate) fn wecom_account_id(config: &Config) -> Option<String> {
     let wecom = &config.channels.wecom;
     resolve_account_id(
@@ -107,6 +124,7 @@ pub(crate) fn wecom_account_id(config: &Config) -> Option<String> {
     )
 }
 
+#[cfg(any(test, feature = "whatsapp"))]
 pub(crate) fn whatsapp_account_id(config: &Config) -> Option<String> {
     let whatsapp = &config.channels.whatsapp;
     resolve_account_id(
@@ -116,6 +134,7 @@ pub(crate) fn whatsapp_account_id(config: &Config) -> Option<String> {
     )
 }
 
+#[cfg(any(test, feature = "lark"))]
 pub(crate) fn lark_account_id(config: &Config) -> Option<String> {
     let lark = &config.channels.lark;
     resolve_account_id(
@@ -135,16 +154,7 @@ pub(crate) fn qq_account_id(config: &Config) -> Option<String> {
     )
 }
 
-#[cfg(feature = "napcat")]
-pub(crate) fn napcat_account_id(config: &Config) -> Option<String> {
-    let napcat = &config.channels.napcat;
-    resolve_account_id(
-        &napcat.accounts,
-        |account| account.enabled,
-        |account| !napcat.ws_url.is_empty() && account.ws_url.as_deref() == Some(&napcat.ws_url),
-    )
-}
-
+#[cfg(feature = "weixin")]
 pub(crate) fn weixin_account_id(config: &Config) -> Option<String> {
     let weixin = &config.channels.weixin;
     resolve_account_id(
@@ -185,7 +195,7 @@ fn scoped_listener_configs<T: Clone>(
     active_accounts.sort_by(|left, right| left.0.cmp(&right.0));
 
     if active_accounts.is_empty() {
-        if config.is_external_channel_enabled(channel) && has_legacy_config(config) {
+        if channel_enabled(config, channel) && has_legacy_config(config) {
             return legacy_listener_config(channel, config);
         }
         return Vec::new();
@@ -366,7 +376,6 @@ pub fn lark_scoped_configs(config: &Config) -> Vec<ListenerConfig> {
     )
 }
 
-#[cfg(feature = "qq")]
 pub fn qq_listener_configs(config: &Config) -> Vec<ListenerConfig> {
     scoped_listener_configs(
         "qq",
@@ -388,7 +397,6 @@ pub fn qq_listener_configs(config: &Config) -> Vec<ListenerConfig> {
     )
 }
 
-#[cfg(feature = "napcat")]
 pub fn napcat_listener_configs(config: &Config) -> Vec<ListenerConfig> {
     // Helper to check if an account is properly configured for any mode
     fn is_account_configured(account: &NapCatAccountConfig) -> bool {
@@ -452,95 +460,12 @@ pub fn napcat_listener_configs(config: &Config) -> Vec<ListenerConfig> {
     )
 }
 
-fn has_enabled_account<T>(accounts: &HashMap<String, T>, is_enabled: impl Fn(&T) -> bool) -> bool {
-    accounts.values().any(is_enabled)
+pub fn channel_configured(config: &Config, channel: &str) -> bool {
+    crate::manager::plugins::configured(config, channel)
 }
 
-pub fn channel_configured(config: &Config, channel: &str) -> bool {
-    match channel {
-        "telegram" => {
-            !config.channels.telegram.token.is_empty()
-                || has_enabled_account(&config.channels.telegram.accounts, |account| {
-                    account.enabled && !account.token.is_empty()
-                })
-        }
-        "whatsapp" => {
-            !config.channels.whatsapp.bridge_url.is_empty()
-                || has_enabled_account(&config.channels.whatsapp.accounts, |account| {
-                    account.enabled && !account.bridge_url.is_empty()
-                })
-        }
-        "feishu" => {
-            !config.channels.feishu.app_id.is_empty()
-                || has_enabled_account(&config.channels.feishu.accounts, |account| {
-                    account.enabled && !account.app_id.is_empty()
-                })
-        }
-        "slack" => {
-            !config.channels.slack.bot_token.is_empty()
-                || has_enabled_account(&config.channels.slack.accounts, |account| {
-                    account.enabled && !account.bot_token.is_empty()
-                })
-        }
-        "discord" => {
-            !config.channels.discord.bot_token.is_empty()
-                || has_enabled_account(&config.channels.discord.accounts, |account| {
-                    account.enabled && !account.bot_token.is_empty()
-                })
-        }
-        "dingtalk" => {
-            !config.channels.dingtalk.app_key.is_empty()
-                || has_enabled_account(&config.channels.dingtalk.accounts, |account| {
-                    account.enabled && !account.app_key.is_empty()
-                })
-        }
-        "wecom" => {
-            !config.channels.wecom.corp_id.is_empty()
-                || has_enabled_account(&config.channels.wecom.accounts, |account| {
-                    account.enabled && !account.corp_id.is_empty()
-                })
-        }
-        "lark" => {
-            !config.channels.lark.app_id.is_empty()
-                || has_enabled_account(&config.channels.lark.accounts, |account| {
-                    account.enabled && !account.app_id.is_empty()
-                })
-        }
-        "qq" => {
-            !config.channels.qq.app_id.is_empty()
-                || has_enabled_account(&config.channels.qq.accounts, |account| {
-                    account.enabled && !account.app_id.is_empty()
-                })
-        }
-        "napcat" => {
-            // Check if any mode is configured:
-            // - ws-client: ws_url is set
-            // - ws-server: server_port is set (non-zero)
-            let base_configured =
-                !config.channels.napcat.ws_url.is_empty() || config.channels.napcat.server_port > 0;
-            let account_configured =
-                has_enabled_account(&config.channels.napcat.accounts, |account| {
-                    if !account.enabled {
-                        return false;
-                    }
-                    // Check account-specific configuration based on mode
-                    account
-                        .ws_url
-                        .as_deref()
-                        .map(|s| !s.is_empty())
-                        .unwrap_or(false)
-                        || account.server_port.map(|p| p > 0).unwrap_or(false)
-                });
-            base_configured || account_configured
-        }
-        "weixin" => {
-            !config.channels.weixin.token.is_empty()
-                || has_enabled_account(&config.channels.weixin.accounts, |account| {
-                    account.enabled && !account.token.is_empty()
-                })
-        }
-        _ => false,
-    }
+pub fn channel_enabled(config: &Config, channel: &str) -> bool {
+    crate::manager::plugins::find(channel).is_some_and(|plugin| (plugin.enabled)(config))
 }
 
 pub fn weixin_listener_configs(config: &Config) -> Vec<ListenerConfig> {
@@ -563,68 +488,24 @@ pub fn weixin_listener_configs(config: &Config) -> Vec<ListenerConfig> {
 }
 
 pub fn listener_labels(config: &Config, channel: &str) -> Vec<String> {
-    if !config.is_external_channel_enabled(channel) || !channel_configured(config, channel) {
-        return Vec::new();
+    if !channel_enabled(config, channel) {
+        return vec![];
     }
+    crate::manager::plugins::accounts(config, channel)
+        .into_iter()
+        .map(|listener| listener.label)
+        .collect()
+}
 
-    #[cfg(feature = "qq")]
-    if channel == "qq" {
-        let mut labels: Vec<String> = qq_listener_configs(config)
-            .into_iter()
-            .map(|listener| listener.label)
-            .collect();
-        labels.sort();
-        return labels;
-    }
+pub fn known_account_ids(config: &Config, channel: &str) -> Vec<String> {
+    crate::manager::plugins::known_ids(config, channel)
+}
 
-    #[cfg(feature = "napcat")]
-    if channel == "napcat" {
-        let mut labels: Vec<String> = napcat_listener_configs(config)
-            .into_iter()
-            .map(|listener| listener.label)
-            .collect();
-        labels.sort();
-        return labels;
-    }
-
-    let mut labels = match channel {
-        "telegram" => telegram_listener_configs(config),
-        "whatsapp" => whatsapp_listener_configs(config),
-        "feishu" => feishu_scoped_configs(config),
-        "slack" => slack_listener_configs(config),
-        "discord" => discord_listener_configs(config),
-        "dingtalk" => dingtalk_listener_configs(config),
-        "wecom" => wecom_listener_configs(config),
-        "lark" => lark_scoped_configs(config),
-        "qq" => {
-            #[cfg(feature = "qq")]
-            {
-                qq_listener_configs(config)
-            }
-            #[cfg(not(feature = "qq"))]
-            {
-                Vec::new()
-            }
-        }
-        "napcat" => {
-            #[cfg(feature = "napcat")]
-            {
-                napcat_listener_configs(config)
-            }
-            #[cfg(not(feature = "napcat"))]
-            {
-                Vec::new()
-            }
-        }
-        "weixin" => weixin_listener_configs(config),
-        _ => Vec::new(),
-    }
-    .into_iter()
-    .map(|listener| listener.label)
-    .collect::<Vec<_>>();
-
-    labels.sort();
-    labels
+pub fn enabled_account_ids(config: &Config, channel: &str) -> Vec<String> {
+    crate::manager::plugins::accounts(config, channel)
+        .into_iter()
+        .filter_map(|listener| listener.account_id)
+        .collect()
 }
 
 pub fn whatsapp_listener_configs(config: &Config) -> Vec<ListenerConfig> {

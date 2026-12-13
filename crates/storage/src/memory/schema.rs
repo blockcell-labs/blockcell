@@ -7,40 +7,17 @@ impl MemoryStore {
     }
 
     pub fn open_with_options(db_path: &Path, options: MemoryStoreOptions) -> Result<Self> {
-        if let Some(parent) = db_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                blockcell_core::Error::Storage(format!("Failed to create db directory: {}", e))
-            })?;
-        }
-
-        let conn = Connection::open(db_path).map_err(|e| {
-            blockcell_core::Error::Storage(format!("Failed to open memory db: {}", e))
-        })?;
-
-        // Enable WAL mode and wait briefly for other store handles instead of
-        // immediately failing ordinary concurrent writes.
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;")
-            .map_err(|e| {
-                blockcell_core::Error::Storage(format!("Failed to configure memory db: {}", e))
-            })?;
-
-        let store = Self {
+        let conn = crate::sqlite::open(db_path, "memory db", Self::init_schema)?;
+        Ok(Self {
             inner: Arc::new(Mutex::new(conn)),
             db_path: db_path.to_path_buf(),
             vector: options.vector,
-        };
-        store.init_schema()?;
-        Ok(store)
+        })
     }
 
-    pub(crate) fn init_schema(&self) -> Result<()> {
-        let mut conn = self
-            .inner
-            .lock()
-            .map_err(|e| blockcell_core::Error::Storage(format!("Lock error: {}", e)))?;
-
+    fn init_schema(conn: &Connection) -> Result<()> {
         let rebuild_fts = crate::fts::prepare_trigram_fts(
-            &conn,
+            conn,
             "memory_fts",
             &["memory_ai", "memory_ad", "memory_au"],
         )?;
@@ -134,14 +111,14 @@ impl MemoryStore {
                 })?;
         }
 
-        ensure_dedup_unique_index(&mut conn)?;
+        ensure_dedup_unique_index(conn)?;
 
         debug!("Memory store schema initialized");
         Ok(())
     }
 }
 
-fn ensure_dedup_unique_index(conn: &mut Connection) -> Result<()> {
+fn ensure_dedup_unique_index(conn: &Connection) -> Result<()> {
     let version: Option<String> = conn
         .query_row(
             "SELECT value FROM memory_meta WHERE key = 'dedup_unique_index_version'",
@@ -165,14 +142,7 @@ fn ensure_dedup_unique_index(conn: &mut Connection) -> Result<()> {
         return Ok(());
     }
 
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|error| {
-            blockcell_core::Error::Storage(format!(
-                "Failed to begin memory dedup migration: {error}"
-            ))
-        })?;
-    tx.execute_batch(
+    conn.execute_batch(
         "DROP INDEX IF EXISTS idx_memory_active_dedup_unique;
          UPDATE memory_items
          SET dedup_key = NULL
@@ -196,9 +166,6 @@ fn ensure_dedup_unique_index(conn: &mut Connection) -> Result<()> {
     )
     .map_err(|error| {
         blockcell_core::Error::Storage(format!("Failed to migrate memory dedup index: {error}"))
-    })?;
-    tx.commit().map_err(|error| {
-        blockcell_core::Error::Storage(format!("Failed to commit memory dedup migration: {error}"))
     })?;
     Ok(())
 }

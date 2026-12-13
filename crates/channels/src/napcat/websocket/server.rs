@@ -24,11 +24,10 @@
 //! ```
 
 use futures::{SinkExt, StreamExt};
-use std::collections::{HashMap, HashSet};
+use serde_json::Value;
+use std::collections::HashSet;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, Mutex, Semaphore};
 use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
@@ -39,14 +38,9 @@ use blockcell_core::{Config, Error, InboundMessage, Result};
 
 use super::super::event::MessageEvent;
 use super::super::media::{build_enhanced_content, build_media_metadata, process_media_segments};
-use super::super::types::{ApiRequest, ApiResponse, StreamChunkData};
-use super::sender::{
-    init_api_caller, init_sender, init_stream_caller, ApiCallRequest, OutboundMessage,
-    StreamCallRequest,
-};
-
-/// Message deduplication cache (shared with client mode).
-static DEDUP_CACHE: std::sync::OnceLock<Mutex<HashSet<String>>> = std::sync::OnceLock::new();
+use super::super::types::ApiResponse;
+use super::sender::{connection, is_duplicate, Responses, SESSION};
+use blockcell_channel_api::napcat::{resolve_account, NapCatApi, NapCatRegistry, Registration};
 
 /// Maximum number of concurrent WebSocket connections.
 const MAX_CONNECTIONS: usize = 100;
@@ -66,29 +60,6 @@ fn validate_server_auth(host: &str, access_token: &str) -> Result<()> {
     Ok(())
 }
 
-fn dedup_cache() -> &'static Mutex<HashSet<String>> {
-    DEDUP_CACHE.get_or_init(|| Mutex::new(HashSet::new()))
-}
-
-/// Check if a message ID has been seen before (deduplication).
-async fn is_duplicate(msg_id: &str) -> bool {
-    let mut dedup = dedup_cache().lock().await;
-    if dedup.contains(msg_id) {
-        return true;
-    }
-
-    // Evict half if at capacity
-    if dedup.len() >= 10_000 {
-        let to_remove = dedup.len() / 2;
-        for key in dedup.iter().take(to_remove).cloned().collect::<Vec<_>>() {
-            dedup.remove(&key);
-        }
-    }
-
-    dedup.insert(msg_id.to_string());
-    false
-}
-
 /// Connection info for a NapCatQQ client.
 #[derive(Debug)]
 pub struct ConnectionInfo {
@@ -105,34 +76,26 @@ pub struct ConnectionInfo {
 pub struct NapCatWsServer {
     config: Config,
     inbound_tx: mpsc::Sender<InboundMessage>,
-    request_id: AtomicU64,
-    /// Pending API requests waiting for responses.
-    pending_requests: Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<ApiResponse>>>>,
-    /// Active stream sessions (stream_id -> chunk sender).
-    active_streams: Arc<Mutex<HashMap<String, mpsc::Sender<StreamChunkData>>>>,
-    /// Active connections: self_id -> (ws_tx, connection_info).
-    connections: Arc<Mutex<HashMap<String, mpsc::Sender<String>>>>,
-    /// Current active connection count.
-    connection_count: AtomicUsize,
+    bot_id: Mutex<Option<String>>,
+    dedup: Mutex<HashSet<String>>,
+    api: Mutex<Option<std::sync::Weak<dyn NapCatApi>>>,
 }
 
 impl NapCatWsServer {
     /// Create a new WebSocket server.
     pub fn new(config: Config, inbound_tx: mpsc::Sender<InboundMessage>) -> Self {
+        let mut config = config;
+        let napcat = &mut config.channels.napcat;
+        if let Ok(account) = resolve_account(napcat, None) {
+            napcat.default_account_id = account;
+        }
         Self {
             config,
             inbound_tx,
-            request_id: AtomicU64::new(0),
-            pending_requests: Arc::new(Mutex::new(HashMap::new())),
-            active_streams: Arc::new(Mutex::new(HashMap::new())),
-            connections: Arc::new(Mutex::new(HashMap::new())),
-            connection_count: AtomicUsize::new(0),
+            bot_id: Mutex::new(None),
+            dedup: Mutex::new(HashSet::new()),
+            api: Mutex::new(None),
         }
-    }
-
-    /// Generate a new request ID.
-    fn next_request_id(&self) -> u64 {
-        self.request_id.fetch_add(1, Ordering::SeqCst)
     }
 
     /// Run the WebSocket server.
@@ -183,202 +146,24 @@ impl NapCatWsServer {
             }
         );
 
-        // Initialize the global outbound sender for WebSocket mode
-        // This allows outbound.rs to send messages via WebSocket
-        let mut outbound_rx = init_sender();
-
-        // Initialize the global API caller for request-response pattern
-        // This allows tools to call APIs via WebSocket
-        let mut api_call_rx = init_api_caller();
-
-        // Initialize the global stream caller for streaming APIs
-        let mut stream_call_rx = init_stream_caller();
-
+        let account = resolve_account(napcat, None).map_err(Error::Config)?;
+        let registration = NapCatRegistry::for_config(&self.config).register(account);
+        let mut connections = futures::stream::FuturesUnordered::new();
         loop {
             tokio::select! {
+                _ = registration.replaced() => break,
+                _ = shutdown.recv() => break,
+                Some(()) = connections.next() => {}
                 accept_result = listener.accept() => {
                     match accept_result {
-                        Ok((stream, addr)) => {
-                            // Check connection limit
-                            let current_count = self.connection_count.load(Ordering::SeqCst);
-                            if current_count >= MAX_CONNECTIONS {
-                                warn!(
-                                    "Rejecting connection from {}: max connections ({}) reached",
-                                    addr, MAX_CONNECTIONS
-                                );
-                                continue;
-                            }
-
-                            // Increment connection count
-                            self.connection_count.fetch_add(1, Ordering::SeqCst);
-
-                            let server = self.clone();
-                            let server_for_cleanup = self.clone();
-                            tokio::spawn(async move {
-                                server.handle_connection(stream, addr.to_string()).await;
-                                // Decrement connection count when done
-                                server_for_cleanup.connection_count.fetch_sub(1, Ordering::SeqCst);
-                            });
+                        Ok((stream, addr)) if connections.len() < MAX_CONNECTIONS => {
+                            connections.push(self.clone().handle_connection(
+                                stream, addr.to_string(), &registration,
+                            ));
                         }
-                        Err(e) => {
-                            error!("Failed to accept connection: {}", e);
-                        }
+                        Ok(_) => warn!("NapCat WebSocket connection limit reached"),
+                        Err(err) => error!("Failed to accept connection: {}", err),
                     }
-                }
-
-                // Handle outbound messages from the global sender
-                outbound_msg = outbound_rx.recv() => {
-                    match outbound_msg {
-                        Some(OutboundMessage { request, self_id }) => {
-                            // Find the connection to send to
-                            let ws_tx = if let Some(ref target_self_id) = self_id {
-                                // Specific connection requested
-                                let conns = self.connections.lock().await;
-                                conns.get(target_self_id).cloned()
-                            } else {
-                                // No specific connection, use the first available
-                                let conns = self.connections.lock().await;
-                                conns.values().next().cloned()
-                            };
-
-                            if let Some(tx) = ws_tx {
-                                // Serialize the request and send
-                                match serde_json::to_string(&request) {
-                                    Ok(text) => {
-                                        if let Err(e) = tx.send(text).await {
-                                            error!("Failed to send outbound message to connection: {}", e);
-                                        }
-                                    }
-                                    Err(e) => {
-                                        error!("Failed to serialize outbound request: {}", e);
-                                    }
-                                }
-                            } else {
-                                warn!("No WebSocket connection available for outbound message");
-                            }
-                        }
-                        None => {
-                            // Channel closed, should not happen
-                            warn!("Outbound channel closed");
-                        }
-                    }
-                }
-
-                // Handle stream call requests from tools
-                stream_call = stream_call_rx.recv() => {
-                    match stream_call {
-                        Some(StreamCallRequest { request, chunk_tx, done_tx }) => {
-                            // Generate echo for this stream session
-                            let echo = request.echo.clone()
-                                .unwrap_or_else(|| format!("stream_{}", self.next_request_id()));
-
-                            // Register the chunk sender
-                            {
-                                let mut active = self.active_streams.lock().await;
-                                active.insert(echo.clone(), chunk_tx);
-                            }
-
-                            // Find a connection to send to
-                            let ws_tx = {
-                                let conns = self.connections.lock().await;
-                                conns.values().next().cloned()
-                            };
-
-                            if let Some(tx) = ws_tx {
-                                // Build request with echo
-                                let request_with_echo = super::super::types::ApiRequest {
-                                    action: request.action,
-                                    params: request.params,
-                                    echo: Some(echo),
-                                };
-
-                                match serde_json::to_string(&request_with_echo) {
-                                    Ok(text) => {
-                                        if let Err(e) = tx.send(text).await {
-                                            error!("Failed to send stream call request: {}", e);
-                                            let mut active = self.active_streams.lock().await;
-                                            active.remove(&request.echo.unwrap_or_default());
-                                            let _ = done_tx.send(Err(format!("Failed to send request: {}", e)));
-                                        }
-                                    }
-                                    Err(e) => {
-                                        error!("Failed to serialize stream call request: {}", e);
-                                        let mut active = self.active_streams.lock().await;
-                                        active.remove(&request.echo.unwrap_or_default());
-                                        let _ = done_tx.send(Err(format!("Failed to serialize: {}", e)));
-                                    }
-                                }
-                            } else {
-                                warn!("No WebSocket connection available for stream call");
-                                let mut active = self.active_streams.lock().await;
-                                active.remove(&request.echo.unwrap_or_default());
-                                let _ = done_tx.send(Err("No WebSocket connection available".to_string()));
-                            }
-                        }
-                        None => {
-                            warn!("Stream call channel closed");
-                        }
-                    }
-                }
-
-                // Handle API call requests from tools (request-response pattern)
-                api_call = api_call_rx.recv() => {
-                    match api_call {
-                        Some(ApiCallRequest { request, response_tx }) => {
-                            // Generate echo for response matching
-                            let echo = request.echo.clone()
-                                .unwrap_or_else(|| self.next_request_id().to_string());
-
-                            // Register pending request
-                            {
-                                let mut pending = self.pending_requests.lock().await;
-                                pending.insert(echo.clone(), response_tx);
-                            }
-
-                            // Build request with echo
-                            let request_with_echo = ApiRequest {
-                                action: request.action,
-                                params: request.params,
-                                echo: Some(echo.clone()),
-                            };
-
-                            // Find a connection to send to
-                            let ws_tx = {
-                                let conns = self.connections.lock().await;
-                                conns.values().next().cloned()
-                            };
-
-                            if let Some(tx) = ws_tx {
-                                match serde_json::to_string(&request_with_echo) {
-                                    Ok(text) => {
-                                        if let Err(e) = tx.send(text).await {
-                                            error!("Failed to send API call request: {}", e);
-                                            // Remove pending request on error
-                                            let mut pending = self.pending_requests.lock().await;
-                                            pending.remove(&echo);
-                                        }
-                                    }
-                                    Err(e) => {
-                                        error!("Failed to serialize API call request: {}", e);
-                                        let mut pending = self.pending_requests.lock().await;
-                                        pending.remove(&echo);
-                                    }
-                                }
-                            } else {
-                                warn!("No WebSocket connection available for API call");
-                                let mut pending = self.pending_requests.lock().await;
-                                pending.remove(&echo);
-                            }
-                        }
-                        None => {
-                            warn!("API call channel closed");
-                        }
-                    }
-                }
-
-                _ = shutdown.recv() => {
-                    info!("NapCatQQ WebSocket server shutting down");
-                    break;
                 }
             }
         }
@@ -391,12 +176,8 @@ impl NapCatWsServer {
         self: Arc<Self>,
         stream: tokio::net::TcpStream,
         remote_addr: String,
+        registration: &Registration,
     ) {
-        let mut connection_info = ConnectionInfo {
-            self_id: None,
-            remote_addr: remote_addr.clone(),
-        };
-
         // Get config values for validation
         let napcat = &self.config.channels.napcat;
         let expected_token = napcat.access_token.clone();
@@ -491,54 +272,57 @@ impl NapCatWsServer {
             remote_addr
         );
 
-        // We need to validate the access token manually since accept_hdr_async
-        // doesn't provide easy access to the request. For now, we'll validate
-        // by checking the first message or using HTTP header inspection.
-        // A simpler approach is to check the WebSocket upgrade request path.
-
         let (mut write, mut read) = ws_stream.split();
 
-        // Channel for sending messages to this connection
-        let (outbound_tx, mut outbound_rx) = mpsc::channel::<String>(100);
-
-        // 使用有界信号量限制并发任务数，避免无限 tokio::spawn 导致内存压力
+        let (api, mut commands) = connection();
+        let mut guard = None;
+        let mut responses = Responses::default();
+        let mut handlers = tokio::task::JoinSet::new();
         let semaphore = Arc::new(Semaphore::new(10));
-
-        // Main connection loop
         loop {
             tokio::select! {
-                // Handle incoming WebSocket messages
+                Some(_) = handlers.join_next() => {}
+                Some(command) = commands.recv() => {
+                    let Ok(text) = responses.encode(command) else { break };
+                    if write.send(WsMessage::Text(text)).await.is_err() {
+                        break;
+                    }
+                }
                 msg = read.next() => {
                     match msg {
                         Some(Ok(WsMessage::Text(text))) => {
-                            // Parse the message to extract self_id if not yet known
-                            if connection_info.self_id.is_none() {
-                                if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
-                                    if let Some(self_id) = json.get("self_id").and_then(|v| v.as_i64()) {
-                                        connection_info.self_id = Some(self_id.to_string());
-                                        info!(
-                                            "NapCatQQ connection identified: self_id={}, remote={}",
-                                            self_id, remote_addr
-                                        );
-
-                                        // Register this connection
-                                        let mut conns = self.connections.lock().await;
-                                        conns.insert(self_id.to_string(), outbound_tx.clone());
-                                    }
+                            let Ok(event) = serde_json::from_str::<Value>(&text) else { continue };
+                            if let Some(id) = event.get("self_id") {
+                                let id = match id {
+                                    Value::Number(number) => number.to_string(),
+                                    Value::String(id) if !id.is_empty() => id.clone(),
+                                    _ => break,
+                                };
+                                let mut bound = self.bot_id.lock().await;
+                                if bound.as_ref().is_some_and(|known| known != &id) {
+                                    warn!("Rejecting a different bot on a bound NapCat listener");
+                                    break;
+                                }
+                                if guard.is_none() {
+                                    let Ok(session) = registration.connect(api.clone()) else { break };
+                                    guard = Some(session);
+                                    *bound = Some(id);
+                                    *self.api.lock().await = Some(Arc::downgrade(&api));
                                 }
                             }
-
-                            // Handle the message in a spawned task to avoid blocking
-                            // the main loop (media download may take time and needs to
-                            // receive API responses via the same WebSocket)
-                            // 使用有界信号量限制并发任务数，避免无限制 tokio::spawn 导致内存压力
+                            if guard.is_none() {
+                                continue;
+                            }
+                            if event.get("post_type").is_none() {
+                                responses.dispatch(event).await;
+                                continue;
+                            }
                             let server = self.clone();
                             let sem = semaphore.clone();
-                            tokio::spawn(async move {
-                                // 获取信号量许可，任务完成后自动释放
+                            handlers.spawn(SESSION.scope(api.clone(), async move {
                                 let _permit = sem.acquire_owned().await;
-                                server.handle_ws_message(&text).await;
-                            });
+                                server.handle_ws_message(event).await;
+                            }));
                         }
                         Some(Ok(WsMessage::Ping(data))) => {
                             if let Err(e) = write.send(WsMessage::Pong(data)).await {
@@ -565,39 +349,18 @@ impl NapCatWsServer {
                     }
                 }
 
-                // Handle outgoing messages
-                msg = outbound_rx.recv() => {
-                    match msg {
-                        Some(text) => {
-                            if let Err(e) = write.send(WsMessage::Text(text)).await {
-                                error!("Failed to send WebSocket message: {}", e);
-                                break;
-                            }
-                        }
-                        None => {
-                            // Channel closed
-                            break;
-                        }
-                    }
-                }
             }
         }
-
-        // Cleanup: remove connection from registry
-        if let Some(ref self_id) = connection_info.self_id {
-            let mut conns = self.connections.lock().await;
-            conns.remove(self_id);
-            info!("NapCatQQ connection removed: self_id={}", self_id);
-        }
+        drop(guard);
+        drop(commands);
 
         // Send close frame
         let _ = write.send(WsMessage::Close(None)).await;
     }
 
     /// Handle a WebSocket message (events from NapCatQQ).
-    async fn handle_ws_message(&self, text: &str) {
-        // Try to parse as event
-        if let Ok(event) = serde_json::from_str::<serde_json::Value>(text) {
+    async fn handle_ws_message(&self, event: Value) {
+        {
             let post_type = event
                 .get("post_type")
                 .and_then(|v| v.as_str())
@@ -631,76 +394,6 @@ impl NapCatWsServer {
                         _ => {}
                     }
                 }
-                "" => {
-                    // Could be an API response or stream chunk
-                    // First, check if it's a stream chunk response
-                    if let Some(data) = event.get("data") {
-                        if let Ok(chunk) = serde_json::from_value::<StreamChunkData>(data.clone()) {
-                            // This is a stream chunk - route to active stream
-                            let stream_id = chunk.stream_id.clone();
-                            let chunk_index = chunk.chunk_index;
-                            let total = chunk.total_chunks;
-                            let is_last = chunk_index + 1 >= total;
-
-                            // Find and send to the stream handler
-                            let mut active = self.active_streams.lock().await;
-
-                            // Try to find by stream_id first
-                            if let Some(tx) = active.get(&stream_id) {
-                                if let Err(e) = tx.send(chunk.clone()).await {
-                                    error!("Failed to send stream chunk: {}", e);
-                                }
-                                if is_last {
-                                    active.remove(&stream_id);
-                                }
-                            } else {
-                                // Try to find by echo placeholder (keys starting with "stream_")
-                                let placeholder_key =
-                                    active.keys().find(|k| k.starts_with("stream_")).cloned();
-
-                                if let Some(key) = placeholder_key {
-                                    if let Some(tx) = active.get(&key) {
-                                        let tx_clone = tx.clone();
-                                        // Send before remapping to avoid borrow issues
-                                        let send_result = tx_clone.send(chunk.clone()).await;
-                                        if send_result.is_ok() {
-                                            // Remap to actual stream_id
-                                            active.insert(stream_id.clone(), tx_clone);
-                                            active.remove(&key);
-                                            if is_last {
-                                                active.remove(&stream_id);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
-                            return; // Stream chunk handled
-                        }
-                    }
-
-                    // Not a stream chunk - handle as normal API response
-                    // Extract echo - it could be a string or a number
-                    let echo_value = event.get("echo");
-                    let echo = echo_value.and_then(|v| {
-                        v.as_str()
-                            .map(|s| s.to_string())
-                            .or_else(|| v.as_i64().map(|n| n.to_string()))
-                    });
-
-                    if let Some(echo) = echo {
-                        let mut pending = self.pending_requests.lock().await;
-                        if let Some(tx) = pending.remove(&echo) {
-                            if let Ok(response) =
-                                serde_json::from_value::<ApiResponse>(event.clone())
-                            {
-                                let _ = tx.send(response);
-                            }
-                        }
-                    } else {
-                        // API response without echo - might be an async notification or error
-                    }
-                }
                 _ => {}
             }
         }
@@ -709,7 +402,6 @@ impl NapCatWsServer {
     /// Handle a message event from NapCatQQ.
     async fn handle_message_event(&self, event: &serde_json::Value) -> Result<()> {
         use super::super::event::MessageEvent;
-        use crate::account::napcat_account_id;
 
         // Parse message event
         let msg_event: MessageEvent = serde_json::from_value(event.clone())
@@ -717,7 +409,7 @@ impl NapCatWsServer {
 
         // Check for duplicate message
         let msg_id = msg_event.message_id.to_string();
-        if is_duplicate(&msg_id).await {
+        if is_duplicate(&self.dedup, &msg_id).await {
             return Ok(());
         }
 
@@ -811,7 +503,7 @@ impl NapCatWsServer {
 
         let inbound = InboundMessage {
             channel: "napcat".to_string(),
-            account_id: napcat_account_id(&self.config),
+            account_id: self.config.channels.napcat.default_account_id.clone(),
             sender_id: msg_event.user_id.clone(),
             chat_id,
             content,
@@ -878,49 +570,19 @@ impl NapCatWsServer {
         self_id: &str,
         request: super::super::types::ApiRequest,
     ) -> Result<ApiResponse> {
-        let echo = request
-            .echo
-            .clone()
-            .unwrap_or_else(|| self.next_request_id().to_string());
-
-        let (tx, rx) = tokio::sync::oneshot::channel();
-
-        // Register pending request
-        {
-            let mut pending = self.pending_requests.lock().await;
-            pending.insert(echo.clone(), tx);
+        if self.bot_id.lock().await.as_deref() != Some(self_id) {
+            return Err(Error::Channel(format!(
+                "No connection found for self_id: {self_id}"
+            )));
         }
-
-        // Get connection for this self_id
-        let ws_tx = {
-            let conns = self.connections.lock().await;
-            conns.get(self_id).cloned()
-        };
-
-        let ws_tx = ws_tx.ok_or_else(|| {
-            Error::Channel(format!("No connection found for self_id: {}", self_id))
-        })?;
-
-        // Send request
-        let request_json = serde_json::to_string(&super::super::types::ApiRequest {
-            action: request.action,
-            params: request.params,
-            echo: Some(echo.clone()),
-        })
-        .map_err(|e| Error::Channel(format!("Failed to serialize request: {}", e)))?;
-
-        ws_tx
-            .send(request_json)
+        let api = self
+            .api
+            .lock()
             .await
-            .map_err(|e| Error::Channel(format!("Failed to send WebSocket request: {}", e)))?;
-
-        // Wait for response with timeout
-        let response = tokio::time::timeout(Duration::from_secs(30), rx)
-            .await
-            .map_err(|_| Error::Channel("API response timeout".to_string()))?
-            .map_err(|_| Error::Channel("API response channel closed".to_string()))?;
-
-        Ok(response)
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .ok_or_else(|| Error::Channel("NapCat WebSocket not connected".into()))?;
+        api.call(request).await.map_err(Error::Channel)
     }
 
     // =========================================================================

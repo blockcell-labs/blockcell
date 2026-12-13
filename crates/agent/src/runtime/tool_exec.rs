@@ -1,11 +1,30 @@
 use super::*;
+use blockcell_runtime_api::tool_execution::{
+    dispatch_prepared_tool, PreparedToolCall, ToolOperation,
+};
 use futures::FutureExt;
+
+struct GhostToolOperation {
+    manager: Arc<GhostMemoryProviderManager>,
+    name: String,
+}
+
+#[async_trait::async_trait]
+impl ToolOperation for GhostToolOperation {
+    async fn execute(
+        &self,
+        _ctx: blockcell_runtime_api::ToolContext,
+        arguments: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        self.manager.handle_tool_call(&self.name, arguments)
+    }
+}
 
 impl AgentRuntime {
     pub(crate) async fn execute_runtime_tool_call(
         &self,
         tool_name: &str,
-        ctx: blockcell_tools::ToolContext,
+        ctx: blockcell_runtime_api::ToolContext,
         arguments: serde_json::Value,
         session_key: &str,
     ) -> Result<serde_json::Value> {
@@ -14,15 +33,51 @@ impl AgentRuntime {
                 tool_name,
             )));
         }
-        let admission = self.nested_tool_path_admission(&ctx, session_key);
-        let fut = blockcell_tools::tool_guard::with_nested_tool_admission(admission, async {
-            if let Some(manager) = self.ghost_memory_lifecycle.as_ref() {
-                if manager.has_tool(tool_name) {
-                    return manager.handle_tool_call(tool_name, arguments);
+        let mut admission = self.nested_tool_path_admission(&ctx, session_key);
+        if matches!(tool_name, "exec_skill_script" | "alert_rule") {
+            let mut names = self.tool_registry.tool_names();
+            self.filter_capability_tools(&mut names);
+            let permitted: HashSet<_> = names.into_iter().collect();
+            let paths = admission;
+            admission = Arc::new(move |name, args| {
+                if !permitted.contains(name)
+                    || !effective_tool_name(name, args)
+                        .is_some_and(|effective| permitted.contains(effective))
+                {
+                    return Err(blockcell_core::Error::PermissionDenied(
+                        scoped_tool_denied_result(name),
+                    ));
                 }
-            }
-            self.tool_registry.execute(tool_name, ctx, arguments).await
-        });
+                paths(name, args)
+            });
+        }
+        // Keep the execution state behind one pointer before composing the
+        // task-local and panic wrappers. Inline state multiplies debug stack
+        // frames across those generic polling layers.
+        let body = blockcell_tool_api::admission::with_nested_tool_admission(
+            admission,
+            Box::pin(async {
+                if let Some(manager) = self.ghost_memory_lifecycle.as_ref() {
+                    if manager.has_tool(tool_name) {
+                        let call = PreparedToolCall::new(
+                            tool_name.to_owned(),
+                            ctx,
+                            arguments,
+                            Arc::new(GhostToolOperation {
+                                manager: manager.clone(),
+                                name: tool_name.to_owned(),
+                            }),
+                        );
+                        return dispatch_prepared_tool(call).await;
+                    }
+                }
+                self.tool_registry.execute(tool_name, ctx, arguments).await
+            }),
+        );
+        let fut = blockcell_runtime_api::tool_execution::with_tool_executor(
+            self.services.tool_executor(),
+            body,
+        );
         // A panicking tool must not unwind the whole turn; convert it into a
         // tool error so the model can see and recover from it.
         std::panic::AssertUnwindSafe(fut)
@@ -63,29 +118,12 @@ impl AgentRuntime {
         // 使用 sanitize_session_key 替代 sanitize_tool_use_id，防止不同会话映射到同一目录
         // （sanitize_tool_use_id 会删除分隔符，导致 "a.b" 和 "a-b" 冲突）
         let session_id = sanitize_session_key(session_key);
-        let dir_name = format!("{}_{call_uuid}", tool_id);
-        let persistence_dir = self
-            .paths
-            .workspace()
-            .join(".tool_results")
-            .join(&session_id)
-            .join(&dir_name);
-        let output_file = persistence_dir.join("output.txt");
-
-        match tokio::fs::create_dir_all(&persistence_dir).await {
-            Ok(()) => {}
-            Err(e) => {
-                tracing::warn!(
-                    tool_id = %tool_id,
-                    error = %e,
-                    "[layer1] Failed to create tool result persistence directory"
-                );
-                return None;
-            }
-        }
-
-        match tokio::fs::write(&output_file, content).await {
-            Ok(()) => {
+        match self
+            .tool_results
+            .persist(content, &session_id, &tool_id, call_uuid)
+            .await
+        {
+            Ok(output_file) => {
                 let byte_size = content.len();
                 let char_count = content.chars().count();
                 // 使用 Layer1 配置的预览大小（以字符为单位，默认 2000），
@@ -168,48 +206,15 @@ impl AgentRuntime {
     pub(crate) async fn check_tool_policy(
         &mut self,
         tool_name: &str,
+        execution_name: &str,
         tool_args: &serde_json::Value,
         msg: &InboundMessage,
     ) -> PolicyOutcome {
-        let mut eval = self.tool_policy.evaluate(&ToolCallContext {
+        let eval = self.tool_policy.evaluate(&ToolCallContext {
             tool_name,
             tool_args,
             channel: &msg.channel,
         });
-        // Shell wrappers execute as `shell`; evaluate both the caller's alias
-        // and the canonical/effective action after hooks. Keep the strictest
-        // result and ask at most once, so neither naming surface bypasses policy.
-        let is_shell = matches!(
-            tool_name,
-            "shell" | "shell_run" | "shell_poll" | "shell_input" | "shell_close"
-        );
-        if is_shell {
-            let action_name = match tool_args
-                .get("action")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("run")
-            {
-                "poll" => "shell_poll",
-                "write_stdin" => "shell_input",
-                "close" => "shell_close",
-                _ => "shell_run",
-            };
-            let severity = |decision| match decision {
-                ToolPolicyDecision::Allow => 0,
-                ToolPolicyDecision::Ask => 1,
-                ToolPolicyDecision::Deny => 2,
-            };
-            for name in ["shell", action_name] {
-                let other = self.tool_policy.evaluate(&ToolCallContext {
-                    tool_name: name,
-                    tool_args,
-                    channel: &msg.channel,
-                });
-                if severity(other.decision) > severity(eval.decision) {
-                    eval = other;
-                }
-            }
-        }
         self.audit_policy_decision(tool_name, &eval, msg).await;
 
         match eval.decision {
@@ -224,7 +229,13 @@ impl AgentRuntime {
                 PolicyOutcome::Denied(reason)
             }
             ToolPolicyDecision::Ask => {
-                let items = vec![format!("{}: {}", tool_name, summarize_tool_args(tool_args))];
+                let environment = self
+                    .tool_registry
+                    .execution_environment(execution_name, tool_args);
+                let items = vec![
+                    format!("{}: {}", tool_name, summarize_tool_args(tool_args)),
+                    format!("environment: {}", environment.as_str()),
+                ];
                 // Policy-level confirmation follows the same interactive and
                 // explicit-text paths as the dangerous-operation gate. This
                 // keeps non-interactive channels fail-closed while allowing a
@@ -254,7 +265,7 @@ impl AgentRuntime {
         let matched_rule = eval.matched_rule.clone();
         let description = eval.description.clone();
         let simulated = eval.simulated;
-        match tokio::task::spawn_blocking(move || {
+        match blockcell_core::blocking::spawn_blocking(move || {
             let mut logger = logger.lock().unwrap_or_else(|e| e.into_inner());
             logger.set_session_id(&session_key);
             logger.log_permission_decision(

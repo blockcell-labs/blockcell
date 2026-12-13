@@ -9,108 +9,17 @@
 use crate::file_lock::lock_exclusive;
 use blockcell_core::{Paths, Result};
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use tracing::debug;
 
-pub const SESSION_EVENT_SCHEMA_VERSION: u16 = 1;
-
-/// 会话超过该天数未产生新事件时，整个事件日志会被维护任务清理。
-pub const SESSION_EVENT_RETENTION_DAYS: u64 = 30;
-
-/// 单个字符串字段写入 payload 时的最大字符数，避免大工具结果撑爆日志。
-pub const MAX_PAYLOAD_STRING_CHARS: usize = 8_000;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum SessionEventKind {
-    #[serde(rename = "session/start")]
-    SessionStart,
-    #[serde(rename = "turn/start")]
-    TurnStart,
-    #[serde(rename = "turn/end")]
-    TurnEnd,
-    #[serde(rename = "user/message")]
-    UserMessage,
-    #[serde(rename = "assistant/message")]
-    AssistantMessage,
-    /// 模型产生但最终未被采用的输出（例如流式中断后重试被丢弃的部分回答）。
-    #[serde(rename = "assistant/attempt")]
-    AssistantAttempt,
-    #[serde(rename = "step/start")]
-    StepStart,
-    #[serde(rename = "step/end")]
-    StepEnd,
-    #[serde(rename = "model/request")]
-    ModelRequest,
-    #[serde(rename = "model/response")]
-    ModelResponse,
-    /// 模型请求最终失败：失败类型与 Runtime 选择的恢复策略。
-    #[serde(rename = "model/request-error")]
-    ModelRequestError,
-    #[serde(rename = "tool/call")]
-    ToolCall,
-    #[serde(rename = "tool/result")]
-    ToolResult,
-    #[serde(rename = "skill/load")]
-    SkillLoad,
-    #[serde(rename = "memory/write")]
-    MemoryWrite,
-    #[serde(rename = "subagent/spawn")]
-    SubagentSpawn,
-    /// 后台子代理结束（回合外事件，没有 turn_id）。
-    #[serde(rename = "subagent/completed")]
-    SubagentCompleted,
-    /// 旧版单条压缩事件，仅用于读取历史日志；新日志写 `compaction/start` / `compaction/end`。
-    #[serde(rename = "compaction")]
-    Compaction,
-    #[serde(rename = "compaction/start")]
-    CompactionStart,
-    #[serde(rename = "compaction/end")]
-    CompactionEnd,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SessionEvent {
-    pub schema_version: u16,
-    pub seq: u64,
-    pub session_id: String,
-    pub timestamp: DateTime<Utc>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub turn_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub step: Option<u32>,
-    pub kind: SessionEventKind,
-    #[serde(default)]
-    pub payload: Value,
-}
-
-/// 待追加的事件；`seq` / `timestamp` / `schema_version` 由 writer 分配。
-#[derive(Debug, Clone)]
-pub struct NewSessionEvent {
-    pub turn_id: Option<String>,
-    pub step: Option<u32>,
-    pub kind: SessionEventKind,
-    pub payload: Value,
-}
-
-pub trait SessionEventReader: Send + Sync {
-    fn read(&self, session_id: &str) -> Result<Vec<SessionEvent>>;
-
-    fn read_since(&self, session_id: &str, after_seq: u64) -> Result<Vec<SessionEvent>> {
-        Ok(self
-            .read(session_id)?
-            .into_iter()
-            .filter(|event| event.seq > after_seq)
-            .collect())
-    }
-}
-
-pub trait SessionEventWriter: Send + Sync {
-    fn append(&self, session_id: &str, event: NewSessionEvent) -> Result<SessionEvent>;
-}
+pub use blockcell_runtime_api::session_event::{
+    NewSessionEvent, SessionEvent, SessionEventKind, SessionEventLog, SessionEventLogFactory,
+    SessionEventLogHandle, SessionEventReader, SessionEventWriter, MAX_PAYLOAD_STRING_CHARS,
+    SESSION_EVENT_RETENTION_DAYS, SESSION_EVENT_SCHEMA_VERSION,
+};
 
 /// 基于 JSONL 侧车文件的事件日志。
 #[derive(Clone)]
@@ -237,6 +146,12 @@ impl SessionEventReader for JsonlSessionEventLog {
     }
 }
 
+impl SessionEventLog for JsonlSessionEventLog {
+    fn cleanup_older_than(&self, max_age: std::time::Duration) -> Result<usize> {
+        JsonlSessionEventLog::cleanup_older_than(self, max_age)
+    }
+}
+
 /// 读取文件最后一条完整事件的 seq；只读取文件尾部，避免每次追加都扫描全量日志。
 fn last_seq(path: &Path) -> Result<u64> {
     const TAIL_BYTES: u64 = 256 * 1024;
@@ -357,6 +272,32 @@ mod tests {
         assert_eq!(events[1].schema_version, SESSION_EVENT_SCHEMA_VERSION);
         assert_eq!(log.read_since("cli:a", 1).unwrap(), vec![events[1].clone()]);
         assert_eq!(log.read("cli:b").unwrap()[0].seq, 1);
+    }
+
+    #[test]
+    fn combined_runtime_port_preserves_jsonl_types_and_retention() {
+        let (_dir, concrete) = log();
+        let path = concrete.paths.session_events_file("cli:port");
+        let log: SessionEventLogHandle = std::sync::Arc::new(concrete);
+        let event: blockcell_runtime_api::session_event::NewSessionEvent =
+            event(SessionEventKind::UserMessage, json!({"content":"port"}));
+        let record: SessionEvent = log.append("cli:port", event).unwrap();
+        assert_eq!(record.seq, 1);
+        assert_eq!(log.read_since("cli:port", 0).unwrap(), vec![record]);
+        let stale = std::time::SystemTime::now() - std::time::Duration::from_secs(40 * 86_400);
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(stale)
+            .unwrap();
+        assert_eq!(
+            log.cleanup_older_than(std::time::Duration::from_secs(30 * 86_400))
+                .unwrap(),
+            1
+        );
+        assert!(!path.exists());
+        assert!(lock_path_for(&path).exists());
     }
 
     #[test]

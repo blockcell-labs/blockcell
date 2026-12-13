@@ -421,10 +421,11 @@ async fn install_hub_package_transactionally(
         .await
         .map_err(|e| e.to_string())?;
     let extract_path = staging.clone();
-    let extract_result =
-        tokio::task::spawn_blocking(move || extract_hub_package(&bytes, &extract_path))
-            .await
-            .map_err(|e| format!("Archive extraction task failed: {e}"))?;
+    let extract_result = blockcell_core::blocking::spawn_blocking(move || {
+        extract_hub_package(&bytes, &extract_path)
+    })
+    .await
+    .map_err(|e| format!("Archive extraction task failed: {e}"))?;
     if let Err(error) = extract_result {
         let _ = tokio::fs::remove_dir_all(&staging).await;
         return Err(error);

@@ -157,35 +157,35 @@ impl Tool for DataProcessTool {
             "read_csv" => {
                 let ws = workspace.clone();
                 let p = params.clone();
-                tokio::task::spawn_blocking(move || action_read_csv(&ws, &p))
+                blockcell_core::blocking::spawn_blocking(move || action_read_csv(&ws, &p))
                     .await
                     .map_err(|e| Error::Tool(format!("CSV read failed: {}", e)))?
             }
             "write_csv" => {
                 let ws = workspace.clone();
                 let p = params.clone();
-                tokio::task::spawn_blocking(move || action_write_csv(&ws, &p))
+                blockcell_core::blocking::spawn_blocking(move || action_write_csv(&ws, &p))
                     .await
                     .map_err(|e| Error::Tool(format!("CSV write failed: {}", e)))?
             }
             "query" => {
                 let ws = workspace.clone();
                 let p = params.clone();
-                tokio::task::spawn_blocking(move || action_query(&ws, &p))
+                blockcell_core::blocking::spawn_blocking(move || action_query(&ws, &p))
                     .await
                     .map_err(|e| Error::Tool(format!("Query failed: {}", e)))?
             }
             "stats" => {
                 let ws = workspace.clone();
                 let p = params.clone();
-                tokio::task::spawn_blocking(move || action_stats(&ws, &p))
+                blockcell_core::blocking::spawn_blocking(move || action_stats(&ws, &p))
                     .await
                     .map_err(|e| Error::Tool(format!("Stats failed: {}", e)))?
             }
             "transform" => {
                 let ws = workspace.clone();
                 let p = params.clone();
-                tokio::task::spawn_blocking(move || action_transform(&ws, &p))
+                blockcell_core::blocking::spawn_blocking(move || action_transform(&ws, &p))
                     .await
                     .map_err(|e| Error::Tool(format!("Transform failed: {}", e)))?
             }

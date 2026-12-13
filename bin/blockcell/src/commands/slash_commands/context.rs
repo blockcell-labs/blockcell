@@ -2,8 +2,9 @@
 //!
 //! 定义斜杠命令执行所需的上下文信息。
 
-use blockcell_agent::{CheckpointManager, TaskManager};
+use blockcell_agent::TaskManager;
 use blockcell_core::{InboundMessage, OutboundMessage, Paths};
+use blockcell_storage::checkpoint::CheckpointManager;
 use std::sync::Arc;
 
 /// 命令来源
@@ -45,6 +46,7 @@ impl CommandSource {
     }
 
     /// 创建 WebSocket 来源
+    #[cfg(test)]
     pub fn websocket(chat_id: String) -> Self {
         Self {
             channel: "ws".to_string(),
@@ -72,6 +74,7 @@ impl CommandSource {
 pub struct CommandContext {
     /// 工作路径
     pub paths: Paths,
+    pub tools: Arc<[blockcell_tool_api::ToolSearchEntry]>,
     /// 任务管理器
     pub task_manager: Option<TaskManager>,
     /// 断点恢复管理器
@@ -138,6 +141,7 @@ impl CommandContext {
             checkpoint_manager: Some(checkpoint_manager),
             source,
             session_clear_callback: None,
+            tools: Default::default(),
         }
     }
 
@@ -169,7 +173,13 @@ impl CommandContext {
             checkpoint_manager: Some(checkpoint_manager),
             source: CommandSource::channel(channel, chat_id, sender_id),
             session_clear_callback: None,
+            tools: Default::default(),
         }
+    }
+
+    pub fn with_tools(mut self, tools: Arc<[blockcell_tool_api::ToolSearchEntry]>) -> Self {
+        self.tools = tools;
+        self
     }
 
     /// 设置会话清除回调

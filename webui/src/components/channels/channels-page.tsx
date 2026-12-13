@@ -5,14 +5,12 @@ import {
 } from 'lucide-react';
 import {
   getChannels,
-  getChannelsStatus,
-  getConfig,
   updateChannel,
   updateChannelConfig,
   type ChannelInfo,
   type ChannelField,
-  type ChannelRuntimeStatus,
 } from '@/lib/api';
+import { accountChanges } from '@/lib/channel-fields';
 import { cn } from '@/lib/utils';
 import { useI18nStore, useT } from '@/lib/i18n';
 
@@ -40,227 +38,35 @@ const CHANNEL_COLORS: Record<string, string> = {
   napcat: 'text-green-400',
 };
 
-const GITHUB_BASE_ZH = 'https://github.com/blockcell-labs/blockcell/blob/main/docs/channels/zh/';
-const GITHUB_BASE_EN = 'https://github.com/blockcell-labs/blockcell/blob/main/docs/channels/en/';
-
-const DOC_FILES: Record<string, string> = {
-  telegram: '01_telegram.md',
-  discord:  '02_discord.md',
-  slack:    '03_slack.md',
-  feishu:   '04_feishu.md',
-  dingtalk: '05_dingtalk.md',
-  wecom:    '06_wecom.md',
-  whatsapp: '07_whatsapp.md',
-  lark:     '08_lark.md',
-  napcat:   '10_napcatqq.md',
-};
-
-function extractAgentIds(config: any): string[] {
-  const ids = new Set<string>();
-  const agents = config?.agents?.list;
-  if (Array.isArray(agents)) {
-    for (const a of agents) {
-      const id = typeof a?.id === 'string' ? a.id.trim() : '';
-      const enabled = a?.enabled !== false;
-      if (id && enabled) ids.add(id);
-    }
-  }
-  if (ids.size === 0) ids.add('default');
-  return Array.from(ids);
+function channelDocUrl(channel: ChannelInfo, locale: string) {
+  const path = locale === 'zh' ? channel.doc : channel.doc.replace('/zh/', '/en/');
+  return `https://github.com/blockcell-labs/blockcell/blob/main/${path}`;
 }
 
-function readChannelAccounts(config: any, channelId: string): Record<string, any> {
-  const accounts = config?.channels?.[channelId]?.accounts;
-  if (!accounts || typeof accounts !== 'object' || Array.isArray(accounts)) return {};
-  return accounts as Record<string, any>;
-}
-
-function readChannelDefaultAccountId(config: any, channelId: string): string {
-  const v = config?.channels?.[channelId]?.defaultAccountId;
-  return typeof v === 'string' ? v : '';
-}
-
-function primaryCredentialKey(channelId: string): string | null {
-  switch (channelId) {
-    case 'telegram': return 'token';
-    case 'whatsapp': return 'bridgeUrl';
-    case 'feishu':
-    case 'lark': return 'appId';
-    case 'slack':
-    case 'discord': return 'botToken';
-    case 'dingtalk': return 'appKey';
-    case 'wecom': return 'corpId';
-    case 'napcat': return 'httpUrl';
-    default: return null;
-  }
-}
-
-function hasConfiguredCredential(channelId: string, values: Record<string, string>): boolean {
-  const key = primaryCredentialKey(channelId);
-  return key ? (values[key] ?? '').trim().length > 0 : false;
-}
-
-function deriveListenerLabels(
-  channelId: string,
-  enabled: boolean,
-  fields: Record<string, string>,
-  accountDrafts: AccountDraft[],
-): string[] {
-  if (!enabled) return [];
-
-  const labels = accountDrafts
-    .filter((draft) => draft.enabled && draft.id.trim() && hasConfiguredCredential(channelId, draft.values))
-    .map((draft) => `${channelId}:${draft.id.trim()}`);
-
-  if (labels.length === 0 && hasConfiguredCredential(channelId, fields)) {
-    labels.push(channelId);
-  }
-
-  labels.sort();
-  return labels;
-}
-
-function indexChannelStatuses(statuses: ChannelRuntimeStatus[]): Record<string, ChannelRuntimeStatus> {
-  return statuses.reduce<Record<string, ChannelRuntimeStatus>>((acc, status) => {
-    acc[status.name] = status;
-    return acc;
-  }, {});
-}
-
-type AccountFieldKind = 'text' | 'number' | 'list' | 'optional';
-
-interface AccountFieldSpec {
-  key: string;
-  label: string;
-  secret?: boolean;
-  kind?: AccountFieldKind;
+function ChannelHealth({ channel }: { channel: ChannelInfo }) {
+  const t = useT();
+  const { state, running, planned } = channel.health;
+  const label = !channel.compiled ? t('channels.notCompiled')
+    : !channel.selected ? t('channels.notSelected') : state;
+  return <>{t('channels.runtimeStatus')}: {label} · {running}/{planned}</>;
 }
 
 interface AccountDraft {
   id: string;
+  originalId: string;
   enabled: boolean;
   ownerAgent: string;
   values: Record<string, string>;
-  extra: Record<string, any>;
 }
 
-function getAccountFieldSpecs(channelId: string): AccountFieldSpec[] {
-  switch (channelId) {
-    case 'telegram':
-      return [
-        { key: 'token', label: 'token', secret: true },
-        { key: 'proxy', label: 'proxy', kind: 'optional' },
-        { key: 'allowFrom', label: 'allowFrom', kind: 'list' },
-      ];
-    case 'whatsapp':
-      return [
-        { key: 'bridgeUrl', label: 'bridgeUrl' },
-        { key: 'allowFrom', label: 'allowFrom', kind: 'list' },
-      ];
-    case 'feishu':
-    case 'lark':
-      return [
-        { key: 'appId', label: 'appId' },
-        { key: 'appSecret', label: 'appSecret', secret: true },
-        { key: 'encryptKey', label: 'encryptKey', secret: true },
-        { key: 'verificationToken', label: 'verificationToken', secret: true },
-        { key: 'allowFrom', label: 'allowFrom', kind: 'list' },
-      ];
-    case 'slack':
-      return [
-        { key: 'botToken', label: 'botToken', secret: true },
-        { key: 'appToken', label: 'appToken', secret: true },
-        { key: 'channels', label: 'channels', kind: 'list' },
-        { key: 'allowFrom', label: 'allowFrom', kind: 'list' },
-        { key: 'pollIntervalSecs', label: 'pollIntervalSecs', kind: 'number' },
-      ];
-    case 'discord':
-      return [
-        { key: 'botToken', label: 'botToken', secret: true },
-        { key: 'channels', label: 'channels', kind: 'list' },
-        { key: 'allowFrom', label: 'allowFrom', kind: 'list' },
-      ];
-    case 'dingtalk':
-      return [
-        { key: 'appKey', label: 'appKey' },
-        { key: 'appSecret', label: 'appSecret', secret: true },
-        { key: 'robotCode', label: 'robotCode' },
-        { key: 'allowFrom', label: 'allowFrom', kind: 'list' },
-      ];
-    case 'wecom':
-      return [
-        { key: 'corpId', label: 'corpId' },
-        { key: 'corpSecret', label: 'corpSecret', secret: true },
-        { key: 'agentId', label: 'agentId', kind: 'number' },
-        { key: 'callbackToken', label: 'callbackToken', secret: true },
-        { key: 'encodingAesKey', label: 'encodingAesKey', secret: true },
-        { key: 'allowFrom', label: 'allowFrom', kind: 'list' },
-        { key: 'pollIntervalSecs', label: 'pollIntervalSecs', kind: 'number' },
-      ];
-    case 'napcat':
-      return [
-        { key: 'mode', label: 'mode' },
-        { key: 'wsUrl', label: 'wsUrl' },
-        { key: 'httpUrl', label: 'httpUrl' },
-        { key: 'accessToken', label: 'accessToken', secret: true },
-        { key: 'serverHost', label: 'serverHost' },
-        { key: 'serverPort', label: 'serverPort', kind: 'number' },
-      ];
-    default:
-      return [];
-  }
-}
-
-function valueFromRaw(raw: any, spec: AccountFieldSpec): string {
-  const v = raw?.[spec.key];
-  if (v === undefined || v === null) return '';
-  if (spec.kind === 'list') {
-    return Array.isArray(v) ? v.join(', ') : String(v);
-  }
-  return String(v);
-}
-
-function accountsToDrafts(
-  channelId: string,
-  accounts: Record<string, any>,
-  accountOwners: Record<string, string> = {},
-): AccountDraft[] {
-  const specs = getAccountFieldSpecs(channelId);
-  return Object.entries(accounts ?? {}).map(([id, raw]) => {
-    const values: Record<string, string> = {};
-    for (const spec of specs) {
-      values[spec.key] = valueFromRaw(raw, spec);
-    }
-    const extra: Record<string, any> = {};
-    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-      for (const [k, v] of Object.entries(raw)) {
-        if (k === 'enabled') continue;
-        if (specs.some((s) => s.key === k)) continue;
-        extra[k] = v;
-      }
-    }
-    return {
-      id,
-      enabled: raw?.enabled !== false,
-      ownerAgent: typeof accountOwners?.[id] === 'string' ? accountOwners[id] : '',
-      values,
-      extra,
-    };
-  });
-}
-
-function makeEmptyAccountDraft(channelId: string): AccountDraft {
-  const values: Record<string, string> = {};
-  for (const spec of getAccountFieldSpecs(channelId)) {
-    values[spec.key] = '';
-  }
-  return {
-    id: '',
-    enabled: true,
-    ownerAgent: '',
-    values,
-    extra: {},
-  };
+function accountsToDrafts(channel: ChannelInfo): AccountDraft[] {
+  return Object.entries(channel.accountValues).map(([id, raw]) => ({
+    id,
+    originalId: id,
+    enabled: raw.enabled !== false,
+    ownerAgent: channel.accountOwners?.[id] ?? '',
+    values: Object.fromEntries(channel.accountFields.map(({ key }) => [key, String(raw[key] ?? '')])),
+  }));
 }
 
 function ToggleSwitch({
@@ -300,27 +106,23 @@ function ToggleSwitch({
 
 function ChannelCard({
   channel,
-  runtimeStatus,
   onConfigure,
   onToggle,
 }: {
   channel: ChannelInfo;
-  runtimeStatus?: ChannelRuntimeStatus;
   onConfigure: (ch: ChannelInfo) => void;
   onToggle: (ch: ChannelInfo, enabled: boolean) => void;
 }) {
   const { locale } = useI18nStore();
   const t = useT();
-  const iconColor = CHANNEL_COLORS[channel.id] || 'text-[hsl(var(--brand-green))]';
+  const iconColor = CHANNEL_COLORS[channel.icon] || 'text-[hsl(var(--brand-green))]';
   const isActive = channel.configured;
   const owner = (channel.ownerAgent ?? '').trim();
   const accountCount = channel.accounts?.length ?? 0;
   const accountOwnerOverrideCount = Object.keys(channel.accountOwners ?? {}).length;
   const listenerCount = channel.listenerCount ?? channel.listeners?.length ?? 0;
-  const runtimeActive = runtimeStatus?.active ?? false;
-  const runtimeDetail = runtimeStatus?.detail?.trim() ?? '';
-  const docFile = DOC_FILES[channel.id] ?? '';
-  const docUrl = (locale === 'zh' ? GITHUB_BASE_ZH : GITHUB_BASE_EN) + docFile;
+  const runtimeActive = channel.health.running > 0;
+  const docUrl = channelDocUrl(channel, locale);
 
   return (
     <div
@@ -334,7 +136,7 @@ function ChannelCard({
     >
       <div className="flex items-start justify-between">
         <div className={cn('p-2 rounded-lg bg-muted/60', iconColor)}>
-          {CHANNEL_ICONS[channel.id] ?? <Globe className="w-7 h-7" />}
+          {CHANNEL_ICONS[channel.icon] ?? <Globe className="w-7 h-7" />}
         </div>
         {/* Toggle in top-right */}
         <div className="flex items-center gap-2" onClick={(e) => e.stopPropagation()}>
@@ -380,7 +182,7 @@ function ChannelCard({
             {t('channels.listenersCount', { count: listenerCount })}
           </p>
         )}
-        {runtimeStatus && (
+        {channel.health && (
           <p className={cn(
             'text-xs mt-0.5 flex items-start gap-1.5',
             runtimeActive ? 'text-[hsl(var(--brand-green))]' : 'text-muted-foreground'
@@ -389,10 +191,7 @@ function ChannelCard({
               'mt-1 h-1.5 w-1.5 shrink-0 rounded-full',
               runtimeActive ? 'bg-[hsl(var(--brand-green))]' : 'bg-muted-foreground/60'
             )} />
-            <span>
-              {t('channels.runtimeStatus')}: {runtimeActive ? t('channels.runtimeOnline') : t('channels.runtimeOffline')}
-              {runtimeDetail ? ` · ${runtimeDetail}` : ''}
-            </span>
+            <span><ChannelHealth channel={channel} /></span>
           </p>
         )}
       </div>
@@ -420,27 +219,14 @@ function ChannelCard({
 
 function ChannelDrawer({
   channel,
-  runtimeStatus,
   agentIds,
-  initialAccounts,
-  initialAccountOwners,
-  initialDefaultAccountId,
   onClose,
   onSaved,
 }: {
   channel: ChannelInfo;
-  runtimeStatus?: ChannelRuntimeStatus;
   agentIds: string[];
-  initialAccounts: Record<string, any>;
-  initialAccountOwners: Record<string, string>;
-  initialDefaultAccountId: string;
   onClose: () => void;
-  onSaved: (
-    updated: ChannelInfo,
-    accounts: Record<string, any>,
-    defaultAccountId: string,
-    accountOwners: Record<string, string>,
-  ) => void;
+  onSaved: () => void;
 }) {
   const { locale } = useI18nStore();
   const t = useT();
@@ -451,9 +237,9 @@ function ChannelDrawer({
   });
   const [enabled, setEnabled] = useState(channel.enabled);
   const [ownerAgent, setOwnerAgent] = useState((channel.ownerAgent ?? '').trim());
-  const [defaultAccountId, setDefaultAccountId] = useState((initialDefaultAccountId ?? '').trim());
+  const [defaultAccountId, setDefaultAccountId] = useState((channel.defaultAccountId ?? '').trim());
   const [accountDrafts, setAccountDrafts] = useState<AccountDraft[]>(
-    () => accountsToDrafts(channel.id, initialAccounts, initialAccountOwners)
+    () => accountsToDrafts(channel)
   );
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
@@ -461,12 +247,11 @@ function ChannelDrawer({
   const ownerOptions = agentIds.includes(ownerAgent) || !ownerAgent
     ? agentIds
     : [...agentIds, ownerAgent];
-  const accountSpecs = getAccountFieldSpecs(channel.id);
-  const docFile = DOC_FILES[channel.id] ?? '';
-  const docUrl = (locale === 'zh' ? GITHUB_BASE_ZH : GITHUB_BASE_EN) + docFile;
+  const accountSpecs = channel.accountFields;
+  const docUrl = channelDocUrl(channel, locale);
 
   function addAccount() {
-    setAccountDrafts((prev) => [...prev, makeEmptyAccountDraft(channel.id)]);
+    setAccountDrafts((prev) => [...prev, { id: '', originalId: '', enabled: true, ownerAgent: '', values: {} }]);
   }
 
   function removeAccount(index: number) {
@@ -493,7 +278,7 @@ function ChannelDrawer({
     setSaving(true);
     setError('');
     try {
-      const accountsObj: Record<string, any> = {};
+      const accountsObj: Record<string, unknown> = Object.create(null);
       const seenIds = new Set<string>();
       for (const draft of accountDrafts) {
         const id = draft.id.trim();
@@ -505,30 +290,12 @@ function ChannelDrawer({
         }
         seenIds.add(id);
 
-        const row: Record<string, any> = { ...draft.extra, enabled: draft.enabled };
-        for (const spec of accountSpecs) {
-          const raw = (draft.values[spec.key] ?? '').trim();
-          if (spec.kind === 'list') {
-            row[spec.key] = raw
-              ? raw.split(',').map((s) => s.trim()).filter((s) => s.length > 0)
-              : [];
-          } else if (spec.kind === 'number') {
-            if (!raw) {
-              row[spec.key] = 0;
-            } else {
-              const n = Number(raw);
-              if (!Number.isFinite(n)) {
-                throw new Error(t('channels.invalidNumberField', { field: spec.label }));
-              }
-              row[spec.key] = n;
-            }
-          } else if (spec.kind === 'optional') {
-            row[spec.key] = raw ? raw : null;
-          } else {
-            row[spec.key] = raw;
-          }
-        }
-        accountsObj[id] = row;
+        accountsObj[id] = {
+          _originalId: draft.originalId,
+          enabled: draft.enabled,
+          ...accountChanges(accountSpecs, draft.values, channel.accountValues[draft.originalId] ?? {},
+            (field) => t('channels.invalidNumberField', { field })),
+        };
       }
 
       const defaultId = defaultAccountId.trim();
@@ -536,7 +303,7 @@ function ChannelDrawer({
         throw new Error(t('channels.defaultAccountNotFound', { id: defaultId }));
       }
 
-      const nextAccountOwners: Record<string, string> = {};
+      const nextAccountOwners: Record<string, string> = Object.create(null);
       for (const draft of accountDrafts) {
         const id = draft.id.trim();
         const owner = draft.ownerAgent.trim();
@@ -547,7 +314,9 @@ function ChannelDrawer({
 
       const owner = ownerAgent.trim();
       const response = await updateChannelConfig(channel.id, {
-        fields,
+        fields: Object.fromEntries(channel.fields
+          .filter(({ key, value }) => fields[key] !== value)
+          .map(({ key }) => [key, fields[key]])),
         enabled,
         accounts: accountsObj,
         defaultAccountId: defaultId,
@@ -558,24 +327,9 @@ function ChannelDrawer({
         throw new Error(response.message || t('channels.configSaveFailed'));
       }
       setSaved(true);
-      // Build updated channel object for immediate page refresh
-      const updatedFields = channel.fields.map((f) => ({ ...f, value: fields[f.key] ?? f.value }));
-      const derivedListeners = deriveListenerLabels(channel.id, enabled, fields, accountDrafts);
-      const updated: ChannelInfo = {
-        ...channel,
-        enabled,
-        configured: derivedListeners.length > 0,
-        ownerAgent: ownerAgent.trim(),
-        accountOwners: nextAccountOwners,
-        defaultAccountId: defaultId,
-        accounts: Object.keys(accountsObj),
-        listeners: derivedListeners,
-        listenerCount: derivedListeners.length,
-        fields: updatedFields,
-      };
       setTimeout(() => {
         setSaved(false);
-        onSaved(updated, accountsObj, defaultId, nextAccountOwners);
+        onSaved();
         onClose();
       }, 900);
     } catch (e: any) {
@@ -592,8 +346,8 @@ function ChannelDrawer({
         {/* Header */}
         <div className="flex items-center justify-between p-5 border-b border-border">
           <div className="flex items-center gap-3">
-            <span className={cn('text-xl', CHANNEL_COLORS[channel.id] || 'text-[hsl(var(--brand-green))]')}>
-              {CHANNEL_ICONS[channel.id] ?? <Globe className="w-5 h-5" />}
+            <span className={cn('text-xl', CHANNEL_COLORS[channel.icon] || 'text-[hsl(var(--brand-green))]')}>
+              {CHANNEL_ICONS[channel.icon] ?? <Globe className="w-5 h-5" />}
             </span>
             <div>
               <h2 className="font-semibold text-foreground">{channel.name}</h2>
@@ -650,8 +404,7 @@ function ChannelDrawer({
               {t('channels.accountOwners')}: {Object.keys(channel.accountOwners ?? {}).length > 0 ? Object.entries(channel.accountOwners ?? {}).map(([id, agent]) => `${id}→${agent}`).join(', ') : '-'}
             </p>
             <p className="text-xs text-muted-foreground break-all">
-              {t('channels.runtimeStatus')}: {runtimeStatus ? (runtimeStatus.active ? t('channels.runtimeOnline') : t('channels.runtimeOffline')) : t('channels.runtimeUnknown')}
-              {runtimeStatus?.detail ? ` · ${runtimeStatus.detail}` : ''}
+              <ChannelHealth channel={channel} />
             </p>
           </div>
 
@@ -685,7 +438,7 @@ function ChannelDrawer({
               </div>
             )}
             {accountDrafts.map((draft, index) => (
-              <div key={`${index}-${draft.id}`} className="rounded-lg border border-border/40 bg-muted/20 p-3 space-y-2">
+              <div key={index} className="rounded-lg border border-border/40 bg-muted/20 p-3 space-y-2">
                 <div className="flex items-center gap-2">
                   <input
                     type="text"
@@ -727,7 +480,7 @@ function ChannelDrawer({
                   <div key={spec.key} className="space-y-1">
                     <label className="text-xs text-muted-foreground">{spec.label}</label>
                     <input
-                      type={spec.secret ? 'password' : 'text'}
+                      type={spec.secret ? 'password' : spec.kind === 'number' ? 'number' : 'text'}
                       value={draft.values[spec.key] ?? ''}
                       onChange={(e) => updateAccountField(index, spec.key, e.target.value)}
                       className="w-full bg-muted/40 border border-border rounded px-2 py-1.5 text-xs text-foreground placeholder:text-muted-foreground focus:outline-none focus:border-[hsl(var(--brand-green)/0.45)]"
@@ -742,7 +495,7 @@ function ChannelDrawer({
             <div key={f.key} className="space-y-1.5">
               <label className="text-sm font-medium text-foreground">{f.label}</label>
               <input
-                type={f.secret ? 'password' : 'text'}
+                type={f.secret ? 'password' : f.kind === 'number' ? 'number' : 'text'}
                 value={fields[f.key] ?? ''}
                 onChange={(e) => setFields({ ...fields, [f.key]: e.target.value })}
                 placeholder={f.secret ? '\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022' : f.label}
@@ -799,9 +552,7 @@ function ChannelDrawer({
 export function ChannelsPage() {
   const t = useT();
   const [channels, setChannels] = useState<ChannelInfo[]>([]);
-  const [runtimeStatusById, setRuntimeStatusById] = useState<Record<string, ChannelRuntimeStatus>>({});
   const [agentIds, setAgentIds] = useState<string[]>(['default']);
-  const [configSnapshot, setConfigSnapshot] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [selected, setSelected] = useState<ChannelInfo | null>(null);
   // Track toggling state per channel to prevent double-clicks
@@ -810,15 +561,9 @@ export function ChannelsPage() {
   async function load() {
     setLoading(true);
     try {
-      const [data, config, runtime] = await Promise.all([
-        getChannels(),
-        getConfig(),
-        getChannelsStatus().catch(() => ({ channels: [] as ChannelRuntimeStatus[] })),
-      ]);
-      setChannels(data.channels ?? []);
-      setRuntimeStatusById(indexChannelStatuses(runtime.channels ?? []));
-      setAgentIds(extractAgentIds(config));
-      setConfigSnapshot(config);
+      const data = await getChannels();
+      setChannels(data.channels);
+      setAgentIds(data.agentIds);
     } catch {
       // ignore
     } finally {
@@ -835,43 +580,17 @@ export function ChannelsPage() {
     // Optimistic update
     setChannels((prev) => prev.map((c) => c.id === ch.id ? { ...c, enabled } : c));
     try {
-      const currentFields: Record<string, string> = {};
-      ch.fields.forEach((f) => { currentFields[f.key] = f.value; });
-      const resp = await updateChannel(ch.id, currentFields, enabled);
+      const resp = await updateChannel(ch.id, {}, enabled);
       if (resp.status !== 'ok') {
-        throw new Error((resp as any)?.message || 'toggle failed');
+        throw new Error('toggle failed');
       }
+      await load();
     } catch {
       // Rollback on error
       setChannels((prev) => prev.map((c) => c.id === ch.id ? { ...c, enabled: !enabled } : c));
     } finally {
       togglingRef.current.delete(ch.id);
     }
-  }
-
-  // Immediate update from drawer save without refetching
-  function handleSaved(
-    updated: ChannelInfo,
-    accounts: Record<string, any>,
-    defaultAccountId: string,
-    accountOwners: Record<string, string>,
-  ) {
-    setChannels((prev) => prev.map((c) => c.id === updated.id ? updated : c));
-    setConfigSnapshot((prev: any) => {
-      if (!prev || typeof prev !== 'object') return prev;
-      const next = { ...prev };
-      const channelsCfg = { ...(next.channels ?? {}) };
-      const ch = { ...(channelsCfg[updated.id] ?? {}) };
-      ch.accounts = accounts;
-      ch.defaultAccountId = defaultAccountId;
-      channelsCfg[updated.id] = ch;
-      next.channels = channelsCfg;
-      next.channelAccountOwners = {
-        ...(next.channelAccountOwners ?? {}),
-        [updated.id]: accountOwners,
-      };
-      return next;
-    });
   }
 
   return (
@@ -893,7 +612,6 @@ export function ChannelsPage() {
               <ChannelCard
                 key={ch.id}
                 channel={ch}
-                runtimeStatus={runtimeStatusById[ch.id]}
                 onConfigure={setSelected}
                 onToggle={handleToggle}
               />
@@ -905,13 +623,9 @@ export function ChannelsPage() {
       {selected && (
         <ChannelDrawer
           channel={selected}
-          runtimeStatus={runtimeStatusById[selected.id]}
           agentIds={agentIds}
-          initialAccounts={readChannelAccounts(configSnapshot, selected.id)}
-          initialAccountOwners={selected.accountOwners ?? {}}
-          initialDefaultAccountId={readChannelDefaultAccountId(configSnapshot, selected.id)}
           onClose={() => setSelected(null)}
-          onSaved={handleSaved}
+          onSaved={load}
         />
       )}
     </div>

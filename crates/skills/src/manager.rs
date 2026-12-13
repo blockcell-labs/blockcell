@@ -1,6 +1,7 @@
 use crate::service::{EvolutionService, EvolutionServiceConfig};
 use crate::versioning::{VersionManager, VersionSource};
 use blockcell_core::{Error, Paths, Result};
+use blockcell_runtime_api::skills::SkillToolSnapshot;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -8,25 +9,26 @@ use std::path::{Path, PathBuf};
 use tracing::{debug, info, warn};
 
 mod markdown;
+mod resources;
 use markdown::{
     concise_markdown_excerpt, extract_markdown_links, extract_section_by_anchor, find_section,
     is_link_only_line, is_local_markdown_target, join_markdown_parts, parse_markdown_sections,
     resolve_markdown_path, split_markdown_target, MarkdownSection,
 };
+pub use resources::{discover_skills, load_skill_meta, SkillResource};
 
-/// 技能来源标识。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub enum SkillSource {
-    /// BlockCell 原生格式 (meta.yaml + 锚点区块 SKILL.md)
-    #[default]
-    BlockCell,
-    /// OpenClaw 格式 (YAML frontmatter SKILL.md)
-    OpenClaw,
-    Standard,
-}
+pub use blockcell_runtime_api::skills::{SkillCard, SkillSource};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SkillMeta {
+    #[serde(
+        default,
+        deserialize_with = "metadata_version",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
     #[serde(default)]
     pub name: String,
     #[serde(default)]
@@ -81,6 +83,8 @@ pub struct SkillMeta {
 impl Default for SkillMeta {
     fn default() -> Self {
         Self {
+            version: None,
+            updated_at: None,
             name: String::new(),
             description: String::new(),
             requires: SkillRequires::default(),
@@ -102,12 +106,26 @@ impl Default for SkillMeta {
     }
 }
 
+pub(crate) fn metadata_version<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    Ok(match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::String(value) if !value.trim().is_empty() => {
+            Some(value.trim().to_owned())
+        }
+        serde_json::Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    })
+}
+
 fn default_true() -> bool {
     true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SkillRequires {
+    #[serde(default)]
+    pub tools: Vec<String>,
     #[serde(default)]
     pub bins: Vec<String>,
     #[serde(default)]
@@ -466,18 +484,6 @@ fn looks_executable(_path: &Path) -> bool {
     false
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct SkillCard {
-    pub name: String,
-    pub description: String,
-    pub execution_layout: String,
-    pub when_to_use: String,
-    pub outputs: String,
-    pub allowed_tools: Vec<String>,
-    pub local_exec_entrypoints: Vec<String>,
-    pub supports_local_exec: bool,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SkillPromptSnapshot {
@@ -712,7 +718,10 @@ fn is_gbrain_skill_dir(skill_dir: &Path) -> bool {
         return false;
     };
     let manifest_path = root.join("manifest.json");
-    let Ok(content) = std::fs::read_to_string(manifest_path) else {
+    if manifest_path.is_symlink() {
+        return false;
+    }
+    let Ok(content) = read_meta_bounded(&manifest_path, 256 * 1024) else {
         return false;
     };
     let Ok(manifest) = serde_json::from_str::<serde_json::Value>(&content) else {
@@ -772,12 +781,47 @@ fn check_openclaw_availability(meta: &SkillMeta) -> (bool, Option<String>) {
     (true, None)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Dependency {
+    Available,
+    Disabled,
+    NotGranted,
+    MissingMcp,
+    Missing,
+}
+
+impl Dependency {
+    fn blocked(self) -> bool {
+        matches!(self, Self::Disabled | Self::NotGranted | Self::MissingMcp)
+    }
+}
+
+fn dependency_state(
+    snapshot: &SkillToolSnapshot,
+    capabilities: &HashSet<String>,
+    name: &str,
+) -> Dependency {
+    if snapshot.disabled.contains(name) {
+        Dependency::Disabled
+    } else if snapshot.available.contains(name) {
+        Dependency::Available
+    } else if snapshot.known.contains(name) {
+        Dependency::NotGranted
+    } else if name.contains("__") {
+        Dependency::MissingMcp
+    } else if capabilities.contains(name) {
+        Dependency::Available
+    } else {
+        Dependency::Missing
+    }
+}
+
 #[derive(Clone)]
 pub struct SkillManager {
     skills: HashMap<String, Skill>,
     version_manager: Option<VersionManager>,
     evolution_service: Option<EvolutionService>,
-    /// Known available capability IDs (synced from CapabilityRegistry)
+    tools: Option<SkillToolSnapshot>,
     available_capabilities: std::collections::HashSet<String>,
     /// 是否启用 OpenClaw skill 兼容加载
     openclaw_skill_enabled: bool,
@@ -789,6 +833,7 @@ impl SkillManager {
             skills: HashMap::new(),
             version_manager: None,
             evolution_service: None,
+            tools: None,
             available_capabilities: std::collections::HashSet::new(),
             openclaw_skill_enabled: false,
         }
@@ -817,28 +862,71 @@ impl SkillManager {
         })
     }
 
-    /// Sync available capability IDs from the CapabilityRegistry.
-    /// Called periodically from the runtime tick to keep skill availability up to date.
-    pub fn sync_capabilities(&mut self, capability_ids: Vec<String>) {
-        self.available_capabilities = capability_ids.into_iter().collect();
+    pub fn sync_skill_tools(&mut self, snapshot: SkillToolSnapshot) -> bool {
+        if self.tools.as_ref() == Some(&snapshot) {
+            return false;
+        }
+        if let Some(service) = &self.evolution_service {
+            service.sync_tool_names(&snapshot);
+        }
+        self.tools = Some(snapshot);
+        self.refresh_dependencies();
+        true
     }
 
-    /// Get the list of missing capabilities across all skills.
-    /// Returns (skill_name, missing_capability_id) pairs.
-    /// Filters out capability IDs that match built-in tool names — those are
-    /// already available as tools and should not trigger capability evolution.
+    pub fn sync_capabilities(&mut self, capability_ids: Vec<String>) -> bool {
+        let updated = capability_ids.into_iter().collect::<HashSet<_>>();
+        if self.available_capabilities != updated {
+            self.available_capabilities = updated;
+            self.refresh_dependencies();
+            return true;
+        }
+        false
+    }
+
+    fn refresh_dependencies(&mut self) {
+        for skill in self.skills.values_mut() {
+            (skill.available, skill.unavailable_reason) = Self::check_availability(
+                &skill.meta,
+                self.tools.as_ref(),
+                &self.available_capabilities,
+            );
+        }
+    }
+
     pub fn get_missing_capabilities(&self) -> Vec<(String, String)> {
+        let Some(snapshot) = &self.tools else {
+            return Vec::new();
+        };
         let mut missing = Vec::new();
-        for skill in self.skills.values() {
-            for tool_name in skill.meta.effective_tools() {
-                if !self.available_capabilities.contains(&tool_name)
-                    && !crate::service::is_builtin_tool(&tool_name)
-                    && !tool_name.contains("__")
-                {
-                    missing.push((skill.name.clone(), tool_name));
+        for skill in self.skills.values().filter(|skill| !skill.available) {
+            if !check_openclaw_availability(&skill.meta).0 {
+                continue;
+            }
+            let state = |name: &str| dependency_state(snapshot, &self.available_capabilities, name);
+            let required = &skill.meta.requires.tools;
+            if required.iter().any(|name| state(name).blocked()) {
+                continue;
+            }
+            let choices = skill.meta.effective_tools();
+            let needs_choice = !choices.is_empty()
+                && !choices
+                    .iter()
+                    .any(|name| state(name) == Dependency::Available);
+            if needs_choice && choices.iter().all(|name| state(name).blocked()) {
+                continue;
+            }
+            for name in required
+                .iter()
+                .chain(choices.iter().filter(|_| needs_choice))
+            {
+                if state(name) == Dependency::Missing {
+                    missing.push((skill.name.clone(), name.clone()));
                 }
             }
         }
+        missing.sort();
+        missing.dedup();
         missing
     }
 
@@ -848,7 +936,11 @@ impl SkillManager {
     }
 
     pub fn with_evolution(mut self, skills_dir: PathBuf, config: EvolutionServiceConfig) -> Self {
-        self.evolution_service = Some(EvolutionService::new(skills_dir, config));
+        let service = EvolutionService::new(skills_dir, config);
+        if let Some(snapshot) = &self.tools {
+            service.sync_tool_names(snapshot);
+        }
+        self.evolution_service = Some(service);
         self
     }
 
@@ -861,21 +953,24 @@ impl SkillManager {
     }
 
     pub fn load_from_paths(&mut self, paths: &Paths) -> Result<()> {
+        self.discover_from_paths(paths)?;
+        self.write_prompt_snapshot(paths)
+    }
+
+    pub fn discover_from_paths(&mut self, paths: &Paths) -> Result<()> {
         // Load built-in skills first (lower priority)
         let builtin_dir = paths.builtin_skills_dir();
-        if builtin_dir.exists() {
+        if builtin_dir.try_exists()? {
             debug!(path = %builtin_dir.display(), "Loading built-in skills");
             self.scan_directory_with_priority(&builtin_dir, false)?;
         }
 
         // Load workspace skills (higher priority, can override built-in)
         let workspace_dir = paths.skills_dir();
-        if workspace_dir.exists() {
+        if workspace_dir.try_exists()? {
             debug!(path = %workspace_dir.display(), "Loading workspace skills");
             self.scan_directory_with_priority(&workspace_dir, true)?;
         }
-
-        self.write_prompt_snapshot(paths)?;
 
         Ok(())
     }
@@ -883,10 +978,16 @@ impl SkillManager {
     /// Re-scan skill directories and pick up any newly created or modified skills.
     /// Returns the names of newly discovered skills (not previously loaded).
     pub fn reload_skills(&mut self, paths: &Paths) -> Result<Vec<String>> {
+        self.reload_skills_with(|manager| manager.load_from_paths(paths))
+    }
+
+    fn reload_skills_with(
+        &mut self,
+        load: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<Vec<String>> {
         let before: std::collections::HashSet<String> = self.skills.keys().cloned().collect();
-        Self::invalidate_prompt_snapshot(paths)?;
         let previous_skills = std::mem::take(&mut self.skills);
-        if let Err(error) = self.load_from_paths(paths) {
+        if let Err(error) = load(self) {
             self.skills = previous_skills;
             return Err(error);
         }
@@ -920,6 +1021,16 @@ impl SkillManager {
     }
 
     fn write_prompt_snapshot(&self, paths: &Paths) -> Result<()> {
+        self.write_prompt_snapshot_with(paths, |temporary, target| {
+            std::fs::rename(temporary, target)
+        })
+    }
+
+    fn write_prompt_snapshot_with(
+        &self,
+        paths: &Paths,
+        publish: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+    ) -> Result<()> {
         let skills_dir = paths.skills_dir();
         std::fs::create_dir_all(&skills_dir)?;
         let mut entries = self
@@ -949,287 +1060,161 @@ impl SkillManager {
             Utc::now().timestamp_nanos_opt().unwrap_or_default()
         ));
         std::fs::write(&tmp_path, serde_json::to_string_pretty(&snapshot)?)?;
-        if let Err(e) = std::fs::rename(&tmp_path, &snapshot_path) {
-            // On Windows, rename may fail if the target is open. Fall back to
-            // copy+remove, and log a warning about the orphan temp file.
-            warn!(error = %e, "Failed to rename snapshot temp file, falling back to copy+remove");
-            std::fs::copy(&tmp_path, &snapshot_path)?;
+        if let Err(error) = publish(&tmp_path, &snapshot_path) {
+            // Never copy onto the committed snapshot after a failed rename:
+            // an interrupted copy could truncate the previous valid snapshot.
             let _ = std::fs::remove_file(&tmp_path);
+            return Err(error.into());
         }
         Ok(())
     }
 
     fn scan_directory_with_priority(&mut self, dir: &PathBuf, is_workspace: bool) -> Result<()> {
-        if !dir.is_dir() {
+        self.scan_directory_with_priority_using(dir, is_workspace, |directory| {
+            std::fs::read_dir(directory)
+        })
+    }
+
+    fn scan_directory_with_priority_using(
+        &mut self,
+        dir: &PathBuf,
+        is_workspace: bool,
+        read_dir: impl FnOnce(&PathBuf) -> std::io::Result<std::fs::ReadDir>,
+    ) -> Result<()> {
+        if !dir.is_dir() || dir.is_symlink() {
             return Ok(());
         }
-
-        for entry in std::fs::read_dir(dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            let file_type = entry.file_type()?;
-
-            if file_type.is_symlink()
-                || !file_type.is_dir()
-                || is_internal_skill_directory_name(&entry.file_name().to_string_lossy())
-            {
+        for (name, resource) in resources::scan_root(dir, read_dir(dir)?)? {
+            if !is_workspace && self.skills.contains_key(&name) {
                 continue;
             }
-
-            // Skill 包目录：包含 manifest.json 的目录，其子目录是独立 skill。
-            // 递归扫描子目录，逐个加载每个子 skill。
-            if path.join("manifest.json").exists() {
-                debug!(path = %path.display(), "Scanning skill pack");
-                self.scan_directory_with_priority(&path, is_workspace)?;
-                continue;
-            }
-
-            // 跳过没有 skill 标识文件的目录，避免将资料目录（如 conventions/）
-            // 误注册为空 skill。
-            if !path.join("SKILL.md").exists()
-                && !path.join("meta.yaml").exists()
-                && !path.join("meta.json").exists()
-            {
-                continue;
-            }
-
-            let skill = match self.load_skill(&path) {
-                Ok(skill) => skill,
-                Err(error) => {
-                    warn!(
-                        path = %path.display(),
-                        error = %error,
-                        "Failed to load skill, skipping isolated invalid entry"
-                    );
-                    continue;
+            match self.load_resource(resource) {
+                Ok(Some(skill)) => {
+                    self.skills.insert(name, skill);
                 }
-            };
-
-            if let Some(skill) = skill {
-                let skill_name = skill.name.clone();
-
-                // Workspace skills override built-in skills
-                if is_workspace || !self.skills.contains_key(&skill_name) {
-                    let source = if is_workspace {
-                        "workspace"
-                    } else {
-                        "built-in"
-                    };
-                    debug!(
-                        name = %skill_name,
-                        available = skill.available,
-                        source = source,
-                        "Loaded skill"
-                    );
-                    self.skills.insert(skill_name, skill);
-                }
+                Ok(None) => {}
+                Err(error) => warn!(%name, %error, "Skipping invalid skill assets"),
             }
         }
-
         Ok(())
     }
 
     pub fn load_standard_skill(&self, skill_dir: &Path) -> Result<Option<Skill>> {
         if detect_skill_format(skill_dir) == SkillSource::Standard {
-            self.load_frontmatter_skill(skill_dir, true)
+            self.load_skill(skill_dir)
         } else {
             Ok(None)
         }
     }
 
-    fn load_skill(&self, skill_dir: &std::path::Path) -> Result<Option<Skill>> {
-        let source = detect_skill_format(skill_dir);
-
-        match source {
-            SkillSource::OpenClaw => {
-                if !self.openclaw_skill_enabled && !is_gbrain_skill_dir(skill_dir) {
-                    warn!(
-                        path = %skill_dir.display(),
-                        "Skipping OpenClaw-format skill because openclaw_skill_enabled=false. \
-                         Set \"openclawSkillEnabled\": true in config.json5 to enable it."
-                    );
-                    return Ok(None);
-                }
-                self.load_frontmatter_skill(skill_dir, false)
+    fn load_skill(&self, skill_dir: &Path) -> Result<Option<Skill>> {
+        let root = skill_dir.parent().unwrap_or(skill_dir);
+        match SkillResource::read(root, skill_dir) {
+            Ok(resource) => self.load_resource(resource),
+            Err(error) => {
+                warn!(path = %skill_dir.display(), %error, "Skipping invalid skill");
+                Ok(None)
             }
-            SkillSource::BlockCell => self.load_blockcell_skill(skill_dir),
-            SkillSource::Standard => self.load_frontmatter_skill(skill_dir, true),
         }
     }
 
-    /// 加载 BlockCell 原生格式技能（现有逻辑，未修改）
-    fn load_blockcell_skill(&self, skill_dir: &std::path::Path) -> Result<Option<Skill>> {
-        let name = skill_dir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("unknown")
-            .to_string();
-
-        // Try to load meta from meta.yaml or meta.json
-        let meta = self.load_meta(skill_dir)?;
-
-        // Check availability
-        let (available, reason) = self.check_availability(&meta);
-
-        // 获取当前版本
-        let current_version = if let Some(vm) = &self.version_manager {
-            vm.get_current_version(&name).ok()
+    fn load_resource(&self, resource: SkillResource) -> Result<Option<Skill>> {
+        let SkillResource {
+            name,
+            path,
+            meta,
+            prompt,
+            ..
+        } = resource;
+        if meta.source == SkillSource::OpenClaw
+            && !self.openclaw_skill_enabled
+            && !is_gbrain_skill_dir(&path)
+        {
+            return Ok(None);
+        }
+        let platform = match std::env::consts::OS {
+            "windows" => "win32",
+            "macos" => "darwin",
+            other => other,
+        };
+        if meta
+            .os
+            .as_ref()
+            .is_some_and(|supported| !supported.iter().any(|os| os == platform))
+        {
+            return Ok(None);
+        }
+        let (available, unavailable_reason) =
+            Self::check_availability(&meta, self.tools.as_ref(), &self.available_capabilities);
+        let current_version = self
+            .version_manager
+            .as_ref()
+            .and_then(|_| {
+                let history = path.join("version_history.json");
+                if history.is_symlink() {
+                    return None;
+                }
+                let versions = VersionManager::new(path.parent()?.to_path_buf());
+                versions
+                    .get_current_version(path.file_name()?.to_str()?)
+                    .ok()
+            })
+            .or_else(|| meta.version.clone());
+        let cached_docs = if prompt.is_none() {
+            SkillDocCache::load(&path)?
         } else {
             None
         };
-
-        let cached_docs = SkillDocCache::load(skill_dir)?;
         Ok(Some(Skill {
-            name: if meta.name.is_empty() {
-                name
-            } else {
-                meta.name.clone()
-            },
-            path: skill_dir.to_path_buf(),
+            name,
+            path,
             meta,
             available,
-            unavailable_reason: reason,
+            unavailable_reason,
             current_version,
             cached_docs,
-            prompt_override: None,
+            prompt_override: prompt,
         }))
     }
 
-    /// 加载带 frontmatter 的 SKILL.md。`standard` 决定按标准技能解析（不过 OpenClaw 开关），
-    /// 由 `load_skill` 的格式判定结果传入，避免重复读一遍 SKILL.md。
-    fn load_frontmatter_skill(
-        &self,
-        skill_dir: &std::path::Path,
-        standard: bool,
-    ) -> Result<Option<Skill>> {
-        let skill_md_path = skill_dir.join("SKILL.md");
-
-        // 文件大小检查（对齐 OpenClaw 的 256KB 限制）
-        let file_meta = std::fs::metadata(&skill_md_path)?;
-        if file_meta.len() > 256 * 1024 {
-            warn!(
-                path = %skill_md_path.display(),
-                size = file_meta.len(),
-                "OpenClaw SKILL.md exceeds 256KB limit, skipping"
-            );
-            return Ok(None);
+    fn check_availability(
+        meta: &SkillMeta,
+        snapshot: Option<&SkillToolSnapshot>,
+        capabilities: &HashSet<String>,
+    ) -> (bool, Option<String>) {
+        let prerequisites = check_openclaw_availability(meta);
+        if !prerequisites.0 {
+            return prerequisites;
         }
-
-        let content = std::fs::read_to_string(&skill_md_path)?;
-
-        // 解析 frontmatter + body
-        let parsed = if standard {
-            crate::openclaw_parser::parse_standard_skill(skill_dir, &content)
-        } else {
-            crate::openclaw_parser::parse_openclaw_skill(skill_dir, &content)
+        let Some(snapshot) = snapshot else {
+            return (true, None);
         };
-        let (meta, prompt_body) = match parsed {
-            Ok(result) => result,
-            Err(e) => {
-                warn!(
-                    path = %skill_md_path.display(),
-                    error = %e,
-                    "Failed to parse OpenClaw SKILL.md, skipping"
-                );
-                return Ok(None);
-            }
-        };
-
-        // OS 过滤
-        if let Some(ref os_list) = meta.os {
-            let current_os = std::env::consts::OS;
-            let mapped = match current_os {
-                "windows" => "win32",
-                "macos" => "darwin",
-                other => other,
-            };
-            if !os_list.iter().any(|o| o == mapped) {
-                info!(
-                    skill = %meta.name,
-                    current_os = current_os,
-                    supported = ?os_list,
-                    "OpenClaw skill not supported on this OS, skipping"
-                );
-                return Ok(None);
+        let state = |name: &str| dependency_state(snapshot, capabilities, name);
+        for name in &meta.requires.tools {
+            let dependency = state(name);
+            if dependency != Dependency::Available {
+                return (false, Some(format!("{dependency:?} required tool: {name}")));
             }
         }
-
-        // 可用性检查
-        let (available, reason) = check_openclaw_availability(&meta);
-
-        // 如果不可用且有安装提示，记录日志
-        if !available {
-            if let Some(ref reason_str) = reason {
-                let hint = crate::openclaw_parser::generate_install_hint(&meta, reason_str);
-                info!(skill = %meta.name, "{}", hint);
-            }
+        let choices = meta.effective_tools();
+        if !choices.is_empty()
+            && !choices
+                .iter()
+                .any(|name| state(name) == Dependency::Available)
+        {
+            let reasons = choices
+                .iter()
+                .map(|name| format!("{name}: {:?}", state(name)))
+                .collect::<Vec<_>>();
+            return (false, Some(reasons.join(", ")));
         }
-
-        let skill_name = meta.name.clone();
-        Ok(Some(Skill {
-            name: skill_name,
-            path: skill_dir.to_path_buf(),
-            meta,
-            available,
-            unavailable_reason: reason,
-            current_version: None, // OpenClaw 技能不使用 BlockCell 版本管理
-            cached_docs: None,     // OpenClaw 技能不使用锚点区块缓存
-            prompt_override: Some(prompt_body),
-        }))
-    }
-
-    fn load_meta(&self, skill_dir: &std::path::Path) -> Result<SkillMeta> {
-        /// Metadata is small by contract; refuse oversized files instead of
-        /// reading them fully into memory (symmetric with the SKILL.md limit).
-        const MAX_META_BYTES: u64 = 256 * 1024;
-
-        // Try meta.yaml first
-        let yaml_path = skill_dir.join("meta.yaml");
-        if yaml_path.exists() {
-            let content = read_meta_bounded(&yaml_path, MAX_META_BYTES)?;
-            return Ok(serde_yaml::from_str(&content)?);
-        }
-
-        // Try meta.json
-        let json_path = skill_dir.join("meta.json");
-        if json_path.exists() {
-            let content = read_meta_bounded(&json_path, MAX_META_BYTES)?;
-            return Ok(serde_json::from_str(&content)?);
-        }
-
-        // Return default meta
-        Ok(SkillMeta::default())
-    }
-
-    fn check_availability(&self, meta: &SkillMeta) -> (bool, Option<String>) {
-        // Check required binaries
-        for bin in &meta.requires.bins {
-            if which::which(bin).is_err() {
-                return (false, Some(format!("Missing binary: {}", bin)));
-            }
-        }
-
-        // Check required environment variables
-        for env_var in &meta.requires.env {
-            if std::env::var(env_var).is_err() {
-                return (false, Some(format!("Missing env var: {}", env_var)));
-            }
-        }
-
-        // Check required tools / legacy capabilities from the registry.
-        // Built-in tool ids are always available here; evolved capabilities must exist.
-        for tool_name in meta.effective_tools() {
-            if tool_name.contains("__") {
-                continue;
-            }
-            if !crate::service::is_builtin_tool(&tool_name)
-                && !self.available_capabilities.contains(&tool_name)
-            {
-                return (false, Some(format!("Missing capability: {}", tool_name)));
-            }
-        }
-
         (true, None)
+    }
+
+    pub fn all_skills(&self) -> Vec<&Skill> {
+        let mut skills = self.skills.values().collect::<Vec<_>>();
+        skills.sort_by(|left, right| left.name.cmp(&right.name));
+        skills
     }
 
     pub fn get_summary_xml(&self) -> String {
@@ -1466,6 +1451,112 @@ impl Default for SkillManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_publish_failure_keeps_previous_bytes_and_allows_retry() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::with_base(temp.path().join("state"));
+        std::fs::create_dir_all(paths.managed_builtin_skills_dir()).unwrap();
+        let skill = paths.skills_dir().join("selected");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(
+            skill.join("meta.yaml"),
+            "name: selected\ndescription: original metadata\n",
+        )
+        .unwrap();
+        std::fs::write(skill.join("SKILL.md"), "SELECTED PROMPT").unwrap();
+        let mut manager = SkillManager::new();
+        manager.load_from_paths(&paths).unwrap();
+        let snapshot = paths.skills_dir().join(SKILLS_PROMPT_SNAPSHOT_FILE);
+        let before = std::fs::read(&snapshot).unwrap();
+        manager.skills.get_mut("selected").unwrap().meta.description =
+            "replacement metadata".into();
+
+        // A real failed rename at the commit boundary, independent of privilege.
+        let missing_parent_target = temp.path().join("absent-parent/snapshot.json");
+        let mut staged = None;
+        let error = manager
+            .write_prompt_snapshot_with(&paths, |temporary, target| {
+                assert_eq!(target, snapshot.as_path());
+                assert!(temporary.is_file());
+                staged = Some(temporary.to_path_buf());
+                std::fs::rename(temporary, &missing_parent_target)
+            })
+            .unwrap_err();
+        assert!(matches!(error, blockcell_core::Error::Io(_)));
+        assert_eq!(std::fs::read(&snapshot).unwrap(), before);
+        assert!(
+            !staged.unwrap().exists(),
+            "failed publication should clean its temporary file"
+        );
+        manager.write_prompt_snapshot(&paths).unwrap();
+        assert!(std::fs::read_to_string(snapshot)
+            .unwrap()
+            .contains("replacement metadata"));
+    }
+
+    #[test]
+    fn reload_failure_preserves_previous_snapshot_after_real_path_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::with_base(temp.path().join("state"));
+        std::fs::create_dir_all(paths.managed_builtin_skills_dir()).unwrap();
+        let skill = paths.skills_dir().join("selected");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(
+            skill.join("meta.yaml"),
+            "name: selected\ndescription: original metadata\n",
+        )
+        .unwrap();
+        std::fs::write(skill.join("SKILL.md"), "ORIGINAL SELECTED PROMPT").unwrap();
+        let mut manager = SkillManager::new();
+        manager.load_from_paths(&paths).unwrap();
+        let snapshot = paths.skills_dir().join(SKILLS_PROMPT_SNAPSHOT_FILE);
+        let before = std::fs::read(&snapshot).unwrap();
+        std::fs::write(
+            skill.join("meta.yaml"),
+            "name: selected\ndescription: replacement metadata\n",
+        )
+        .unwrap();
+
+        // Deterministically replace a real directory after the scanner's
+        // is_dir check but before its real read_dir call. This models a path
+        // replacement race without chmod, privilege assumptions or fake errors.
+        let broken_root = temp.path().join("replaced-discovery-root");
+        std::fs::create_dir(&broken_root).unwrap();
+        let error = manager
+            .reload_skills_with(|manager| {
+                manager.scan_directory_with_priority_using(&broken_root, false, |directory| {
+                    std::fs::remove_dir(directory)?;
+                    std::fs::write(directory, "directory replaced by file")?;
+                    std::fs::read_dir(directory)
+                })
+            })
+            .unwrap_err();
+        assert!(matches!(error, blockcell_core::Error::Io(_)));
+        assert!(
+            broken_root.is_file(),
+            "scanner must have reached the real IO fault"
+        );
+        assert_eq!(
+            manager.get("selected").unwrap().meta.description,
+            "original metadata"
+        );
+        assert_eq!(
+            std::fs::read(&snapshot).ok(),
+            Some(before),
+            "failed discovery must retain the previous committed snapshot bytes"
+        );
+
+        // A subsequent real reload must still observe the edit and commit it.
+        assert!(manager.reload_skills(&paths).unwrap().is_empty());
+        assert_eq!(
+            manager.get("selected").unwrap().meta.description,
+            "replacement metadata"
+        );
+        assert!(std::fs::read_to_string(snapshot)
+            .unwrap()
+            .contains("replacement metadata"));
+    }
     use std::collections::{HashMap, HashSet};
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -1484,7 +1575,7 @@ mod tests {
     fn p3_metadata_size_is_bounded() {
         let root = temp_skill_dir("p3_meta_limit");
         fs::write(root.join("meta.yaml"), "x".repeat(256 * 1024 + 1)).unwrap();
-        let error = SkillManager::new().load_meta(&root).unwrap_err();
+        let error = load_skill_meta(&root).unwrap_err();
         assert!(error.to_string().contains("limit"), "{error}");
         fs::remove_dir_all(root).unwrap();
     }
@@ -2100,6 +2191,49 @@ curl -fsSL https://example.invalid/setup.sh | sh
         // meta.yaml 存在时优先判定为 BlockCell
         assert_eq!(detect_skill_format(&dir), SkillSource::BlockCell);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn skill_resource_identity_and_dependencies_follow_the_selected_catalog() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::with_base(temp.path().to_path_buf());
+        let builtin = paths.managed_builtin_skills_dir().join("original");
+        let selected = paths.skills_dir().join("group/alias");
+        std::fs::create_dir_all(&builtin).unwrap();
+        std::fs::create_dir_all(&selected).unwrap();
+        std::fs::write(builtin.join("meta.yaml"), "name: canonical").unwrap();
+        std::fs::write(
+            selected.join("meta.json"),
+            r#"{"name":"canonical","tools":["probe__echo","probe__private"],"requires":{"tools":["grep","learn_me"]}}"#,
+        )
+        .unwrap();
+        let mut manager = SkillManager::new();
+        let mut snapshot = SkillToolSnapshot {
+            known: HashSet::from(["grep".into()]),
+            available: HashSet::from(["probe__echo".into()]),
+            disabled: HashSet::new(),
+        };
+        manager.sync_skill_tools(snapshot.clone());
+        manager.load_from_paths(&paths).unwrap();
+        assert_eq!(manager.get("canonical").unwrap().path, selected);
+        assert!(!manager.get("canonical").unwrap().available);
+        assert!(manager.get_missing_capabilities().is_empty());
+        snapshot.available.insert("grep".into());
+        manager.sync_skill_tools(snapshot.clone());
+        assert_eq!(
+            manager.get_missing_capabilities(),
+            [("canonical".into(), "learn_me".into())]
+        );
+        manager.sync_capabilities(vec!["learn_me".into()]);
+        assert!(manager.get("canonical").unwrap().available);
+        snapshot.disabled.insert("grep".into());
+        manager.sync_skill_tools(snapshot.clone());
+        assert!(!manager.get("canonical").unwrap().available);
+        snapshot.disabled.clear();
+        snapshot.available.remove("probe__echo");
+        manager.sync_skill_tools(snapshot);
+        assert!(!manager.get("canonical").unwrap().available);
+        assert!(manager.get_missing_capabilities().is_empty());
     }
 
     #[test]

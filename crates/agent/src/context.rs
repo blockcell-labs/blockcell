@@ -1,19 +1,29 @@
-use crate::auto_memory::MemoryInjector;
 use crate::prompt_registry::{PromptRegistry, SystemPromptContext};
-use crate::retrieval::{
-    PromptBudgetAllocator, PromptSections, RetrievalOrchestrator, RetrievalSource,
-};
 use crate::runtime_kernel::ScopeView;
 use blockcell_core::config::{MemoryRecallConfig, MemoryRecallMode};
 use blockcell_core::types::ChatMessage;
 use blockcell_core::{Config, Paths};
-use blockcell_skills::manager::SkillSource;
-use blockcell_skills::{EvolutionService, EvolutionServiceConfig, LLMProvider, SkillManager};
-use blockcell_tools::MemoryStoreHandle;
+use blockcell_knowledge::{
+    GraphFactory, KnowledgeRequest, RetrievalOrchestrator, RetrievalSource, SourceRegistry,
+};
+use blockcell_memory::auto_memory::MemoryInjector;
+use blockcell_memory::prompt::{PromptBudgetAllocator, PromptSections};
+use blockcell_runtime_api::knowledge_index::KnowledgeIndexFactory;
+use blockcell_runtime_api::skills::{
+    LLMProvider, SkillCatalogHandle, SkillEvolutionHandle, SkillSource,
+};
+use blockcell_runtime_api::MemoryStoreHandle;
+#[cfg(test)]
+use blockcell_skills::SkillManager;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
+
+mod history;
+
+#[cfg(test)]
+mod skill_port_tests;
 
 pub(crate) const MAX_AGENTS_MD_TOKENS: usize = 4_000;
 pub(crate) const MAX_SOUL_MD_TOKENS: usize = 2_000;
@@ -37,17 +47,28 @@ pub enum InteractionMode {
     General,
 }
 
+impl InteractionMode {
+    pub const ALL: &'static [Self] = &[Self::Skill, Self::Chat, Self::Coding, Self::General];
+    pub const NON_CODING: &'static [Self] = &[Self::Skill, Self::Chat, Self::General];
+}
+
 pub(crate) const CODING_MODE_PROMPT: &str = r#"
 ## Coding
 - Follow safety and approval policies; never expose secrets or discard user changes.
 - Read files before editing and make minimal, focused diffs.
+- Identify each requested behavior and related entry point before editing, including return and exception types. Use focused reproduction checks to cover them.
+- A passing check for one entry point does not cover sibling entry points or alternate branches. Before finishing, compare the patch and permitted checks against every requested behavior; an existing test may encode behavior that the issue explicitly changes.
+- Check every command's exit code. Investigate a nonzero exit code before continuing; tool execution success alone does not mean the command passed.
+- Report the scope of filtered tests and excluded cases. Explain behavior-changing exclusions and use alternative reproduction evidence when permitted. Passing a subset does not prove the whole task is correct.
 - For bug fixes, trace the failing behavior to the function that produces it and fix it there, not only at one caller; reproduce the bug with a quick script before and after the change.
+- Before the first source edit, run one focused existing regression check and the smallest reproduction of the exact reported operation when permitted. Keep inputs and environment fixed when rerunning both. Compare failing test identities, including existing failures, before making another edit. For an underspecified case, exercise relevant alternate inputs that reach the same public API, including missing optional setup and the neighboring error path.
+- If a candidate introduces a failure in an existing test, inspect that failure and narrow the change before widening test scope. When the same test failures recur, reuse the previous result until the candidate or environment changes.
 - Start servers and other long-running processes in the background with output redirected (`nohup cmd > /tmp/name.log 2>&1 &`), then poll the port or log; never run them in the foreground.
 - Batch related reads with `read_file(paths)` and commands with one `shell_run`; write all new-project files in one `write_file(files)` call.
 - `edit_file`: `old_text` must match exactly (read first). `read_file`/`write_file`: use `paths`/`files` for up to 10; never call any tool with `{}`.
 - Shell cwd and environment persist; do not `cd` to the absolute workspace path.
 - Run relevant checks only when the user permits them; explicit prohibitions on tests/builds take precedence. Report unverified changes accurately. After permitted checks pass, stop with a brief summary.
-- Run test/build/lint commands directly, without pipes, redirections or semicolon wrappers (including `2>&1 | tail` or `| head`). Tool output is bounded already. These wrappers cannot establish verification evidence; if used, rerun the relevant check directly once, not the same pipeline or unrelated checks.
+- Prefer direct test/build/lint commands; output is already bounded. Numeric head/tail filters count only with executor-confirmed pipefail. Other pipes, redirections or semicolon wrappers do not establish evidence; run the relevant runner directly once when needed. A passing subset cannot resolve another unresolved failed check. Use failures to reassess the candidate; report concrete environment blockers and remaining failures instead of retrying indefinitely.
 - Sample data once, then process the original file and parse back/assert output schema and key counts/totals in one script. Never infer totals from a sample or dump full datasets into the conversation.
 - Keep temporary verification artifacts unless cleanup is requested. If optional cleanup is denied, skip it; do not try equivalent deletion commands. Finish after checks pass. For shell scripts, combine `bash -n` with a small functional check.
 - For ambiguous business boundaries, use existing conventions and state your assumption in the final answer; ask only if blocked.
@@ -120,10 +141,16 @@ Use memory for durable facts about the user and environment.
 "#;
 
 pub struct ContextBuilder {
+    host_resources: Option<blockcell_runtime_api::host_resources::HostResourcesHandle>,
+    toggle_settings: Option<blockcell_runtime_api::toggle_settings::ToggleSettingsHandle>,
+    file_memory_access_factory: Option<blockcell_runtime_api::file_memory::FileMemoryAccessFactory>,
+    tool_runtime: Option<blockcell_tool_api::ToolRuntimeHandle>,
     paths: Paths,
-    skill_manager: Option<SkillManager>,
+    skill_manager: Option<SkillCatalogHandle>,
     /// 跨消息共享的 SkillManager 快照，确保某条消息内热重载或配置更新后后续派生消息立即可见
-    shared_skill_manager: Arc<RwLock<Option<SkillManager>>>,
+    shared_skill_manager: Arc<RwLock<Option<SkillCatalogHandle>>>,
+    evolution_provider_binding:
+        Option<Arc<dyn Fn(Arc<dyn blockcell_model_api::Provider>) + Send + Sync>>,
     ghost_learning_enabled: bool,
     shell_execution_unavailable: bool,
     memory_recall_enabled: bool,
@@ -131,6 +158,9 @@ pub struct ContextBuilder {
     prompt_budget: blockcell_core::config::PromptBudgetConfig,
     session_cache: Arc<Mutex<SessionContextCache>>,
     memory_store: Option<MemoryStoreHandle>,
+    knowledge_index_factory: Option<KnowledgeIndexFactory>,
+    retrieval: RetrievalOrchestrator,
+    graph_factory: Option<GraphFactory>,
     /// Layer 5 记忆注入器 (7 层记忆系统)
     memory_injector: Option<MemoryInjector>,
     /// 跨消息共享的 Layer 5 记忆注入器快照，确保某条消息内懒加载或热重载后后续消息立即可见
@@ -233,10 +263,25 @@ impl SessionContextCache {
 }
 
 impl FrozenFileMemorySnapshot {
-    fn load(paths: &Paths) -> Self {
+    fn load(
+        access: &dyn blockcell_runtime_api::file_memory::FileMemoryAccessOps,
+        plan: &RetrievalOrchestrator,
+    ) -> Self {
+        use blockcell_runtime_api::file_memory::MemoryFileTarget;
         Self {
-            user: std::fs::read_to_string(paths.user_md()).ok(),
-            memory: std::fs::read_to_string(paths.memory_md()).ok(),
+            user: plan
+                .includes("user-profile")
+                .then(|| access.read_canonical(MemoryFileTarget::User).ok().flatten())
+                .flatten(),
+            memory: plan
+                .includes("knowledge")
+                .then(|| {
+                    access
+                        .read_canonical(MemoryFileTarget::Memory)
+                        .ok()
+                        .flatten()
+                })
+                .flatten(),
         }
     }
 }
@@ -366,33 +411,236 @@ fn detect_project_commands(workspace: &Path) -> Vec<String> {
 }
 
 impl ContextBuilder {
+    /// Explicit host selection. `None` never discovers a local replacement.
+    pub fn with_skill_catalog(
+        paths: Paths,
+        config: Config,
+        catalog: Option<SkillCatalogHandle>,
+    ) -> Self {
+        Self::with_skill_catalog_and_session_cache_capacity(
+            paths,
+            config,
+            catalog,
+            MAX_CACHED_SESSIONS,
+        )
+    }
+
+    pub fn with_file_memory_access_factory(
+        mut self,
+        factory: blockcell_runtime_api::file_memory::FileMemoryAccessFactory,
+    ) -> Self {
+        self.file_memory_access_factory = Some(factory);
+        self
+    }
+
+    pub fn with_host_resources(
+        mut self,
+        resources: blockcell_runtime_api::host_resources::HostResourcesHandle,
+    ) -> Self {
+        self.host_resources = Some(resources);
+        self
+    }
+
+    fn file_memory_access(
+        &self,
+    ) -> blockcell_core::Result<blockcell_runtime_api::file_memory::FileMemoryAccessHandle> {
+        let factory = self.file_memory_access_factory.as_ref().ok_or_else(|| {
+            blockcell_core::Error::Storage("File memory backend is not configured".into())
+        })?;
+        let index = self.knowledge_index_factory.clone().ok_or_else(|| {
+            blockcell_core::Error::Storage("Knowledge index backend is not configured".into())
+        })?;
+        factory(&self.paths, index)
+    }
+
+    pub fn with_tool_runtime(
+        mut self,
+        tool_runtime: blockcell_tool_api::ToolRuntimeHandle,
+    ) -> Self {
+        self.tool_runtime = Some(tool_runtime);
+        self
+    }
+
     pub fn new(paths: Paths, config: Config) -> Self {
         Self::new_with_session_cache_capacity(paths, config, MAX_CACHED_SESSIONS)
     }
 
     fn new_with_session_cache_capacity(paths: Paths, config: Config, capacity: usize) -> Self {
-        let skills_dir = paths.skills_dir();
-        let mut skill_manager = SkillManager::new()
-            .with_versioning(skills_dir.clone())
-            .with_evolution(
-                skills_dir,
-                EvolutionServiceConfig::from(config.evolution.clone()),
-            );
-        skill_manager.set_openclaw_skill_enabled(config.openclaw_skill_enabled);
-        let _ = skill_manager.load_from_paths(&paths);
+        // Unit fixtures explicitly preserve their established local assembly.
+        // Production defaults have no implementation fallback.
+        #[cfg(test)]
+        let catalog = Some(Self::load_skill_manager(&paths, &config).into());
+        #[cfg(not(test))]
+        let catalog = None;
+        let builder =
+            Self::with_skill_catalog_and_session_cache_capacity(paths, config, catalog, capacity);
+        #[cfg(test)]
+        let builder = {
+            let mut builder = builder;
+            builder.install_fixture_evolution_provider_binding();
+            builder
+        };
+        builder
+    }
 
-        let shared_skill_manager = Arc::new(RwLock::new(Some(skill_manager.clone())));
-        Self {
+    /// Build with a host-assembled manager, without loading skills or changing its configuration.
+    pub fn with_skill_manager(
+        paths: Paths,
+        config: Config,
+        skill_manager: impl Into<SkillCatalogHandle>,
+    ) -> Self {
+        let builder = Self::with_skill_catalog_and_session_cache_capacity(
             paths,
-            skill_manager: Some(skill_manager),
+            config,
+            Some(skill_manager.into()),
+            MAX_CACHED_SESSIONS,
+        );
+        #[cfg(test)]
+        let builder = {
+            let mut builder = builder;
+            builder.install_fixture_evolution_provider_binding();
+            builder
+        };
+        builder
+    }
+
+    /// Local assembly exists only for established unit fixtures.
+    #[cfg(test)]
+    pub fn load_skill_manager(paths: &Paths, config: &Config) -> SkillManager {
+        blockcell_skills::adapter::load_skill_manager(paths, config).expect("load skill fixture")
+    }
+
+    #[cfg(test)]
+    fn install_fixture_evolution_provider_binding(&mut self) {
+        struct FixtureModel(Arc<dyn blockcell_model_api::Provider>);
+        #[async_trait::async_trait]
+        impl LLMProvider for FixtureModel {
+            async fn generate(&self, prompt: &str) -> blockcell_core::Result<String> {
+                let messages = vec![
+                    ChatMessage::system(
+                        "You are a skill evolution assistant. Follow instructions precisely.",
+                    ),
+                    ChatMessage::user(prompt),
+                ];
+                Ok(self
+                    .0
+                    .chat(&messages, &[])
+                    .await?
+                    .content
+                    .unwrap_or_default())
+            }
+        }
+        if let Some(catalog) = self.skill_manager.clone() {
+            self.set_evolution_provider_binding(Arc::new(move |provider| {
+                catalog.set_evolution_llm_provider(Arc::new(FixtureModel(provider)));
+            }));
+        }
+    }
+
+    fn with_skill_catalog_and_session_cache_capacity(
+        paths: Paths,
+        config: Config,
+        skill_manager: Option<SkillCatalogHandle>,
+        capacity: usize,
+    ) -> Self {
+        let shared_skill_manager = Arc::new(RwLock::new(skill_manager.clone()));
+        Self {
+            paths: paths.clone(),
+            host_resources: {
+                #[cfg(test)]
+                {
+                    Some(Arc::new(
+                        blockcell_host_services::resources::LocalHostResources::new(
+                            paths.clone(),
+                            config.clone(),
+                        ),
+                    ))
+                }
+                #[cfg(not(test))]
+                {
+                    None
+                }
+            },
+            skill_manager,
             shared_skill_manager,
-            ghost_learning_enabled: crate::ghost_learning::ghost_capture_enabled(&config),
+            evolution_provider_binding: None,
+            toggle_settings: {
+                #[cfg(test)]
+                {
+                    Some(Arc::new(
+                        blockcell_storage::toggle_settings::JsonToggleSettings::new(
+                            paths.toggles_file(),
+                        ),
+                    ))
+                }
+                #[cfg(not(test))]
+                {
+                    None
+                }
+            },
+            file_memory_access_factory: {
+                #[cfg(test)]
+                {
+                    Some(
+                        Arc::new(
+                            |paths: &Paths,
+                             index|
+                             -> blockcell_core::Result<
+                                blockcell_runtime_api::file_memory::FileMemoryAccessHandle,
+                            > {
+                                Ok(Arc::new(
+                                blockcell_storage::file_memory_access::LocalFileMemoryAccess::new(
+                                    paths.clone(),
+                                    index,
+                                ),
+                            ))
+                            },
+                        )
+                            as blockcell_runtime_api::file_memory::FileMemoryAccessFactory,
+                    )
+                }
+                #[cfg(not(test))]
+                {
+                    None
+                }
+            },
+            tool_runtime: {
+                #[cfg(test)]
+                {
+                    Some(Arc::new(blockcell_tools::runtime_adapter::LocalToolRuntime))
+                }
+                #[cfg(not(test))]
+                {
+                    None
+                }
+            },
+            ghost_learning_enabled: blockcell_learning::ghost_learning::ghost_capture_enabled(
+                &config,
+            ),
             shell_execution_unavailable: false,
             memory_recall_enabled: config.agents.ghost.learning.recall_enabled(),
-            memory_recall_policy: config.memory.effective_memory_recall(),
-            prompt_budget: config.memory.effective_prompt_budget(),
+            memory_recall_policy: config.memory.knowledge_system.memory_recall.clone(),
+            prompt_budget: config.memory.knowledge_system.prompt_budget.clone(),
             session_cache: Arc::new(Mutex::new(SessionContextCache::new(capacity))),
             memory_store: None,
+            retrieval: SourceRegistry::default()
+                .select(&config.memory.knowledge_system.source_ids())
+                .unwrap_or_default(),
+            graph_factory: None,
+            knowledge_index_factory: {
+                #[cfg(test)]
+                {
+                    Some(Arc::new(|paths| {
+                        Ok(Arc::new(blockcell_storage::KnowledgeIndex::open(
+                            &paths.knowledge_index_db(),
+                        )?))
+                    }))
+                }
+                #[cfg(not(test))]
+                {
+                    None
+                }
+            },
             memory_injector: None,
             shared_memory_injector: Arc::new(RwLock::new(None)),
             capability_brief: None,
@@ -422,6 +670,11 @@ impl Clone for ContextBuilder {
             paths: self.paths.clone(),
             skill_manager,
             shared_skill_manager: Arc::clone(&self.shared_skill_manager),
+            evolution_provider_binding: self.evolution_provider_binding.clone(),
+            toggle_settings: self.toggle_settings.clone(),
+            file_memory_access_factory: self.file_memory_access_factory.clone(),
+            host_resources: self.host_resources.clone(),
+            tool_runtime: self.tool_runtime.clone(),
             ghost_learning_enabled: self.ghost_learning_enabled,
             shell_execution_unavailable: self.shell_execution_unavailable,
             memory_recall_enabled: self.memory_recall_enabled,
@@ -429,6 +682,9 @@ impl Clone for ContextBuilder {
             prompt_budget: self.prompt_budget.clone(),
             session_cache: Arc::clone(&self.session_cache),
             memory_store: self.memory_store.clone(),
+            knowledge_index_factory: self.knowledge_index_factory.clone(),
+            retrieval: self.retrieval.clone(),
+            graph_factory: self.graph_factory.clone(),
             memory_injector,
             shared_memory_injector: Arc::clone(&self.shared_memory_injector),
             capability_brief: self.capability_brief.clone(),
@@ -441,6 +697,19 @@ impl Clone for ContextBuilder {
 }
 
 impl ContextBuilder {
+    pub(crate) fn set_retrieval(
+        &mut self,
+        plan: RetrievalOrchestrator,
+        graph: Option<GraphFactory>,
+    ) {
+        self.retrieval = plan;
+        self.graph_factory = graph;
+    }
+
+    pub fn set_knowledge_index_factory(&mut self, factory: KnowledgeIndexFactory) {
+        self.knowledge_index_factory = Some(factory);
+    }
+
     pub fn set_ghost_learning_enabled(&mut self, enabled: bool) {
         self.ghost_learning_enabled = enabled;
     }
@@ -488,7 +757,7 @@ impl ContextBuilder {
         let session_cache = self.session_cache.clone();
         let workspace = self.paths.workspace();
         let session_key = session_key.to_string();
-        tokio::task::spawn_blocking(move || {
+        blockcell_core::blocking::spawn_blocking(move || {
             Self::detect_project_environment(&session_cache, &workspace, &session_key)
         })
         .await
@@ -557,7 +826,8 @@ impl ContextBuilder {
         }
     }
 
-    pub fn set_skill_manager(&mut self, manager: SkillManager) {
+    pub fn set_skill_manager(&mut self, manager: impl Into<SkillCatalogHandle>) {
+        let manager = manager.into();
         *self
             .shared_skill_manager
             .write()
@@ -630,9 +900,25 @@ impl ContextBuilder {
 
     /// 刷新 Skill 索引摘要 (Skill 变更后调用, 使下次 LLM 调用获取最新 Skill 列表)
     /// 使用 `&self` (内部 Arc<RwLock>) 以便后台 Review Agent 在完成后刷新
+    pub fn with_toggle_settings(
+        mut self,
+        settings: blockcell_runtime_api::toggle_settings::ToggleSettingsHandle,
+    ) -> Self {
+        self.toggle_settings = Some(settings);
+        self
+    }
+
     pub fn refresh_skill_index_summary(&self) {
-        let (_, disabled) =
-            crate::runtime::load_disabled_toggles_pair(&self.paths, "tools", "skills");
+        let Some(settings) = self.toggle_settings.as_ref() else {
+            // No local settings fallback: an unbound standalone builder cannot
+            // advertise skills while bypassing a selected settings backend.
+            *self
+                .skill_index_summary
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            return;
+        };
+        let (_, disabled) = crate::runtime::load_disabled_toggles_pair(settings, "tools", "skills");
         let index = self
             .skill_manager
             .as_ref()
@@ -649,28 +935,56 @@ impl ContextBuilder {
         };
     }
 
-    /// Sync available capability IDs from the registry to the SkillManager.
-    /// This allows skills to validate their capability dependencies.
-    pub fn sync_capabilities(&mut self, capability_ids: Vec<String>) {
-        if let Some(ref mut manager) = self.skill_manager {
-            manager.sync_capabilities(capability_ids);
-            *self
-                .shared_skill_manager
-                .write()
-                .unwrap_or_else(|e| e.into_inner()) = Some(manager.clone());
+    fn refresh_skill_dependencies(&self) {
+        self.refresh_skill_index_summary();
+        self.session_cache
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .system_prompt_snapshots
+            .clear();
+    }
+
+    pub fn sync_skill_tools(&self, snapshot: blockcell_runtime_api::skills::SkillToolSnapshot) {
+        if self
+            .skill_manager
+            .as_ref()
+            .is_some_and(|manager| manager.sync_skill_tools(snapshot))
+        {
+            self.refresh_skill_dependencies();
+        }
+    }
+
+    pub fn sync_capabilities(&self, capability_ids: Vec<String>) {
+        if self
+            .skill_manager
+            .as_ref()
+            .is_some_and(|manager| manager.sync_capabilities(capability_ids))
+        {
+            self.refresh_skill_dependencies();
         }
     }
 
     /// Get missing capabilities across all skills (for auto-triggering evolution).
     pub fn get_missing_capabilities(&self) -> Vec<(String, String)> {
         if let Some(ref manager) = self.skill_manager {
-            manager.get_missing_capabilities()
+            let disabled = self
+                .toggle_settings
+                .as_ref()
+                .map(|settings| settings.disabled())
+                .unwrap_or_default();
+            manager
+                .get_missing_capabilities()
+                .into_iter()
+                .filter(|(skill, tool)| {
+                    !disabled.skills.contains(skill) && !disabled.tools.contains(tool)
+                })
+                .collect()
         } else {
             vec![]
         }
     }
 
-    pub fn evolution_service(&self) -> Option<&EvolutionService> {
+    pub fn evolution_service(&self) -> Option<SkillEvolutionHandle> {
         self.skill_manager
             .as_ref()
             .and_then(|m| m.evolution_service())
@@ -681,9 +995,7 @@ impl ContextBuilder {
     /// Call this after the provider is created in agent startup.
     pub fn set_evolution_llm_provider(&mut self, provider: Arc<dyn LLMProvider>) {
         if let Some(ref mut manager) = self.skill_manager {
-            if let Some(evo) = manager.evolution_service_mut() {
-                evo.set_llm_provider(provider);
-            }
+            manager.set_evolution_llm_provider(provider);
             *self
                 .shared_skill_manager
                 .write()
@@ -695,9 +1007,7 @@ impl ContextBuilder {
     /// skill deployments can trigger Ghost learning boundaries.
     pub fn set_evolution_deploy_callback(&mut self, callback: Arc<dyn Fn(&str) + Send + Sync>) {
         if let Some(ref mut manager) = self.skill_manager {
-            if let Some(evo) = manager.evolution_service_mut() {
-                evo.set_deploy_callback(callback);
-            }
+            manager.set_evolution_deploy_callback(callback);
             *self
                 .shared_skill_manager
                 .write()
@@ -705,85 +1015,16 @@ impl ContextBuilder {
         }
     }
 
-    /// 计算技能目录树指纹（相对路径 + mtime + 长度），覆盖 reload 实际扫描的
-    /// builtin 与 workspace 两个根目录。目录遍历远比全量解析 + SkillIndex
-    /// 重建便宜，用于 reload_skills 快速跳过无变化的重扫。
-    /// 排除 `.skills_prompt_snapshot.json`：该文件由 reload 自身写入，
-    /// 计入指纹会导致每次 reload 后指纹必然变化、门控永远失效。
-    fn skills_tree_fingerprint(paths: &Paths) -> u64 {
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
-        const PROMPT_SNAPSHOT_FILE: &str = ".skills_prompt_snapshot.json";
-        let mut entries = Vec::new();
-        for root in [paths.builtin_skills_dir(), paths.skills_dir()] {
-            let mut stack = vec![root.clone()];
-            while let Some(dir) = stack.pop() {
-                if let Ok(read_dir) = std::fs::read_dir(&dir) {
-                    for entry in read_dir.flatten() {
-                        let path = entry.path();
-                        if entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
-                            stack.push(path);
-                            continue;
-                        }
-                        if !path.is_file() {
-                            continue;
-                        }
-                        let rel = path.strip_prefix(&root).unwrap_or(&path).to_path_buf();
-                        if rel == std::path::Path::new(PROMPT_SNAPSHOT_FILE) {
-                            continue;
-                        }
-                        let (mtime_ns, len) = entry
-                            .metadata()
-                            .map(|m| {
-                                (
-                                    m.modified()
-                                        .ok()
-                                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                                        .map(|d| d.as_nanos())
-                                        .unwrap_or(0),
-                                    m.len(),
-                                )
-                            })
-                            .unwrap_or((0, 0));
-                        // Content catches same-length edits with preserved/coarse mtimes.
-                        // Do not descend directory symlinks, which can form cycles.
-                        let content = std::fs::File::open(&path).ok().and_then(|mut file| {
-                            use std::io::Read;
-                            let mut digest = DefaultHasher::new();
-                            let mut buffer = [0u8; 8192];
-                            loop {
-                                let size = file.read(&mut buffer).ok()?;
-                                if size == 0 {
-                                    break;
-                                }
-                                digest.write(&buffer[..size]);
-                            }
-                            Some(digest.finish())
-                        });
-                        entries.push((root.clone(), rel, mtime_ns, len, content));
-                    }
-                }
-            }
-        }
-        entries.sort();
-        let mut hasher = DefaultHasher::new();
-        for (root, rel, mtime_ns, len, content) in &entries {
-            root.hash(&mut hasher);
-            rel.hash(&mut hasher);
-            mtime_ns.hash(&mut hasher);
-            len.hash(&mut hasher);
-            content.hash(&mut hasher);
-        }
-        hasher.finish()
-    }
-
     /// Re-scan skill directories and pick up newly created, modified, or removed skills.
     /// Returns the names of newly discovered skills.
     pub fn reload_skills(&mut self) -> Vec<String> {
+        let Some(catalog) = self.skill_manager.as_ref() else {
+            return Vec::new();
+        };
         // 目录树无变化时整体跳过：此前每条消息/tick 都全量解析技能目录、
         // 重建 SkillIndex 并清空所有会话的 frozen prompt 快照，开销与缓存
         // 命中率损失随技能数线性增长。
-        let fingerprint = Self::skills_tree_fingerprint(&self.paths);
+        let fingerprint = catalog.skills_tree_fingerprint(&self.paths);
         {
             let cache = self.session_cache.lock().unwrap_or_else(|e| e.into_inner());
             if self.skill_manager.is_some() && cache.skills_fingerprint == Some(fingerprint) {
@@ -844,7 +1085,13 @@ impl ContextBuilder {
         cache
             .file_memory_snapshots
             .entry(session_key.to_string())
-            .or_insert_with(|| FrozenFileMemorySnapshot::load(&self.paths))
+            .or_insert_with(|| match self.file_memory_access() {
+                Ok(access) => FrozenFileMemorySnapshot::load(access.as_ref(), &self.retrieval),
+                Err(error) => {
+                    tracing::warn!(%error, "File memory snapshot backend unavailable");
+                    FrozenFileMemorySnapshot::default()
+                }
+            })
             .clone()
     }
 
@@ -862,6 +1109,7 @@ impl ContextBuilder {
         available_tool_names.hash(&mut hasher);
         tool_prompt_rules.hash(&mut hasher);
         self.capability_brief.hash(&mut hasher);
+        self.ghost_learning_enabled.hash(&mut hasher);
         self.memory_store.is_some().hash(&mut hasher);
         self.prompt_registry.fingerprint().hash(&mut hasher);
         self.agent_id.hash(&mut hasher);
@@ -913,8 +1161,8 @@ impl ContextBuilder {
     fn filter_incremental_retrieval(
         &self,
         session_key: Option<&str>,
-        mut items: Vec<crate::retrieval::RetrievedItem>,
-    ) -> (Vec<crate::retrieval::RetrievedItem>, bool) {
+        mut items: Vec<blockcell_knowledge::RetrievedItem>,
+    ) -> (Vec<blockcell_knowledge::RetrievedItem>, bool) {
         let Some(session_key) = session_key else {
             return (items, false);
         };
@@ -988,7 +1236,12 @@ impl ContextBuilder {
             )));
         }
         let prompt_md = skill.load_prompt_bundle().ok_or_else(unavailable)?;
-        let skill_dir = std::fs::canonicalize(&skill.path).map_err(|_| unavailable())?;
+        let skill_dir = self
+            .skill_manager
+            .as_ref()
+            .ok_or_else(unavailable)?
+            .canonical_skill_dir(&skill)
+            .map_err(|_| unavailable())?;
         Ok(ActiveSkillContext {
             name: skill.name.clone(),
             skill_dir,
@@ -1005,8 +1258,29 @@ impl ContextBuilder {
         })
     }
 
-    pub fn skill_manager(&self) -> Option<&SkillManager> {
+    pub fn skill_manager(&self) -> Option<&SkillCatalogHandle> {
         self.skill_manager.as_ref()
+    }
+
+    /// Host bridge from the chosen model contract to its evolution backend.
+    pub fn set_evolution_provider_binding(
+        &mut self,
+        binding: Arc<dyn Fn(Arc<dyn blockcell_model_api::Provider>) + Send + Sync>,
+    ) {
+        self.evolution_provider_binding = Some(binding);
+    }
+
+    pub fn set_evolution_provider(&self, provider: Arc<dyn blockcell_model_api::Provider>) {
+        if let Some(binding) = &self.evolution_provider_binding {
+            binding(provider);
+        }
+    }
+
+    pub fn invalidate_skill_prompt_snapshot(&self) -> blockcell_core::Result<()> {
+        match &self.skill_manager {
+            Some(catalog) => catalog.invalidate_prompt_snapshot(&self.paths),
+            None => Ok(()),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1065,6 +1339,7 @@ impl ContextBuilder {
         session_key: Option<&str>,
     ) -> String {
         let ctx = SystemPromptContext {
+            host_resources: self.host_resources.as_deref(),
             mode,
             active_skill,
             available_tool_names,
@@ -1140,7 +1415,9 @@ impl ContextBuilder {
             );
         }
 
-        if let Some(plan) = session_key.and_then(blockcell_tools::plan::take_changed_plan_context) {
+        if let Some(plan) =
+            session_key.and_then(|key| self.tool_runtime.as_ref()?.take_changed_plan_context(key))
+        {
             runtime_rules.push('\n');
             runtime_rules.push_str(&plan);
             runtime_rules.push('\n');
@@ -1188,7 +1465,9 @@ impl ContextBuilder {
             && self.memory_recall_policy.allows(recall_mode, channel)
             && !user_query.is_empty()
         {
-            let skill_summary = if !disabled_skills.is_empty() {
+            let skill_summary = if !self.retrieval.includes("skill-index") {
+                None
+            } else if !disabled_skills.is_empty() {
                 self.skill_manager.as_ref().map(|manager| {
                     crate::skill_index::SkillIndex::from_manager(manager, disabled_skills)
                         .to_prompt_summary()
@@ -1201,15 +1480,23 @@ impl ContextBuilder {
             };
             let snapshot = memory_snapshot
                 .map(|snapshot| (snapshot.user.as_deref(), snapshot.memory.as_deref()));
-            if let Ok(items) = RetrievalOrchestrator::retrieve_with_snapshot(
-                &self.paths,
-                self.memory_store.as_ref(),
-                session_key,
-                user_query,
-                skill_summary.as_deref(),
-                snapshot,
-                20,
-            ) {
+            if !self.retrieval.is_empty() {
+                let access = self
+                    .retrieval
+                    .includes("session")
+                    .then(|| self.file_memory_access().ok())
+                    .flatten();
+                let mut request = KnowledgeRequest::new(&self.paths, user_query, 20);
+                request.index = self.knowledge_index_factory.as_deref();
+                request.files = access.as_deref();
+                request.store = self.memory_store.as_ref();
+                request.session_key = session_key;
+                request.skill_summary = skill_summary.as_deref();
+                request.snapshot = snapshot;
+                if !disabled_tools.contains("knowledge_graph") {
+                    request.graph = self.graph_factory.as_ref();
+                }
+                let items = self.retrieval.retrieve(request);
                 let (items, skipped_previous) =
                     self.filter_incremental_retrieval(session_key, items);
                 if skipped_previous {
@@ -1257,8 +1544,6 @@ impl ContextBuilder {
         available_tool_names: &[String],
         tool_prompt_rules: &[String],
     ) -> Vec<ChatMessage> {
-        let mut messages = Vec::new();
-
         let system_prompt = self.build_system_prompt_for_mode_with_channel(
             mode,
             active_skill,
@@ -1269,25 +1554,25 @@ impl ContextBuilder {
             available_tool_names,
             tool_prompt_rules,
         );
-        messages.push(ChatMessage::system(&system_prompt));
-        self.append_history_and_user_message(
-            &mut messages,
+        history::build_turn_messages(
+            &system_prompt,
             history,
             user_content,
             media,
             pending_intent,
-        );
-        let runtime_context = self.build_runtime_context(
-            mode,
-            disabled_skills,
-            disabled_tools,
-            channel,
-            user_content,
-            None,
-            None,
-        );
-        Self::insert_ephemeral_context(&mut messages, &runtime_context);
-        messages
+            self.host_resources.as_deref(),
+            || {
+                self.build_runtime_context(
+                    mode,
+                    disabled_skills,
+                    disabled_tools,
+                    channel,
+                    user_content,
+                    None,
+                    None,
+                )
+            },
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1306,8 +1591,9 @@ impl ContextBuilder {
         available_tool_names: &[String],
         tool_prompt_rules: &[String],
     ) -> Vec<ChatMessage> {
-        let mut messages = Vec::new();
-        let memory_snapshot = self.frozen_file_memory_snapshot(session_key);
+        let memory_snapshot = (self.retrieval.includes("user-profile")
+            || self.retrieval.includes("knowledge"))
+        .then(|| self.frozen_file_memory_snapshot(session_key));
         let system_prompt = self.frozen_system_prompt(
             session_key,
             mode,
@@ -1315,208 +1601,36 @@ impl ContextBuilder {
             available_tool_names,
             tool_prompt_rules,
         );
-        messages.push(ChatMessage::system(&system_prompt));
-        self.append_history_and_user_message(
-            &mut messages,
+        history::build_turn_messages(
+            &system_prompt,
             history,
             user_content,
             media,
             pending_intent,
-        );
-        let runtime_context = self.build_runtime_context(
-            mode,
-            disabled_skills,
-            disabled_tools,
-            channel,
-            user_content,
-            Some(session_key),
-            Some(&memory_snapshot),
-        );
-        Self::insert_ephemeral_context(&mut messages, &runtime_context);
-        messages
-    }
-
-    fn insert_ephemeral_context(messages: &mut Vec<ChatMessage>, content: &str) {
-        if content.trim().is_empty() {
-            return;
-        }
-        let insert_at = messages
-            .iter()
-            .rposition(|message| message.role == "user")
-            .unwrap_or(messages.len());
-        messages.insert(insert_at, ChatMessage::user(content));
-    }
-
-    fn append_history_and_user_message(
-        &self,
-        messages: &mut Vec<ChatMessage>,
-        history: &[ChatMessage],
-        user_content: &str,
-        media: &[String],
-        pending_intent: bool,
-    ) {
-        let user_msg = if media.is_empty() {
-            ChatMessage::user(user_content)
-        } else {
-            let all_paths: Vec<&str> = media
-                .iter()
-                .filter(|p| !p.is_empty())
-                .map(|p| p.as_str())
-                .collect();
-            let text_with_paths = if all_paths.is_empty() {
-                user_content.to_string()
-            } else {
-                let paths_str = all_paths
-                    .iter()
-                    .map(|p| format!("- `{}`", p))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                format!(
-                    "{}\n\n[附件本地路径（发回给用户时请用此路径）]\n{}",
-                    user_content, paths_str
+            self.host_resources.as_deref(),
+            || {
+                self.build_runtime_context(
+                    mode,
+                    disabled_skills,
+                    disabled_tools,
+                    channel,
+                    user_content,
+                    Some(session_key),
+                    memory_snapshot.as_ref(),
                 )
-            };
-            if pending_intent {
-                ChatMessage::user(&text_with_paths)
-            } else {
-                self.build_multimodal_message(&text_with_paths, media)
-            }
-        };
-
-        let safe_start = Self::find_safe_history_start(history);
-        for msg in &history[safe_start..] {
-            messages.push(msg.clone());
-        }
-        messages.push(user_msg);
-    }
-
-    fn build_multimodal_message(&self, text: &str, media: &[String]) -> ChatMessage {
-        let mut content_parts = Vec::new();
-
-        // Add media (images as base64)
-        for media_path in media {
-            if let Some(image_content) = self.encode_image_to_base64(media_path) {
-                content_parts.push(serde_json::json!({
-                    "type": "image_url",
-                    "image_url": {
-                        "url": image_content
-                    }
-                }));
-            }
-        }
-
-        // Add text
-        if !text.is_empty() {
-            content_parts.push(serde_json::json!({
-                "type": "text",
-                "text": text
-            }));
-        }
-
-        ChatMessage {
-            id: None,
-            role: "user".to_string(),
-            content: serde_json::Value::Array(content_parts),
-            reasoning_content: None,
-            tool_calls: None,
-            tool_call_id: None,
-            name: None,
-        }
-    }
-
-    fn _is_image_path(path: &str) -> bool {
-        let ext = path.rsplit('.').next().unwrap_or("").to_lowercase();
-        matches!(
-            ext.as_str(),
-            "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "svg" | "tiff" | "ico"
+            },
         )
     }
-
-    fn encode_image_to_base64(&self, path: &str) -> Option<String> {
-        use base64::Engine;
-        use std::path::Path;
-
-        let path = Path::new(path);
-        if !path.exists() {
-            return None;
-        }
-
-        // Check if it's an image file
-        let ext = path.extension()?.to_str()?.to_lowercase();
-        let mime_type = match ext.as_str() {
-            "jpg" | "jpeg" => "image/jpeg",
-            "png" => "image/png",
-            "gif" => "image/gif",
-            "webp" => "image/webp",
-            _ => return None, // Not an image
-        };
-
-        // Read and encode
-        let bytes = std::fs::read(path).ok()?;
-        let base64_str = base64::engine::general_purpose::STANDARD.encode(&bytes);
-        Some(format!("data:{};base64,{}", mime_type, base64_str))
-    }
-
-    /// Find a safe starting index in truncated history to avoid orphaned tool messages.
-    ///
-    /// After truncation, the history might start with:
-    /// - A "tool" message whose tool_call_id references an assistant message that was cut off
-    /// - An "assistant" message with tool_calls but missing subsequent tool responses
-    ///
-    /// Both cases cause LLM API 400 errors ("tool_call_id not found").
-    /// This function skips forward until we find a clean starting point.
-    fn find_safe_history_start(history: &[ChatMessage]) -> usize {
-        if history.is_empty() {
-            return 0;
-        }
-
-        let mut i = 0;
-
-        // Skip leading "tool" role messages — they reference tool_calls from a missing assistant message
-        while i < history.len() && history[i].role == "tool" {
-            i += 1;
-        }
-
-        // If we land on an "assistant" message with tool_calls, check that ALL its
-        // tool responses are present in the subsequent messages
-        while i < history.len() {
-            if history[i].role == "assistant" {
-                if let Some(ref tool_calls) = history[i].tool_calls {
-                    if !tool_calls.is_empty() {
-                        // Collect expected tool_call_ids
-                        let expected_ids: Vec<&str> =
-                            tool_calls.iter().map(|tc| tc.id.as_str()).collect();
-
-                        // Check that all expected tool responses follow
-                        let mut found_ids = std::collections::HashSet::new();
-                        for msg in history.iter().skip(i + 1) {
-                            if msg.role == "tool" {
-                                if let Some(ref id) = msg.tool_call_id {
-                                    found_ids.insert(id.as_str());
-                                }
-                            } else {
-                                break; // Stop at first non-tool message
-                            }
-                        }
-
-                        let all_present = expected_ids.iter().all(|id| found_ids.contains(id));
-                        if !all_present {
-                            // Skip this assistant + its partial tool responses
-                            i += 1;
-                            while i < history.len() && history[i].role == "tool" {
-                                i += 1;
-                            }
-                            continue;
-                        }
-                    }
-                }
-            }
-            break;
-        }
-
-        i
-    }
 }
+
+#[cfg(test)]
+mod history_tests;
+#[cfg(test)]
+#[path = "context/host_resources_tests.rs"]
+mod host_resources_tests;
+
+#[cfg(test)]
+mod injection_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1527,8 +1641,9 @@ mod tests {
 
     #[test]
     fn coding_guidance_uses_direct_checks_instead_of_output_pipelines() {
-        assert!(CODING_MODE_PROMPT.contains("without pipes, redirections or semicolon wrappers"));
-        assert!(CODING_MODE_PROMPT.contains("rerun the relevant check directly once"));
+        assert!(CODING_MODE_PROMPT.contains("Prefer direct test/build/lint commands"));
+        assert!(CODING_MODE_PROMPT.contains("executor-confirmed pipefail"));
+        assert!(CODING_MODE_PROMPT.contains("unresolved failed check"));
         assert!(
             CODING_MODE_PROMPT.contains("explicit prohibitions on tests/builds take precedence")
         );
@@ -1543,7 +1658,7 @@ mod tests {
 
     struct EmptyMemoryStore;
 
-    impl blockcell_tools::MemoryStoreOps for EmptyMemoryStore {
+    impl blockcell_runtime_api::MemoryStoreOps for EmptyMemoryStore {
         fn upsert_json(&self, _params_json: Value) -> Result<Value> {
             Ok(json!({}))
         }
@@ -1585,7 +1700,7 @@ mod tests {
 
     struct BriefMemoryStore;
 
-    impl blockcell_tools::MemoryStoreOps for BriefMemoryStore {
+    impl blockcell_runtime_api::MemoryStoreOps for BriefMemoryStore {
         fn upsert_json(&self, _params_json: Value) -> Result<Value> {
             Ok(json!({}))
         }
@@ -1621,7 +1736,7 @@ mod tests {
         }
     }
 
-    impl blockcell_tools::MemoryStoreOps for SessionCapturingMemoryStore {
+    impl blockcell_runtime_api::MemoryStoreOps for SessionCapturingMemoryStore {
         fn upsert_json(&self, _params_json: Value) -> Result<Value> {
             Ok(json!({}))
         }
@@ -1721,11 +1836,19 @@ mod tests {
         )
         .expect("write canonical project memory");
 
-        let mut injector = crate::auto_memory::MemoryInjector::default_injector();
+        let access = crate::AgentServices::local_filesystem()
+            .file_memory_access(&paths)
+            .expect("isolated canonical memory backend");
+        let mut injector = blockcell_memory::auto_memory::MemoryInjector::default_injector()
+            .with_file_memory_access(access);
         injector
             .load_canonical(&paths)
             .await
             .expect("load canonical memories");
+        assert!(
+            injector.has_memories(),
+            "shadow fixture must load real memory"
+        );
 
         let mut builder = ContextBuilder::new(paths, Config::default());
         builder.set_memory_store(Arc::new(BriefMemoryStore));
@@ -1838,7 +1961,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn active_skill_directory_resolves_symlink() {
+    fn active_skill_directory_rejects_symlink_root() {
         let root = tempfile::tempdir().unwrap();
         let paths = Paths::with_base(root.path().join("base"));
         fs::create_dir_all(&paths.base).unwrap();
@@ -1852,10 +1975,10 @@ mod tests {
         .unwrap();
         std::os::unix::fs::symlink(&target_root, paths.managed_builtin_skills_dir()).unwrap();
         let builder = ContextBuilder::new(paths, Config::default());
-        let active = builder
+        let error = builder
             .resolve_active_skill_by_name("linked", &HashSet::new(), SkillInvocationSource::Model)
-            .unwrap();
-        assert_eq!(active.skill_dir, target.canonicalize().unwrap());
+            .unwrap_err();
+        assert!(error.to_string().contains("not available"));
     }
 
     #[test]
@@ -2377,11 +2500,11 @@ description: deploy demo
             ))),
             Config::default(),
         );
-        let initial = crate::retrieval::RetrievedItem::new(
+        let initial = blockcell_knowledge::RetrievedItem::new(
             RetrievalSource::CanonicalKnowledge,
             "Deploy with a canary rollout.",
         );
-        let changed = crate::retrieval::RetrievedItem::new(
+        let changed = blockcell_knowledge::RetrievedItem::new(
             RetrievalSource::CanonicalKnowledge,
             "Deploy with a canary rollout and rollback gate.",
         );
@@ -2408,7 +2531,7 @@ description: deploy demo
             ))),
             Config::default(),
         );
-        let item = crate::retrieval::RetrievedItem::new(
+        let item = blockcell_knowledge::RetrievedItem::new(
             RetrievalSource::CanonicalKnowledge,
             "Remember the deployment rollback gate.",
         );
@@ -2436,7 +2559,7 @@ description: deploy demo
             Config::default(),
             2,
         );
-        let item = crate::retrieval::RetrievedItem::new(
+        let item = blockcell_knowledge::RetrievedItem::new(
             RetrievalSource::CanonicalKnowledge,
             "A bounded session cache must evict old entries.",
         );
@@ -2489,8 +2612,8 @@ description: deploy demo
         std::fs::write(paths.agents_md(), &oversized).expect("write agents md");
         std::fs::write(paths.soul_md(), &oversized).expect("write soul md");
         let mut config = Config::default();
-        config.memory.prompt_budget.total = 8_000;
-        config.memory.prompt_budget.rules = 8_000;
+        config.memory.knowledge_system.prompt_budget.total = 8_000;
+        config.memory.knowledge_system.prompt_budget.rules = 8_000;
         let builder = ContextBuilder::new(paths, config);
 
         let prompt = builder.build_system_prompt_for_mode_with_channel(
@@ -2504,7 +2627,7 @@ description: deploy demo
             &[],
         );
 
-        assert!(crate::token::estimate_tokens(&prompt) <= 8_000);
+        assert!(blockcell_memory::token::estimate_tokens(&prompt) <= 8_000);
     }
 
     #[test]
@@ -2526,9 +2649,9 @@ description: deploy demo
         )
         .expect("write soul");
         let mut config = Config::default();
-        config.memory.prompt_budget.total = 40_000;
-        config.memory.prompt_budget.rules = 30_000;
-        config.memory.prompt_budget.active_skill = 20_000;
+        config.memory.knowledge_system.prompt_budget.total = 40_000;
+        config.memory.knowledge_system.prompt_budget.rules = 30_000;
+        config.memory.knowledge_system.prompt_budget.active_skill = 20_000;
         let builder = ContextBuilder::new(paths, config);
         let active_skill = ActiveSkillContext {
             name: "oversized".to_string(),
@@ -2755,7 +2878,7 @@ description: deploy demo
 
         let mut config = Config::default();
         config.agents.ghost.learning.recall_enabled = Some(true);
-        config.memory.memory_recall.chat = true;
+        config.memory.knowledge_system.memory_recall.chat = true;
         let builder = ContextBuilder::new(paths, config);
 
         let messages = builder.build_messages_for_session_mode_with_channel(
@@ -2777,26 +2900,6 @@ description: deploy demo
         assert!(prompt.contains("<retrieved-context>"));
         assert!(prompt.contains("[user-profile]"));
         assert!(prompt.contains("concise release summaries"));
-    }
-
-    #[test]
-    fn preserves_long_current_user_input() {
-        let marker = "UNIQUE_MIDDLE_REQUIREMENT";
-        let user_content = format!("{}{}{}", "a".repeat(3000), marker, "z".repeat(3000));
-        let builder = ContextBuilder::new(
-            Paths::with_base(
-                std::env::temp_dir()
-                    .join(format!("blockcell-context-test-{}", uuid::Uuid::new_v4())),
-            ),
-            Config::default(),
-        );
-        let mut messages = Vec::new();
-
-        builder.append_history_and_user_message(&mut messages, &[], &user_content, &[], false);
-
-        assert_eq!(messages.len(), 1);
-        assert_eq!(messages[0].content.as_str(), Some(user_content.as_str()));
-        assert!(messages[0].content.as_str().unwrap().contains(marker));
     }
 
     #[test]
@@ -2823,6 +2926,11 @@ description: deploy demo
         assert!(prompt.contains("safety and approval policies"));
         assert!(prompt.contains("Read files before editing"));
         assert!(prompt.contains("minimal, focused diffs"));
+        assert!(prompt.contains("each requested behavior"));
+        assert!(prompt
+            .contains("A passing check for one entry point does not cover sibling entry points"));
+        assert!(prompt.contains("nonzero exit code"));
+        assert!(prompt.contains("filtered tests"));
         assert!(prompt.contains("read_file(paths)"));
         assert!(prompt.contains("`edit_file`: `old_text` must match exactly (read first)."));
         assert!(prompt.contains("cwd and environment persist"));
@@ -2977,6 +3085,61 @@ fn frozen_system_prompt_reader_exposes_parent_prefix_for_typed_agents() {
         .get(session_key)
         .expect("frozen prompt should be shared");
     assert_eq!(frozen, messages[0].content.as_str().unwrap());
+}
+
+#[test]
+fn frozen_prompt_tracks_ghost_policy_changes_in_the_same_session() {
+    let mut builder = ContextBuilder::new(
+        Paths::with_base(std::env::temp_dir().join(uuid::Uuid::new_v4().to_string())),
+        Config::default(),
+    );
+    for enabled in [true, false, true] {
+        builder.set_ghost_learning_enabled(enabled);
+        let prompt = builder.frozen_system_prompt("s", InteractionMode::General, None, &[], &[]);
+        assert_eq!(prompt.contains("## Ghost Learning"), enabled);
+    }
+}
+
+#[test]
+fn frozen_prompt_respects_custom_section_modes_for_the_same_session() {
+    use crate::prompt_registry::{PromptSection, SystemPromptContext};
+    use crate::runtime_kernel::ScopeTarget;
+
+    struct GeneralOnly;
+    impl PromptSection for GeneralOnly {
+        fn id(&self) -> &'static str {
+            "custom_general_only"
+        }
+        fn priority(&self) -> i32 {
+            11
+        }
+        fn modes(&self) -> &'static [InteractionMode] {
+            &[InteractionMode::General]
+        }
+        fn render(&self, ctx: &SystemPromptContext<'_>) -> Option<String> {
+            assert_eq!(ctx.mode, InteractionMode::General);
+            Some("GENERAL SECTION\n".into())
+        }
+    }
+
+    let builder = ContextBuilder::new(
+        Paths::with_base(std::env::temp_dir().join(uuid::Uuid::new_v4().to_string())),
+        Config::default(),
+    );
+    builder
+        .prompt_registry()
+        .register(ScopeTarget::Global, Arc::new(GeneralOnly));
+    for mode in [
+        InteractionMode::General,
+        InteractionMode::Coding,
+        InteractionMode::General,
+    ] {
+        let prompt = builder.frozen_system_prompt("s", mode, None, &[], &[]);
+        assert_eq!(
+            prompt.contains("GENERAL SECTION"),
+            mode == InteractionMode::General
+        );
+    }
 }
 
 #[test]
@@ -3135,7 +3298,8 @@ fn skill_fingerprint_detects_same_length_preserved_mtime_edit() {
     let path = paths.skills_dir().join("fingerprint.txt");
     std::fs::write(&path, "first").unwrap();
     let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
-    let before = ContextBuilder::skills_tree_fingerprint(&paths);
+    let catalog: SkillCatalogHandle = SkillManager::new().into();
+    let before = catalog.skills_tree_fingerprint(&paths);
     std::fs::write(&path, "other").unwrap();
     std::fs::File::options()
         .write(true)
@@ -3143,5 +3307,5 @@ fn skill_fingerprint_detects_same_length_preserved_mtime_edit() {
         .unwrap()
         .set_times(std::fs::FileTimes::new().set_modified(modified))
         .unwrap();
-    assert_ne!(before, ContextBuilder::skills_tree_fingerprint(&paths));
+    assert_ne!(before, catalog.skills_tree_fingerprint(&paths));
 }
