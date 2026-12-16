@@ -1,10 +1,13 @@
-import { useEffect, useLayoutEffect } from 'react';
+import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef } from 'react';
+import { collectArtifacts } from './lib/artifacts';
 import { IconSprite } from './components/icons';
+import { Tooltip } from './components/Tooltip';
+import { MessageComposer, type ComposerHandle } from './components/composer';
 import { TitleBar } from './shell/titlebar';
 import { Rail } from './shell/rail';
 import { ContextList } from './shell/context-list';
+import { SessionLayout, useSessionLayout } from './shell/project-layout';
 import { Workspace } from './shell/workspace';
-import { Inspector } from './shell/inspector';
 import { StatusBar } from './shell/statusbar';
 import { CommandPalette } from './shell/palette';
 import { Toast, Tray } from './shell/tray';
@@ -14,8 +17,24 @@ import { store, useApp } from './lib/store';
 import { onTauriEvent } from './lib/tauri';
 import { visibleInterval } from './lib/visibility';
 
+const Inspector = lazy(() => import('./shell/inspector').then(module => ({ default: module.Inspector })));
+
 export function App() {
   const app = useApp();
+  const composer = useRef<ComposerHandle>(null);
+  const showInspector = app.view === 'chat' && app.inspector;
+  const scope = JSON.stringify([app.agentId, app.activeId, store.output.project?.info.id]);
+  const layout = useSessionLayout(app.view === 'chat' && !!store.output.project, scope);
+  const bodyClass = ['body', !showInspector && 'no-insp', layout.enabled && 'project-mode',
+    layout.pinned ? 'sessions-pinned' : layout.open && 'sessions-open'].filter(Boolean).join(' ');
+  const previous = useRef('');
+  const messages = app.view === 'chat' ? app.messages[app.activeId] : undefined;
+  const projectRoot = store.output.project?.root;
+  const files = useMemo(() => collectArtifacts(messages ?? [], projectRoot), [messages, projectRoot]);
+  useLayoutEffect(() => {
+    if (app.view === 'chat') store.syncArtifacts(files, previous.current !== scope);
+    previous.current = app.view === 'chat' ? scope : '';
+  }, [scope, files, app.view]);
   useShortcuts();
 
   const watchTasks = app.live && app.conn === 'ready' &&
@@ -43,6 +62,7 @@ export function App() {
   return (
     <>
       <IconSprite />
+      <Tooltip />
       <div className="app">
         <RouteProgress />
         <TitleBar />
@@ -55,12 +75,16 @@ export function App() {
         ) : app.gatewayKind === 'ws' && !app.live ? (
           <div className="boot-error" role="status">正在连接网关…</div>
         ) : (
-          <div className={`body${app.inspector ? '' : ' no-insp'}`}>
-            <Rail />
-            <ContextList key={app.agentId} />
-            <Workspace />
-            {app.inspector && <Inspector />}
-          </div>
+          <SessionLayout.Provider value={layout}>
+            <div className={bodyClass}>
+              <Rail />
+              <ContextList key={app.agentId} />
+              <MessageComposer.Provider value={store.historyOnly ? null : composer}>
+                <Workspace composer={composer} />
+                {showInspector && <Suspense fallback={<aside className="insp" aria-busy="true" />}><Inspector key={scope} files={files} /></Suspense>}
+              </MessageComposer.Provider>
+            </div>
+          </SessionLayout.Provider>
         )}
         <StatusBar />
       </div>

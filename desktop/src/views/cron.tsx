@@ -1,3 +1,5 @@
+import { Dropdown } from '../components/Dropdown';
+import { PageActions, RefreshAction } from '../components/page-actions';
 import { useMemo, useState } from 'react';
 import { Icon } from '../components/icons';
 import { Busy, Empty, LoadError, Modal, Skeleton } from '../components/ui';
@@ -66,15 +68,13 @@ export function CronView() {
             </button>
           ))}
         </div>
-        <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+        <PageActions>
           {load.loading && app.cron.length > 0 && <Busy label="刷新中" />}
-          <button className="btn" onClick={() => store.refresh('cron')} disabled={load.loading}>
-            <Icon name="i-refresh" style={{ width: 12, height: 12, verticalAlign: -2 }} /> 刷新
-          </button>
+          <RefreshAction loading={load.loading} refresh={() => store.refresh('cron')} />
           <button className="btn primary" onClick={() => setCreating(true)}>
             <Icon name="i-plus" style={{ width: 12, height: 12, verticalAlign: -2 }} /> 新建定时任务
           </button>
-        </div>
+        </PageActions>
       </div>
 
       {app.live && load.error && (
@@ -290,12 +290,10 @@ function CreateCronModal({ onClose }: { onClose: () => void }) {
       </div>
       <div className="field">
         <label>触发方式</label>
-        <select aria-label="触发方式" value={mode} onChange={event => setMode(event.target.value)}>
-          <option value="daily">每天</option>
-          <option value="weekdays">周一至周五</option>
-          <option value="every">固定间隔</option>
-          <option value="cron">高级 · Cron 表达式</option>
-        </select>
+        <Dropdown variant="standard" label="触发方式" value={mode} choose={setMode} items={[
+          { value: 'daily', label: '每天' }, { value: 'weekdays', label: '周一至周五' },
+          { value: 'every', label: '固定间隔' }, { value: 'cron', label: '高级 · Cron 表达式' },
+        ]} />
       </div>
       {mode === 'cron' ? (
         <div className="field">

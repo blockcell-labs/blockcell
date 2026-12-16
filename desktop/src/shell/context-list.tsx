@@ -1,10 +1,14 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { SessionLayout } from './project-layout';
 import { useMenuFocus } from '../components/focus';
 import { Icon } from '../components/icons';
 import { store, useApp } from '../lib/store';
 import { listModel } from '../lib/view-meta';
 import { desktopSession, readAgents, matchesHistory } from '../lib/history';
-import type { ViewId } from '../lib/types';
+import type { SessionSummary, ViewId } from '../lib/types';
+import { isTauri } from '../lib/tauri';
+import { navigateProject, useRecentProjects, type RecentProject } from '../features/project/navigator';
+import { RecentProjects, projectMatches, useCollapsed } from './recent-projects';
 
 const PLACEHOLDER: Record<ViewId, string> = {
   chat: '搜索会话或已加载内容',
@@ -21,6 +25,7 @@ const PLACEHOLDER: Record<ViewId, string> = {
 
 export function ContextList() {
   const app = useApp();
+  const layout = useContext(SessionLayout);
   const query = app.pageQuery;
   const [menu, setMenu] = useState<{ id: string; x: number; y: number } | null>(null);
   const [editing, setEditing] = useState<{ id: string; value: string } | null>(null);
@@ -30,15 +35,36 @@ export function ContextList() {
   const agent = agents.find((a) => a.id === app.agentId) ?? agents[0];
 
   const isChat = app.view === 'chat';
+  const canNavigate = isChat && isTauri() && /Mac/.test(navigator.platform);
+  const recent = useRecentProjects(canNavigate);
+  const [collapsed, toggleSessions] = useCollapsed('sessions');
+  const showSessions = !canNavigate || !collapsed || !!query.trim();
   const model = isChat ? null : listModel(app.view, app);
   const mainSearch = app.view === 'skills' || app.view === 'memory';
   const filterGroups = ['dashboard', 'settings', 'about', 'files'].includes(app.view);
   const rows = (model?.rows ?? []).filter(row => !filterGroups || store.matchesPageQuery(row.name, row.meta));
+  const { groups, linked } = useMemo(() => {
+    const groups = new Map<string, SessionSummary[]>();
+    const linked = new Map<string, RecentProject>();
+    if (canNavigate) {
+      const byId = new Map(recent.items.map(item => [item.id, item]));
+      for (const session of app.sessions) {
+        const project = byId.get(store.projectId(session) ?? '');
+        if (!project) continue;
+        linked.set(session.id, project);
+        if (!groups.has(project.id)) groups.set(project.id, []);
+        groups.get(project.id)!.push(session);
+      }
+    }
+    return { groups, linked };
+  }, [canNavigate, recent.items, app.sessions, app.agentId, app.activeId, store.output.project]);
   const sessions = useMemo(() => {
     const term = query.trim().toLowerCase();
-    return !term || !isChat ? app.sessions : app.sessions.filter(session =>
-      session.title.toLowerCase().includes(term) || matchesHistory(app.messages[session.id], term));
-  }, [app.sessions, app.messages, query, isChat]);
+    return !term || !isChat ? app.sessions : app.sessions.filter(session => {
+      const project = linked.get(session.id);
+      return session.title.toLowerCase().includes(term) || (project && projectMatches(project, term)) || matchesHistory(app.messages[session.id], term);
+    });
+  }, [app.sessions, app.messages, query, isChat, linked]);
   const sessionsLoad = app.loads.sessions;
 
   useEffect(() => {
@@ -57,7 +83,13 @@ export function ContextList() {
   }
 
   return (
-    <aside className="list" aria-label="上下文列表">
+    <aside className="list" id="session-list" aria-label="上下文列表">
+      {layout?.enabled && <div className="session-controls">
+        <b>项目与会话</b>
+        {layout.canPin && <button className="icon-btn" aria-label={layout.pinned ? '取消固定最近会话' : '固定最近会话'}
+          title={layout.pinned ? '取消固定' : '固定到左侧'} aria-pressed={layout.pinned} onClick={() => layout.pin(!layout.pinned)}><Icon name="i-pin" /></button>}
+        <button className="icon-btn" aria-label="收起最近会话" onClick={layout.toggle}><Icon name="i-x" /></button>
+      </div>}
       <div className="list-head">
         <button
           className={`agent-switch${agentMenu ? ' open' : ''}`}
@@ -124,16 +156,16 @@ export function ContextList() {
             id="listSearch"
             type="search"
             value={query}
-            placeholder={PLACEHOLDER[app.view]}
+            placeholder={canNavigate ? '搜索项目或会话' : PLACEHOLDER[app.view]}
             onChange={(e) => store.setPageQuery(e.target.value)}
           />
           <span className="kbd">⌘F</span>
         </label>}
 
         {isChat && (
-          <button className="new-session" onClick={() => store.newSession()}>
+          <button className="new-session" onClick={() => { layout?.dismiss(); store.newSession(); }}>
             <Icon name="i-plus" />
-            新建会话
+            {layout?.enabled ? '新建项目会话' : '新建会话'}
             <span className="kbd" style={{ background: 'transparent', border: 0, color: '#fff9' }}>
               ⌘N
             </span>
@@ -141,14 +173,17 @@ export function ContextList() {
         )}
       </div>
 
+      {canNavigate && <RecentProjects items={recent.items} error={recent.error} groups={groups} />}
       <div className="list-label">
-        <span id="listLabel">{isChat ? '最近会话' : (model?.label ?? '')}</span>
+        {canNavigate ? <button className="nav-group" id="listLabel" aria-expanded={showSessions} disabled={!!query.trim()} onClick={toggleSessions}>
+          <Icon name={showSessions ? 'i-chev-d' : 'i-chev-r'} />最近会话</button> :
+          <span id="listLabel">{isChat ? '最近会话' : (model?.label ?? '')}</span>}
         <span style={{ fontFamily: 'var(--mono)', fontSize: 9.5 }}>
           {isChat ? sessions.length : rows.length}
         </span>
       </div>
 
-      <div className="list-scroll" id="ctxList">
+      <div className="list-scroll" id="ctxList" hidden={!showSessions}>
         {isChat && app.live && sessionsLoad.loading && app.sessions.length === 0 && (
           <div style={{ padding: '8px 9px', display: 'flex', flexDirection: 'column', gap: 7 }}>
             {[0, 1, 2, 3, 4].map((i) => (
@@ -160,11 +195,16 @@ export function ContextList() {
         {isChat &&
           sessions.map((s) => {
             const renaming = editing?.id === s.id;
+            const project = linked.get(s.id);
             return (
               <button
                 key={s.id}
                 className={`sess${app.activeId === s.id ? ' active' : ''}`}
-                onClick={() => !renaming && store.selectSession(s.id)}
+                onClick={() => {
+                  if (renaming) return;
+                  if (project) void navigateProject(project.id, s.id).then(ok => { if (ok) layout?.dismiss(); });
+                  else { layout?.dismiss(); store.selectSession(s.id); }
+                }}
                 onDoubleClick={() => setEditing({ id: s.id, value: s.title })}
                 onKeyDown={(e) => {
                   if (renaming || (e.key !== 'ContextMenu' && !(e.shiftKey && e.key === 'F10'))) return;
@@ -208,7 +248,8 @@ export function ContextList() {
                   )}
                   <span>
                     {s.state === 'wait' ? '等我处理 · ' : s.state === 'run' ? '运行中 · ' : ''}
-                    {!desktopSession(s) && `${s.channel}${s.accountId ? ` / ${s.accountId}` : ''} · `}{s.preview}
+                    {project ? <><Icon name="i-folder" />{project.alias || project.name}</> : <>
+                      {!desktopSession(s) && `${s.channel}${s.accountId ? ` / ${s.accountId}` : ''} · `}{s.preview}</>}
                   </span>
                 </span>
                 <span className="time">{s.time}</span>

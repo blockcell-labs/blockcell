@@ -1,8 +1,13 @@
-import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type Ref } from 'react';
+import { Dropdown } from './Dropdown';
+import { createContext, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type Ref, type RefObject } from 'react';
 import { Icon, type IconName } from './icons';
 import { store, useApp } from '../lib/store';
 import { MENTIONS, SLASH_COMMANDS, type MentionItem } from '../lib/fixtures';
-import type { ContextRef } from '../lib/types';
+import type { ContextRef, ModelSelection } from '../lib/types';
+import { API } from '../lib/api';
+import { isTauri } from '../lib/tauri';
+import { ProjectMenu, ProjectBar } from '../features/project/controls';
+import { useProjectSearch } from '../features/project/search';
 import { checkAttachments, uploadWorkspaceFile } from '../lib/attachments';
 
 const KIND_ICON: Record<ContextRef['kind'], IconName> = {
@@ -25,6 +30,52 @@ interface MenuItem {
 export interface ComposerHandle {
   focus(): void;
   append(text: string): void;
+  quote(text: string): void;
+}
+
+export const MessageComposer = createContext<RefObject<ComposerHandle | null> | null>(null);
+
+function ChatModelMenu() {
+  const { agentId, conn, savedRevision } = useApp();
+  const scope = useMemo(() => ({ agentId, conn, savedRevision }), [agentId, conn, savedRevision]);
+  const [poolRoutes, setRoutes] = useState<{ scope: typeof scope; items: ModelSelection[] }>();
+  const routes = poolRoutes?.scope === scope ? poolRoutes.items : [];
+  const [failed, setFailed] = useState(false);
+  const selected = store.chatModel;
+  const index = routes.findIndex(route => route.provider === selected?.provider && route.model === selected.model);
+  useEffect(() => {
+    setFailed(false);
+    if (scope.conn !== 'ready') return;
+    let active = true;
+    API.poolStatus(scope.agentId).then(pool => {
+      if (!active) return;
+      const unique = new Map<string, ModelSelection>();
+      for (const { provider, model } of pool.model_selection ? pool.selection_entries : []) {
+        if (provider && model) unique.set(JSON.stringify([provider, model]), { provider, model });
+      }
+      setRoutes({ scope, items: [...unique.values()] });
+    }).catch(() => { if (active) setFailed(true); });
+    return () => { active = false; };
+  }, [scope]);
+  useEffect(() => {
+    if (poolRoutes?.scope === scope && selected && index < 0 && selected === store.chatModel) {
+      store.setChatModel(null, false);
+      store.toast('原会话模型不可用，已切回自动路由');
+    }
+  }, [scope, poolRoutes, selected, index]);
+  return <Dropdown variant="ghost" className="chip-btn model-link" label="会话模型" icon="i-cpu"
+    title={selected ? `${selected.provider} · ${selected.model}` : '选择模型，新会话将沿用本次选择'}
+    caption={selected?.model ?? (routes.length ? '自动路由' : store.modelLabel)} value={selected ? String(index) : ''}
+    searchable={routes.length > 5} choose={value => {
+      if (value === 'manage') return store.setView('settings');
+      store.setChatModel(value ? routes[Number(value)] : null);
+    }} items={[
+      { value: '', label: '自动路由' },
+      ...(selected && index < 0 ? [{ value: '-1', label: `${selected.model}（未在当前列表中）`, disabled: true }] : []),
+      ...routes.map((route, position) => ({ value: String(position), label: route.model, detail: route.provider })),
+      ...(failed ? [{ value: 'error', label: '模型列表加载失败', disabled: true }] : []),
+      { value: 'manage', label: '管理模型…' },
+    ]} />;
 }
 
 export function Composer({ ref }: { ref: Ref<ComposerHandle> }) {
@@ -33,12 +84,13 @@ export function Composer({ ref }: { ref: Ref<ComposerHandle> }) {
   const draftKey = JSON.stringify([app.agentId, app.activeId]);
   const saved = store.drafts.get(draftKey);
   const [value, setValue] = useState(saved?.value ?? '');
+  const [quotes, setQuotes] = useState<string[]>(saved?.quotes ?? []);
   const [chips, setChips] = useState<ContextRef[]>(saved?.chips ?? []);
   const [planOnly, setPlanOnly] = useState(saved?.planOnly ?? false);
   useLayoutEffect(() => {
-    if (value || chips.length) store.drafts.set(draftKey, { value, chips, planOnly });
+    if (value || chips.length || quotes.length) store.drafts.set(draftKey, { value, chips, planOnly, quotes });
     else store.drafts.delete(draftKey);
-  }, [draftKey, value, chips, planOnly]);
+  }, [draftKey, value, chips, planOnly, quotes]);
   const [drag, setDrag] = useState(false);
   const [menu, setMenu] = useState<{ kind: '/' | '@'; query: string; index: number; tokenStart: number } | null>(
     null,
@@ -47,15 +99,30 @@ export function Composer({ ref }: { ref: Ref<ComposerHandle> }) {
   const fileInput = useRef<HTMLInputElement>(null);
   const transfer = useRef<AbortController | null>(null);
   const [uploading, setUploading] = useState(false);
-  useImperativeHandle(ref, () => ({
-    focus: () => areaRef.current?.focus(),
-    append(text) {
+  const project = store.output.project;
+  const matches = useProjectSearch(project, menu?.kind === '@' ? menu.query : undefined);
+  const append = useCallback((text: string) => {
       if (transfer.current) return store.toast('请等待附件上传完成');
       setMenu(null);
       setValue(previous => previous ? `${previous}\n${text}` : text);
       areaRef.current?.focus();
-    },
-  }), []);
+  }, []);
+  useImperativeHandle(ref, () => ({ focus: () => areaRef.current?.focus(), append, quote(text) {
+    if (transfer.current) return store.toast('请等待附件上传完成');
+    setMenu(null);
+    setQuotes(previous => previous.includes(text) ? previous : [...previous, text]);
+    areaRef.current?.focus();
+  } }), [append]);
+  useLayoutEffect(() => {
+    if (!project) return;
+    project.insert = text => { project.revealChat?.(); append(text); };
+    return () => { delete project.insert; };
+  }, [project, append]);
+  function context() {
+    const area = areaRef.current!;
+    area.focus();
+    setMenu({ kind: '@', query: '', index: 0, tokenStart: area.selectionStart });
+  }
   useLayoutEffect(() => () => transfer.current?.abort(), []);
   const dragDepth = useRef(0);
 
@@ -100,7 +167,12 @@ export function Composer({ ref }: { ref: Ref<ComposerHandle> }) {
             })),
         ]
       : MENTIONS;
-    return mentions
+    const local = (matches?.items ?? []).slice(0, 6).map<MenuItem>(hit => ({
+      id: `project-${hit.path}`, icon: hit.folder ? 'i-folder' : 'i-file', name: hit.path,
+      desc: `项目${hit.folder ? '目录' : '文件'} · 仅引用路径`,
+      insert: `项目${hit.folder ? '目录' : '文件'} ${JSON.stringify(hit.path)} `,
+    }));
+    return [...local, ...mentions
       .filter((m) => !q || m.name.toLowerCase().includes(q))
       .map((m) => ({
         id: m.id,
@@ -108,8 +180,8 @@ export function Composer({ ref }: { ref: Ref<ComposerHandle> }) {
         name: m.name,
         desc: m.desc,
         ref: { id: m.id, name: m.name, kind: m.kind, icon: m.icon, path: m.path, bytes: m.bytes },
-      }));
-  }, [menu, app.live, app.files, app.skills]);
+      }))];
+  }, [menu, app.live, app.files, app.skills, matches]);
 
   // 真实模式下 @ 菜单需要工作区文件清单，进过一次文件页就有了；没有就顺手拉一次
   useEffect(() => {
@@ -128,7 +200,7 @@ export function Composer({ ref }: { ref: Ref<ComposerHandle> }) {
 
   const detectMenu = useCallback((text: string, caret: number) => {
     const before = text.slice(0, caret);
-    const match = /(^|\s)([/@])([^\s/]*)$/.exec(before);
+    const match = /(^|\s)([/@])([^\s]*)$/.exec(before);
     if (!match) {
       setMenu(null);
       return;
@@ -162,6 +234,7 @@ export function Composer({ ref }: { ref: Ref<ComposerHandle> }) {
       setMenu(null);
       setValue('');
       setChips([]);
+      setQuotes([]);
       store.newSession();
       store.toast('已开新会话，上一轮留在左侧列表里');
       return;
@@ -182,9 +255,12 @@ export function Composer({ ref }: { ref: Ref<ComposerHandle> }) {
 
   async function submit() {
     if (transfer.current) return;
-    const text = value.trim() || (chips.some(chip => chip.kind === 'file') ? '请查看附件。' : '');
-    if (!text) return;
+    const snippets = project?.snippets.slice() ?? [];
+    const prompt = [value.trim(), ...snippets.map(item => item.content)].filter(Boolean).join('\n\n') || (chips.some(chip => chip.kind === 'file') ? '请查看附件。' : '');
+    if (!prompt) return;
+    const text = [...quotes.map(quote => quote.replace(/^/gm, '> ')), prompt].join('\n\n');
     const refs = [...chips];
+    if (project?.info.trusted && refs.some(chip => chip.kind === 'file')) return store.toast('项目执行不使用默认工作区附件，请从项目编辑器引用代码');
     if (refs.some(chip => chip.localFile)) {
       if (app.conn !== 'ready') return store.toast('请在网关连接后发送附件');
       if (app.activeId !== 'new' && !app.messages[app.activeId]) return store.toast('请等待会话历史加载完成');
@@ -213,9 +289,11 @@ export function Composer({ ref }: { ref: Ref<ComposerHandle> }) {
       }
     }
     if (!store.send(planOnly ? `先给计划，不要执行：${text}` : text, refs)) return;
+    if (project && snippets.length) { project.snippets = project.snippets.filter(item => !snippets.includes(item)); project.update(); }
     store.drafts.delete(draftKey);
     setValue('');
     setChips([]);
+    setQuotes([]);
     setMenu(null);
   }
 
@@ -322,6 +400,11 @@ export function Composer({ ref }: { ref: Ref<ComposerHandle> }) {
           submit();
         }}
       >
+        {project && <ProjectBar project={project} />}
+        {quotes.map((quote, index) => <div key={index} className="reply-quote">
+          <Icon name="i-quote" /><span title={quote}>{quote}</span>
+          <button type="button" className="icon-btn" disabled={uploading} aria-label="移除引用" onClick={() => setQuotes(previous => previous.filter(item => item !== quote))}><Icon name="i-x" /></button>
+        </div>)}
         <div className={`ctx-chips${chips.length ? ' has' : ''}`}>
           {chips.map((chip) => (
             <span className="ctx-chip" key={chip.id} title={chip.path ?? chip.name}>
@@ -365,25 +448,18 @@ export function Composer({ ref }: { ref: Ref<ComposerHandle> }) {
             if (event.target.files?.length) addFiles(event.target.files);
             event.target.value = '';
           }} />
-          <button type="button" className="chip-btn" aria-label="选择附件" title="选择附件 · 发送时上传，每个最多 10 MiB"
+          {!project && <button type="button" className="chip-btn" aria-label="选择附件" title="选择附件 · 发送时上传，每个最多 10 MiB"
             disabled={!app.live || uploading} onClick={() => fileInput.current?.click()}>
             <Icon name="i-clip" />
-          </button>
-          <button
-            type="button"
-            className="chip-btn"
-            title="添加上下文"
-            disabled={uploading}
-            onClick={() => {
-              const area = areaRef.current!;
-              area.focus();
-              setMenu({ kind: '@', query: '', index: 0, tokenStart: area.selectionStart });
-            }}
-          >
-            <Icon name="i-plus" />
-          </button>
+          </button>}
+          {isTauri() && /Mac/.test(navigator.platform)
+            ? <ProjectMenu context={context} attach={() => fileInput.current?.click()} live={app.live} disabled={uploading} />
+            : <button type="button" className="chip-btn" title="添加上下文" disabled={uploading} onClick={context}><Icon name="i-plus" /></button>}
 
-          <div className="seg">
+          {project ? <button className="chip-btn project-plan" type="button" disabled={uploading} aria-pressed={planOnly}
+            title={planOnly ? '只出计划，点击切换为执行' : '正常执行，点击切换为只出计划'} onClick={() => setPlanOnly(!planOnly)}>
+            {planOnly ? '只出计划' : '执行'}
+          </button> : <div className="seg">
             {(
               [
                 [false, '执行'],
@@ -406,39 +482,20 @@ export function Composer({ ref }: { ref: Ref<ComposerHandle> }) {
                 {label}
               </button>
             ))}
-          </div>
+          </div>}
 
-          <button
-            type="button"
-            className="chip-btn model-link"
-            title={`模型设置：${store.modelLabel}`}
-            onClick={() => {
-              // 会话级换模型网关不支持（model 来自 config），所以直接把路铺到能改的地方
-              store.setView('settings');
-              store.setFilter('settings', 'model');
-            }}
-          >
-            <Icon name="i-cpu" />
-            <span>{store.modelLabel}</span>
-            <Icon name="i-chev-d" style={{ width: 11, height: 11 }} />
-          </button>
+          <ChatModelMenu key={app.agentId} />
 
           <span className={`queue-chip${app.queued ? ' show' : ''}`}>已排队 {app.queued}</span>
 
           <span className="spacer" />
 
-          <label className={`chip-btn permission-mode${store.fullAccess ? ' full' : ''}`}
-            title={store.fullAccess ? '当前会话免逐项审批，切换为默认权限即可撤销' : '按网关策略确认敏感操作'}>
-            <Icon name="i-shield" />
-            {store.permissionLabel}
-            <Icon name="i-chev-d" />
-            <select aria-label="会话权限" value={store.fullAccess ? 'full_access' : 'default'}
-              disabled={!app.live || app.conn !== 'ready' || store.permissionBusy}
-              onChange={event => void store.setFullAccess(event.target.value === 'full_access')}>
-              <option value="default">默认权限</option>
-              <option value="full_access">完全访问</option>
-            </select>
-          </label>
+          <Dropdown variant="ghost" className={`chip-btn permission-mode${store.fullAccess ? ' full' : ''}`}
+            label="会话权限" icon="i-shield" caption={store.permissionLabel} value={store.fullAccess ? 'full_access' : 'default'}
+            title={store.fullAccess ? '当前会话免逐项审批，切换为默认权限即可撤销' : '按网关策略确认敏感操作'}
+            disabled={!app.live || app.conn !== 'ready' || store.permissionBusy} choose={value => void store.setFullAccess(value === 'full_access')}
+            items={[{ value: 'default', label: '默认权限', detail: '按安全策略确认敏感操作' },
+              { value: 'full_access', label: '完全访问', detail: '当前会话免逐项审批', warning: true }]} />
 
           {app.running ? (
             <>

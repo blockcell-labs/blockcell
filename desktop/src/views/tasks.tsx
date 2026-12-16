@@ -1,3 +1,4 @@
+import { ActionMenu, PageActions, RefreshAction } from '../components/page-actions';
 import { useEffect, useMemo, useState } from 'react';
 import { Icon } from '../components/icons';
 import { Busy, Empty, LoadError, Modal, Skeleton } from '../components/ui';
@@ -50,15 +51,17 @@ export function TasksView() {
             </button>
           ))}
         </div>
-        <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+        <PageActions>
           {load.loading && app.tasks.length > 0 && <Busy label="刷新中" />}
-          <button className="btn" onClick={() => store.refresh('tasks')} disabled={load.loading}>
-            <Icon name="i-refresh" style={{ width: 12, height: 12, verticalAlign: -2 }} /> 刷新
-          </button>
+          <RefreshAction loading={load.loading} refresh={() => store.refresh('tasks')} />
           <button className="btn primary" onClick={() => store.newSession()}>
             <Icon name="i-plus" style={{ width: 12, height: 12, verticalAlign: -2 }} /> 新建任务
           </button>
-        </div>
+          <ActionMenu label="任务操作">
+            <button role="menuitem" disabled={!app.tasks.some(task => task.state === 'run' || task.state === 'wait')}
+              onClick={() => void store.stopLoadedTasks(false)}>停止列表中的全部任务</button>
+          </ActionMenu>
+        </PageActions>
       </div>
 
       {app.live && load.error && (

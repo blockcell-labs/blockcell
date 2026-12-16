@@ -1,3 +1,5 @@
+import { Dropdown } from '../components/Dropdown';
+import { PageActions, RefreshAction } from '../components/page-actions';
 import { useMemo, useState } from 'react';
 import { Icon, type IconName } from '../components/icons';
 import { Busy, Empty, LoadError, Modal, Skeleton } from '../components/ui';
@@ -66,24 +68,24 @@ export function SkillsView() {
           ))}
         </div>
         <div className="skill-actions">
-          <select className="set-select" aria-label="技能状态" value={status} onChange={event => setStatus(event.target.value)}>
-            <option value="all">全部状态</option><option value="on">已启用</option><option value="off">已停用</option>
-          </select>
+          <Dropdown variant="standard" label="技能状态" value={status} choose={setStatus} items={[
+            { value: 'all', label: '全部状态' }, { value: 'on', label: '已启用' }, { value: 'off', label: '已停用' },
+          ]} />
           <label className="search" style={{ height: 27, width: 190 }}>
             <Icon name="i-search" />
             <input data-page-search value={query} placeholder="搜技能名或触发词" onChange={(e) => setQuery(e.target.value)} />
           </label>
+        </div>
+        <PageActions>
           {load.loading && app.skills.length > 0 && <Busy label="刷新中" />}
-          <button className="btn" onClick={() => store.refresh('skills')} disabled={load.loading}>
-            <Icon name="i-refresh" style={{ width: 12, height: 12, verticalAlign: -2 }} /> 刷新
-          </button>
+          <RefreshAction loading={load.loading} refresh={() => store.refresh('skills')} />
           <button className="btn" onClick={() => setExt(true)} title="从 zip 包或 SKILL.md 链接安装">
             <Icon name="i-ext" style={{ width: 12, height: 12, verticalAlign: -2 }} /> 从 URL 安装
           </button>
           <button className="btn primary" onClick={() => setHub(true)}>
             <Icon name="i-plus" style={{ width: 12, height: 12, verticalAlign: -2 }} /> 安装技能
           </button>
-        </div>
+        </PageActions>
       </div>
 
       {app.live && load.error && (

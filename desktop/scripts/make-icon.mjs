@@ -1,18 +1,6 @@
 #!/usr/bin/env node
-/**
- * 生成桌面图标（无第三方依赖，纯 Node 标准库）。
- *
- *   node scripts/make-icon.mjs
- *
- * 产出：
- *   src-tauri/icons/icon.png    1024×1024 彩色应用图标（rust 渐变 + 白色 "cell" 环）
- *   src-tauri/icons/tray.png     32×32   托盘剪影（iconAsTemplate 用，只靠 alpha 成形）
- *
- * 为什么自己画：仓库不希望为了一个图标引入 sharp/canvas 这类原生依赖，
- * 而 PNG 编码只需要 zlib + CRC32，二十行就够。
- */
 import { deflateSync } from 'node:zlib';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -67,90 +55,48 @@ function encodePng(width, height, rgba) {
   ]);
 }
 
-/* ---------- 形状（有向距离场，单位 = 0..1 归一化坐标） ---------- */
-
-const clamp01 = (v) => (v < 0 ? 0 : v > 1 ? 1 : v);
-
-function sdRoundRect(px, py, cx, cy, hw, hh, r) {
-  const qx = Math.abs(px - cx) - (hw - r);
-  const qy = Math.abs(py - cy) - (hh - r);
-  const ox = Math.max(qx, 0);
-  const oy = Math.max(qy, 0);
-  return Math.hypot(ox, oy) + Math.min(Math.max(qx, qy), 0) - r;
-}
-
-function sdCircle(px, py, cx, cy, r) {
-  return Math.hypot(px - cx, py - cy) - r;
-}
-
-/** 形状覆盖度：0 = 外，1 = 内（1px 归一化宽度做软边，配合超采样） */
-const cover = (d) => clamp01(0.5 - d * 512 * 2);
-
-/**
- * 「cell」标记（圆角方环 + 核心圆点）的覆盖度。
- * scale 用来把标记放大/缩小到画布的不同比例。
- */
-function markAlpha(u, v, scale) {
-  const outer = sdRoundRect(u, v, 0.5, 0.5, 0.212 * scale, 0.212 * scale, 0.068 * scale);
-  const inner = sdRoundRect(u, v, 0.5, 0.5, 0.121 * scale, 0.121 * scale, 0.039 * scale);
-  const ring = cover(outer) * (1 - cover(inner));
-  const core = cover(sdCircle(u, v, 0.5, 0.5, 0.052 * scale));
-  return Math.max(ring, core);
-}
-
-/**
- * 托盘剪影（32×32，模板图标按 alpha 上色）。
- *
- * 两个坑：
- *   1. **不能带底板** —— 模板图标会把它渲染成一整块实心黑方块；
- *   2. **环要细** —— 菜单栏里按 16pt 显示，粗环会糊成一坨，只留 3~4px 描边。
- */
-function trayAlpha(u, v) {
-  const outer = sdRoundRect(u, v, 0.5, 0.5, 0.34, 0.34, 0.1);
-  const inner = sdRoundRect(u, v, 0.5, 0.5, 0.235, 0.235, 0.07);
-  const ring = cover(outer) * (1 - cover(inner));
-  const core = cover(sdCircle(u, v, 0.5, 0.5, 0.075));
-  return Math.max(ring, core);
-}
-
-/**
- * 图标构图：
- *   底板   圆角方块，垂直 rust 渐变 #f97316 → #ea580c
- *   环     白色圆角方环（粗描边），代表 "cell"
- *   核心   环内实心圆点
- */
-function sample(u, v, colored) {
-  if (!colored) {
-    return [0, 0, 0, Math.round(trayAlpha(u, v) * 255)];
+const source = readFileSync(join(HERE, '..', 'public', 'favicon.svg'), 'utf8');
+const shapes = [...source.matchAll(/<rect\s+([^>]+)\/>/g)].map(([, attributes]) => {
+  const fields = Object.fromEntries([...attributes.matchAll(/(\w+)="([^"]+)"/g)].map(([, key, value]) => [key, value]));
+  const { x = '0', y = '0', width, height, rx = '0', fill } = fields;
+  if (!/^#[a-f\d]{6}$/i.test(fill) || ![x, y, width, height, rx].every(value => Number.isFinite(Number(value)))) {
+    throw new Error('Unsupported favicon rectangle');
   }
-
-  const plate = cover(sdRoundRect(u, v, 0.5, 0.5, 0.46, 0.46, 0.185));
-  const mark = markAlpha(u, v, 1);
-
-  const t = clamp01((v - 0.06) / 0.88);
-  const top = [249, 115, 22];
-  const bottom = [234, 88, 12];
-  const bg = [0, 1, 2].map((i) => Math.round(top[i] + (bottom[i] - top[i]) * t));
-  // 顶部 12% 叠一层高光，避免大面积纯色显得扁
-  const gloss = 1 - clamp01((v - 0.06) / 0.42) * 0.16;
-
-  const base = bg.map((c) => Math.round(c * gloss));
-  const rgb = [0, 1, 2].map((i) => Math.round(base[i] + (255 - base[i]) * mark));
-  return [rgb[0], rgb[1], rgb[2], Math.round(plate * 255)];
+  return {
+    centerX: Number(x) + width / 2, centerY: Number(y) + height / 2,
+    halfWidth: width / 2, halfHeight: height / 2, radius: Number(rx),
+    color: [...Buffer.from(fill.slice(1), 'hex'), 255],
+  };
+}).reverse();
+if (!source.includes('viewBox="0 0 32 32"') || !shapes.length || /<(?!svg\b|rect\b|\/svg>)/.test(source)) {
+  throw new Error('Expected a 32×32 SVG composed of rounded rectangles');
 }
 
-function render(size, colored, ss = 4) {
+const transparent = [0, 0, 0, 0];
+function sample(column, row) {
+  for (const shape of shapes) {
+    const offsetX = Math.abs(column - shape.centerX) - shape.halfWidth;
+    const offsetY = Math.abs(row - shape.centerY) - shape.halfHeight;
+    if (offsetX > 0 || offsetY > 0) continue;
+    const cornerX = Math.max(0, offsetX + shape.radius);
+    const cornerY = Math.max(0, offsetY + shape.radius);
+    if (cornerX ** 2 + cornerY ** 2 <= shape.radius ** 2) return shape.color;
+  }
+  return transparent;
+}
+
+function render(size, inset, ss) {
   const out = Buffer.alloc(size * size * 4);
-  const inv = 1 / (size * ss);
-  for (let y = 0; y < size; y += 1) {
-    for (let x = 0; x < size; x += 1) {
+  const inv = 32 / ((size - 2 * inset) * ss);
+  for (let y = inset; y < size - inset; y += 1) {
+    for (let x = inset; x < size - inset; x += 1) {
       let r = 0;
       let g = 0;
       let b = 0;
       let a = 0;
       for (let sy = 0; sy < ss; sy += 1) {
         for (let sx = 0; sx < ss; sx += 1) {
-          const px = sample((x * ss + sx + 0.5) * inv, (y * ss + sy + 0.5) * inv, colored);
+          const px = sample(((x - inset) * ss + sx + 0.5) * inv, ((y - inset) * ss + sy + 0.5) * inv);
           // 预乘 alpha 累加，避免边缘出现黑边
           const pa = px[3] / 255;
           r += px[0] * pa;
@@ -174,11 +120,11 @@ function render(size, colored, ss = 4) {
 
 mkdirSync(ICON_DIR, { recursive: true });
 const targets = [
-  ['icon.png', 1024, true, 3],
-  ['tray.png', 32, false, 4],
+  { name: 'icon.png', size: 1024, inset: 100, ss: 3 },
+  { name: 'tray.png', size: 32, inset: 3, ss: 8 },
 ];
-for (const [name, size, colored, ss] of targets) {
+for (const { name, size, inset, ss } of targets) {
   const file = join(ICON_DIR, name);
-  writeFileSync(file, render(size, colored, ss));
+  writeFileSync(file, render(size, inset, ss));
   console.log(`wrote ${file} (${size}×${size})`);
 }

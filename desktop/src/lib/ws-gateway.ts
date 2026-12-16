@@ -2,6 +2,8 @@ import type { ChatRequest, ConnState, Gateway, GatewayEvent } from './types';
 
 import { isTauri } from './tauri';
 import { decodeTool } from './tool-events';
+import { artifactPath } from './artifacts';
+import { decodeApproval, redact } from './approval';
 
 export function hasGatewayTarget(): boolean {
   return isTauri() || window.__BLOCKCELL__ !== undefined || new URLSearchParams(location.search).has('gw');
@@ -208,6 +210,8 @@ export class WsGateway implements Gateway {
       chat_id: req.chatId,
       agent_id: req.agentId,
       content: composeContent(req),
+      ...(req.projectTicket ? { project_ticket: req.projectTicket } : {}),
+      ...(req.modelSelection ? { model_selection: req.modelSelection } : {}),
       ...(media?.length ? { media } : {}),
     });
   }
@@ -284,21 +288,43 @@ function decodeEvent(data: Record<string, unknown>): GatewayEvent | null {
     case 'token':
       return { type: 'token', chatId, delta: str(data.delta) ?? str(data.content) ?? str(data.text) ?? '' };
     case 'message_done':
+      if (data.background_delivery === true) return null;
       return { type: 'message_done', chatId, meta: str(data.meta), content: str(data.content) };
     case 'error':
       return { type: 'error', chatId, message: str(data.message) ?? '未知错误' };
     case 'confirm_request':
-      return {
-        type: 'confirm_request',
-        chatId,
-        requestId: str(data.request_id) ?? '',
-        tool: str(data.tool) ?? str(data.tool_name) ?? 'shell_run',
-        why: str(data.why) ?? str(data.reason) ?? '该操作需要你的确认',
-        command: str(data.command) ?? str(data.preview) ?? '',
-        paths: Array.isArray(data.paths) ? data.paths.map(String) : [],
-        scope: Array.isArray(data.scope) ? data.scope.map(String) : [],
-        hint: str(data.hint) ?? '允许一次只对本次调用生效',
-      };
+      return { type: 'confirm_request', chatId, ...decodeApproval(data) };
+    case 'confirm_expired':
+      return { type: 'confirm_expired', chatId, requestId: str(data.request_id) ?? '' };
+    case 'artifact_start':
+    case 'artifact_delta':
+    case 'artifact_ready':
+    case 'artifact_cancelled': {
+      const id = str(data.draft_id);
+      if (!str(data.agent_id)?.trim() || !id || id.length > 128) return null;
+      if (type === 'artifact_cancelled') return { type, chatId, id };
+      if (type === 'artifact_start') {
+        const raw = str(data.path);
+        if (!raw || raw.length > 512 || /^[\/]|\\|password|secret|token|api[-_]?key|credential|private_key|cookie/i.test(raw)) return null;
+        const path = artifactPath(raw);
+        return path ? { type, chatId, id, path } : null;
+      }
+      const seq = typeof data.seq === 'number' && Number.isSafeInteger(data.seq) && data.seq >= 0 ? data.seq : undefined;
+      if (type === 'artifact_ready') return { type, chatId, id, seq, callId: str(data.call_id), truncated: data.truncated === true };
+      const delta = str(data.delta);
+      return delta && delta.length <= 32768 && seq !== undefined ? { type, chatId, id, seq, delta } : null;
+    }
+    case 'activity_end':
+      return { type: 'activity_end', chatId, id: str(data.activity_id) ?? '' };
+    case 'activity_start':
+    case 'activity_update': {
+      const id = str(data.activity_id);
+      if (!id || id.length > 128 || (data.tool !== 'write_file' && data.tool !== 'edit_file')) return null;
+      const lines = Array.isArray(data.lines) ? data.lines.slice(-5).map(line => redact((str(line) ?? '').slice(0, 520).replace(/[\r\n]/g, ' '))) : [];
+      return { type, chatId, activity: { id, tool: data.tool, lines,
+        filename: str(data.filename)?.split(/[\\/]/).pop()?.slice(0, 100),
+        count: typeof data.count === 'number' && Number.isSafeInteger(data.count) ? Math.max(0, data.count) : 0 } };
+    }
     case 'session_bound':
       return {
         type: 'session_bound',

@@ -99,13 +99,19 @@ export function historyMessages(id: string, messages: SessionMessage[]): ChatMes
       pending.set(entry.id, start);
       tools.push(start);
     }
-    if (!text.trim() && !tools.length) continue;
+    const incomplete = message.outcome === 'incomplete';
+    if (!text.trim() && !tools.length && !incomplete) continue;
     if (!group) {
       group = { ...base, role: 'assistant', meta: '历史消息', tools };
       rows.push(group);
     } else {
       group.tools?.push(...tools);
       if (text.trim()) group.text = [group.text, text].filter(Boolean).join('\n\n');
+    }
+    if (incomplete) {
+      group.meta = '未完成';
+      group.incomplete = true;
+      group.stopped = index === messages.length - 1;
     }
     if (!tools.length) group = undefined;
   }

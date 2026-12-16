@@ -1,4 +1,20 @@
-import type { ReactNode } from 'react';
+import { createContext, useContext, type ReactNode } from 'react';
+import { artifactPath } from '../lib/artifacts';
+import { store } from '../lib/store';
+import { CopyButton } from './CopyButton';
+
+export const ArtifactLinks = createContext<string[]>([]);
+const Passive = createContext(false);
+
+function ExternalLink({ href, label }: { href: string; label?: string }) {
+  return useContext(Passive) ? <span>{label}</span> : <a href={href} target="_blank" rel="noreferrer noopener">{label}</a>;
+}
+
+function LocalLink({ href, label }: { href: string; label?: string }) {
+  const paths = useContext(ArtifactLinks);
+  const path = artifactPath(href);
+  return path && paths.includes(path) ? <button className="local-link" onClick={() => store.openArtifact(path)}>{label}</button> : <span>{label}</span>;
+}
 
 /**
  * 极简 Markdown 渲染（无第三方依赖、不走 innerHTML）。
@@ -18,7 +34,42 @@ const OL = /^\s*(\d+)[.)]\s+(.*)$/;
 const QUOTE = /^>\s?(.*)$/;
 const HR = /^\s*([-*_])\1{2,}\s*$/;
 
+type Alignment = 'left' | 'center' | 'right';
+type TableHeader = { headers: string[]; align: Alignment[] };
+
+function tableCells(line: string): string[] | undefined {
+  const source = line.trim();
+  const cells: string[] = [];
+  let cell = '';
+  let start = 0;
+  for (const match of source.matchAll(/\\[\\|]|`[^`]*`|\|/g)) {
+    const token = match[0];
+    cell += source.slice(start, match.index);
+    start = match.index + token.length;
+    if (token === '|') {
+      if (match.index !== 0) cells.push(cell.trim());
+      cell = '';
+    } else {
+      cell += token.replaceAll('\\|', '|');
+    }
+  }
+  if (!cells.length && !source.startsWith('|')) return;
+  if (start < source.length || cell) cells.push((cell + source.slice(start)).trim());
+  return cells.length ? cells : undefined;
+}
+
+function tableHeader(line: string, separator?: string): TableHeader | undefined {
+  if (!separator?.includes('-') || !line.includes('|') || !/^[\s:|-]+$/.test(separator)) return;
+  const markers = tableCells(separator);
+  if (!markers || markers.length > 256 || !markers.every(marker => /^:?-+:?$/.test(marker))) return;
+  const headers = tableCells(line);
+  if (!headers || headers.length !== markers.length) return;
+  const align = markers.map<Alignment>(marker => !marker.endsWith(':') ? 'left' : marker.startsWith(':') ? 'center' : 'right');
+  return { headers, align };
+}
+
 type Block =
+  | ({ kind: 'table'; rows: string[][] } & TableHeader)
   | { kind: 'p'; text: string }
   | { kind: 'code'; lang: string; text: string }
   | { kind: 'h'; level: number; text: string }
@@ -97,9 +148,24 @@ function parseBlocks(src: string): Block[] {
       continue;
     }
 
+    const header = tableHeader(line, lines[i + 1]);
+    if (header) {
+      i += 2;
+      const rows: string[][] = [];
+      while (i < lines.length && lines[i].includes('|') && !isBlockStart(lines[i])) {
+        const cells = tableCells(lines[i]);
+        if (!cells) break;
+        rows.push(header.headers.map((_, column) => cells[column] ?? ''));
+        i += 1;
+      }
+      blocks.push({ kind: 'table', ...header, rows });
+      continue;
+    }
+
     // 普通段落：连续非空行合成一段，行内换行保留
     const para: string[] = [];
     while (i < lines.length && lines[i].trim() && !isBlockStart(lines[i])) {
+      if (para.length && tableHeader(lines[i], lines[i + 1])) break;
       para.push(lines[i]);
       i += 1;
     }
@@ -146,11 +212,9 @@ function renderInline(text: string, keyBase: string): ReactNode[] {
       const ok = /^(https?:|mailto:)/i.test(href);
       out.push(
         ok ? (
-          <a key={key} href={href} target="_blank" rel="noreferrer noopener">
-            {link?.[1]}
-          </a>
+          <ExternalLink key={key} href={href} label={link?.[1]} />
         ) : (
-          <span key={key}>{link?.[1]}</span>
+          <LocalLink key={key} href={href} label={link?.[1]} />
         ),
       );
     } else {
@@ -173,20 +237,51 @@ function renderText(text: string, keyBase: string): ReactNode[] {
   return out;
 }
 
-export function Markdown({ text }: { text: string }) {
+export function plainText(text: string) {
+  const inline = (line: string) => line.replace(INLINE, token => {
+    if (token.startsWith('[')) return token.slice(1, token.indexOf(']('));
+    const trim = token.startsWith('**') || token.startsWith('__') ? 2 : 1;
+    return token.slice(trim, -trim);
+  });
+  return parseBlocks(text).map(block => {
+    if (block.kind === 'table') return [block.headers, ...block.rows].map(row => row.map(inline).join('\t')).join('\n');
+    if (block.kind === 'code') return block.text;
+    if (block.kind === 'hr') return '—';
+    if ('items' in block) return block.items.map((item, index) => `${block.kind === 'ol' ? `${index + 1}.` : '•'} ${inline(item)}`).join('\n');
+    return inline(block.text);
+  }).join('\n\n');
+}
+
+export function Markdown({ text, foldCode = false, passive = false }: { text: string; foldCode?: boolean; passive?: boolean }) {
   const blocks = parseBlocks(text);
   return (
-    <div className="md">
+    <Passive.Provider value={passive}><div className="md">
       {blocks.map((block, idx) => {
         const key = `b${idx}`;
         switch (block.kind) {
-          case 'code':
-            return (
-              <pre className="code md-pre" key={key}>
-                {block.lang ? <span className="md-lang">{block.lang}</span> : null}
-                <code>{block.text}</code>
-              </pre>
+          case 'table':
+            return <div key={key} className="md-table">
+              <table>
+                <thead><tr>{block.headers.map((cell, column) => (
+                  <th key={column} scope="col" style={{ textAlign: block.align[column] }}>{renderInline(cell, `${key}-h${column}`)}</th>
+                ))}</tr></thead>
+                <tbody>{block.rows.map((row, index) => <tr key={index}>{row.map((cell, column) => (
+                  <td key={column} style={{ textAlign: block.align[column] }}>{renderInline(cell, `${key}-${index}-${column}`)}</td>
+                ))}</tr>)}</tbody>
+              </table>
+            </div>;
+          case 'code': {
+            const code = (
+              <div className="md-code-block" key={key}>
+                <div className="md-code-tools"><span>{block.lang || '代码'}</span>{!passive && <CopyButton text={block.text} label="复制代码" />}</div>
+                <pre className="code md-pre"><code>{block.text}</code></pre>
+              </div>
             );
+            const lines = foldCode ? block.text.split('\n').length : 0;
+            return lines > 12 ? <details className="folded-code" key={key}>
+              <summary>{block.lang || '代码'} · {lines} 行</summary>{code}
+            </details> : code;
+          }
           case 'h': {
             const Tag = (`h${Math.min(block.level + 2, 6)}`) as 'h3';
             return (
@@ -223,6 +318,6 @@ export function Markdown({ text }: { text: string }) {
             return <p key={key}>{renderText(block.text, key)}</p>;
         }
       })}
-    </div>
+    </div></Passive.Provider>
   );
 }

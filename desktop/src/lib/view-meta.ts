@@ -236,7 +236,6 @@ export function listModel(view: ViewId, app: AppState): ListModel | null {
       return {
         label: '设置分组',
         active: selected ?? 'model',
-        // 点了滚到对应分组，不是筛选 —— 设置页只有一屏
         filters: true,
         rows: [
           { id: 'model', icon: 'i-cpu', name: '模型', meta: app.config ? '已读取 config' : '未连接' },
@@ -246,7 +245,7 @@ export function listModel(view: ViewId, app: AppState): ListModel | null {
           { id: 'desktop', icon: 'i-tray', name: '系统集成', meta: '托盘 / 快捷键 / 登录项' },
           { id: 'channel', icon: 'i-bell', name: '通道', meta: '启停 / 凭据' },
           { id: 'persona', icon: 'i-dna', name: '人格文件', meta: 'AGENTS / SOUL / USER' },
-          { id: 'advanced', icon: 'i-settings', name: '高级', meta: '默认折叠' },
+          { id: 'advanced', icon: 'i-settings', name: '高级', meta: '网关 / 日志 / 原始配置' },
         ],
       };
 
@@ -310,7 +309,7 @@ export function viewSubtitle(view: ViewId, app: AppState): string {
     }
     case 'files':
       return app.filePath === '.'
-        ? '工作区根目录 · 不上传，只把路径交给智能体'
+        ? '工作区根目录 · 单击预览，空格放大，↑ ↓ 切换'
         : `${app.filePath} · ${app.files.length} 项`;
     case 'cron': {
       if (app.cron.length === 0) return '还没有定时任务';

@@ -1,0 +1,82 @@
+.project-nav[data-section=git] { overflow: hidden; padding: 0; container: source / size; }
+.git-panel, .git-page { display: flex; flex-direction: column; min-width: 0; min-height: 0; height: 100%; }
+.git-panel { overflow-wrap: anywhere; font-size: 12px; }
+.git-panel > p, .git-page > p { padding: 8px; }
+.git-panel .git-row { display: flex; align-items: center; gap: 3px; min-width: 0; }
+.git-panel .git-row > span, .git-panel .git-row > strong { flex: 1; min-width: 0; }
+.git-panel button { font-size: 12px; padding: 5px; gap: 4px; }
+.git-panel button:disabled { opacity: .48; cursor: default; }
+.git-panel button .ico { width: 14px; height: 14px; flex: none; }
+.git-panel small, .git-meta, .git-commit .git-row > span { color: var(--fg-3); font-size: 11px; }
+.git-panel .git-title { flex: none; height: 33px; padding: 0 7px 0 11px; color: var(--fg); font-size: 11px; }
+.git-tabs { flex: none; padding: 0 6px; border-bottom: 1px solid var(--line); }
+.git-panel .git-tabs button { flex: 1; justify-content: center; padding: 6px 0 8px; border-radius: 0; color: var(--fg-3); }
+.git-panel .git-tabs [aria-selected=true] { color: var(--fg); font-weight: 600; box-shadow: inset 0 -2px var(--rust); }
+.git-tabs small { font: 10px/15px var(--mono); background: var(--panel-3); padding: 0 4px; border-radius: 5px; }
+.git-panel [role=alert], .git-panel [role=status] { padding: 6px 9px; flex: none; max-height: 22%; overflow: auto; font-size: 11px; background: var(--bg-2); }
+.git-panel [role=alert], .git-panel .git-warning { color: var(--red); white-space: normal; }
+.git-toolbar, .git-history-tools { flex: none; padding: 8px; border-bottom: 1px solid var(--line); }
+.git-toolbar .git-branch-picker { gap: 5px; padding-left: 3px; }
+.git-branch-picker > .ico { width: 14px; height: 14px; color: var(--fg-3); }
+.git-panel .git-row .project-dropdown { flex: 1; justify-content: space-between; min-height: 25px; }
+.git-sync { margin: 4px 0 1px; }
+.git-panel .git-row.git-sync { display: grid; grid-template-columns: .87fr 1fr 1.08fr; }
+.git-panel .git-sync button { min-width: 0; white-space: nowrap; gap: 3px; font-variant-numeric: tabular-nums; }
+.git-sync b, .git-refs b { color: var(--blue); background: var(--panel-3); padding: 1px 4px; font: 10px/14px var(--mono); border-radius: 5px; }
+.git-refs b { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.git-refs:empty { display: none; }
+.git-panel .git-sync button, .git-panel .git-submit button { justify-content: center; flex: 1 1 auto; background: var(--panel-2); border: 1px solid var(--line-2); padding: 5px 3px; font-size: 11px; overflow: hidden; }
+.git-panel .git-sync button:enabled:hover, .git-panel .git-submit button:enabled:hover { background: var(--panel-3); border-color: var(--fg-3); }
+.git-meta { padding: 2px; min-height: 18px; }
+.git-panel .git-meta button, .git-panel .git-all button { padding: 2px; font-size: 11px; color: var(--blue); }
+.git-meta small { flex: none; font-size: 10px; }
+.git-meta small[data-failed=true] { color: var(--red); }
+.git-file button > small { flex: none; font: 10px var(--mono); color: var(--red); }
+.git-meta b, .git-file b { font-weight: 400; color: var(--green); }
+.git-scroll { flex: 1 1 0; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 6px; scrollbar-width: thin; }
+.git-files .git-all { justify-content: space-between; }
+.git-panel .git-all input { flex: 1; min-width: 0; margin: 0; padding: 3px; font-size: 11px; }
+.git-all button { flex: none; }
+.git-folder { margin-left: 6px; border-left: 1px solid var(--line); }
+.git-folder > summary { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+.git-empty button, .git-panel [role=alert] button { margin-top: 6px; color: var(--blue); }
+.git-files summary, .git-panel h4 { cursor: pointer; margin: 0; padding: 4px; line-height: 22px; color: var(--fg); font-size: 11px; font-weight: 600; }
+.git-panel h4 { cursor: default; }
+.git-files summary button { float: right; line-height: 20px; padding: 0 5px; font-size: 15px; }
+.git-files .git-row:not(.git-all) > button:first-child { flex: 1; text-align: left; }
+.git-panel .git-file { border-radius: 5px; gap: 0; }
+.git-file:is(:hover,[data-selected=true]) { background: var(--panel-3); }
+.git-panel .git-file button:first-child span { flex: 1; }
+.git-panel .git-file button:last-child { padding: 3px 5px; font-size: 14px; }
+.git-panel .git-file em { margin: 0; flex: none; width: 12px; }
+.git-file em[data-status=R] { color: var(--blue); }
+.git-empty { padding: 30px 0; text-align: center; color: var(--fg-3); }
+.git-empty small { display: block; margin-top: 6px; }
+.git-commit { flex: none; padding: 5px 8px 8px; border-top: 1px solid var(--line); background: var(--panel); }
+.git-panel .git-commit textarea { resize: none; display: block; line-height: 1.5; margin: 2px 0 7px; }
+.git-panel .git-submit button:first-child { background: var(--green-soft); color: var(--green); }
+.git-panel .git-submit button { min-height: 28px; font-weight: 500; }
+.git-history-tools input:last-child { margin: 0; }
+.git-history > div { border-bottom: 1px solid var(--line); padding-bottom: 3px; }
+.git-history .git-row button { font-size: 10px; padding: 3px 5px; color: var(--fg-3); }
+.git-history .project-record small { overflow: hidden; text-overflow: ellipsis; }
+.git-panel .project-git-manager .git-row { flex-wrap: wrap; }
+.git-panel .project-git-manager p { font-size: 11px; }
+@container source (width < 224px) {
+  .git-panel .git-file button > small { display: none; }
+  .git-toolbar, .git-commit { padding-inline: 5px; }
+  .git-panel .git-sync button { padding-inline: 1px; gap: 2px; font-size: 10px; }
+  .git-sync b { padding-inline: 2px; font-size: 9px; }
+  .git-panel .git-submit button { padding-inline: 1px; font-size: 10px; }
+}
+@container source (height < 470px) {
+  .git-panel .git-commit textarea { height: 40px; }
+  .git-panel .git-title { height: 26px; }
+  .git-panel .git-toolbar { padding-block: 4px; }
+  .git-meta { min-height: 15px; padding-block: 0; }
+}
+@container source (height < 330px) {
+  .git-panel { overflow-y: auto; }
+  .git-page { flex: none; height: auto; }
+  .git-scroll { flex: none; max-height: 210px; }
+}

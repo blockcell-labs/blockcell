@@ -1,3 +1,5 @@
+import { Dropdown } from '../components/Dropdown';
+import { PageActions, RefreshAction } from '../components/page-actions';
 import { useEffect, useState } from 'react';
 import { Icon } from '../components/icons';
 import { Busy, LoadError, Modal, Skeleton } from '../components/ui';
@@ -77,15 +79,13 @@ export function EvolutionView() {
             </button>
           ))}
         </div>
-        <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+        <PageActions>
           {load.loading && app.proposals.length > 0 && <Busy label="刷新中" />}
-          <button className="btn" onClick={() => store.refresh('evolution')} disabled={load.loading}>
-            <Icon name="i-refresh" style={{ width: 12, height: 12, verticalAlign: -2 }} /> 刷新
-          </button>
+          <RefreshAction loading={load.loading} refresh={() => store.refresh('evolution')} />
           <button className="btn primary" onClick={() => setTriggering(true)}>
             <Icon name="i-dna" style={{ width: 12, height: 12, verticalAlign: -2 }} /> 触发一次进化
           </button>
-        </div>
+        </PageActions>
       </div>
 
       {app.live && load.error && (
@@ -456,7 +456,7 @@ function ToolEvolutionDetail({
  */
 function TriggerEvolutionModal({ onClose }: { onClose: () => void }) {
   const app = useApp();
-  const skills = app.skills.filter((s) => s.rawName);
+  const skills = app.skills.flatMap(item => item.rawName ? [{ ...item, rawName: item.rawName }] : []);
   const [skill, setSkill] = useState(skills[0]?.rawName ?? '');
   const [desc, setDesc] = useState('');
   const busy = Boolean(app.pending['evo:trigger']);
@@ -499,14 +499,8 @@ function TriggerEvolutionModal({ onClose }: { onClose: () => void }) {
       <div className="field">
         <label>技能</label>
         {skills.length > 0 ? (
-          <select className="set-select" value={skill} onChange={(e) => setSkill(e.target.value)}>
-            {skills.map((s) => (
-              <option key={s.rawName} value={s.rawName}>
-                {s.name}
-                {s.status === 'on' ? '' : '（已停用）'}
-              </option>
-            ))}
-          </select>
+          <Dropdown variant="standard" label="技能" value={skill} choose={setSkill} searchable={skills.length > 7}
+            items={skills.map(item => ({ value: item.rawName, label: `${item.name}${item.status === 'on' ? '' : '（已停用）'}` }))} />
         ) : (
           <span className="hint">还没有可用技能，先去技能页装一个。</span>
         )}

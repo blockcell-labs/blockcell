@@ -21,6 +21,7 @@ export function useDialogFocus(open: boolean, close: () => void) {
     first.focus({ preventScroll: true });
     function onKey(event: KeyboardEvent) {
       if (event.isComposing || event.keyCode === 229 || !root) return;
+      if (event.target instanceof Element && event.target.closest('.ui-options')) return;
       const dialogs = document.querySelectorAll('[aria-modal="true"]');
       if (dialogs[dialogs.length - 1] !== root) return;
       if (event.key === 'Escape') {

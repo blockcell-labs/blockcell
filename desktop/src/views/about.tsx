@@ -1,3 +1,4 @@
+import { PageActions } from '../components/page-actions';
 import { useEffect } from 'react';
 import { copyText } from '../lib/clipboard';
 import { formatDuration } from '../lib/format';
@@ -26,7 +27,7 @@ export function AboutView() {
   return <section className="view help-view">
     <div className="panel" id="about-runtime">
       <div className="panel-head"><b>运行信息</b>
-        <button className="btn" onClick={() => void copyText(diagnostic.map(row => row.join('：')).join('\n'), '诊断摘要')}>复制诊断摘要</button>
+        <PageActions><button className="btn" onClick={() => void copyText(diagnostic.map(row => row.join('：')).join('\n'), '诊断摘要')}>复制诊断摘要</button></PageActions>
       </div>
       <div className="panel-body">
         {runtime.map(([label, value]) => <div className="shortcut-row" key={label}><span>{label}</span><b>{value}</b></div>)}

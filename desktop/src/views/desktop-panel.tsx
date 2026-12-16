@@ -1,3 +1,4 @@
+import { Dropdown } from '../components/Dropdown';
 import { useEffect, useRef, useState } from 'react';
 import { SettingRow, Switch } from '../components/fields';
 import { Busy, LoadError } from '../components/ui';
@@ -38,12 +39,10 @@ export function DesktopPanel() {
         {settings && <>
           <SettingRow title="全局唤起" desc={settings.shortcut !== 'off' && !settings.shortcutActive
             ? '注册失败，可能已被占用，请更换组合或重试' : '从其他应用唤起主窗口'} right={
-            <select className="set-select" aria-label="全局唤起" disabled={busy} value={settings.shortcut}
-              onChange={event => void update({ key: 'shortcut', value: event.target.value as WakeKey })}>
-              <option value="off">关闭</option>
-              <option value="optionSpace">⌥ Space</option>
-              <option value="optionShiftSpace">⌥ ⇧ Space</option>
-            </select>
+            <Dropdown variant="standard" label="全局唤起" disabled={busy} value={settings.shortcut}
+              choose={value => void update({ key: 'shortcut', value: value as WakeKey })} items={[
+                { value: 'off', label: '关闭' }, { value: 'optionSpace', label: '⌥ Space' }, { value: 'optionShiftSpace', label: '⌥ ⇧ Space' },
+              ]} />
           } />
           {settings.shortcut !== 'off' && !settings.shortcutActive && (
             <button className="btn" disabled={busy} onClick={() => void update({ key: 'shortcut', value: settings.shortcut })}>重试注册</button>

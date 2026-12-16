@@ -1,7 +1,12 @@
 import { useSyncExternalStore } from 'react';
+import { proposalText } from '../features/project/assistant';
+import { association, lastProjectChat } from '../features/project/sessions';
+import type { Project } from '../features/project/model';
 import { MockGateway } from './mock-gateway';
 import { mergeTool } from './tool-events';
+import { approvalsOf, withApprovals } from './approval';
 import { desktopSession, historyMessages, readAgents, sessionKey, taskBelongsTo } from './history';
+import { settleDrafts, syncOutput, updateDrafts, type Artifact, type OutputState } from './artifacts';
 import { isTauri } from './tauri';
 import { checkAttachments, uploadWorkspaceFile, validPath } from './attachments';
 import { WsGateway, hasGatewayTarget, probeGateway, resolveGatewayTarget } from './ws-gateway';
@@ -26,7 +31,7 @@ import {
   toTaskCard,
 } from './adapt';
 import type { DashboardModel } from './adapt';
-import { relativeTime } from './format';
+import { dirOf, parseTime, relativeTime } from './format';
 import { configString, maskProviderKeys } from './config';
 import {
   CRON,
@@ -45,6 +50,7 @@ import type {
   ChatMessage,
   ConnState,
   ContextRef,
+  ModelSelection,
   Density,
   Gateway,
   GatewayEvent,
@@ -118,7 +124,7 @@ export interface AppState {
   chatSize: 'standard' | 'large';
   enterSends: boolean;
   inspector: boolean;
-  inspTab: 'run' | 'ctx' | 'out';
+  inspTab: 'run' | 'ctx' | 'out' | 'project';
   palette: boolean;
   tray: boolean;
   conn: ConnState;
@@ -172,7 +178,7 @@ export interface AppState {
   configDraft: ConfigDocument | null;
   savedRevision?: string;
   /** 当前打开的文本文件预览 */
-  filePreview: { path: string; name: string; text?: string; image?: string } | null;
+  filePreview: { path: string; name: string } | null;
   confirm: ConfirmState | null;
   /** 本轮生成开始的时间戳，用来算「已运行 N 秒」 */
   runSince: number | null;
@@ -336,6 +342,7 @@ function toSessionSummary(entry: SessionEntry): SessionSummary {
     title: entry.name?.trim() || '未命名会话',
     preview: `${entry.message_count} 条消息`,
     time: relativeTime(entry.updated_at),
+    updatedAt: parseTime(entry.updated_at)?.getTime(),
     state: 'done',
     agent: entry.agent_id || 'default',
     channel: entry.channel,
@@ -412,16 +419,20 @@ function readDeepLink(): Partial<AppState> {
 }
 
 type AgentChat = Pick<AppState, 'sessions' | 'messages' | 'activeId' | 'approvals'>;
-type Turn = { content: string; refs: ContextRef[] };
+type Turn = { content: string; refs: ContextRef[]; modelSelection?: ModelSelection; project?: OutputState['project']; onReply?: (reply: ChatMessage) => void };
 type Run = {
   agentId: string; id: string; chatId: string; started: number; queue: Turn[];
   delta?: string; frame?: number;
+  onReply?: Turn['onReply'];
+  project?: OutputState['project'];
 };
 const runKey = (agentId: string, id: string) => JSON.stringify([agentId, id]);
 const scopedLoads: LoadKey[] = ['sessions', 'tasks', 'memory', 'files', 'stats', 'cron'];
 
 class Store {
-  readonly drafts = new Map<string, { value: string; chips: ContextRef[]; planOnly: boolean }>();
+  readonly drafts = new Map<string, { value: string; chips: ContextRef[]; planOnly: boolean; quotes?: string[] }>();
+  private readonly chatModels = new Map<string, ModelSelection | null>();
+  private readonly preferredModels = new Map<string, ModelSelection | null>();
   private state: AppState;
   private readonly listeners = new Set<() => void>();
   private gateway: Gateway;
@@ -435,7 +446,6 @@ class Store {
   private readonly runs = new Map<string, Run>();
   private readonly requests = new Map<LoadKey, symbol>();
   private readonly taskUpdates = new Map<string, Partial<TaskCard>>();
-  private previewRequest = 0;
   private scope = 0;
   private restoring = true;
   private resumeTarget?: { agent: string; session: string };
@@ -449,13 +459,132 @@ class Store {
   private sessionTimer: number | null = null;
   private readonly narrow = window.matchMedia?.('(max-width: 1240px)');
   private wideInspector = appearance('inspector');
+  private readonly outputs = new Map<string, OutputState>();
+
+  get output(): OutputState { return this.sessionOutput(this.state.activeId); }
+
+  private sessionOutput(id: string): OutputState {
+    const key = runKey(this.state.agentId, id);
+    let output = this.outputs.get(key);
+    if (!output) {
+      output = { tabs: [], known: new Map() };
+      this.outputs.set(key, output);
+    }
+    return output;
+  }
+
+  sharedProject(output: OutputState): boolean {
+    return !!output.project && [...this.outputs.values()].some(other => other !== output && other.project === output.project);
+  }
+
+  releaseProject(output: OutputState): void {
+    if (!output.project) return;
+    if (!this.sharedProject(output)) output.project.close();
+    delete output.project;
+    if (output.manual === 'project') output.manual = 'run';
+  }
+
+  private belongsToProject(session: SessionSummary, project: NonNullable<OutputState['project']>) {
+    if (project.info.recentId) return this.projectId(session) === project.info.recentId;
+    const agent = this.state.agentId;
+    if (session.demo || !desktopSession(session) || (session.agent && session.agent !== agent)) return false;
+    const active = this.outputs.get(runKey(agent, session.id))?.project;
+    return active === project;
+  }
+
+  projectId(session: SessionSummary) {
+    const agent = this.state.agentId;
+    if (session.demo || !desktopSession(session) || (session.agent && session.agent !== agent)) return;
+    const active = this.outputs.get(runKey(agent, session.id))?.project;
+    return active ? active.info.recentId : association(session.chatId ?? session.id, agent) ?? undefined;
+  }
+
+  openWorkspace(recentId: string, target?: string) {
+    const { agentId, sessions } = this.state;
+    const last = !target && lastProjectChat(agentId, recentId);
+    const preferred = target ?? sessions.find(item => (item.chatId ?? item.id) === last)?.id;
+    const existing = preferred && this.outputs.get(runKey(agentId, preferred))?.project;
+    if (existing && existing.info.recentId === recentId) return existing;
+    if (this.output.project?.info.recentId === recentId) return this.output.project;
+    for (const [key, output] of this.outputs) {
+      if (output.project?.info.recentId === recentId && JSON.parse(key)[0] === agentId) return output.project;
+    }
+  }
+
+  enterProject(project: Project, target?: string): boolean {
+    const { agentId } = this.state;
+    const recentId = project.info.recentId;
+    const last = recentId && lastProjectChat(agentId, recentId);
+    const matches = this.projectSessions(project);
+    const session = target ? matches.find(item => item.id === target) :
+      matches.find(item => (item.chatId ?? item.id) === last) ?? matches[0];
+    if (target && target !== 'new' && !session) {
+      this.toast('项目会话已变化，请重新选择');
+      return false;
+    }
+    if (!session) return this.showBlank(project);
+    const output = this.sessionOutput(session.id);
+    if (output.project && output.project !== project) {
+      if (!target) return this.showBlank(project);
+      this.toast('此会话已有独立的项目工作区，请重新选择');
+      return false;
+    }
+    output.project = project;
+    output.manual = 'project';
+    this.selectSession(session.id);
+    this.setInspTab('project');
+    return true;
+  }
+
+  projectSessions(project = this.output.project): SessionSummary[] {
+    if (!project) return [];
+    return this.state.sessions.filter(session => this.belongsToProject(session, project))
+      .sort((left, right) => (right.updatedAt ?? Number.MAX_SAFE_INTEGER) - (left.updatedAt ?? Number.MAX_SAFE_INTEGER));
+  }
+
+  syncArtifacts(files: Artifact[], entering: boolean): void {
+    const output = this.output;
+    if (!entering && files.length === output.known.size && files.every(file => output.known.get(file.path) === file.revision)) return;
+    syncOutput(output, files);
+    if (output.manual === 'closed') this.set({ inspector: false });
+    else if (output.manual) this.set({ inspector: true, inspTab: output.manual });
+    else if (files.length && this.state.live) this.set({ inspector: true, inspTab: 'out' });
+    else if (entering) this.set({ inspTab: 'run' });
+    else this.set({});
+  }
+
+  openArtifact(path: string, follow = false): void {
+    const output = this.output;
+    if (!output.known.has(path)) return this.toast('文件已删除或不在当前会话中');
+    if (!output.tabs.includes(path)) output.tabs.push(path);
+    output.active = path;
+    output.automatic = follow ? path : undefined;
+    output.pinnedSelection = !follow;
+    if (follow) output.reading = undefined;
+    output.updated?.delete(path);
+    this.setInspTab('out');
+  }
+
+  closeArtifact(path: string, mode: 'one' | 'others' | 'right' | 'all' = 'one'): void {
+    const output = this.output;
+    const index = output.tabs.indexOf(path);
+    if (index < 0) return;
+    if (mode === 'one') output.tabs.splice(index, 1);
+    else if (mode === 'right') output.tabs.splice(index + 1);
+    else output.tabs = mode === 'others' ? [path] : [];
+    if (!output.active || !output.tabs.includes(output.active)) output.active = output.tabs[index] ?? output.tabs.at(-1);
+    output.automatic = undefined;
+    output.pinnedSelection = !!output.active;
+    if (output.active) output.updated?.delete(output.active);
+    this.setInspTab('out');
+  }
 
   private showInspector(activeId: string): boolean {
-    return !this.narrowWindow && (this.wideInspector === 'open' ||
-      (this.wideInspector !== 'closed' && activeId !== 'new'));
+    return !this.narrowWindow && this.wideInspector === 'open' && activeId !== 'new';
   }
 
   private readonly onResize = () => {
+    if (this.state.view === 'chat' && this.output.project) return;
     this.set({ inspector: this.state.view === 'chat' && this.showInspector(this.state.activeId) });
   };
 
@@ -616,10 +745,13 @@ class Store {
     }
     this.runs.clear();
     this.requests.clear();
-    this.previewRequest++;
     resetApi();
     this.cancelSessionRefresh();
     this.drafts.clear();
+    this.chatModels.clear();
+    this.preferredModels.clear();
+    for (const project of new Set([...this.outputs.values()].map(output => output.project))) project?.close();
+    this.outputs.clear();
     this.chats.clear();
     this.taskUpdates.clear();
     if (this.toastTimer !== null) window.clearTimeout(this.toastTimer);
@@ -677,8 +809,49 @@ class Store {
    * 那会让人以为自己的任务跑在 claude-sonnet-4.5 上。
    */
   get modelLabel(): string {
+    if (this.state.view === 'chat' && this.chatModel) return this.chatModel.model;
     if (this.state.conn === 'ready') return this.state.health?.model ?? '—';
     return this.state.conn === 'demo' ? 'claude-sonnet-4.5' : '—';
+  }
+
+  get chatModel(): ModelSelection | undefined {
+    const { agentId, activeId } = this.state;
+    const selected = this.chatModels.get(runKey(agentId, activeId));
+    if (activeId !== 'new' || selected !== undefined) return selected ?? undefined;
+    return this.preferredModel ?? undefined;
+  }
+
+  private get modelKey(): string {
+    return `blockcell.desktop.model.${runKey(isTauri() ? 'native' : this.state.apiBase, this.state.agentId)}`;
+  }
+
+  private get preferredModel(): ModelSelection | null {
+    const key = this.modelKey;
+    if (!this.preferredModels.has(key)) {
+      let route: ModelSelection | null = null;
+      try {
+        const saved = JSON.parse(window.localStorage.getItem(key) ?? 'null');
+        if (typeof saved?.provider === 'string' && saved.provider && typeof saved.model === 'string' && saved.model) {
+          route = { provider: saved.provider, model: saved.model };
+        }
+      } catch {}
+      this.preferredModels.set(key, route);
+    }
+    return this.preferredModels.get(key) ?? null;
+  }
+
+  setChatModel(route: ModelSelection | null, remember = true): void {
+    const key = runKey(this.state.agentId, this.state.activeId);
+    const previous = this.chatModel;
+    this.chatModels.set(key, route);
+    if (remember || (previous && previous.provider === this.preferredModel?.provider && previous.model === this.preferredModel.model)) {
+      this.preferredModels.set(this.modelKey, route);
+      try {
+        if (route) window.localStorage.setItem(this.modelKey, JSON.stringify(route));
+        else window.localStorage.removeItem(this.modelKey);
+      } catch {}
+    }
+    this.set({});
   }
 
   private resetPermissions(): void {
@@ -727,6 +900,7 @@ class Store {
         body: `智能体 ${agentId} 在当前会话中可自动执行命令、修改或删除文件、调用外部工具，无需逐项确认。仅在信任当前任务时开启。断开连接后恢复默认权限。` });
       if (!ok || epoch !== this.permissionEpoch || !gateway.canSend || this.permissionBusy ||
           this.state.agentId !== agentId || this.state.activeId !== activeId || this.permissionChat !== target) return;
+      if (requestId && !this.activeMessages().some(msg => msg.approval?.requestId === requestId && !msg.approval.resolution)) return;
     }
     const chat = target ?? newChatId();
     if (!target) this.draftChats.set(agentId, chat);
@@ -761,9 +935,12 @@ class Store {
       const list = chat.messages[session.id] ?? [];
       let count = 0;
       const updated = list.map(msg => {
-        if (!msg.approval || msg.approval.resolution || !event.approved.includes(msg.approval.requestId)) return msg;
-        count++;
-        return { ...msg, approval: { ...msg.approval, resolution: 'full_access' as const } };
+        if (!msg.approval || msg.approval.resolution) return msg;
+        return withApprovals(msg, approvalsOf(msg).map(entry => {
+          if (entry.resolution || !event.approved.includes(entry.requestId)) return entry;
+          count++;
+          return { ...entry, resolution: 'full_access' };
+        }));
       });
       this.updateChat(pending.agent, { messages: { ...chat.messages, [session.id]: updated }, approvals: Math.max(0, chat.approvals - count) });
     }
@@ -800,6 +977,10 @@ class Store {
       patch.pageQuery = '';
     }
     this.state = { ...this.state, ...patch };
+    if (patch.activeId !== undefined || patch.agentId !== undefined) {
+      const output = this.outputs.get(runKey(this.state.agentId, this.state.activeId));
+      output?.project?.useChat(output);
+    }
     if (patch.activeId !== undefined || patch.sessions || patch.agentId !== undefined) {
       if (this.state.live && !this.restoring) this.rememberSession();
       const run = this.runs.get(runKey(this.state.agentId, this.state.activeId));
@@ -1053,6 +1234,7 @@ class Store {
     const isChat = view === 'chat';
     this.set({
       ...history,
+      ...(view === 'settings' && this.state.view !== view ? { filters: { ...this.state.filters, settings: 'model' } } : {}),
       view,
       tray: false,
       // 检查器按需出现：会话页保持，其它页收起
@@ -1091,7 +1273,9 @@ class Store {
   }
 
   setInspector(open: boolean): void {
-    if (!this.narrowWindow && this.state.view === 'chat') {
+    if (this.state.view !== 'chat') return;
+    this.output.manual = open ? this.state.inspTab : 'closed';
+    if (!this.output.project && !this.narrowWindow && this.state.view === 'chat') {
       this.wideInspector = open ? 'open' : 'closed';
       appearance('inspector', this.wideInspector);
     }
@@ -1102,8 +1286,10 @@ class Store {
     this.setInspector(!this.state.inspector);
   }
 
-  setInspTab(tab: 'run' | 'ctx' | 'out'): void {
-    this.set({ inspTab: tab });
+  setInspTab(tab: AppState['inspTab']): void {
+    if (this.state.view !== 'chat') return;
+    this.output.manual = tab;
+    this.set({ inspector: true, inspTab: tab });
   }
 
   setPalette(open: boolean): void {
@@ -1179,9 +1365,42 @@ class Store {
     void this.loadThread(match.id);
   }
 
-  newSession(): void {
+  newSession(inherit = true): void {
+    this.showBlank(inherit && this.state.view === 'chat' ? this.output.project : undefined);
+  }
+
+  private showBlank(project?: Project): boolean {
+    const { agentId, activeId } = this.state;
+    const key = runKey(agentId, 'new');
+    const pending = this.outputs.get(key)?.project;
+    if (project && activeId === 'new' && pending === project) {
+      this.output.manual = 'project';
+      this.set({ inspector: true, inspTab: 'project', tray: false, newSessionSeq: this.state.newSessionSeq + 1 });
+      return true;
+    }
     const draft = this.draftChats.get(this.state.agentId);
-    if (draft && this.permissionBusy) return this.toast('请等待权限更新完成');
+    if (draft && this.permissionBusy) { this.toast('请等待权限更新完成'); return false; }
+    const parked = (item?: Project) => JSON.stringify([agentId, 'blank', item?.info.id ?? null]);
+    if (pending !== project || (!pending && this.drafts.has(parked()) && !this.drafts.has(key))) {
+      const swap = <Value,>(items: Map<string, Value>) => {
+        const previous = items.get(key);
+        if (previous !== undefined && pending !== project) items.set(parked(pending), previous);
+        items.delete(key);
+        const next = items.get(parked(project));
+        if (next !== undefined) items.set(key, next);
+        items.delete(parked(project));
+      };
+      swap(this.outputs);
+      swap(this.drafts);
+      swap(this.chatModels);
+    } else if (!this.drafts.has(key)) this.chatModels.delete(key);
+    if (project) {
+      const output = this.sessionOutput('new');
+      output.project = project;
+      output.manual = 'project';
+    } else if (!pending) {
+      this.outputs.delete(key);
+    }
     if (draft) {
       if (this.grants.has(runKey(this.state.agentId, draft)) && this.gateway instanceof WsGateway) {
         this.sendPermission(this.gateway, this.state.agentId, draft, false);
@@ -1189,12 +1408,25 @@ class Store {
       this.draftChats.delete(this.state.agentId);
     }
     this.restoring = false;
-    this.set({ view: 'chat', activeId: 'new', inspector: this.showInspector('new'), tray: false, newSessionSeq: this.state.newSessionSeq + 1 });
+    this.set({ view: 'chat', activeId: 'new', inspector: !!project, ...(project && { inspTab: 'project' as const }),
+      tray: false, newSessionSeq: this.state.newSessionSeq + 1 });
+    return true;
   }
 
   selectSession(id: string): void {
     const session = this.state.sessions.find((s) => s.id === id);
     if (!session) return;
+    const current = this.output;
+    if (current.project && this.state.view === 'chat' && this.belongsToProject(session, current.project)) {
+      const target = this.sessionOutput(id);
+      target.project ??= current.project;
+      target.manual = 'project';
+    }
+    const blank = runKey(this.state.agentId, 'new');
+    if (this.state.activeId === 'new' && current.project && this.sharedProject(current) &&
+        !current.project.snippets.length && !current.project.suggestion && !this.drafts.has(blank) && !this.permissionChat) {
+      this.outputs.delete(blank);
+    }
     this.restoring = false;
     this.set({
       view: 'chat',
@@ -1255,12 +1487,15 @@ class Store {
 
   async deleteSession(id: string): Promise<void> {
     const agent = this.state.agentId;
+    const output = this.outputs.get(runKey(agent, id));
+    const project = output && !this.sharedProject(output) ? output.project : undefined;
+    if (project?.dirty || project?.busy) return this.toast('请先保存或关闭项目中的修改');
     const session = this.state.sessions.find((s) => s.id === id);
     if (!session) return;
     if (this.runs.has(runKey(agent, id))) return this.toast('请先停止生成再删除会话');
     const ok = await this.confirmDialog({
       title: '删除会话',
-      body: `「${session.title}」的对话记录会被删除，工作区里的文件不受影响。`,
+      body: `「${session.title}」的对话记录会被删除，工作区里的文件不受影响。${project?.consoleRunning ? '项目终端中的前台命令也将停止。' : ''}`,
       confirmLabel: '删除',
       danger: true,
     });
@@ -1273,6 +1508,10 @@ class Store {
     try {
       if (session.serverId) await API.deleteSession(session.serverId, agent);
       this.drafts.delete(runKey(agent, id));
+      this.chatModels.delete(runKey(agent, id));
+      if (output) this.releaseProject(output);
+      if (desktopSession(session)) association(chatId, agent, null);
+      this.outputs.delete(runKey(agent, id));
       const chat = this.chat(agent);
       const messages = { ...chat.messages };
       delete messages[id];
@@ -1310,9 +1549,33 @@ class Store {
     }
 
     const { agentId, activeId, sessions, messages } = this.state;
+    const local = this.output.project;
+    if (local?.busy) { this.toast('请等待项目操作完成'); return false; }
+    const suggestion = local?.suggestion;
+    const proposing = suggestion?.phase === 'draft' && content.includes(suggestion.tag);
+    const project = local?.info.trusted && !proposing && !/```bc-[a-f0-9-]{36}\b/i.test(content) ? local : undefined;
+    if (project?.running && this.runs.get(runKey(agentId, activeId))?.project !== project) {
+      this.toast('此项目正在其他会话中执行任务，请等待完成后再发送');
+      return false;
+    }
+    if (project && (project.dirty || content.startsWith('/') || refs.some(ref => ref.kind === 'file'))) {
+      this.toast(project.dirty ? '请先保存或关闭未保存的项目文件' : '项目执行不支持工作区附件或斜杠指令');
+      return false;
+    }
+    const turn: Turn = { content, refs, modelSelection: this.chatModel, project };
+    if (local && proposing && suggestion) {
+      suggestion.phase = 'waiting';
+      local.update();
+      turn.onReply = reply => {
+        const result = proposalText(reply.text, suggestion.tag, !!reply.streaming);
+        suggestion.phase = reply.streaming ? 'streaming' : reply.failed || reply.stopped || result === undefined ? 'invalid' : 'done';
+        suggestion.result = result;
+        local.update();
+      };
+    }
     const existing = this.runs.get(runKey(agentId, activeId));
     if (existing) {
-      existing.queue.push({ content, refs });
+      existing.queue.push(turn);
       this.set({ queued: existing.queue.length });
       this.toast('已排队，当前任务结束后自动发送');
       return true;
@@ -1321,6 +1584,11 @@ class Store {
     if (id === 'new') {
       this.restoring = false;
       id = this.draftChats.get(agentId) ?? newChatId();
+      this.outputs.set(runKey(agentId, id), this.output);
+      if (local?.info.recentId) association(id, agentId, local.info.recentId);
+      this.outputs.delete(runKey(agentId, 'new'));
+      if (turn.modelSelection) this.chatModels.set(runKey(agentId, id), turn.modelSelection);
+      this.chatModels.delete(runKey(agentId, 'new'));
       this.draftChats.delete(agentId);
       const title = content.length > 22 ? `${content.slice(0, 22)}…` : content;
       this.set({ activeId: id, sessions: [
@@ -1331,27 +1599,51 @@ class Store {
       this.toast('会话历史尚未加载，请稍后再发送');
       return false;
     }
-    this.set({ view: 'chat', inspector: this.showInspector(id) || this.state.inspector, inspTab: 'run' });
+    this.set({ view: 'chat' });
     const chatId = this.state.sessions.find(item => item.id === id)?.chatId ?? id;
-    this.startTurn({ agentId, id, chatId, started: Date.now(), queue: [] }, { content, refs });
+    this.startTurn({ agentId, id, chatId, started: Date.now(), queue: [] }, turn);
     return true;
   }
 
   private startTurn(run: Run, turn: Turn): void {
     const { agentId, id } = run;
+    run.project = turn.project;
     const { sessions, messages } = this.chat(agentId);
     run.started = Date.now();
     this.runs.set(runKey(agentId, id), run);
     const user: ChatMessage = { id: uid('m'), role: 'user', text: turn.content, refs: turn.refs, time: clock() };
     const reply: ChatMessage = {
       id: uid('m'), role: 'assistant', text: '', time: clock(), meta: '正在规划…',
-      streaming: true, plan: [], tools: [],
+      streaming: true, startedAt: run.started, plan: [], tools: [],
+      ...(turn.project && { projectTurn: turn.project.root ?? 'unresolved' }),
     };
+    const previous = [...(messages[id] ?? [])];
+    const last = previous.at(-1);
+    if (last?.incomplete && last.stopped) previous[previous.length - 1] = { ...last, stopped: false };
     this.updateChat(agentId, {
-      sessions: sessions.map(item => item.id === id ? { ...item, state: 'run', preview: '正在执行…' } : item),
-      messages: { ...messages, [id]: [...(messages[id] ?? []), user, reply] },
+      sessions: sessions.map(item => item.id === id ? { ...item, state: 'run', preview: '正在执行…', updatedAt: Date.now() } : item),
+      messages: { ...messages, [id]: [...previous, user, reply] },
     });
-    this.gateway.chat({ chatId: run.chatId, agentId, ...turn });
+    const { project, onReply, ...request } = turn;
+    run.onReply = onReply;
+    if (!project) return this.gateway.chat({ chatId: run.chatId, agentId, ...request });
+    project.running = true;
+    project.update();
+    const gateway = this.gateway;
+    void project.ticket(agentId, run.chatId).then(projectTicket => {
+      if (this.runs.get(runKey(agentId, id)) !== run) return;
+      if (!projectTicket || gateway !== this.gateway || !(gateway instanceof WsGateway) || !gateway.canSend) throw Error('项目授权失效，请重新连接网关');
+      gateway.chat({ chatId: run.chatId, agentId, ...request, projectTicket });
+    }).catch(error => {
+      if (this.runs.get(runKey(agentId, id)) === run) this.failRun(run, messageOf(error));
+    });
+  }
+
+  private finishProject(run: Run): void {
+    if (!run.project) return;
+    run.project.running = false;
+    void run.project.synchronize();
+    run.project = undefined;
   }
 
   stop(): void {
@@ -1360,6 +1652,7 @@ class Store {
     if (!run) return;
     this.runs.delete(runKey(agentId, activeId));
     this.gateway.cancel(run.chatId, agentId);
+    this.finishProject(run);
     this.patchStreaming(run, msg => ({
       ...msg, streaming: false, stopped: true, meta: '已停止', text: msg.text || '已停止，没有产生结论。',
     }));
@@ -1387,13 +1680,13 @@ class Store {
     this.gateway.confirm(requestId, kind !== 'deny');
     // 审批卡不一定在最后一条消息上（用户可能已经继续发了别的消息），按 requestId 定位
     this.patchByApproval(requestId, (msg) =>
-      msg.approval ? { ...msg, approval: { ...msg.approval, resolution: kind } } : msg,
+      withApprovals(msg, approvalsOf(msg).map(entry => entry.requestId === requestId ? { ...entry, resolution: kind } : entry)),
     );
     const approvals = Math.max(0, this.state.approvals - 1);
     this.set({ approvals });
 
     if (kind === 'deny') {
-      this.toast('已拒绝，脚本没有执行');
+      this.toast('已拒绝本次操作');
       return;
     }
     this.toast('已授权一次，正在继续');
@@ -1406,10 +1699,11 @@ class Store {
    * 再发一次。之前这里是 setTimeout + 手写假 JSON 伪造「重试成功」，等于骗人 ——
    * 现在老老实实走 send()，让模型真的重跑一遍。
    */
-  retryMessage(messageId: string): boolean {
+  retryMessage(messageId: string, regenerate = false): boolean {
     const list = this.activeMessages();
     const at = list.findIndex((m) => m.id === messageId);
-    if (at < 0 || list[at].role !== 'assistant' || !list[at].failed || this.state.running) {
+    if (at < 0 || list[at].role !== 'assistant' || (!list[at].failed && !regenerate) || this.state.running || this.historyOnly ||
+      list[at].streaming || list.some(message => message.approval && !message.approval.resolution)) {
       this.toast('当前无法重试这条消息');
       return false;
     }
@@ -1420,6 +1714,22 @@ class Store {
       return false;
     }
     return this.send(lastUser.text, lastUser.refs);
+  }
+
+  async regenerate(messageId: string) {
+    if (this.state.running) return this.toast('请等待当前回复完成');
+    const { agentId, activeId } = this.state;
+    const project = this.output.project;
+    const messages = this.activeMessages();
+    const index = messages.findIndex(message => message.id === messageId);
+    if (index < 0) return;
+    const question = messages.slice(0, index).reverse().find(message => message.role === 'user');
+    if (!question?.text.trim()) return this.toast('找不到对应的原始问题');
+    const confirmed = await this.confirmDialog({ title: '重新发送这一轮问题？',
+      body: `将使用当前会话的模型和权限重新发送，保留原回复。文件修改、命令等操作可能重复执行。\n\n${question.text.slice(0, 300)}`,
+      confirmLabel: '重新发送', danger: true });
+    if (confirmed && this.state.view === 'chat' && this.state.agentId === agentId && this.state.activeId === activeId &&
+      this.output.project === project && this.activeMessages() === messages) this.retryMessage(messageId, true);
   }
 
   /**
@@ -1462,10 +1772,10 @@ class Store {
     }
   }
 
-  async stopLoadedTasks(): Promise<void> {
+  async stopLoadedTasks(includeSession = true): Promise<void> {
     const scope = this.scope;
     const { agentId, activeId, tasks } = this.state;
-    const run = this.runs.get(runKey(agentId, activeId));
+    const run = includeSession ? this.runs.get(runKey(agentId, activeId)) : undefined;
     const targets = new Set(tasks.filter(task => task.state === 'run' || task.state === 'wait').map(task => task.id));
     if (!run && !targets.size) return this.toast('没有正在跑的任务');
     const confirmed = await this.confirmDialog({
@@ -1628,7 +1938,6 @@ class Store {
 
   async openDir(path: string): Promise<void> {
     if (path && path !== '.' && !validPath(path)) return this.toast('工作区路径不合法');
-    this.previewRequest++;
     this.set({ files: [], filePath: path || '.', filePreview: null });
     await this.load('files');
   }
@@ -1645,32 +1954,34 @@ class Store {
     return out;
   }
 
-  async openFile(path: string): Promise<void> {
+  openFile(path: string): void {
     if (!validPath(path)) return this.toast('工作区路径不合法');
-    const scope = this.scope;
-    const key = `file:open:${path}`;
-    if (this.state.pending[key]) return;
-    this.setPending(key, true);
-    const request = ++this.previewRequest;
-    try {
-      const result = await API.fileContent(path, this.state.agentId);
-      if (request !== this.previewRequest) return;
-      const name = path.split('/').pop() ?? path;
-      if (result.path !== path || typeof result.content !== 'string') throw new Error('文件响应与请求不匹配');
-      if (result.encoding === 'utf-8') {
-        this.set({ filePreview: { path, name, text: result.content } });
-      } else if (result.encoding === 'base64' && /^image\/(png|jpeg|gif|webp|bmp)$/.test(result.mime_type)) {
-        this.set({ filePreview: { path, name, image: `data:${result.mime_type};base64,${result.content}` } });
-      } else throw new Error('此格式请下载后查看');
-    } catch (error) {
-      if (request === this.previewRequest) this.toast(`打开失败：${messageOf(error)}`);
-    } finally {
-      if (scope === this.scope) this.setPending(key, false);
-    }
+    this.set({ filePreview: { path, name: path.split('/').pop()! } });
+  }
+
+  previewAttachment(path: string): void {
+    if (!validPath(path)) return this.toast('工作区路径不合法');
+    this.setView('files');
+    this.setFilter('files', 'all');
+    this.setPageQuery('');
+    void this.openDir(dirOf(path));
+    this.openFile(path);
+  }
+
+  attachFile(file: FileRow): void {
+    if (!file.path || file.isDir) return;
+    const key = runKey(this.state.agentId, this.historyOnly ? 'new' : this.state.activeId);
+    const draft = this.drafts.get(key) ?? { value: '', chips: [], planOnly: false };
+    const chips = [...draft.chips];
+    if (!chips.some(ref => ref.path === file.path)) chips.push({ kind: 'file', id: crypto.randomUUID(),
+      name: file.name, path: file.path, bytes: file.bytes, icon: 'i-file' });
+    try { checkAttachments(chips); } catch (error) { return this.toast(messageOf(error)); }
+    this.drafts.set(key, { ...draft, chips });
+    if (this.historyOnly) this.newSession();
+    else this.setView('chat');
   }
 
   closePreview(): void {
-    this.previewRequest++;
     this.set({ filePreview: null });
   }
 
@@ -1869,7 +2180,7 @@ class Store {
       const res = await API.saveConfig(next);
       this.set({ savedRevision: res.revision, config: { ...maskProviderKeys(next), _revision: res.revision },
         configDraft: this.state.configDraft === next ? null : this.state.configDraft });
-      this.toast('已保存到 config.json5，重启网关后生效');
+      this.toast('已保存到 config.json5，会话模型列表已更新');
       return true;
     } catch (error) {
       this.toast(`保存失败：${messageOf(error)}`);
@@ -2027,7 +2338,6 @@ class Store {
     const next = this.chat(id);
     this.chats.delete(id);
     this.scope++;
-    this.previewRequest++;
     if (this.memoryTimer !== null) window.clearTimeout(this.memoryTimer);
     const reset = { ...loads };
     for (const key of scopedLoads) {
@@ -2111,17 +2421,23 @@ class Store {
     const list = messages[run.id] ?? [];
     const target = list[list.length - 1];
     if (!target?.streaming || target.role !== 'assistant') return;
-    const updated = fn(delta ? {
+    let updated = fn(delta ? {
       ...target, text: target.text + delta, meta: target.meta === '正在规划…' ? '正在输出' : target.meta,
     } : target);
-    const expired = !updated.streaming && updated.approval && !updated.approval.resolution;
+    run.onReply?.(updated);
+    if (!updated.streaming) run.onReply = undefined;
+    const expired = updated.streaming ? 0 : approvalsOf(updated).filter(entry => !entry.resolution).length;
+    if (!updated.streaming) {
+      delete updated.activities;
+      delete updated.drafts;
+      if (expired) updated = withApprovals(updated, approvalsOf(updated).map(entry => entry.resolution ? entry : { ...entry, resolution: 'expired' }));
+    }
     if (!updated.streaming && updated.tools?.some(tool => tool.status === 'run')) {
       updated.tools = updated.tools.map(tool => tool.status === 'run'
         ? { ...tool, status: 'unknown', summary: '未收到执行结果，请核实后再重试' } : tool);
     }
-    if (expired) updated.approval = undefined;
     this.updateChat(run.agentId, {
-      ...(expired && { approvals: Math.max(0, this.chat(run.agentId).approvals - 1) }),
+      ...(expired > 0 && { approvals: Math.max(0, this.chat(run.agentId).approvals - expired) }),
       messages: { ...messages, [run.id]: [...list.slice(0, -1), updated] },
     });
   }
@@ -2131,6 +2447,7 @@ class Store {
     const { messages } = this.chat(run.agentId);
     const list = [...messages[run.id]];
     for (const turn of run.queue) {
+      turn.onReply?.({ id: '', role: 'assistant', text: '', time: clock(), failed: true });
       list.push({ id: uid('m'), role: 'user', text: turn.content, refs: turn.refs, time: clock() },
         { id: uid('m'), role: 'assistant', text: '排队消息未发送，请重试', time: clock(), failed: true });
     }
@@ -2138,6 +2455,7 @@ class Store {
   }
 
   private failRun(run: Run, message: string): void {
+    this.finishProject(run);
     this.runs.delete(runKey(run.agentId, run.id));
     this.patchStreaming(run, msg => ({
       ...msg, streaming: false, failed: true, text: msg.text || `网关返回错误：${message}`, meta: '出错',
@@ -2197,11 +2515,19 @@ class Store {
         this.patchStreaming(run, (msg) => ({ ...msg, plan: event.steps }));
         break;
 
+      case 'artifact_start':
+      case 'artifact_delta':
+      case 'artifact_ready':
+      case 'artifact_cancelled':
+        this.patchStreaming(run, msg => ({ ...msg, drafts: updateDrafts(msg.drafts, event) }));
+        break;
+
       case 'tool_update':
       case 'tool_call_started':
         this.patchStreaming(run, (msg) => ({
           ...msg,
           tools: mergeTool(msg.tools ?? [], event.tool),
+          drafts: settleDrafts(msg, event.tool),
         }));
         break;
 
@@ -2222,28 +2548,38 @@ class Store {
         }));
         break;
 
-      case 'confirm_request':
-        if (!event.requestId || chat.messages[id].some(msg => msg.approval?.requestId === event.requestId)) return;
-        this.patchStreaming(run, (msg) => ({
-          ...msg,
-          approval: {
-            requestId: event.requestId,
-            tool: event.tool,
-            why: event.why,
-            command: event.command,
-            paths: event.paths,
-            scope: event.scope,
-            hint: event.hint,
-          },
-        }));
+      case 'activity_start':
+      case 'activity_update':
+      case 'activity_end': {
+        const activityId = event.type === 'activity_end' ? event.id : event.activity.id;
+        const current = chat.messages[id].at(-1)?.activities ?? [];
+        const existing = current.some(item => item.id === activityId);
+        if (event.type === 'activity_start' ? existing || current.length >= 16 : !existing) return;
+        const activities = current.filter(item => item.id !== activityId);
+        if (event.type !== 'activity_end') activities.push(event.activity);
+        this.patchStreaming(run, msg => ({ ...msg, activities: activities.length ? activities : undefined }));
+        break;
+      }
+      case 'confirm_expired': {
+        const last = chat.messages[id].at(-1);
+        if (!last || !approvalsOf(last).some(entry => entry.requestId === event.requestId && !entry.resolution)) return;
+        this.patchStreaming(run, msg => withApprovals(msg, approvalsOf(msg).map(entry =>
+          entry.requestId === event.requestId ? { ...entry, resolution: 'expired' } : entry)));
+        this.updateChat(agentId, { approvals: Math.max(0, chat.approvals - 1) });
+        break;
+      }
+      case 'confirm_request': {
+        if (!event.requestId || chat.messages[id].some(msg => approvalsOf(msg).some(entry => entry.requestId === event.requestId))) return;
+        const { type, chatId, agentId: owner, ...approval } = event;
+        this.patchStreaming(run, msg => withApprovals(msg, [...approvalsOf(msg), approval]));
         this.updateChat(agentId, { approvals: chat.approvals + 1 });
         if (agentId === this.state.agentId) {
-          if (id === chat.activeId && this.state.view === 'chat') this.set({ inspector: this.showInspector(id) || this.state.inspector, inspTab: 'run' });
-          this.toast(`${event.tool} 需要授权`);
+          this.toast(`${event.title ?? event.tool} 需要授权`);
         }
         break;
-
+      }
       case 'message_done': {
+        this.finishProject(run);
         this.patchStreaming(run, (msg) => ({
           ...msg,
           // 斜杠命令与不流式的回复只有 content，没有 token 流；此时用它兜底

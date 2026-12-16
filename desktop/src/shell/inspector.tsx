@@ -1,24 +1,94 @@
-import { useEffect, useMemo } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
 import { RunElapsed } from '../components/run-elapsed';
 import { Icon } from '../components/icons';
 import { store, useApp } from '../lib/store';
-import { dirOf } from '../lib/format';
+import type { Artifact } from '../lib/artifacts';
+import { ToolCard } from '../components/tool-card';
+import type { CodeLocation } from '../lib/types';
+import { codingActivity, latestPlan } from '../lib/tool-events';
 import { taskBelongsTo } from '../lib/history';
+import { approvalsOf, decision } from '../lib/approval';
+import { association } from '../features/project/sessions';
+import { choose } from '../features/project/navigator';
 
-export function Inspector() {
+const OutputWorkspace = lazy(() => import('./output-workspace'));
+const ProjectPanel = lazy(() => import('../features/project/Panel'));
+
+export function Inspector({ files }: { files: Artifact[] }) {
+  const [maximized, maximize] = useState(false);
+  const [width, resize] = useState(() => {
+    try { return Number(localStorage.getItem('output-width')) || 0; } catch { return 0; }
+  });
+  const [chatWidth, resizeChat] = useState(() => {
+    try { return Number(localStorage.getItem('project-chat-width')) || 0; } catch { return 0; }
+  });
+  function rememberChat(value: number, save = true) {
+    const next = value ? Math.min(800, Math.max(320, Math.round(value))) : 0;
+    resizeChat(next);
+    if (!save) return;
+    try {
+      if (next) localStorage.setItem('project-chat-width', String(next));
+      else localStorage.removeItem('project-chat-width');
+    } catch { return; }
+  }
   const app = useApp();
+  const project = store.output.project;
+  const linked = !project && !store.historyOnly && association(app.sessions.find(session => session.id === app.activeId)?.chatId ?? app.activeId, app.agentId);
+  const coding = app.inspTab === 'project';
+  const locateCode = project ? (target: CodeLocation) => {
+    if (store.output.project !== project) return;
+    project.locationRequest = target;
+    store.setInspTab('project');
+    project.update();
+  } : undefined;
+  const outputOnly = !project && app.inspTab === 'out';
+  const [visitedRun, visitRun] = useState(false);
+  useEffect(() => {
+    if (project && app.inspTab === 'run') visitRun(true);
+    if (!project) visitRun(false);
+  }, [project, app.inspTab]);
+  useEffect(() => {
+    if (!project) return;
+    project.revealChat = () => maximize(false);
+    return () => { delete project.revealChat; };
+  }, [project]);
+  const sizeLabel = maximized ? '还原面板' : '放大面板';
+  useEffect(() => {
+    if (!maximized) return;
+    const restore = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing ||
+          document.querySelector('[aria-modal="true"], [role="menu"], .tray, .palette')) return;
+      maximize(false);
+    };
+    document.addEventListener('keydown', restore);
+    return () => document.removeEventListener('keydown', restore);
+  }, [maximized]);
   const messages = app.messages[app.activeId] ?? [];
   let position = messages.length - 1;
   while (position >= 0 && messages[position].role !== 'assistant') position--;
   const last = messages[position];
   const tools = last?.tools ?? [];
+  const plan = latestPlan(tools) ?? last?.plan ?? [];
+  const completed = plan.filter(step => step.status === 'completed').length;
+  const activity = codingActivity(tools.at(-1));
   const changes = useMemo(() => app.inspTab === 'run' ? [] : messages.flatMap(message =>
     message.tools?.flatMap(tool => tool.changes ?? []) ?? []), [messages, app.inspTab]);
   const session = app.sessions.find(item => item.id === app.activeId);
   const tasks = session ? app.tasks.filter(task => !task.terminal && taskBelongsTo(task, session)) : [];
-  const artifacts = useMemo(() => app.inspTab === 'out' ? messages.flatMap(message => message.artifact ?? []) : [],
-    [messages, app.inspTab]);
-  const waiting = last?.approval && !last.approval.resolution;
+  const previous = messages.slice(0, position).filter(message => message.tools?.length || message.approval || message.plan?.length);
+  const runTarget = store.output.runTarget;
+  useEffect(() => {
+    if (!runTarget || app.inspTab !== 'run') return;
+    const target = Array.from(document.querySelectorAll<HTMLElement>('.insp-run [data-run-id]')).find(item => item.dataset.runId === runTarget);
+    if (target) {
+      const history = target.closest('details');
+      if (history) history.open = true;
+      target.scrollIntoView({ block: 'nearest' });
+      target.focus({ preventScroll: true });
+    }
+    delete store.output.runTarget;
+  });
+  const approvals = last ? approvalsOf(last) : [];
 
   // 上下文面板要显示技能/记忆，这两个数据源平时只有对应页面才加载，进这一页时按需补一次
   useEffect(() => {
@@ -40,10 +110,33 @@ export function Inspector() {
   const memoryTotal = app.memoryStats?.total_active;
 
   return (
-    <aside className="insp" aria-label="检查器">
-      <div className="insp-head">
+    <aside className={`insp${project ? ' project-inspector' : outputOnly ? ' output-mode' : ''}${maximized ? ' maximized' : ''}`} aria-label="检查器"
+      style={project ? { width: `max(400px, calc(var(--project-space) - ${chatWidth ? `${chatWidth}px` : 'var(--chat-default)'}))` } : outputOnly && width ? { width: `clamp(320px, ${width}px, var(--output-max))` } : undefined}>
+      {project && !maximized && <div className="output-split" role="separator" aria-label="调整项目宽度" tabIndex={0}
+        aria-orientation="vertical" title="拖动调整聊天与项目宽度，双击重置" onDoubleClick={() => rememberChat(0)}
+        onKeyDown={event => {
+          if (!['ArrowLeft', 'ArrowRight', 'Home'].includes(event.key)) return;
+          event.preventDefault();
+          const pane = event.currentTarget.parentElement!.previousElementSibling!.getBoundingClientRect();
+          rememberChat(event.key === 'Home' ? 0 : pane.width + (event.key === 'ArrowLeft' ? -16 : 16));
+        }} onPointerDown={event => event.currentTarget.setPointerCapture(event.pointerId)}
+        onPointerMove={event => {
+          if (!event.currentTarget.hasPointerCapture(event.pointerId)) return;
+          const pane = event.currentTarget.parentElement!.previousElementSibling!.getBoundingClientRect();
+          rememberChat(Math.max(320, Math.min(window.innerWidth - 400, event.clientX) - pane.left), false);
+        }} onLostPointerCapture={() => rememberChat(chatWidth)} />}
+      {outputOnly && !maximized && <div className="output-split" role="separator" aria-label="调整产出宽度"
+        onPointerDown={event => event.currentTarget.setPointerCapture(event.pointerId)}
+        onPointerMove={event => {
+          if (event.currentTarget.hasPointerCapture(event.pointerId)) resize(Math.max(320, window.innerWidth - event.clientX));
+        }} onPointerUp={() => { try { localStorage.setItem('output-width', String(width)); } catch { return; } }} />}
+
+      <div className="insp-head" onDoubleClick={event => {
+        if (!(event.target as Element).closest('button')) maximize(value => !value);
+      }}>
         {(
           [
+            ...(project ? [['project', '项目'] as const] : []),
             ['run', '运行'],
             ['ctx', '上下文'],
             ['out', '产出'],
@@ -54,57 +147,40 @@ export function Inspector() {
             className={`insp-tab${app.inspTab === id ? ' on' : ''}`}
             onClick={() => store.setInspTab(id)}
           >
-            {label}
+            {label}{id === 'out' && files.length > 0 ? ` ${files.length}` : ''}
           </button>
         ))}
         <span className="spacer" />
-        <button className="icon-btn" title="收起检查器 ⌘I" onClick={() => store.setInspector(false)}>
+        <button className="icon-btn" title={sizeLabel} aria-label={sizeLabel} onClick={() => maximize(!maximized)}>
+          <Icon name={maximized ? 'i-restore' : 'i-expand'} />
+        </button>
+        <button className="icon-btn" title="收起面板 ⌘I" aria-label="收起面板" onClick={() => store.setInspector(false)}>
           <Icon name="i-x" />
         </button>
       </div>
 
-      <div className="insp-body">
-        {app.inspTab === 'run' && (
-          <>
-            <div className="insp-sec">
+      {project && <Suspense fallback={coding && <div className="insp-empty">打开项目…</div>}>
+        <ProjectPanel key={project.info.id} project={project} active={coding} />
+      </Suspense>}
+      {(app.inspTab === 'run' || (project && visitedRun)) && (
+          <div className="insp-body insp-run" hidden={app.inspTab !== 'run'}>
+            <div className="insp-sec" data-run-id={last?.id} tabIndex={-1}>
               <h4>运行时间线</h4>
               <div className="timeline">
-                {last?.plan?.length ? (
-                  <div className="tl-item ok">
-                    <div className="tl-top">
-                      <b>plan</b>
-                    </div>
-                    <div className="tl-desc">拆成 {last.plan.length} 步</div>
-                  </div>
-                ) : null}
-                {tools.map((t) => (
-                  <div
-                    key={t.id}
-                    className={`tl-item ${t.status === 'ok' ? 'ok' : t.status === 'run' ? 'run' : 'wait'}`}
-                  >
-                    <div className="tl-top">
-                      <b>{t.name}</b>
-                      <span className="ms">{t.duration ?? '—'}</span>
-                    </div>
-                    <div className="tl-desc">
-                      {t.summary}{t.args && <> · <em>{t.args}</em></>}
-                    </div>
-                  </div>
-                ))}
-                {waiting && (
-                  <div className="tl-item wait">
-                    <div className="tl-top">
-                      <b>confirm</b>
-                      <span className="ms">等待</span>
-                    </div>
-                    <div className="tl-desc">等待你对 {last?.approval?.tool} 的授权</div>
-                  </div>
-                )}
+                {!!plan.length && <div className="run-plan">
+                  <div className="tl-top"><b>任务计划</b><span>{plan.some(step => step.status) ? `已完成 ${completed}/${plan.length}` : `共 ${plan.length} 步`}</span></div>
+                  {plan.map(step => <div key={step.n} className={`run-step ${step.status ?? ''}`}>
+                    <span>{step.status === 'completed' ? '✓' : step.n}</span><span>{step.title}</span><span>{step.desc}</span>
+                  </div>)}
+                </div>}
+                {activity && <div className="tl-desc">{activity}</div>}
+                {tools.filter(tool => !tool.plan).map(tool => <ToolCard key={tool.id} tool={tool} onLocate={locateCode} />)}
+                {approvals.map(entry => <div key={entry.requestId} className="tl-desc">{entry.title ?? entry.tool} · {decision(entry)}</div>)}
                 {tasks.map(task => <div key={task.id} className="tl-item run">
                   <div className="tl-top"><b>{task.title}</b><span className="ms">{task.progress === null ? task.stateLabel : `${task.progress}%`}</span></div>
                   <div className="tl-desc">{task.stage || task.foot[1]}{task.totalTools !== undefined && ` · ${task.totalTools} 次工具调用`}</div>
                 </div>)}
-                {!last?.plan?.length && tools.length === 0 && !waiting && !tasks.length && (
+                {!plan.length && !tools.some(tool => !tool.plan) && !approvals.length && !tasks.length && (
                   <div className="tl-empty">
                     还没有工具调用。任务跑起来后，每一步都会出现在这里。
                   </div>
@@ -113,6 +189,15 @@ export function Inspector() {
             </div>
 
             <div className="insp-sec">
+              {previous.length > 0 && <details className="run-history">
+                <summary>历史执行 · {previous.length} 轮</summary>
+                {previous.map(message => <section key={message.id} data-run-id={message.id} tabIndex={-1}>
+                  <h4>{message.text.slice(0, 42) || message.time || '历史执行'}</h4>
+                  {message.plan?.map(step => <div key={step.n} className="tl-desc">{step.title} · {step.desc}</div>)}
+                  {message.tools?.map(tool => <ToolCard key={tool.id} tool={tool} onLocate={locateCode} />)}
+                  {approvalsOf(message).map(entry => <div key={entry.requestId} className="tl-desc">{entry.title ?? entry.tool} · {decision(entry)}</div>)}
+                </section>)}
+              </details>}
               <h4>本次运行</h4>
               <div className="ctx-card">
                 <div className="ctx-row">
@@ -137,11 +222,11 @@ export function Inspector() {
                 </div>
               </div>
             </div>
-          </>
+          </div>
         )}
 
-        {app.inspTab === 'ctx' && (
-          <>
+        {(project || app.inspTab === 'ctx') && (
+          <div className="insp-body insp-context" hidden={app.inspTab !== 'ctx'}>
             {/*
               网关不返回 token 计数（/v1/stats 里没有这一项），所以这里只摆算得出来的东西：
               消息条数与字符数是本地就能数的，token 用量明确标成「粗估」，
@@ -199,43 +284,15 @@ export function Inspector() {
                 </div>
               </div>
             </div>
-          </>
-        )}
-
-        {app.inspTab === 'out' && (
-          <div className="insp-sec">
-            <h4>会话文件变更</h4>
-            {changes.map((change, index) => <div className="artifact" key={index}>
-              <span className="tag">{change.action}</span>
-              <div className="f-txt"><b title={change.path}>{change.path}</b></div>
-            </div>)}
-            {!artifacts.length && !changes.length && <div className="insp-empty">还没有收到文件变更回执。</div>}
-            {artifacts.map((a) => (
-              <div className="artifact" key={a.name} style={{ marginTop: 8 }}>
-                <span className="f-ico">
-                  <Icon name="i-sheet" />
-                </span>
-                <div className="f-txt">
-                  <b>{a.name}</b>
-                  <span>{a.meta}</span>
-                </div>
-                <button
-                  className="icon-btn"
-                  title={a.path ? '在文件页打开所在目录' : '这条产出没有记录路径'}
-                  disabled={!a.path}
-                  onClick={() => {
-                    if (!a.path) return;
-                    store.setView('files');
-                    void store.openDir(dirOf(a.path));
-                  }}
-                >
-                  <Icon name="i-folder" />
-                </button>
-              </div>
-            ))}
           </div>
         )}
-      </div>
+      {files.length > 0 && <Suspense fallback={null}>
+        <OutputWorkspace files={files} agent={app.agentId} visible={app.inspTab === 'out'} toggleSize={() => maximize(!maximized)} revealChat={() => maximize(false)} />
+      </Suspense>}
+      {app.inspTab === 'out' && !files.length && <div className="insp-empty output-empty"><Icon name="i-files" />
+        {linked ? <><b>此会话关联了本地项目</b><button className="btn" onClick={() => void choose(linked, undefined, 'out')}>重新关联并查看产出</button></>
+          : <><b>暂无产出</b>生成的网页、文档和图片会在这里预览。</>}
+      </div>}
     </aside>
   );
 }

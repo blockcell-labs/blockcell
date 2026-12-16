@@ -26,6 +26,21 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 json5 = "0.4"
 dirs = "6"
+sha2 = "0.10"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+base64 = "0.22"
+notify = "8.2"
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSFileManager", "NSURL", "NSString", "NSError"] }
+rfd = { version = "=0.16.0", default-features = false }
+rustix = { version = "1", features = ["fs", "process", "termios"] }
+libc = "0.2"
+uuid = { version = "1", features = ["v4"] }
+similar = "2.7"
+regex = "1"
+globset = "0.4"
+ignore = "0.4"
+tempfile = "3"
 
 [profile.release]
 codegen-units = 1

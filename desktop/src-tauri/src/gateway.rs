@@ -13,6 +13,29 @@ pub struct GatewayManager {
 }
 
 impl GatewayManager {
+    #[cfg(target_os = "macos")]
+    pub fn grant_project(&mut self, grant: serde_json::Value) -> Result<(), String> {
+        let pipe = self
+            .handle
+            .as_mut()
+            .and_then(|handle| handle.child.as_mut())
+            .and_then(|child| child.stdin.as_mut())
+            .ok_or("本地网关未连接")?;
+        writeln!(pipe, "{grant}").map_err(|_| "项目授权失败，请重新连接本地网关".into())
+    }
+
+    pub fn workspace(&mut self, agent: &str) -> Result<PathBuf, String> {
+        let handle = self.handle.as_mut().ok_or("本地网关未连接")?;
+        if !handle.running()? {
+            return Err("本地网关已退出".into());
+        }
+        handle
+            .workspaces
+            .get(agent)
+            .cloned()
+            .ok_or_else(|| "未找到该智能体的本地工作区，请检查配置并重启桌面端".into())
+    }
+
     pub fn ensure(&mut self) -> Result<serde_json::Value, String> {
         if self.closed {
             return Err("桌面端正在退出".into());
@@ -39,6 +62,7 @@ impl GatewayManager {
 }
 
 pub struct GatewayHandle {
+    workspaces: std::collections::HashMap<String, PathBuf>,
     child: Option<Child>,
     port: u16,
     token: Option<String>,
@@ -49,7 +73,8 @@ impl GatewayHandle {
         let port = free_port().map_err(|e| format!("找不到可用端口: {e}"))?;
         let binary = resolve_binary()?;
 
-        let child = Command::new(&binary)
+        let mut command = Command::new(&binary);
+        command
             .args([
                 "gateway",
                 "--host",
@@ -61,18 +86,24 @@ impl GatewayHandle {
                 // 整个网关会因此回滚、窗口里只剩"网关没能启动"。
                 "--no-webui",
             ])
-            .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
+            .stderr(Stdio::inherit());
+        #[cfg(target_os = "macos")]
+        command.arg("--desktop-project-stdin").stdin(Stdio::piped());
+        #[cfg(not(target_os = "macos"))]
+        command.stdin(Stdio::null());
+        let child = command
             .spawn()
             .map_err(|e| format!("启动 {} 失败: {e}", binary.display()))?;
 
         let mut handle = Self {
+            workspaces: Default::default(),
             child: Some(child),
             port,
             token: None,
         };
         handle.wait_healthy(Duration::from_secs(12))?;
+        handle.workspaces = crate::workspace_files::local_roots().unwrap_or_default();
         handle.token = Some(
             read_api_token()
                 .ok_or("无法读取网关令牌，请检查 gateway.apiToken 或 BLOCKCELL_API_TOKEN")?,

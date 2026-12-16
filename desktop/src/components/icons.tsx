@@ -37,6 +37,7 @@ export type IconName =
   | 'i-cmd'
   | 'i-file'
   | 'i-folder'
+  | 'i-folder-open'
   | 'i-refresh'
   | 'i-zap'
   | 'i-branch'
@@ -44,6 +45,13 @@ export type IconName =
   | 'i-up'
   | 'i-dn'
   | 'i-eye'
+  | 'i-expand'
+  | 'i-restore'
+  | 'i-sidebar'
+  | 'i-download'
+  | 'i-copy'
+  | 'i-edit'
+  | 'i-quote'
   | 'i-tray'
   | 'i-key'
   | 'i-pin'
@@ -56,7 +64,6 @@ export type IconName =
   | 'i-img';
 
 const PATHS: Record<string, string> = {
-  'i-cell': '<path d="M12 2.5l7 4v8l-7 4-7-4v-8z"/><path d="M12 8.5l3.2 1.9v3.8L12 16.1l-3.2-1.9v-3.8z"/>',
   'i-chat': '<path d="M21 14.5a2.5 2.5 0 0 1-2.5 2.5H8l-4 3.5V5.5A2.5 2.5 0 0 1 6.5 3h12A2.5 2.5 0 0 1 21 5.5z"/>',
   'i-tasks': '<path d="M9 11l3 3 8-8"/><path d="M20 12v7a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h9"/>',
   'i-dash':
@@ -98,9 +105,17 @@ const PATHS: Record<string, string> = {
     '<path d="M9 6.5A2.5 2.5 0 1 0 6.5 9H9zM9 9h6M9 15h6M15 6.5A2.5 2.5 0 1 1 17.5 9H15zM15 17.5A2.5 2.5 0 1 0 17.5 15H15zM9 17.5A2.5 2.5 0 1 1 6.5 15H9z"/><path d="M9 9v6M15 9v6"/>',
   'i-file': '<path d="M14 3H7a1.5 1.5 0 0 0-1.5 1.5v15A1.5 1.5 0 0 0 7 21h10a1.5 1.5 0 0 0 1.5-1.5V7.5z"/><path d="M14 3v4.5h4.5"/>',
   'i-folder': '<path d="M3 7.5A1.5 1.5 0 0 1 4.5 6h4l2 2.5h9A1.5 1.5 0 0 1 21 10v8a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 18z"/>',
+  'i-folder-open': '<path d="M3 18V6a1 1 0 0 1 1-1h5l2 2h8a1 1 0 0 1 1 1v2M3 18l3-7h16l-3 8H4z"/>',
   'i-refresh': '<path d="M20 12a8 8 0 1 1-2.3-5.7"/><path d="M20 4v4.5h-4.5"/>',
   'i-zap': '<path d="M13 2L5 13h5l-1 9 8-11h-5z"/>',
   'i-branch': '<circle cx="6" cy="5" r="2.2"/><circle cx="6" cy="19" r="2.2"/><circle cx="18" cy="12" r="2.2"/><path d="M6 7.2v9.6M8.2 12h7.6"/>',
+  'i-expand': '<path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6"/>',
+  'i-restore': '<path d="M4 9h5V4m6 0v5h5m0 6h-5v5m-6 0v-5H4"/>',
+  'i-sidebar': '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M15 4v16"/>',
+  'i-download': '<path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/>',
+  'i-copy': '<rect x="8" y="8" width="13" height="13" rx="2"/><path d="M15 5V3H3v12h2"/>',
+  'i-edit': '<path d="m4 16 12-12a2.8 2.8 0 0 1 4 4L8 20l-5 1zM14 6l4 4"/>',
+  'i-quote': '<path d="M10 6H4v7h6v-3c0 5-1 7-5 9M21 6h-6v7h6v-3c0 5-1 7-5 9"/>',
   'i-more': '<circle cx="5" cy="12" r="1.4"/><circle cx="12" cy="12" r="1.4"/><circle cx="19" cy="12" r="1.4"/>',
   'i-up': '<path d="M12 19V5M6 11l6-6 6 6"/>',
   'i-dn': '<path d="M12 5v14M6 13l6 6 6-6"/>',
@@ -127,6 +142,9 @@ export function Icon({
   className?: string;
   style?: CSSProperties;
 }) {
+  if (name === 'i-cell') {
+    return <img className={className} style={style} src="/favicon.svg" alt="" draggable={false} />;
+  }
   return (
     <svg className={className} style={style} aria-hidden="true">
       <use href={`#${name}`} />

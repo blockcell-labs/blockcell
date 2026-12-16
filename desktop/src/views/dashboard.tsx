@@ -1,3 +1,4 @@
+import { PageActions, RefreshAction } from '../components/page-actions';
 import { useEffect, useMemo, useState } from 'react';
 import { Icon } from '../components/icons';
 import { Busy, Empty, LoadError, Skeleton } from '../components/ui';
@@ -58,15 +59,13 @@ export function DashboardView() {
         <div className="seg">
           <button className="on">最近 7 天</button>
         </div>
-        <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+        <PageActions>
           {load.loading && app.stats && <Busy label="刷新中" />}
-          <button className="btn" onClick={() => store.refresh('stats')} disabled={load.loading}>
-            <Icon name="i-refresh" style={{ width: 12, height: 12, verticalAlign: -2 }} /> 刷新
-          </button>
+          <RefreshAction loading={load.loading} refresh={() => store.refresh('stats')} />
           <button className="btn" onClick={exportCsv}>
             <Icon name="i-ext" style={{ width: 12, height: 12, verticalAlign: -2 }} /> 导出 CSV
           </button>
-        </div>
+        </PageActions>
       </div>
 
       {app.live && load.error && (

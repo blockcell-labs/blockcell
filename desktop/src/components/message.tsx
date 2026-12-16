@@ -1,128 +1,14 @@
-import { memo, useState } from 'react';
-import { Icon, type IconName } from './icons';
-import { Markdown } from './markdown';
+import { memo, useContext } from 'react';
+import { Icon } from './icons';
+import { ArtifactLinks, Markdown, plainText } from './markdown';
+import { IconButton, useCopy } from './CopyButton';
+import { ActionMenu } from './page-actions';
+import { MessageComposer } from './composer';
 import { store } from '../lib/store';
-import { dirOf } from '../lib/format';
-import type { Approval, ApprovalResolution, ChatMessage, ToolCall } from '../lib/types';
-
-const TOOL_ICON: Record<string, IconName> = {
-  web_search: 'i-search',
-  file_ops: 'i-file',
-  shell_run: 'i-term',
-  send_mail: 'i-mail',
-  cron_create: 'i-clock',
-  db_query: 'i-db',
-};
-
-const STATUS_PILL: Record<ToolCall['status'], { cls: string; label: string }> = {
-  run: { cls: 'run', label: '执行中' },
-  ok: { cls: 'idle', label: '完成' },
-  fail: { cls: 'bad', label: '失败' },
-  rejected: { cls: 'wait', label: '未执行' },
-  cancelled: { cls: 'idle', label: '已取消' },
-  unknown: { cls: 'wait', label: '结果未确认' },
-};
-
-function ToolCard({ tool }: { tool: ToolCall }) {
-  const [open, setOpen] = useState(false);
-  const icon = TOOL_ICON[tool.name] ?? 'i-zap';
-  const pill = STATUS_PILL[tool.status];
-  return (
-    <div className={`card${open ? ' open' : ''}${tool.status === 'fail' ? ' fail' : ''}`}>
-      <button className="card-head" onClick={() => setOpen((v) => !v)} aria-expanded={open}>
-        <span className="tool-ico">
-          <Icon name={icon} />
-        </span>
-        <span className="tool-name">{tool.name}</span>
-        <span className="tool-args">{tool.args}</span>
-        <span className="spacer" />
-        <span className={`pill ${pill.cls}`} style={{ height: 17, fontSize: 9.5 }}>
-          {pill.label}
-        </span>
-        {tool.duration && <span className="dur">{tool.duration}</span>}
-        <Icon name="i-chev-d" className="ico chev" />
-      </button>
-      {/* 折叠态只给人话摘要，展开才看原始内容 */}
-      <div className="card-sum">{tool.summary}</div>
-      {open && <div className="card-body">
-        {tool.body && <pre className="code">{tool.body}</pre>}
-        <div className="kv">
-          <div className="kv-row">
-            <span>工具</span>
-            <b>{tool.name}</b>
-          </div>
-          {tool.environment && <div className="kv-row"><span>执行环境</span><b>{tool.environment}</b></div>}
-          <div className="kv-row">
-            <span>参数</span>
-            <b>{tool.args || '未提供'}</b>
-          </div>
-          {tool.duration && (
-            <div className="kv-row">
-              <span>耗时</span>
-              <b>{tool.duration}</b>
-            </div>
-          )}
-        </div>
-      </div>}
-    </div>
-  );
-}
-
-function ApprovalCard({ approval }: { approval: Approval }) {
-  const resolved = approval.resolution;
-  const kind: ApprovalResolution | undefined = resolved;
-  return (
-    <div className={`approve${resolved ? ' resolved' : ''}`}>
-      <div className="approve-head">
-        <span className="warn">
-          <Icon name="i-shield" />
-        </span>
-        <b>{approval.tool} 需要授权</b>
-        <span>{approval.requestId}</span>
-      </div>
-      <div className="approve-body">
-        <p className="why">{approval.why}</p>
-        {/* 真实 confirm_request 只带 paths（受影响路径），命令预览是桌面扩展字段 */}
-        {approval.command ? <div className="cmd">{approval.command}</div> : null}
-        {approval.paths?.length ? (
-          <div className="cmd paths">
-            {approval.paths.map((p) => (
-              <div key={p}>{p}</div>
-            ))}
-          </div>
-        ) : null}
-        <div className="scope">
-          {approval.scope.map((s) => (
-            <span className="tag" key={s}>
-              {s}
-            </span>
-          ))}
-        </div>
-      </div>
-      <div className="approve-foot">
-        <button className="btn primary" disabled={store.permissionBusy} onClick={() => store.resolveApproval(approval.requestId, 'allow')}>
-          允许一次
-        </button>
-        {store.isLive && <button className="btn" disabled={store.permissionBusy} onClick={() => store.resolveApproval(approval.requestId, 'full_access')}>
-          开启完全访问
-        </button>}
-        <button className="btn danger" disabled={store.permissionBusy} onClick={() => store.resolveApproval(approval.requestId, 'deny')}>
-          拒绝
-        </button>
-        <span className="hint">{approval.hint}</span>
-        <span className={`result ${kind === 'deny' ? 'no' : 'ok'}`}>
-          <Icon name={kind === 'deny' ? 'i-x' : 'i-check'} />
-          {kind === 'deny'
-            ? '已拒绝 · 未执行'
-            : kind === 'full_access'
-              ? '已通过完全访问授权'
-              : '已允许一次 · 正在继续'}
-        </span>
-      </div>
-    </div>
-  );
-}
-
+import { collectArtifacts } from '../lib/artifacts';
+import type { ChatMessage, ToolCall } from '../lib/types';
+import { WorkActivity } from './work-activity';
+import { ApprovalCard } from './approval-card';
 function Recover({ messageId, tools }: { messageId: string; tools: ToolCall[] }) {
   const failed = tools.find((t) => t.status === 'fail');
   if (!failed) return (
@@ -152,33 +38,57 @@ function Recover({ messageId, tools }: { messageId: string; tools: ToolCall[] })
   );
 }
 
-async function copyText(text: string): Promise<void> {
-  try {
-    await navigator.clipboard.writeText(text);
-    store.toast('已复制');
-  } catch {
-    store.toast('无法访问剪贴板，请手动复制');
-  }
+function exportReply(message: ChatMessage) {
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(new Blob([message.text], { type: 'text/markdown;charset=utf-8' }));
+  link.download = `BlockCell-${message.id.replace(/[^\w-]/g, '').slice(-24)}.md`;
+  link.click();
+  window.setTimeout(() => URL.revokeObjectURL(link.href), 1000);
 }
 
-export const MessageRow = memo(function MessageRow({ msg }: { msg: ChatMessage }) {
-  const copy = msg.text && (
-    <button className="copy-message" onClick={() => void copyText(msg.text)}>复制消息</button>
-  );
+function MessageActions({ msg, latest }: { msg: ChatMessage; latest?: boolean }) {
+  const composer = useContext(MessageComposer);
+  const { copy, copied } = useCopy();
+  if (!msg.text.trim() || msg.streaming || (msg.approval && !msg.approval.resolution)) return null;
+  const user = msg.role === 'user';
+  const hasRun = !!msg.tools?.length || !!msg.approval || !!msg.plan?.length;
+  return <div className="message-actions" data-latest={latest} role="group" aria-label={user ? '提问操作' : '回复操作'}>
+    <IconButton icon="i-copy" label="复制消息" copied={copied} onClick={() => void copy(msg.text)} />
+    {user && composer && <IconButton icon="i-edit" label="编辑并重新发送" onClick={() => composer.current?.append(msg.text)} />}
+    {!user && composer && <IconButton icon="i-quote" label="引用回复" onClick={() => composer.current?.quote(msg.text)} />}
+    {!user && composer && !msg.failed && !msg.stopped && !msg.incomplete && <IconButton icon="i-refresh" label="重新生成" onClick={() => void store.regenerate(msg.id)} />}
+    {!user && <ActionMenu label="更多消息操作">
+      <button role="menuitem" onClick={() => void copy(plainText(msg.text))}>复制为纯文本</button>
+      <button role="menuitem" onClick={() => void copy(msg.text)}>复制 Markdown</button>
+      <button role="menuitem" onClick={() => exportReply(msg)}>导出 Markdown 文件</button>
+      {hasRun && <button role="menuitem" onClick={() => {
+        store.output.runTarget = msg.id; store.setInspTab('run');
+      }}>查看本轮运行详情</button>}
+    </ActionMenu>}
+    <span className="copy-status" role="status">{copied ? '已复制' : ''}</span>
+  </div>;
+}
+
+export const MessageRow = memo(function MessageRow({ msg, compact, latest, projectRoot }: { msg: ChatMessage; compact?: boolean; latest?: boolean; projectRoot?: string }) {
   if (msg.role === 'user') {
     return (
       <div className="msg user">
         <div className="msg-body">
           <p>{msg.text}</p>
           {msg.refs?.filter(ref => ref.kind === 'file' && ref.path).map(ref => (
-            <div className="ctx-chip" key={ref.id} title={ref.path}><Icon name="i-clip" /><span>{ref.name}</span></div>
+            <button className="ctx-chip" key={ref.id} title={ref.path} onClick={() => store.previewAttachment(ref.path!)}><Icon name="i-clip" /><span>{ref.name}</span></button>
           ))}
         </div>
-        {copy}
+        <MessageActions msg={msg} />
       </div>
     );
   }
 
+  const files = collectArtifacts([msg], projectRoot).filter(file => !file.draft);
+  const shortcuts = files.filter(file => !msg.text.includes(`](${file.path})`) && !msg.text.includes(`](./${file.path})`));
+  const waiting = msg.approval && !msg.approval.resolution;
+  if (!msg.text.trim() && !msg.streaming && !msg.failed && !msg.stopped && !msg.incomplete && !waiting && !files.length) return null;
+  const active = msg.tools?.find(tool => tool.status === 'run');
   return (
     <div className="msg ai">
       <div className="av">
@@ -187,79 +97,36 @@ export const MessageRow = memo(function MessageRow({ msg }: { msg: ChatMessage }
       <div className="msg-body">
         <div className="msg-head">
           <span className="who">BlockCell</span>
-          {msg.meta && <span className="meta">{msg.meta}</span>}
+          {!msg.streaming && msg.meta && <span className="meta">{msg.meta}</span>}
           <span className="time">{msg.time}</span>
-          {copy}
         </div>
 
-        {msg.text.trim() ? <Markdown text={msg.text} /> : null}
-
-        {msg.plan && msg.plan.length > 0 && (
-          <ul className="plan">
-            {msg.plan.map((step) => (
-              <li key={step.n}>
-                <span className="n">{step.n}</span>
-                <span>
-                  <b>{step.title}</b> · {step.desc}
-                </span>
-              </li>
-            ))}
-          </ul>
-        )}
-
-        {msg.tools?.map((tool) => <ToolCard key={tool.id} tool={tool} />)}
-
-        {msg.approval && <ApprovalCard approval={msg.approval} />}
-
-        {msg.artifact && (
-          <div className="artifact">
-            <span className="f-ico">
-              <Icon name="i-sheet" />
-            </span>
-            <div className="f-txt">
-              <b>{msg.artifact.name}</b>
-              <span>{msg.artifact.meta}</span>
-            </div>
-            <button
-              className="icon-btn"
-              title={msg.artifact.path ? '在文件页打开所在目录' : '这条产出没有记录路径'}
-              disabled={!msg.artifact.path}
-              onClick={() => {
-                const path = msg.artifact?.path;
-                if (!path) return;
-                store.setView('files');
-                void store.openDir(dirOf(path));
-              }}
-            >
-              <Icon name="i-folder" />
-            </button>
-            <button
-              className="icon-btn"
-              title={msg.artifact.path ? '复制路径' : '复制文件名'}
-              onClick={() => {
-                const text = msg.artifact?.path ?? msg.artifact?.name ?? '';
-                void copyText(text);
-              }}
-            >
-              <Icon name="i-clip" />
-            </button>
-          </div>
-        )}
+        {msg.text.trim() ? <ArtifactLinks.Provider value={files.map(file => file.path)}>
+          <Markdown text={msg.text} foldCode={compact && !msg.streaming} />
+        </ArtifactLinks.Provider> : null}
+        {msg.streaming && (!msg.text.trim() || active || msg.activities?.length || !!msg.drafts?.length) && !waiting && <WorkActivity msg={msg} />}
+        {msg.approval && (waiting || msg.streaming) && <ApprovalCard key={msg.approval.requestId} approval={msg.approval} />}
+        {!msg.streaming && shortcuts.length > 0 && <div className="output-links">
+          {shortcuts.slice(0, 3).map(file => <button key={file.path} className="btn" title={file.path}
+            onClick={() => store.openArtifact(file.path)}><Icon name="i-file" />{file.name} · 查看</button>)}
+          {shortcuts.length > 3 && <button className="btn" onClick={() => store.setInspTab('out')}>全部 {files.length} 个文件</button>}
+        </div>}
 
         {/* 有待处理的授权时先让人决策，恢复动作等拒绝后再出现 */}
         {msg.failed && !(msg.approval && !msg.approval.resolution) && (
           <Recover messageId={msg.id} tools={msg.tools ?? []} />
         )}
 
-        {msg.stopped && (
+        {(msg.stopped || msg.incomplete) && (
           <div className="stopped">
             <Icon name="i-stop" />
-            已停止生成
-            <button className="btn" onClick={() => store.resume()}>
+            {msg.incomplete ? '此轮回复未完成' : '已停止生成'}
+            {msg.stopped && <button className="btn" onClick={() => store.resume()}>
               继续
-            </button>
+            </button>}
           </div>
         )}
+        <MessageActions msg={msg} latest={latest} />
       </div>
     </div>
   );

@@ -1,5 +1,8 @@
 mod gateway;
 mod native;
+#[cfg(target_os = "macos")]
+mod project;
+mod workspace_files;
 
 use std::sync::Mutex;
 
@@ -83,11 +86,8 @@ fn build_tray(app: &mut tauri::App) -> tauri::Result<()> {
             }
         });
 
-    // 托盘用剪影图标 + 模板模式（macOS 菜单栏会按明暗主题自动反色）。
-    // 之前这里挂的是 default_window_icon()，菜单栏里是个彩色小方块；
-    // 而 tauri.conf.json 里还声明了一份 trayIcon —— 于是菜单栏出现两个图标。
     if let Ok(icon) = tauri::image::Image::from_bytes(include_bytes!("../icons/tray.png")) {
-        builder = builder.icon_templated(icon);
+        builder = builder.icon(icon);
     } else if let Some(icon) = app.default_window_icon().cloned() {
         builder = builder.icon(icon);
     }
@@ -122,6 +122,17 @@ pub fn run() {
         ))
         .invoke_handler(tauri::generate_handler![
             ensure_gateway,
+            #[cfg(target_os = "macos")]
+            project::choose_project,
+            #[cfg(target_os = "macos")]
+            project::recent_projects,
+            #[cfg(target_os = "macos")]
+            project::recent_project_action,
+            #[cfg(target_os = "macos")]
+            project::project_ticket,
+            #[cfg(target_os = "macos")]
+            project::project_action,
+            workspace_files::workspace_file,
             native::desktop_settings,
             native::sync_activity
         ])
@@ -180,6 +191,8 @@ pub fn run() {
                         guard.shutdown();
                     }
                 }
+                #[cfg(target_os = "macos")]
+                project::shutdown();
             }
             // macOS：窗口被隐藏（⌘W / 关窗）后再点 Dock 图标，系统只会激活应用，
             // 不会自己把窗口放出来。不处理这里，用户会觉得「点了 Dock 没反应」。

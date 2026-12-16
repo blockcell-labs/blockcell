@@ -468,6 +468,10 @@ function scoped(path: string, agent: string): string {
 interface CronReceipt { status?: string; job_id?: string; error?: string; enabled?: boolean }
 
 export const API = {
+  gitMessage: (agent: string, patch: string, route?: { provider: string; model: string }) =>
+    api<{ message?: string; error?: string }>(scoped('/v1/git/commit-message', agent), {
+      method: 'POST', body: { patch, ...route }, timeoutMs: 50000,
+    }),
   health: () => api<HealthResponse>('/v1/health', { timeoutMs: 3000 }),
   stats: () => api<StatsResponse>('/v1/stats'),
 
@@ -517,9 +521,16 @@ export const API = {
     api<WriteResult>(scoped(`/v1/memory/${encodeURIComponent(id)}`, agent), { method: 'DELETE' }),
 
   files: (path = '.', agent = 'default') => api<FilesResponse>(scoped(`/v1/files?path=${encodeURIComponent(path)}`, agent)),
-  fileContent: (path: string, agent = 'default') =>
+  preview: <T>(agent: string, body: unknown, signal: AbortSignal) =>
+    api<T>(scoped('/v1/files/preview', agent), { method: 'POST', body, signal, timeoutMs: 35000 }),
+  previewBytes: (agent: string, body: unknown, signal: AbortSignal) =>
+    request(scoped('/v1/files/preview', agent), { method: 'POST', body, signal, timeoutMs: 35000 }, async response => {
+      if (response.headers.get('Content-Type') !== 'application/octet-stream') throw new Error('文件响应格式不匹配');
+      return new Uint8Array(await response.arrayBuffer());
+    }),
+  fileContent: (path: string, agent = 'default', signal?: AbortSignal) =>
     api<{ path: string; encoding: string; content: string; mime_type: string }>(
-      scoped(`/v1/files/content?path=${encodeURIComponent(path)}`, agent), { timeoutMs: 15000 }),
+      scoped(`/v1/files/content?path=${encodeURIComponent(path)}`, agent), { timeoutMs: 15000, signal }),
   uploadFile: (path: string, content: string, agent: string, signal?: AbortSignal) =>
     api<{ status: string; path: string; error?: string }>(scoped('/v1/files/upload', agent), {
       method: 'POST',
@@ -573,6 +584,10 @@ export const API = {
   },
   reloadConfig: () => api<{ status: string }>('/v1/config/reload', { method: 'POST' }),
   providerPresets: () => api<ProviderPreset[]>('/v1/config/provider-presets'),
+  providerModels: (body: Omit<ProviderProbe, 'model'>, signal: AbortSignal) =>
+    api<{ models?: string[]; error?: string }>('/v1/config/provider-models', { method: 'POST', body, signal, timeoutMs: 18000 }),
+  poolStatus: (agent: string) => api<{ model_selection: boolean; selection_entries: { provider: string; model: string }[] }>(
+    scoped('/v1/pool/status', agent)),
   testProvider: (body: ProviderProbe) =>
     api<{ ok?: boolean; status?: string; message?: string; error?: string }>(
       '/v1/config/test-provider',

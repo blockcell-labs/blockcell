@@ -49,7 +49,7 @@ export function CommandPalette() {
       {
         id: 'a-insp',
         group: '操作',
-        icon: 'i-eye',
+        icon: 'i-sidebar',
         label: app.inspector ? '收起检查器' : '展开检查器',
         kbd: shortcuts.inspector.kbd,
         run: shortcuts.inspector.run,
@@ -79,6 +79,13 @@ export function CommandPalette() {
       },
     ];
 
+    const project = app.view === 'chat' && store.output.project;
+    if (project) for (const [action, label, kbd] of [['search', '项目快速打开', '⌘P'], ['terminal', '切换项目终端', '⌘`']] as const) {
+      actions.push({ id: `project-${action}`, group: '项目', icon: 'i-folder', label, kbd, run: () => {
+        if (store.output.project !== project) return;
+        project.command = action; store.setInspTab('project'); project.update();
+      } });
+    }
     const sessions: Entry[] = app.sessions.map((s) => ({
       id: `s-${s.id}`,
       group: '会话',
@@ -135,8 +142,9 @@ export function CommandPalette() {
         store.setPageQuery(file.name);
       },
     }));
-    return [...actions, ...pages, ...sections, ...agents, ...sessions, ...tasks, ...files];
-  }, [app.palette, help, app.config, app.agentId, app.files, app.sessions, app.tasks, app.theme, app.inspector, app.density]);
+    const available = actions.filter(action => action.id !== 'a-insp' || app.view === 'chat');
+    return [...available, ...pages, ...sections, ...agents, ...sessions, ...tasks, ...files];
+  }, [app.palette, help, app.config, app.agentId, app.files, app.sessions, app.tasks, app.theme, app.inspector, app.density, app.view]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();

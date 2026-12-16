@@ -69,18 +69,19 @@ export const protocols = { openai: 'OpenAI Chat', openai_responses: 'OpenAI Resp
 export const keyMask = '********';
 const defaults = ['agents', 'defaults'];
 
-export function effectiveModel(doc: ConfigDocument | null) {
+export function effectiveModel(doc: ConfigDocument | null, provider?: string) {
   const pool = configValue(doc, [...defaults, 'modelPool']);
   const entries = Array.isArray(pool) ? pool.flatMap((entry, index) =>
     isNode(entry) && typeof entry.model === 'string' ? [{ index, model: entry.model,
       provider: typeof entry.provider === 'string' ? entry.provider : '',
       priority: Number(entry.priority ?? 1), weight: Number(entry.weight ?? 1) }] : []) : [];
-  const primary = entries.sort((left, right) => left.priority - right.priority || right.weight - left.weight)[0];
+  const primary = entries.sort((left, right) => left.priority - right.priority || right.weight - left.weight)
+    .find(entry => provider === undefined || entry.provider === provider);
+  if (!primary && entries.length && provider) return { index: -1, provider, model: '' };
   return primary ?? { index: -1, model: configString(doc, [...defaults, 'model']), provider: configString(doc, [...defaults, 'provider']) };
 }
 
-export function editPrimary(doc: ConfigDocument, field: 'model' | 'provider', value: string): ConfigDocument {
-  const { index } = effectiveModel(doc);
+export function editPrimary(doc: ConfigDocument, field: 'model' | 'provider', value: string, index = effectiveModel(doc).index): ConfigDocument {
   if (index < 0) return withConfigValue(doc, [...defaults, field], field === 'provider' && !value ? null : value);
   const path = [...defaults, 'modelPool'];
   const pool = configValue(doc, path) as Node[];
@@ -96,9 +97,62 @@ export function maskProviderKeys(doc: ConfigDocument): ConfigDocument {
   return copy;
 }
 
+export function selectedModels(doc: ConfigDocument, provider: string): string[] {
+  const pool = configValue(doc, [...defaults, 'modelPool']);
+  const entries = Array.isArray(pool) && pool.length ? pool : [effectiveModel(doc)];
+  return [...new Set(entries.flatMap(entry => entry.provider === provider && entry.model?.trim() ? [String(entry.model)] : []))];
+}
+
+export function preferModel(doc: ConfigDocument, provider: string, value: string): ConfigDocument {
+  const model = value.trim();
+  const path = [...defaults, 'modelPool'];
+  const original = configValue(doc, path);
+  if (!Array.isArray(original) || !original.length) return editPrimary(doc, 'model', model);
+  const { index } = effectiveModel(doc, provider);
+  if (!model) return index < 0 ? doc : editPrimary(doc, 'model', '', index);
+  if (index < 0) return selectModels(doc, provider, [model]);
+  const pool = [...original];
+  const chosen = pool.findIndex(entry => entry.provider === provider && entry.model === model);
+  if (chosen === index) return doc;
+  const { priority, weight, ...previous } = pool[index];
+  const { priority: nextPriority, weight: nextWeight, ...preferred } = chosen >= 0 ? pool[chosen] : {
+    provider, model, priority: Math.min(4294967295, Math.max(...pool.map(entry => entry.priority ?? 1)) + 1), weight: 1,
+  };
+  pool[index] = { ...preferred, priority, weight };
+  pool[chosen < 0 ? pool.length : chosen] = { ...previous, priority: nextPriority, weight: nextWeight };
+  return withConfigValue(doc, path, pool);
+}
+
+export function selectModels(doc: ConfigDocument, provider: string, models: string[]): ConfigDocument {
+  const selected = new Set(models.map(model => model.trim()).filter(Boolean));
+  if (!provider || !selected.size) throw new Error('请至少选择一个模型');
+  const path = [...defaults, 'modelPool'];
+  const original = configValue(doc, path);
+  const pool: Node[] = Array.isArray(original) ? original : [];
+  const retained = pool.filter(entry => entry.provider !== provider || selected.has(String(entry.model)));
+  const existing = new Set(retained.filter(entry => entry.provider === provider).map(entry => entry.model));
+  let priority = retained.reduce((highest, entry) => Math.max(highest, Number(entry.priority ?? 1)), 0);
+  const primary = effectiveModel(doc);
+  let replacing = primary.provider === provider && !selected.has(primary.model) && !existing.size;
+  for (const model of selected) {
+    if (existing.has(model)) continue;
+    const rank = replacing ? Number(pool[primary.index]?.priority ?? 1) : Math.min(priority + 1, 4294967295);
+    replacing = false;
+    retained.push({ provider, model, priority: rank, weight: 1 });
+    priority = Math.max(priority, rank);
+  }
+  const next = withConfigValue(doc, path, retained);
+  if (pool.length) return next;
+  return withConfigValue(withConfigValue(next, [...defaults, 'model'], retained[0].model), [...defaults, 'provider'], provider);
+}
+
 export function providerProbe(doc: ConfigDocument, saved: ConfigDocument, target = effectiveModel(doc)): ProviderProbe {
   const { model, provider } = target;
   if (!model.trim()) throw new Error('请输入模型名称');
+  return { ...providerConnection(doc, saved, provider), model };
+}
+
+export function providerConnection(doc: ConfigDocument, saved: ConfigDocument, provider: string): Omit<ProviderProbe, 'model'> {
   if (!provider) throw new Error('请先选择供应商，再测试连接');
   const entry = configValue(doc, ['providers', provider]);
   if (!isNode(entry)) throw new Error('请选择或添加供应商');
@@ -122,11 +176,21 @@ export function providerProbe(doc: ConfigDocument, saved: ConfigDocument, target
   if (['', 'dummy', 'ollama'].includes(key.trim()) && protocol !== 'ollama' && !(local && protocol.startsWith('openai'))) {
     throw new Error('请输入该供应商的 API 密钥');
   }
-  return { provider, model, api_type: protocol, api_base: base, api_key: key,
+  return { provider, api_type: protocol, api_base: base, api_key: key,
     proxy: typeof entry.proxy === 'string' ? entry.proxy : undefined };
 }
 
 export function modelSaveError(doc: ConfigDocument, saved: ConfigDocument): string {
+  const pool = configValue(doc, [...defaults, 'modelPool']);
+  if (Array.isArray(pool) && JSON.stringify(pool) !== JSON.stringify(configValue(saved, [...defaults, 'modelPool']))) {
+    const routes = new Set<string>();
+    for (const entry of pool) {
+      if (!entry.model?.trim()) return `${entry.provider}：请输入模型名称`;
+      const route = JSON.stringify([entry.provider, entry.model.trim()]);
+      if (routes.has(route)) return `${entry.provider}：模型名称重复`;
+      routes.add(route);
+    }
+  }
   const target = effectiveModel(doc);
   const changed = JSON.stringify(target) !== JSON.stringify(effectiveModel(saved));
   if (changed && !target.model.trim()) return '请输入模型名称';

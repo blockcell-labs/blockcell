@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef } from 'react';
+import { approvalsOf } from '../lib/approval';
 import { Icon, type IconName } from '../components/icons';
 import { store, useApp } from '../lib/store';
 import type { TaskCard } from '../lib/fixtures';
@@ -41,13 +42,11 @@ export function Tray() {
 
     for (const [sessionId, list] of Object.entries(app.messages)) {
       for (const msg of list) {
-        if (!msg.approval || msg.approval.resolution) continue;
-        const approval = msg.approval;
-        out.push({
+        for (const approval of approvalsOf(msg).filter(entry => !entry.resolution)) out.push({
           id: `approval-${approval.requestId}`,
           kind: 'alert',
           icon: 'i-shield',
-          title: `${approval.tool} 等待授权`,
+          title: `${approval.title ?? approval.tool} 等待授权`,
           sub: approval.paths?.length
             ? `涉及 ${approval.paths.slice(0, 2).join('、')}`
             : approval.why.slice(0, 40),

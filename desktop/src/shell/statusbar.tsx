@@ -74,11 +74,6 @@ export function StatusBar() {
       <span className="spacer" />
 
       <span className="sb-item">{view?.label}</span>
-      <button className="sb-item click" aria-controls="tray-panel" aria-expanded={app.tray} onClick={() => store.setTray(!app.tray)}>
-        <Icon name="i-tray" />
-        托盘
-        {store.totalApprovals > 0 && <b style={{ color: 'var(--rust)' }}>{store.totalApprovals} 待处理</b>}
-      </button>
       <span className="sb-item">
         <b>{version ? `v${version}` : 'v—'}</b>
       </span>

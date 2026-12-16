@@ -82,7 +82,6 @@ export function TitleBar() {
           <Icon name={app.theme === 'dark' ? 'i-sun' : 'i-moon'} />
         </button>
 
-        <span className="avatar">BC</span>
       </div>
     </header>
   );

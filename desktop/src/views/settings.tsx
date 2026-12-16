@@ -1,8 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { Dropdown } from '../components/Dropdown';
+import { PageActions } from '../components/page-actions';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Icon } from '../components/icons';
 import { SettingRow as Row, Switch } from '../components/fields';
 import { Busy, LoadError, Skeleton } from '../components/ui';
-import { configBool, configNumber, configString, modelSaveError, withConfigValue } from '../lib/config';
+import { configBool, configNumber, configString, configValue, modelSaveError, withConfigValue } from '../lib/config';
 import { ModelSettings } from './model-settings';
 import { store, useApp } from '../lib/store';
 import { ChannelPanel, PersonaPanel, RawConfigModal } from './settings-panels';
@@ -16,37 +18,33 @@ const MISSING_FILE_POLICY: Record<string, string> = {
   ask: '先问我',
 };
 
+function RetainedPanel({ active, children }: { active: boolean; children: ReactNode }) {
+  const [visited, setVisited] = useState(active);
+  useEffect(() => { if (active) setVisited(true); }, [active]);
+  return active || visited ? <div hidden={!active}>{children}</div> : null;
+}
+
 export function SettingsView() {
   const app = useApp();
   const draft = app.configDraft;
-  const [advanced, setAdvanced] = useState(false);
+  const section = app.filters.settings ?? 'model';
+  const shared = ['model', 'perm', 'memory', 'advanced'].includes(section);
   const [rawOpen, setRawOpen] = useState(false);
 
   const dirty = draft !== null;
   const stale = dirty && draft._revision !== app.config?._revision;
   const saving = Boolean(app.pending['config:save']);
 
-  /**
-   * 左侧「设置分组」点了就滚到对应分组。
-   * 依赖 filterSeq 而不是选中值：同一个分组连点两次也要能再滚回来。
-   */
-  const section = app.filters.settings;
-  const lastSeq = useRef(0);
-  useEffect(() => {
-    if (!section || app.filterSeq === lastSeq.current) return;
-    lastSeq.current = app.filterSeq;
-    if (section === 'advanced') setAdvanced(true);
-    // 等高级项展开、布局稳定后再滚，否则滚到的是展开前的位置
-    const timer = window.setTimeout(() => {
-      // 不用 smooth：无头/低帧率环境下平滑滚动会被丢掉，这里要的是「一定到」
-      document.getElementById(`set-${section}`)?.scrollIntoView({ block: 'start' });
-    }, section === 'advanced' ? 80 : 0);
-    return () => window.clearTimeout(timer);
-  }, [section, app.filterSeq]);
+  const root = useRef<HTMLElement>(null);
+  useEffect(() => { root.current?.parentElement?.scrollTo(0, 0); }, [section]);
 
   const load = app.loads.config;
   const doc = draft ?? app.config;
-  const modelError = useMemo(() => draft && app.config ? modelSaveError(draft, app.config) : '', [draft, app.config]);
+  const budgetPath = ['agents', 'defaults', 'maxToolIterations'];
+  const maxIterations = configValue(doc, budgetPath);
+  const invalidBudget = maxIterations !== undefined && (typeof maxIterations !== 'number' || !Number.isInteger(maxIterations) || maxIterations < 1 || maxIterations > 0xffffffff);
+  const modelConfigError = useMemo(() => draft && app.config ? modelSaveError(draft, app.config) : '', [draft, app.config]);
+  const modelError = invalidBudget ? '工具调用次数上限必须是 1 至 4294967295 的整数' : modelConfigError;
 
   function patch(path: string[], value: unknown): void {
     if (!doc || saving || !app.live) return;
@@ -67,35 +65,23 @@ export function SettingsView() {
   const workspace = configString(doc, ['agents', 'defaults', 'workspace'], '—');
   const contextLimit = configNumber(doc, ['agents', 'defaults', 'maxContextTokens'], 0);
   const temperature = configNumber(doc, ['agents', 'defaults', 'temperature'], 0.7);
-  const maxIterations = configNumber(doc, ['agents', 'defaults', 'maxToolIterations'], 0);
-  const firstLoad = app.live && load.loading && doc === null;
+  const firstLoad = shared && app.live && load.loading && doc === null;
 
   return (
-    <section className="view">
-      <div className="view-head split settings-actions">
+    <section className="view settings-view" ref={root}>
+      {shared && <div className="view-head split settings-actions">
         <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-          <button className="btn" onClick={() => setAdvanced((v) => !v)}>
-            <Icon
-              name="i-chev-d"
-              style={{
-                width: 12,
-                height: 12,
-                verticalAlign: -2,
-                transform: advanced ? 'rotate(180deg)' : undefined,
-              }}
-            />
-            {advanced ? '收起高级项' : '展开高级项'}
-          </button>
+          <span className="hint">保存或还原会影响所有配置分组的草稿</span>
           {dirty && (
             <span className="pill wait" style={{ height: 19, fontSize: 9.5 }}>
               {stale ? '配置已更新，请先备份草稿再还原' : '有未保存的修改'}
             </span>
           )}
         </div>
-        <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+        <PageActions>
           {load.loading && doc && <Busy label="读取中" />}
-          <button className="btn" onClick={() => void store.reloadConfig()} disabled={!app.live || saving || load.loading}>
-            <Icon name="i-refresh" style={{ width: 12, height: 12, verticalAlign: -2 }} /> 重新读取
+          <button className="icon-btn" aria-label="重新读取" title="重新读取" onClick={() => void store.reloadConfig()} disabled={!app.live || saving || load.loading}>
+            <Icon name="i-refresh" style={{ width: 12, height: 12, verticalAlign: -2 }} />
           </button>
           <button
             className="btn"
@@ -112,16 +98,18 @@ export function SettingsView() {
           >
             {app.pending['config:save'] ? '保存中…' : '保存到 config.json5'}
           </button>
-        </div>
-      </div>
+        </PageActions>
+      </div>}
 
-      {!dirty && app.savedRevision && app.savedRevision === app.config?._revision && (
-        <div className="setup-guide" role="status">配置已保存。请重启网关使配置生效，重新读取不会重启服务。
+      {shared && !dirty && app.savedRevision && app.savedRevision === app.config?._revision && (
+        <div className="setup-guide" role="status">配置已保存。会话可选模型已更新，自动路由和其他设置需重启网关生效。
           <button className="btn" onClick={() => store.setView('chat')}>返回会话</button>
         </div>
       )}
-      {modelError && <div className="load-error" role="alert">{modelError}</div>}
-      {!app.live && (
+      {shared && modelError && <div className="load-error" role="alert">{modelError}
+        {section !== 'model' && <button className="btn" onClick={() => store.setFilter('settings', 'model')}>检查模型</button>}
+      </div>}
+      {shared && !app.live && (
         <div className="load-error" style={{ borderColor: 'var(--line-2)', background: 'var(--panel-2)' }}>
           <Icon name="i-shield" />
           <span className="le-txt">
@@ -130,7 +118,7 @@ export function SettingsView() {
         </div>
       )}
 
-      {app.live && load.error && (
+      {shared && app.live && load.error && (
         <LoadError
           message={`配置没读到：${load.error}`}
           retrying={load.loading}
@@ -141,21 +129,24 @@ export function SettingsView() {
       {firstLoad && (
         <div className="set-grid">
           <Skeleton rows={4} height={44} />
-          <Skeleton rows={4} height={44} />
-          <Skeleton rows={4} height={44} />
-          <Skeleton rows={4} height={44} />
         </div>
       )}
 
       {!firstLoad && (
         <div className="set-grid">
-          <div className="panel" id="set-model">
+          {section === 'model' && <div className="panel" id="set-model">
             <div className="panel-head">
               <b>模型</b>
-              <span>保存后重启网关生效</span>
+              <span>会话模型保存后立即可选</span>
             </div>
             <div className="panel-body" style={{ paddingTop: 2 }}>
               {doc && app.config && <ModelSettings doc={doc} saved={app.config} disabled={!app.live || saving || stale}
+                onApply={next => {
+                  store.setConfigDraft(next);
+                  if (!draft && app.config && !modelSaveError(next, app.config) && store.getSnapshot().configDraft === next) {
+                    void store.saveConfig(next);
+                  }
+                }}
                 onChange={next => store.setConfigDraft(next)} />}
               <Row
                 title="上下文上限"
@@ -191,18 +182,19 @@ export function SettingsView() {
                 }
               />
               <Row
-                title="最大工具轮次"
-                desc="单轮对话里最多调用多少次工具"
+                title="工具调用次数上限"
+                desc="每条消息所有工具合计可调用的次数"
                 right={
                   <input
                     className="set-input"
-                    value={String(maxIterations)}
+                    value={String(maxIterations ?? '')}
+                    aria-invalid={invalidBudget}
                     disabled={!doc}
                     inputMode="numeric"
                     onChange={(e) =>
                       patch(
-                        ['agents', 'defaults', 'maxToolIterations'],
-                        Number(e.target.value.replace(/[^\d]/g, '')) || 0,
+                        budgetPath,
+                        /^[1-9]\d{0,9}$/.test(e.target.value) ? Number(e.target.value) : e.target.value,
                       )
                     }
                   />
@@ -214,9 +206,9 @@ export function SettingsView() {
                 right={<span className="set-val">{workspace}</span>}
               />
             </div>
-          </div>
+          </div>}
 
-          <div className="panel" id="set-perm">
+          {section === 'perm' && <div className="panel" id="set-perm">
             <div className="panel-head">
               <b>权限与沙箱</b>
               <span>桌面只负责把确认送到你面前</span>
@@ -280,9 +272,9 @@ export function SettingsView() {
                 ) : <span className="set-val">{store.permissionLabel}</span>}
               />
             </div>
-          </div>
+          </div>}
 
-          <div className="panel" id="set-memory">
+          {section === 'memory' && <div className="panel" id="set-memory">
             <div className="panel-head">
               <b>进化与记忆</b>
               <span>网关自动改进的开关</span>
@@ -352,9 +344,9 @@ export function SettingsView() {
                 }
               />
             </div>
-          </div>
+          </div>}
 
-          <div className="panel" id="set-appearance">
+          {section === 'appearance' && <div className="panel" id="set-appearance">
             <div className="panel-head">
               <b>外观</b>
               <span>只影响这个桌面端</span>
@@ -423,15 +415,15 @@ export function SettingsView() {
                 </div>
               } />
             </div>
-          </div>
+          </div>}
 
-          <DesktopPanel />
-          <ChannelPanel />
-          <PersonaPanel />
+          {section === 'desktop' && <DesktopPanel />}
+          <RetainedPanel active={section === 'channel'}><ChannelPanel /></RetainedPanel>
+          <RetainedPanel active={section === 'persona'}><PersonaPanel /></RetainedPanel>
         </div>
       )}
 
-      {advanced && (
+      {!firstLoad && section === 'advanced' && (
         <div className="panel" id="set-advanced" style={{ marginTop: 10 }}>
           <div className="panel-head">
             <b>高级</b>
@@ -456,18 +448,8 @@ export function SettingsView() {
               title="日志级别"
               desc="排查问题时用 debug"
               right={
-                <select
-                  className="set-select"
-                  value={configString(doc, ['log', 'level'], 'info')}
-                  disabled={!doc}
-                  onChange={(e) => patch(['log', 'level'], e.target.value)}
-                >
-                  {['error', 'warn', 'info', 'debug', 'trace'].map((level) => (
-                    <option key={level} value={level}>
-                      {level}
-                    </option>
-                  ))}
-                </select>
+                <Dropdown variant="standard" label="日志级别" disabled={!doc} value={configString(doc, ['log', 'level'], 'info')}
+                  choose={value => patch(['log', 'level'], value)} items={['error', 'warn', 'info', 'debug', 'trace'].map(value => ({ value, label: value }))} />
               }
             />
             <Row

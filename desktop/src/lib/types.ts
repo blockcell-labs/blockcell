@@ -24,7 +24,10 @@ export type ThemeMode = 'dark' | 'light';
 export type Density = 'cozy' | 'compact';
 export type ConnState = 'connecting' | 'ready' | 'demo' | 'error';
 
+export interface CodeLocation { path: string; line: number; column?: number; message: string }
+
 export interface ToolCall {
+  callId?: string;
   id: string;
   name: string;
   /** 一行的参数摘要，如 query=TSLA 最新行情 */
@@ -33,6 +36,8 @@ export interface ToolCall {
   summary: string;
   status: 'run' | 'ok' | 'fail' | 'rejected' | 'cancelled' | 'unknown';
   changes?: { action: string; path: string }[];
+  locations?: CodeLocation[];
+  plan?: PlanStep[];
   environment?: string;
   duration?: string;
   /** 展开后的内容（JSON 或纯文本） */
@@ -46,14 +51,27 @@ export interface Approval {
   tool: string;
   why: string;
   command: string;
-  /** 网关 `confirm_request` 带的受影响路径（真实事件里没有 command，只有 paths） */
+  title?: string;
+  program?: string;
+  testTarget?: string;
+  details?: string[];
+  elevated?: boolean;
   paths?: string[];
   scope: string[];
   hint: string;
-  resolution?: ApprovalResolution;
+  resolution?: ApprovalResolution | 'expired';
+}
+
+export interface WorkActivity {
+  id: string;
+  tool: 'write_file' | 'edit_file';
+  filename?: string;
+  lines: string[];
+  count: number;
 }
 
 export interface PlanStep {
+  status?: 'pending' | 'in_progress' | 'completed';
   n: string;
   title: string;
   desc: string;
@@ -67,6 +85,7 @@ export interface ArtifactRef {
 }
 
 export interface ChatMessage {
+  projectTurn?: string;
   refs?: ContextRef[];
   id: string;
   role: 'user' | 'assistant';
@@ -76,9 +95,14 @@ export interface ChatMessage {
   plan?: PlanStep[];
   tools?: ToolCall[];
   approval?: Approval;
+  approvalHistory?: Approval[];
+  activities?: WorkActivity[];
+  drafts?: ArtifactDraft[];
+  startedAt?: number;
   artifact?: ArtifactRef;
   /** 被用户停止 */
   stopped?: boolean;
+  incomplete?: boolean;
   /** 仍在流式输出 */
   streaming?: boolean;
   /** 失败后的恢复提示 */
@@ -87,6 +111,7 @@ export interface ChatMessage {
 
 export interface SessionSummary {
   id: string;
+  updatedAt?: number;
   title: string;
   preview: string;
   time: string;
@@ -115,23 +140,34 @@ export interface ContextRef {
   icon: string;
 }
 
+export interface ArtifactDraft {
+  id: string;
+  path: string;
+  text: string;
+  seq: number;
+  status: 'writing' | 'ready' | 'failed';
+  callId?: string;
+  truncated?: boolean;
+}
+
+export type DraftEvent = { id: string; chatId: string } & (
+  | { type: 'artifact_start'; path: string }
+  | { type: 'artifact_delta'; seq: number; delta: string }
+  | { type: 'artifact_ready'; callId?: string; seq?: number; truncated: boolean }
+  | { type: 'artifact_cancelled' }
+);
+
 export type GatewayEvent = { agentId?: string } & (
+  | DraftEvent
   | { type: 'permission_state'; chatId: string; changeId: string; mode?: string; error?: string; approved: string[] }
   | { type: 'token'; chatId: string; delta: string }
   /** content 是网关给的整段最终文本（斜杠命令只有这个，没有 token 流） */
   | { type: 'message_done'; chatId: string; meta?: string; content?: string }
   | { type: 'error'; chatId: string; message: string }
-  | {
-      type: 'confirm_request';
-      chatId: string;
-      requestId: string;
-      tool: string;
-      why: string;
-      command: string;
-      paths: string[];
-      scope: string[];
-      hint: string;
-    }
+  | ({ type: 'confirm_request'; chatId: string } & Approval)
+  | { type: 'confirm_expired'; chatId: string; requestId: string }
+  | { type: 'activity_start' | 'activity_update'; chatId: string; activity: WorkActivity }
+  | { type: 'activity_end'; chatId: string; id: string }
   | { type: 'session_bound'; clientChatId: string; chatId: string }
   | { type: 'agent_stage'; chatId: string; taskId?: string; stage: string; percent: number }
   | { type: 'agent_progress'; chatId: string; taskId: string; totalTokens: number; totalTools: number }
@@ -150,7 +186,11 @@ export type GatewayEvent = { agentId?: string } & (
     }
 );
 
+export interface ModelSelection { provider: string; model: string }
+
 export interface ChatRequest {
+  projectTicket?: string;
+  modelSelection?: ModelSelection;
   chatId: string;
   content: string;
   agentId?: string;

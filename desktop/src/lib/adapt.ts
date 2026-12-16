@@ -1,3 +1,4 @@
+import { category } from '../features/preview/registry';
 /**
  * 网关原始响应 → 视图行。
  *
@@ -169,32 +170,10 @@ export function toMemoryGroups(entries: MemoryEntry[]): MemoryGroup[] {
   return groups;
 }
 
-const FILE_TYPE: Record<string, FileRow['type']> = {
-  doc: 'doc',
-  docx: 'doc',
-  md: 'doc',
-  pdf: 'doc',
-  txt: 'doc',
-  xls: 'sheet',
-  xlsx: 'sheet',
-  csv: 'sheet',
-  ts: 'code',
-  tsx: 'code',
-  js: 'code',
-  py: 'code',
-  rs: 'code',
-  sh: 'code',
-  json: 'code',
-  yaml: 'code',
-  yml: 'code',
-  toml: 'code',
-};
-
 export function toFileRow(entry: FileEntry): FileRow {
-  const ext = entry.name.includes('.') ? entry.name.split('.').pop()!.toLowerCase() : '';
   return {
     name: entry.name,
-    type: entry.is_dir ? 'dir' : (FILE_TYPE[ext] ?? 'other'),
+    type: entry.is_dir ? 'dir' : category(entry.name),
     // 目录没有大小，写 '—'：写「目录」会和左边的「类型」列重复
     size: entry.is_dir ? '—' : formatBytes(entry.size),
     source: entry.path,

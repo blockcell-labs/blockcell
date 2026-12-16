@@ -1,8 +1,13 @@
-import { useMemo, useRef, useState } from 'react';
+import { Dropdown } from '../components/Dropdown';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { ActionMenu, PageActions, RefreshAction } from '../components/page-actions';
+import { finder, folderLabel, workspaceFile } from '../lib/native-files';
+import { isTauri } from '../lib/tauri';
 import { Icon, type IconName } from '../components/icons';
-import { Busy, Empty, LoadError, Modal, SkeletonRows } from '../components/ui';
+import { Busy, Empty, LoadError, SkeletonRows } from '../components/ui';
 import { store, useApp } from '../lib/store';
-import { copyText } from '../lib/clipboard';
+import { Viewer } from '../features/preview/Viewer';
+import { fileSource, useBlob, useResource } from '../features/preview/source';
 import { formatBytes } from '../lib/format';
 import type { FileRow } from '../lib/fixtures';
 
@@ -16,7 +21,7 @@ const TYPE_ICON: Record<string, IconName> = {
 const TYPE_LABEL: Record<string, string> = {
   doc: '文档',
   sheet: '表格',
-  code: '脚本',
+  code: '代码', image: '图片', archive: '压缩包', media: '影音',
   dir: '目录',
   other: '其它',
 };
@@ -26,12 +31,32 @@ const FILTERS = [
   { id: 'dir', label: '目录' },
   { id: 'doc', label: '文档' },
   { id: 'sheet', label: '表格' },
-  { id: 'code', label: '脚本' },
+  { id: 'code', label: '代码' },
+  { id: 'image', label: '图片' },
+  { id: 'archive', label: '压缩包' },
+  { id: 'media', label: '影音' },
 ] as const;
 
-const PREVIEWABLE = /\.(txt|md|log|csv|jsonl?|yaml|yml|toml|xml|html|css|jsx?|tsx?|py|rs|sh|rhai|png|jpe?g|gif|webp|bmp)$/i;
+function Thumbnail({ file, agent }: { file: FileRow; agent: string }) {
+  const target = useRef<HTMLSpanElement>(null);
+  const [visible, setVisible] = useState(false);
+  useEffect(() => {
+    const observer = new IntersectionObserver(([entry]) => setVisible(entry.isIntersecting));
+    observer.observe(target.current!);
+    return () => observer.disconnect();
+  }, []);
+  const { value } = useResource(async signal => {
+    if (visible && file.path && file.type === 'image') return fileSource({ agent, path: file.path }, signal).thumbnail();
+  }, [visible, agent, file.path, file.time]);
+  const url = useBlob(value);
+  return <span className="file-thumb" ref={target}>{url && value ? <img alt="" src={url} /> : <Icon name={TYPE_ICON[file.type] ?? 'i-file'} />}</span>;
+}
 
-export function FilesView() {
+export default function FilesView() {
+  const [grid, setGrid] = useState(false);
+  const [expanded, expand] = useState(false);
+  const [width, resize] = useState(() => Number(localStorage.getItem('files.preview.width')) || 52);
+  const split = useRef<HTMLDivElement>(null);
   const app = useApp();
   const filter = app.filters.files ?? 'all';
   const setFilter = (value: string) => store.setFilter('files', value);
@@ -65,7 +90,28 @@ export function FilesView() {
     left.name.localeCompare(right.name, 'zh-CN', { numeric: true }));
   const crumbs = crumbsOf(app.filePath);
   const preview = app.filePreview;
-  const totalSize = app.files.reduce((n, f) => n + sizeOf(f), 0);
+  const current = preview && list.find(item => item.path === preview.path);
+  useEffect(() => {
+    if (!current) { expand(false); return; }
+    function onKey(event: KeyboardEvent) {
+      if (event.defaultPrevented || event.isComposing || event.ctrlKey || event.metaKey || event.altKey || document.querySelector('[aria-modal=true],.tray,[role=menu]') ||
+          (event.target as HTMLElement)?.closest('input,textarea,select,video,audio,[contenteditable=true]')) return;
+      if (event.key === 'Escape') {
+        if (expanded) expand(false); else store.closePreview();
+      } else if (event.code === 'Space' && (!(event.target as HTMLElement)?.closest('button') || (event.target as HTMLElement)?.closest('.fname'))) {
+        expand(!expanded);
+      } else if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
+        const eligible = list.filter(item => item.path && !item.isDir);
+        const next = eligible[eligible.findIndex(item => item.path === preview?.path) + (event.key === 'ArrowDown' ? 1 : -1)];
+        if (next?.path) store.openFile(next.path);
+      } else return;
+      event.preventDefault();
+    }
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [current, list, expanded, preview]);
+  const totalSize = list.reduce((total, file) => total + (file.bytes ?? sizeOf(file)), 0);
+  const directory = app.filePath === '.' ? '工作区' : `工作区/${app.filePath}`;
 
   async function open(file: FileRow): Promise<void> {
     if (file.isDir) {
@@ -73,12 +119,11 @@ export function FilesView() {
       return;
     }
     if (!file.path) return;
-    if (PREVIEWABLE.test(file.name) && (file.bytes ?? 0) <= 10 * 1024 * 1024) await store.openFile(file.path);
-    else store.toast('此文件较大或格式不支持预览，请使用右侧下载按钮');
+    store.openFile(file.path);
   }
 
   return (
-    <section className="view">
+    <section className="view files-view">
       <div className="view-head split">
         <div className="seg">
           {FILTERS.map((f) => (
@@ -89,16 +134,25 @@ export function FilesView() {
         </div>
         <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
           {load.loading && app.files.length > 0 && <Busy label="读取中" />}
-          <select className="set-select" aria-label="文件排序" value={order} onChange={event => setOrder(event.target.value)}>
-            <option value="default">默认顺序</option><option value="name">按名称</option><option value="size">大文件优先</option>
-          </select>
-          <button className="btn" onClick={() => store.refresh('files')} disabled={load.loading}>
-            <Icon name="i-refresh" style={{ width: 12, height: 12, verticalAlign: -2 }} /> 刷新
-          </button>
-          <button className="btn" onClick={() => inputRef.current?.click()} disabled={!app.live || uploading}>
+          <Dropdown variant="standard" label="文件排序" value={order} choose={setOrder} items={[
+            { value: 'default', label: '默认顺序' }, { value: 'name', label: '按名称' }, { value: 'size', label: '大文件优先' },
+          ]} />
+        </div>
+        <PageActions>
+          {isTauri() && <button className="icon-btn" title={folderLabel} aria-label={folderLabel}
+            onClick={() => void workspaceFile(app.agentId, app.filePath, 'open_directory')}><Icon name="i-folder" /></button>}
+          <RefreshAction loading={load.loading} refresh={() => store.refresh('files')} />
+          <button className="btn primary" title={`上传到${directory}`} onClick={() => inputRef.current?.click()} disabled={!app.live || uploading}>
             <Icon name="i-plus" style={{ width: 12, height: 12, verticalAlign: -2 }} />
             {uploading ? '上传中…' : '上传文件'}
           </button>
+          <ActionMenu label="目录操作">
+            <button role="menuitem" onClick={() => void workspaceFile(app.agentId, app.filePath, 'copy_path')}>复制当前目录路径</button>
+            <button role="menuitem" disabled={app.filePath === '.'} onClick={() => void store.openDir('.')}>返回工作区根目录</button>
+            <button role="menuitemcheckbox" aria-checked={showHidden} onClick={() => setShowHidden(value => !value)}>
+              {showHidden && <Icon name="i-check" />}显示隐藏文件{hiddenCount ? `（${hiddenCount}）` : ''}
+            </button>
+          </ActionMenu>
           <input
             ref={inputRef}
             type="file"
@@ -109,10 +163,11 @@ export function FilesView() {
               if (file) void store.uploadFile(file);
             }}
           />
-        </div>
+        </PageActions>
       </div>
 
       <div className="files-bar">
+        <button className="btn" aria-pressed={grid} onClick={() => setGrid(!grid)}>{grid ? '列表' : '网格'}</button>
         <span className="crumb">
           <button className="crumb-root" onClick={() => void store.openDir('.')}>
             <Icon name="i-folder" />
@@ -128,20 +183,11 @@ export function FilesView() {
           ))}
         </span>
         <span className="pill idle" style={{ height: 18, fontSize: 9.5 }}>
-          {app.files.length} 项
+          {list.length} 项
         </span>
         <span className="pill idle" style={{ height: 18, fontSize: 9.5 }}>
           {formatBytes(totalSize)}
         </span>
-        <button
-          className={`btn ghost${showHidden ? ' on' : ''}`}
-          style={{ height: 22, fontSize: 10.5 }}
-          title={hiddenCount > 0 ? `还有 ${hiddenCount} 个点文件被藏起来` : '这个目录没有点文件'}
-          onClick={() => setShowHidden((v) => !v)}
-        >
-          <Icon name="i-eye" style={{ width: 11, height: 11, verticalAlign: -1 }} />
-          {showHidden ? '隐藏点文件' : `显示点文件${hiddenCount > 0 ? `（${hiddenCount}）` : ''}`}
-        </button>
       </div>
 
       {app.live && load.error && (
@@ -152,6 +198,8 @@ export function FilesView() {
         />
       )}
 
+      <div className={`file-split ${current ? 'selected' : ''} ${expanded ? 'expanded' : ''}`} ref={split}>
+      <div className={`file-list ${grid ? 'file-grid' : ''}`}>
       {firstLoad ? (
         <div className="panel">
           <div className="panel-body" style={{ padding: 0 }}>
@@ -172,15 +220,14 @@ export function FilesView() {
           </thead>
           <tbody>
             {list.map((file) => {
-              const opening = app.pending[`file:open:${file.path}`];
               const downloading = app.pending[`file:download:${file.path}`];
               return (
-                <tr key={file.path ?? file.name}>
+                <tr key={file.path ?? file.name} aria-selected={!!current && file.path === current.path}>
                   <td>
-                    <button className="fname" onClick={() => void open(file)}>
-                      <Icon name={TYPE_ICON[file.type] ?? 'i-file'} />
+                    <button className="fname" title={file.name} onClick={() => void open(file)} onDoubleClick={() => { if (!file.isDir) expand(true); }}>
+                      {grid ? <Thumbnail file={file} agent={app.agentId} /> :
+                      <Icon name={TYPE_ICON[file.type] ?? 'i-file'} />}
                       <b>{file.name}</b>
-                      {opening && <i className="spin" />}
                     </button>
                   </td>
                   <td>
@@ -193,32 +240,15 @@ export function FilesView() {
                   <td className="fsize">{file.time}</td>
                   <td>
                     <span className="f-act">
-                      <button
-                        className="icon-btn"
-                        title="复制路径"
-                        onClick={() => void copyText(file.path ?? file.name, '路径')}
-                      >
-                        <Icon name="i-clip" />
-                      </button>
-                      {!file.isDir && (
-                        <button
-                          className="icon-btn"
-                          title="下载"
-                          disabled={downloading}
-                          onClick={() => file.path && void store.downloadFile(file.path)}
-                        >
-                          <Icon name={downloading ? 'i-refresh' : 'i-ext'} />
-                        </button>
-                      )}
-                      {file.isDir && (
-                        <button
-                          className="icon-btn"
-                          title="进入目录"
-                          onClick={() => file.path && void store.openDir(file.path)}
-                        >
-                          <Icon name="i-chev-r" />
-                        </button>
-                      )}
+                      <ActionMenu label={`文件操作：${file.name}`}>
+                        <button role="menuitem" onClick={() => void open(file)}>{file.isDir ? '进入目录' : '预览'}</button>
+                        {!file.isDir && <button role="menuitem" onClick={() => store.attachFile(file)}>添加到对话</button>}
+                        {isTauri() && file.path && <button role="menuitem" onClick={() => void workspaceFile(app.agentId,
+                          file.path!, file.isDir ? 'open_directory' : 'reveal_file')}>{file.isDir ? folderLabel : `在 ${finder} 中显示`}</button>}
+                        <button role="menuitem" onClick={() => void workspaceFile(app.agentId, file.path ?? file.name, 'copy_path')}>复制路径</button>
+                        {!file.isDir && <button role="menuitem" disabled={!file.path || downloading}
+                          onClick={() => file.path && void store.downloadFile(file.path)}>下载</button>}
+                      </ActionMenu>
                     </span>
                   </td>
                 </tr>
@@ -247,7 +277,7 @@ export function FilesView() {
             filter !== 'all'
               ? '切到「全部」看看其它类型。'
               : hiddenCount > 0
-                ? '点右上「显示点文件」就能看到 .DS_Store、.system_events.json 这些。'
+                ? '可在右上角目录操作中选择「显示隐藏文件」。'
                 : '智能体的产出默认写在工作区里；也可以直接把文件拖进输入框作为上下文。'
           }
           action={
@@ -257,7 +287,7 @@ export function FilesView() {
               </button>
             ) : hiddenCount > 0 ? (
               <button className="btn" onClick={() => setShowHidden(true)}>
-                显示点文件
+                显示隐藏文件
               </button>
             ) : (
               <button className="btn" disabled={!app.live || uploading} onClick={() => inputRef.current?.click()}>
@@ -270,35 +300,29 @@ export function FilesView() {
 
       <div className="dropzone">
         <Icon name="i-clip" />
-        上传到当前智能体工作区，单文件不超过 10 MiB，不覆盖同名文件。聊天附件在发送时上传。
+        上传到{directory}，单文件不超过 10 MiB，不覆盖同名文件。
       </div>
 
-      {preview && (
-        <Modal
-          title={preview.name}
-          sub={preview.path}
-          onClose={() => store.closePreview()}
-          width={720}
-          footer={
-            <>
-              <span className="spacer" />
-              {preview.text !== undefined && <button className="btn" onClick={() => void copyText(preview.text ?? '', '正文')}>复制正文</button>}
-              <button className="btn" onClick={() => void copyText(preview.path, '路径')}>
-                复制路径
-              </button>
-              <button className="btn primary" onClick={() => void store.downloadFile(preview.path)}>
-                下载
-              </button>
-              <button className="btn" onClick={() => store.closePreview()}>
-                关闭
-              </button>
-            </>
-          }
-        >
-          {preview.image ? <img className="file-image" alt={preview.name} src={preview.image} />
-            : <pre className="file-pre">{preview.text}</pre>}
-        </Modal>
-      )}
+      </div>
+      {current && preview && <>
+        <div className="file-divider" role="separator" aria-label="预览宽度" aria-orientation="vertical"
+          onPointerDown={event => event.currentTarget.setPointerCapture(event.pointerId)}
+          onPointerMove={event => {
+            if (!event.currentTarget.hasPointerCapture(event.pointerId)) return;
+            const rect = split.current!.getBoundingClientRect();
+            resize(Math.max(35, Math.min(75, 100 * (rect.right - event.clientX) / rect.width)));
+          }} onPointerUp={() => localStorage.setItem('files.preview.width', String(width))} />
+        <aside className="file-viewer" aria-label="文件预览" style={{ width: `${width}%` }}>
+          <div className="pv-tools"><b title={preview.path}>{preview.name}</b>
+            <button onClick={() => store.attachFile(current)}>添加到对话</button>
+            <button className="icon-btn" aria-label={expanded ? '还原' : '放大'} onClick={() => expand(!expanded)}><Icon name={expanded ? 'i-restore' : 'i-expand'} /></button>
+            <button className="icon-btn" aria-label="关闭预览" onClick={() => store.closePreview()}><Icon name="i-x" /></button>
+          </div>
+          <Viewer key={preview.path} file={{ ...preview, revision: `${current.time}:${current.bytes}` }} agent={app.agentId}
+            files={visible.flatMap(item => item.path && !item.isDir ? [{ path: item.path, revision: `${item.time}:${item.bytes}` }] : [])} />
+        </aside>
+      </>}
+      </div>
     </section>
   );
 }

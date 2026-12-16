@@ -3,7 +3,10 @@ import { store } from '../lib/store';
 import { NAV } from '../lib/nav';
 
 function focusSearch() {
-  if (store.narrowWindow) store.setInspector(false);
+  const toggle = document.querySelector<HTMLButtonElement>('.session-toggle');
+  if (toggle) {
+    if (toggle.getAttribute('aria-expanded') !== 'true') toggle.click();
+  } else if (store.narrowWindow) store.setInspector(false);
   requestAnimationFrame(() => {
     const search = document.querySelector<HTMLInputElement>('.pane [data-page-search], #listSearch');
     search?.focus();

@@ -12,7 +12,7 @@
   "app": {
     "withGlobalTauri": false,
     "security": {
-      "csp": "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; connect-src 'self' ws://127.0.0.1:* http://127.0.0.1:*"
+      "csp": "default-src 'self'; frame-src 'self' about: http://127.0.0.1:*; script-src 'self' blob: 'sha256-EHR9AqsNnmvz2pHdDOqmGZ+9mq8CJaUEM/eaCb7R7Rc='; worker-src 'self' blob:; media-src 'self' blob:; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; connect-src 'self' ws://127.0.0.1:* http://127.0.0.1:*"
     }
   },
   "bundle": {

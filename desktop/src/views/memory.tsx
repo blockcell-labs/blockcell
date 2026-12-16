@@ -1,3 +1,5 @@
+import { Dropdown } from '../components/Dropdown';
+import { PageActions, RefreshAction } from '../components/page-actions';
 import { useState } from 'react';
 import { Icon } from '../components/icons';
 import { Busy, Empty, LoadError, Modal, Skeleton } from '../components/ui';
@@ -59,26 +61,13 @@ export function MemoryView() {
 
   return (
     <section className="view">
-      <div className="view-head">
-        <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-          {load.loading && <Busy label="检索中" />}
-          <button className="btn" onClick={() => store.refresh('memory')} disabled={load.loading}>
-            <Icon name="i-refresh" style={{ width: 12, height: 12, verticalAlign: -2 }} /> 刷新
-          </button>
-          <button
-            className="btn"
-            onClick={clearSearch}
-            disabled={!query && scope === 'all'}
-          >
-            清空检索
-          </button>
-        </div>
-        <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-          <button className="btn primary" onClick={() => setCreating(true)} disabled={!app.live}>
-            <Icon name="i-plus" style={{ width: 12, height: 12, verticalAlign: -2 }} /> 记一条
-          </button>
-        </div>
-      </div>
+      <PageActions>
+        {load.loading && <Busy label="检索中" />}
+        <RefreshAction loading={load.loading} refresh={() => store.refresh('memory')} />
+        <button className="btn primary" onClick={() => setCreating(true)} disabled={!app.live}>
+          <Icon name="i-plus" style={{ width: 12, height: 12, verticalAlign: -2 }} /> 记一条
+        </button>
+      </PageActions>
 
       <div className="grid-4">
         {cards.map(([label, value, unit]) => (
@@ -102,10 +91,11 @@ export function MemoryView() {
         </div>
       )}
 
-      <label className="mem-search" style={{ marginTop: 12 }}>
+      <div className="mem-search" style={{ marginTop: 12 }}>
         <Icon name="i-search" />
         <input
           data-page-search
+          aria-label="检索记忆"
           value={query}
           placeholder="语义检索，例如「构建门禁」「配色习惯」…（回车立即检索）"
           onChange={(e) => store.setMemoryQuery(e.target.value)}
@@ -118,7 +108,8 @@ export function MemoryView() {
         />
         {query && <span className="mem-hit">{total} 条命中</span>}
         <span className="kbd">⏎</span>
-      </label>
+        {(query || scope !== 'all') && <button className="btn ghost" onClick={clearSearch}>清空检索</button>}
+      </div>
 
       {app.live && load.error && (
         <LoadError
@@ -279,23 +270,13 @@ function CreateMemoryModal({ onClose }: { onClose: () => void }) {
       <div className="field-row">
         <div className="field">
           <label>类型</label>
-          <select value={type} onChange={(e) => setType(e.target.value)}>
-            {TYPES.map(([id, label]) => (
-              <option key={id} value={id}>
-                {label}（{id}）
-              </option>
-            ))}
-          </select>
+          <Dropdown variant="standard" label="记忆类型" value={type} choose={setType}
+            items={TYPES.map(([value, label]) => ({ value, label: `${label}（${value}）` }))} />
         </div>
         <div className="field">
           <label>重要度</label>
-          <select value={importance} onChange={(e) => setImportance(e.target.value)}>
-            {IMPORTANCE.map(([value, label]) => (
-              <option key={value} value={value}>
-                {label}（{value}）
-              </option>
-            ))}
-          </select>
+          <Dropdown variant="standard" label="重要度" value={importance} choose={setImportance}
+            items={IMPORTANCE.map(([value, label]) => ({ value, label: `${label}（${value}）` }))} />
         </div>
       </div>
       <div className="field">
