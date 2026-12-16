@@ -6,6 +6,42 @@ use rand::Rng;
 /// 上界必须确定：provider 彻底不可用时，重试次数不能无限增长。
 const TRANSPORT_EXTRA_ATTEMPTS: u32 = 3;
 
+struct StreamDraft {
+    store: SessionStoreHandle,
+    key: String,
+    turn: Option<String>,
+    text: String,
+    saved: usize,
+    last_write: std::time::Instant,
+}
+
+impl StreamDraft {
+    fn push(&mut self, delta: &str) {
+        self.text.push_str(delta);
+        if self.last_write.elapsed() >= std::time::Duration::from_secs(3) {
+            self.flush();
+        }
+    }
+
+    fn flush(&mut self) {
+        let Some(turn) = &self.turn else { return };
+        if self.saved == self.text.len() {
+            return;
+        }
+        self.last_write = std::time::Instant::now();
+        match self.store.update_reply_draft(&self.key, turn, &self.text) {
+            Ok(()) => self.saved = self.text.len(),
+            Err(error) => warn!(%error, "Could not checkpoint streamed reply"),
+        }
+    }
+}
+
+impl Drop for StreamDraft {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
 // Runtime policy comes from config; the previous values remain its defaults.
 fn retry_delay_ms(
     attempt: u32,
@@ -45,6 +81,24 @@ fn is_transport_failure(error: &blockcell_core::Error) -> bool {
         blockcell_core::Error::ProviderFailure(failure)
             if failure.code.as_deref() == Some("transport")
     )
+}
+
+pub(crate) fn service_retry_delay_ms(error: &blockcell_core::Error) -> Option<u64> {
+    if error.provider_failure_kind() != FailureKind::ProviderUnavailable {
+        return None;
+    }
+    match error {
+        blockcell_core::Error::ProviderFailure(failure)
+            if failure.status == Some(503) && failure.code.as_deref() != Some("content_filter") => {
+        }
+        blockcell_core::Error::Provider(message)
+            if message
+                .split_whitespace()
+                .next()
+                .is_some_and(|status| status.eq_ignore_ascii_case("HTTP_STATUS=503")) => {}
+        _ => return None,
+    }
+    retry_after_delay_ms(error)
 }
 
 fn retry_after_delay_ms(error: &blockcell_core::Error) -> Option<u64> {
@@ -106,6 +160,10 @@ impl AgentRuntime {
         saw_rate_limit_this_turn: &mut bool,
         requests_sent: &mut u32,
     ) -> std::result::Result<(LLMResponse, ServedBy), blockcell_core::Error> {
+        let selection = msg
+            .metadata
+            .get("model_selection")
+            .filter(|_| msg.channel == "ws");
         let retry_policy = self.config.agents.defaults.llm_retry_policy.clone();
         let request_started = std::time::Instant::now();
         let remaining_deadline = || {
@@ -114,8 +172,6 @@ impl AgentRuntime {
             })
         };
         let max_retries = self.config.agents.defaults.llm_max_retries;
-        // 限流放宽尝试次数：免费网关的 429 是"等一会儿就好"，不该按普通瞬时错误的
-        // 次数上限直接判死。非限流失败仍然只走 `llmMaxRetries`。
         let max_attempts = max_retries.max(retry_policy.rate_limit_max_retries);
         let base_delay_ms = self.config.agents.defaults.llm_retry_delay_ms;
         let mut last_error = None;
@@ -141,12 +197,16 @@ impl AgentRuntime {
             .unwrap_or_else(|| "default".to_string());
 
         for attempt in 0..=max_attempts {
-            // 只有限流与连接层失败允许超过常规次数上限；其余失败按原策略及时收手。
-            // 连接层失败额外给 `TRANSPORT_EXTRA_ATTEMPTS` 次，避免 provider 短暂抖动
-            // 直接判死，同时给「重试到底」设一个确定上界。
             let transport_failure = last_error.as_ref().is_some_and(is_transport_failure);
+            let scheduled_recovery = max_retries > 0
+                && last_error
+                    .as_ref()
+                    .and_then(service_retry_delay_ms)
+                    .is_some();
             let may_exceed_base = matches!(last_failure, Some(FailureKind::RateLimited))
-                || (transport_failure && attempt <= max_retries + TRANSPORT_EXTRA_ATTEMPTS);
+                || (scheduled_recovery && attempt == max_retries.saturating_add(1))
+                || (transport_failure
+                    && attempt <= max_retries.saturating_add(TRANSPORT_EXTRA_ATTEMPTS));
             if attempt > max_retries && !may_exceed_base {
                 break;
             }
@@ -156,7 +216,7 @@ impl AgentRuntime {
                 // 更长的总等待窗口；无 Retry-After 时单次指数退避最多 30s。
                 // 连接层失败沿用限流档位：单次尝试本身可能耗时数十秒，60s 预算不够。
                 let rate_limited = matches!(last_failure, Some(FailureKind::RateLimited));
-                let slow_recovery = rate_limited || transport_failure;
+                let slow_recovery = rate_limited || transport_failure || scheduled_recovery;
                 let total_cap_ms = if slow_recovery {
                     retry_policy.rate_limit_backoff_ms
                 } else {
@@ -195,7 +255,11 @@ impl AgentRuntime {
                     ?iteration,
                     "Retrying LLM call after transient error"
                 );
-                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                tokio::select! {
+                    biased;
+                    _ = self.abort_token.cancelled() => return Err(blockcell_core::Error::Other("Model retry cancelled".into())),
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => {}
+                }
             }
             let mut excluded_provider_indices = Vec::new();
 
@@ -205,27 +269,39 @@ impl AgentRuntime {
                         "LLM request deadline exhausted".into(),
                     ));
                 }
-                let provider_candidate = self
-                    .provider_pool
-                    .acquire_with_strategy_excluding(
-                        self.config.agents.defaults.routing_strategy,
-                        &routing_context,
+                let provider_candidate = if let Some(route) = selection {
+                    self.provider_pool.acquire_matching(
+                        Some(route["provider"].as_str().unwrap_or_default()),
+                        route["model"].as_str().unwrap_or_default(),
                         &excluded_provider_indices,
                     )
-                    .or_else(|| {
-                        (attempt > 0 && excluded_provider_indices.is_empty())
-                            .then(|| {
-                                self.provider_pool.acquire_probe_excluding(
-                                    self.config.agents.defaults.routing_strategy,
-                                    &routing_context,
-                                    &excluded_provider_indices,
-                                )
-                            })
-                            .flatten()
-                    });
+                } else {
+                    self.provider_pool
+                        .acquire_with_strategy_excluding(
+                            self.config.agents.defaults.routing_strategy,
+                            &routing_context,
+                            &excluded_provider_indices,
+                        )
+                        .or_else(|| {
+                            (attempt > 0 && excluded_provider_indices.is_empty())
+                                .then(|| {
+                                    self.provider_pool.acquire_probe_excluding(
+                                        self.config.agents.defaults.routing_strategy,
+                                        &routing_context,
+                                        &excluded_provider_indices,
+                                    )
+                                })
+                                .flatten()
+                        })
+                };
                 let (pool_idx, provider) = match provider_candidate {
                     Some(p) => p,
                     None => {
+                        if selection.is_some() && last_error.is_none() {
+                            return Err(blockcell_core::Error::Config(
+                                "所选模型不可用，请选择其他模型或切回自动路由".into(),
+                            ));
+                        }
                         if last_error.is_none() {
                             last_error = Some(blockcell_core::Error::Config(
                                 "ProviderPool: no healthy providers available".to_string(),
@@ -281,8 +357,18 @@ impl AgentRuntime {
                                 "LLM stream call succeeded after retry"
                             );
                         }
-                        let mut accumulated_content = String::new();
+                        let mut draft = StreamDraft {
+                            store: self.session_store.clone(),
+                            key: persist_session_key_for(msg),
+                            turn: self.turn.id.clone(),
+                            text: String::new(),
+                            saved: 0,
+                            last_write: std::time::Instant::now(),
+                        };
                         let mut accumulated_reasoning = String::new();
+                        let activity_tx = self.event_tx.clone();
+                        let mut activities =
+                            work_activity::Activities::new(activity_tx.as_ref(), &agent_id, msg);
                         let mut tool_call_accumulators: HashMap<usize, ToolCallAccumulator> =
                             HashMap::new();
                         let mut emitted_text_delta = false;
@@ -327,9 +413,17 @@ impl AgentRuntime {
                                     }
                                     match chunk {
                                         StreamChunk::Activity => received_event = true,
+                                        StreamChunk::ToolPreview { index, name, delta } => {
+                                            received_event = true;
+                                            activities.update(
+                                                index,
+                                                name.as_deref().unwrap_or_default(),
+                                                &delta,
+                                            );
+                                        }
                                         StreamChunk::TextDelta { delta } => {
                                             received_event = true;
-                                            accumulated_content.push_str(&delta);
+                                            draft.push(&delta);
                                             emitted_text_delta = true;
                                             if let Some(ref event_tx) = self.event_tx {
                                                 let event = serde_json::json!({
@@ -365,6 +459,7 @@ impl AgentRuntime {
                                             }
                                             if acc.name.is_empty() && !name.is_empty() {
                                                 acc.name = name;
+                                                activities.update(index, &acc.name, &acc.arguments);
                                             }
                                         }
                                         StreamChunk::ToolCallDelta { index, id, delta } => {
@@ -375,6 +470,7 @@ impl AgentRuntime {
                                                 acc.id = id;
                                             }
                                             acc.arguments.push_str(&delta);
+                                            activities.update(index, &acc.name, &delta);
                                         }
                                         StreamChunk::Done { response } => {
                                             // 网关内容护栏存在误伤：实测同一 payload 稍后重试即可
@@ -399,14 +495,15 @@ impl AgentRuntime {
                                                 std::mem::take(&mut tool_call_accumulators),
                                                 response.tool_calls.clone(),
                                             );
+                                            activities.finish(&final_tool_calls);
 
+                                            draft.turn = None;
                                             let final_content = response
                                                 .content
                                                 .filter(|content| !content.is_empty())
                                                 .or_else(|| {
-                                                    (!accumulated_content.is_empty()).then(|| {
-                                                        std::mem::take(&mut accumulated_content)
-                                                    })
+                                                    (!draft.text.is_empty())
+                                                        .then(|| std::mem::take(&mut draft.text))
                                                 });
 
                                             let final_reasoning =
@@ -485,12 +582,15 @@ impl AgentRuntime {
 
                         // EOF without Done is not proof of a complete answer.
                         // Discard the partial completion and retain failure evidence.
+                        drop(activities);
                         if stream_error.is_none() {
                             stream_error = Some(blockcell_core::Error::Provider(
                                 "Stream interrupted before completion event".to_string(),
                             ));
                         }
 
+                        let accumulated_content = std::mem::take(&mut draft.text);
+                        draft.flush();
                         if emitted_text_delta {
                             if let Some(ref event_tx) = self.event_tx {
                                 let event = serde_json::json!({
@@ -613,7 +713,30 @@ impl AgentRuntime {
         }))
     }
 
-    pub async fn process_message(&mut self, msg: InboundMessage) -> Result<String> {
+    pub async fn process_message(&mut self, mut msg: InboundMessage) -> Result<String> {
+        if let Some(ticket) = msg.metadata.get_mut("project_ticket") {
+            if msg.channel != "ws" || !msg.media.is_empty() {
+                return Err(blockcell_core::Error::PermissionDenied(
+                    "项目授权仅限桌面对话".into(),
+                ));
+            }
+            let token = ticket.take();
+            let grant = crate::desktop_project::claim(
+                token.as_str().unwrap_or_default(),
+                self.agent_id.as_deref().unwrap_or("default"),
+                &msg.chat_id,
+            )
+            .await?;
+            return crate::desktop_project::scope(
+                grant,
+                Box::pin(self.process_scoped_message(msg)),
+            )
+            .await;
+        }
+        self.process_scoped_message(msg).await
+    }
+
+    async fn process_scoped_message(&mut self, msg: InboundMessage) -> Result<String> {
         self.turn = TurnState::default();
         // Wrap execution in AbortToken + AgentIdentity context so:
         // - forked sub-agents inherit cancellation via current_abort_token().child()

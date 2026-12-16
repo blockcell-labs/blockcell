@@ -64,17 +64,15 @@ impl AgentRuntime {
         // 先用廉价同步条件筛选候选；少于两个可预取调用时不预取（单个调用没有
         // 重叠收益）。门控必须在 hook 触发之前：pre-execute 事件每次调用只应
         // 出现一次，若候选不足就直接返回，避免"预取探一次、管线拒一次"的双发。
-        let mut pending_by_tool = HashMap::new();
         let mut candidates = Vec::new();
         for (offset, call) in calls.iter().take(MAX_PREFETCH).enumerate() {
             if !self.prefetch_candidate(call, disabled_tools, disabled_skills)
                 || !tool_names.iter().any(|name| name == &call.name)
                 || !self.tool_within_capability(&call.name, &call.arguments)
-                || !loop_guard.would_admit_batch(&call.name, &pending_by_tool, offset as u32)
+                || !loop_guard.would_admit_batch(offset as u32)
             {
                 break;
             }
-            *pending_by_tool.entry(call.name.clone()).or_insert(0) += 1;
             candidates.push(call);
         }
         let mut batch = PrefetchBatch {

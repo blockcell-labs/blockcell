@@ -3,6 +3,98 @@
 use super::*;
 
 impl AgentRuntime {
+    pub(super) fn save_task_progress(
+        &self,
+        metadata: &mut serde_json::Value,
+        root: &std::path::Path,
+        context: &crate::task_context::TaskContext,
+        progress: &task_progress::TaskProgress,
+    ) -> Result<()> {
+        context.write_metadata(metadata);
+        self.turn
+            .coding
+            .save(metadata, root, progress.verification_reason());
+        metadata["runtime_task_contract"] =
+            serde_json::to_value(progress.contract_for_continuation(root))?;
+        Ok(())
+    }
+
+    pub(super) fn checkpoint_partial_batch(
+        &self,
+        key: &str,
+        history: &[ChatMessage],
+        results: &[ChatMessage],
+        metadata: &serde_json::Value,
+        annotations: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<()> {
+        let (assistant, previous) = history.split_last().ok_or_else(|| {
+            blockcell_core::Error::Validation("Missing tool checkpoint history".into())
+        })?;
+        let calls = assistant.tool_calls.as_deref().ok_or_else(|| {
+            blockcell_core::Error::Validation("Missing checkpoint tool calls".into())
+        })?;
+        if results.is_empty() && previous.last().and_then(|row| row.id.as_ref()).is_none() {
+            return Err(blockcell_core::Error::Validation(
+                "Missing tool checkpoint anchor".into(),
+            ));
+        }
+        if results.len() > calls.len()
+            || results
+                .iter()
+                .zip(calls)
+                .any(|(result, call)| result.tool_call_id.as_deref() != Some(call.id.as_str()))
+        {
+            return Err(blockcell_core::Error::Validation(
+                "Unpaired tool checkpoint".into(),
+            ));
+        }
+        if results.is_empty() {
+            return self.checkpoint_conversation(key, previous, &mut metadata.clone(), annotations);
+        }
+        let mut snapshot = previous.to_vec();
+        let mut partial = assistant.clone();
+        partial.tool_calls = Some(calls[..results.len()].to_vec());
+        snapshot.push(partial);
+        for result in results {
+            let mut row = result.clone();
+            if let Some(text) = row.content.as_str().filter(|text| text.len() > 8192) {
+                row.content = format!(
+                    "{}… [partial result; inspect current workspace before continuing]",
+                    &text[..text.floor_char_boundary(8192)]
+                )
+                .into();
+            }
+            snapshot.push(row);
+        }
+        self.checkpoint_conversation(key, &snapshot, &mut metadata.clone(), annotations)
+    }
+
+    pub(super) fn checkpoint_conversation(
+        &self,
+        key: &str,
+        history: &[ChatMessage],
+        metadata: &mut serde_json::Value,
+        annotations: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<()> {
+        let Some(anchor) = history.last().and_then(|row| row.id.as_deref()) else {
+            return Ok(());
+        };
+        let recovery = metadata
+            .pointer_mut("/pending_reply/recovery")
+            .map(serde_json::Value::take);
+        metadata["pending_reply"] = serde_json::json!({
+            "turn_id": self.turn.id, "after_id": anchor, "text": ""
+        });
+        if let Some(recovery) = recovery {
+            metadata["pending_reply"]["recovery"] = recovery;
+        }
+        for (id, value) in annotations {
+            metadata["message_annotations"][id] = value.clone();
+        }
+        self.session_store
+            .save_with_metadata(key, history, metadata)
+    }
+
     /// Apply turn-start side effects before handling any early-return message.
     pub(super) async fn prepare_turn_start(
         &mut self,

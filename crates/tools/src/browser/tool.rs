@@ -39,7 +39,7 @@ impl Tool for BrowseTool {
                     "action": {
                         "type": "string",
                         "enum": [
-                            "navigate", "snapshot", "click", "fill", "type_text",
+                            "navigate", "snapshot", "assert", "click", "fill", "type_text",
                             "press_key", "scroll", "wait", "screenshot", "pdf",
                             "execute_js", "get_content", "get_url",
                             "cookies_get", "cookies_set", "cookies_clear",
@@ -53,6 +53,8 @@ impl Tool for BrowseTool {
                         ],
                         "description": "Browser action: 'navigate'=open URL (requires url param); 'snapshot'=get accessibility tree of current page (read page structure/links/text); 'get_content'=get full page text as markdown; 'screenshot'=capture page image (requires output_path); 'click'=click element (requires ref or selector); 'fill'=fill input field (requires ref/selector + text); 'type_text'=type into focused element; 'press_key'=press keyboard key; 'scroll'=scroll page; 'wait'=wait for element or time; 'execute_js'=run JavaScript; 'get_url'=get current URL; 'tab_list'=list open tabs; 'tab_new'=open new tab; 'tab_close'=close tab; 'tab_switch'=switch tab; 'back'/'forward'/'reload'=navigation; 'cookies_get'/'cookies_set'/'cookies_clear'=cookie ops; 'session_list'/'session_close'=session management; 'upload_file'=file upload; 'dialog_handle'=handle JS dialogs; 'network_intercept'/'network_continue'/'network_block'=network control; 'pdf'=save page as PDF; 'set_viewport'=set window size; 'set_headers'=set HTTP headers; 'list_browsers'=list available browsers. ALWAYS specify action explicitly."
                     },
+                    "expected_text":{"type":"string","description":"assert: visible text substring within selector or page body. All supplied expectations must pass within timeout (1–10000 ms)."},
+                    "expected_url":{"type":"string","description":"assert: exact current URL. A selector alone asserts element visibility."},
                     "url": {
                         "type": "string",
                         "description": "URL to navigate to (for 'navigate' action)"
@@ -178,11 +180,30 @@ impl Tool for BrowseTool {
         ).to_string())
     }
 
-    fn validate(&self, _params: &Value) -> Result<()> {
+    fn validate(&self, params: &Value) -> Result<()> {
+        if params["action"] == "assert" {
+            let fields = ["selector", "expected_text", "expected_url"];
+            if !fields.iter().any(|key| params.get(*key).is_some())
+                || fields
+                    .iter()
+                    .filter_map(|key| params.get(*key))
+                    .any(|value| {
+                        !value
+                            .as_str()
+                            .is_some_and(|text| !text.trim().is_empty() && text.len() <= 2048)
+                    })
+                || params.get("timeout").is_some_and(|value| {
+                    !value.as_u64().is_some_and(|ms| (1..=10000).contains(&ms))
+                })
+            {
+                return Err(blockcell_core::Error::Validation("assert requires selector, expected_text or expected_url (1–2048 bytes), timeout 1–10000 ms".into()));
+            }
+        }
         Ok(())
     }
 
     async fn execute(&self, ctx: ToolContext, params: Value) -> Result<Value> {
+        self.validate(&params)?;
         let action = params["action"].as_str().unwrap_or_else(|| {
             if params.get("url").and_then(|v| v.as_str()).is_some() {
                 "navigate"

@@ -1052,12 +1052,6 @@ impl Config {
             if let Some(temperature) = agent.temperature {
                 defaults.temperature = temperature;
             }
-            if let Some(max_tool_iterations) = agent.max_tool_iterations {
-                defaults.max_tool_iterations = max_tool_iterations;
-            }
-            if !agent.max_tool_iterations_by_tool.is_empty() {
-                defaults.max_tool_iterations_by_tool = agent.max_tool_iterations_by_tool.clone();
-            }
             if let Some(llm_max_retries) = agent.llm_max_retries {
                 defaults.llm_max_retries = llm_max_retries;
             }

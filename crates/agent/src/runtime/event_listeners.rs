@@ -103,6 +103,17 @@ impl AgentEventObserver for WsToolEventListener {
                 call_id,
                 arguments,
             } => {
+                let paths;
+                let params = if tool_name == "write_file" {
+                    paths = if let Some(files) = arguments["files"].as_array() {
+                        serde_json::json!({"files":files.iter().map(|file| serde_json::json!({"path":file["path"]})).collect::<Vec<_>>()})
+                    } else {
+                        serde_json::json!({"path":arguments["path"]})
+                    };
+                    &paths
+                } else {
+                    arguments
+                };
                 serde_json::json!({
                     "type": "tool_call_start",
                     "channel": ctx.channel,
@@ -111,7 +122,7 @@ impl AgentEventObserver for WsToolEventListener {
                     "task_id": "",
                     "tool": tool_name,
                     "call_id": call_id,
-                    "params": arguments,
+                    "params": params,
                     "environment": environment.as_str(),
                 })
             }

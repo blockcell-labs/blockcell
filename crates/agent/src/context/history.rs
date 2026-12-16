@@ -12,7 +12,20 @@ pub(super) fn build_turn_messages(
 ) -> Vec<ChatMessage> {
     let mut messages = vec![ChatMessage::system(system_prompt)];
     let user = current_user_message(user_content, media, pending_intent, resources);
-    messages.extend_from_slice(retained_history(history));
+    for row in retained_history(history) {
+        let mut row = row.clone();
+        if row.role == "assistant"
+            && row
+                .id
+                .as_deref()
+                .is_some_and(|id| id.ends_with(":incomplete"))
+        {
+            let text = row.content.as_str().unwrap_or_default();
+            row.content =
+                format!("{text}\n[Reply interrupted; completion was not confirmed.]").into();
+        }
+        messages.push(row);
+    }
     let context = runtime_context();
     if !context.trim().is_empty() {
         messages.push(ChatMessage::user(&context));

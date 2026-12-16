@@ -308,6 +308,7 @@ pub(crate) async fn execute_exec_job(
     let started = tokio::time::Instant::now();
     let (shell_session_id, output) =
         match start_exec_shell_session(crate::shell_session::ExecShellRequest {
+            workspace: &ctx.workspace,
             working_dir: &working_dir,
             policy,
             agent_id: &agent_id,

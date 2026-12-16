@@ -114,9 +114,6 @@ pub struct AgentDefaults {
     pub temperature: f32,
     #[serde(default = "default_max_tool_iterations")]
     pub max_tool_iterations: u32,
-    /// Per-tool max iterations. If a tool name is not present, use max_tool_iterations as default.
-    #[serde(default)]
-    pub max_tool_iterations_by_tool: HashMap<String, u32>,
     #[serde(default = "default_llm_max_retries")]
     pub llm_max_retries: u32,
     #[serde(default = "default_llm_retry_delay_ms")]
@@ -227,7 +224,7 @@ fn default_temperature() -> f32 {
 }
 
 fn default_max_tool_iterations() -> u32 {
-    200
+    256
 }
 
 fn default_llm_max_retries() -> u32 {
@@ -260,7 +257,6 @@ impl Default for AgentDefaults {
             max_tokens: default_max_tokens(),
             temperature: default_temperature(),
             max_tool_iterations: default_max_tool_iterations(),
-            max_tool_iterations_by_tool: HashMap::new(),
             llm_max_retries: default_llm_max_retries(),
             llm_retry_delay_ms: default_llm_retry_delay_ms(),
             llm_retry_policy: LlmRetryPolicy::default(),
@@ -318,10 +314,6 @@ pub struct AgentProfileConfig {
     #[serde(default)]
     pub temperature: Option<f32>,
     #[serde(default)]
-    pub max_tool_iterations: Option<u32>,
-    #[serde(default)]
-    pub max_tool_iterations_by_tool: HashMap<String, u32>,
-    #[serde(default)]
     pub llm_max_retries: Option<u32>,
     #[serde(default)]
     pub llm_retry_delay_ms: Option<u64>,
@@ -360,8 +352,6 @@ impl Default for AgentProfileConfig {
             routing_strategy: None,
             max_tokens: None,
             temperature: None,
-            max_tool_iterations: None,
-            max_tool_iterations_by_tool: HashMap::new(),
             llm_max_retries: None,
             llm_retry_delay_ms: None,
             llm_retry_policy: None,

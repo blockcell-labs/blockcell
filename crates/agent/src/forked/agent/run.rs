@@ -219,7 +219,10 @@ pub async fn run_forked_agent(
     // Track the actual number of turns used (as opposed to max_turns cap).
     let mut actual_turns: u32 = max_turns;
 
-    for turn in 0..max_turns {
+    let mut turns = 0..max_turns;
+    let mut retry_turn = None;
+    let mut recovery_available = params.observation.is_some();
+    while let Some(turn) = retry_turn.take().or_else(|| turns.next()) {
         // 检查取消（使用新的 AbortToken）
         if context.abort_token.is_cancelled() {
             tracing::warn!(
@@ -296,6 +299,7 @@ pub async fn run_forked_agent(
         };
         // 调用 LLM（传入过滤后的工具 schema，让 LLM 知道可以调用哪些工具）
         let provider_started = Instant::now();
+        let request = crate::runtime::visible_file_reads(&current_messages);
         let provider_result = tokio::select! {
             biased;
             _ = context.abort_token.cancelled() => {
@@ -303,8 +307,9 @@ pub async fn run_forked_agent(
                     "Cancelled while waiting for provider".to_string(),
                 ));
             }
-            result = provider.chat(&current_messages, &filtered_tool_schemas) => result,
+            result = provider.chat(&request, &filtered_tool_schemas) => result,
         };
+        drop(request);
         if let (Some(observation), Some(sink)) = (params.observation.as_ref(), audit_sink.as_ref())
         {
             let (input, output, _, _) = provider_result
@@ -400,6 +405,18 @@ pub async fn run_forked_agent(
         let response = match provider_result {
             Ok(r) => r,
             Err(e) => {
+                if let Some(delay) = crate::runtime::service_retry_delay_ms(&e)
+                    .filter(|delay| recovery_available && *delay <= 60_000)
+                {
+                    recovery_available = false;
+                    tokio::select! {
+                        biased;
+                        _ = context.abort_token.cancelled() => return Err(ForkedAgentError::Aborted("Cancelled during model backoff".into())),
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(delay)) => {}
+                    }
+                    retry_turn = Some(turn);
+                    continue;
+                }
                 tracing::error!(
                     fork_label = params.fork_label,
                     turn,
@@ -799,6 +816,9 @@ pub async fn run_forked_agent(
                     name: Some(tool_name.clone()),
                 };
 
+                if tool_success {
+                    crate::runtime::collapse_read(&mut current_messages, &tool_result_msg);
+                }
                 current_messages.push(tool_result_msg.clone());
                 output_messages.push(tool_result_msg);
             }

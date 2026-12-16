@@ -172,9 +172,9 @@ pub(super) async fn handle_session_get(
         Err(error) => return session_resolution_error(error),
     };
     let store = SessionStore::new(paths);
-    match store.load(&key) {
-        Ok(messages) if !messages.is_empty() => {
-            let metadata = store.load_metadata(&key).unwrap_or_default();
+    match store.load_snapshot(&key) {
+        Ok((mut messages, mut metadata)) if !messages.is_empty() => {
+            blockcell_runtime_api::session::materialize_pending_reply(&mut messages, &mut metadata);
             let annotations = metadata.get("message_annotations");
             let messages: Vec<_> = messages
                 .iter()

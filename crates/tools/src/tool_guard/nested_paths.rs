@@ -40,7 +40,7 @@ pub fn extract_file_tool_paths(tool_name: &str, args: &Value) -> Option<Vec<Tool
     let mut accesses = Vec::new();
     let action = args.get("action").and_then(Value::as_str).unwrap_or("");
     match tool_name {
-        "read_file" => {
+        "read_file" | "lsp" => {
             push_path(&mut accesses, args, "path", PathOp::Read);
             push_paths(&mut accesses, args, "paths", PathOp::Read);
         }
@@ -52,11 +52,14 @@ pub fn extract_file_tool_paths(tool_name: &str, args: &Value) -> Option<Vec<Tool
                 .into(),
             op: PathOp::Read,
         }),
-        "write_file" => {
+        "write_file" | "apply_patch" => {
             push_path(&mut accesses, args, "path", PathOp::Write);
             if let Some(files) = args.get("files").and_then(Value::as_array) {
                 for file in files {
                     push_path(&mut accesses, file, "path", PathOp::Write);
+                    if tool_name == "apply_patch" {
+                        push_path(&mut accesses, file, "move_to", PathOp::Write);
+                    }
                 }
             }
         }

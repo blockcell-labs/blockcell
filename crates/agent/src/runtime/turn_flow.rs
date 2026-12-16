@@ -332,8 +332,13 @@ impl AgentRuntime {
             &mut AgentEvent::StepStart { iteration: step },
         )
         .await;
+        let request = if self.turn.coding.enabled {
+            coding_workflow::visible_file_reads(messages)
+        } else {
+            std::borrow::Cow::Borrowed(messages)
+        };
         let result = self
-            .chat_with_provider_observed(msg, session_id, messages, &[])
+            .chat_with_provider_observed(msg, session_id, &request, &[])
             .await;
         self.end_step(msg, session_id, step, 0).await;
         result
@@ -371,18 +376,12 @@ impl AgentRuntime {
     ) -> Result<PromptSkillLoopOutput> {
         let mut task_progress = super::task_progress::TaskProgress::default();
         if let Some(value) = msg.metadata.get("task_contract") {
-            task_progress.register_contract_value(value, &self.paths.workspace())?;
+            task_progress
+                .register_contract_value(value, &crate::desktop_project::workspace(&self.paths))?;
         }
         let session_id = persist_session_key_for(msg);
         let allowed_tool_names = tool_names.iter().cloned().collect::<HashSet<_>>();
-        let mut loop_guard = ToolLoopGuard::new(
-            self.config.agents.defaults.max_tool_iterations.max(1),
-            self.config
-                .agents
-                .defaults
-                .max_tool_iterations_by_tool
-                .clone(),
-        );
+        let mut loop_guard = ToolLoopGuard::new(self.config.agents.defaults.max_tool_iterations);
         let mut over_iteration: bool = false;
         let mut current_messages = messages;
         let mut trace_messages = Vec::new();
@@ -426,7 +425,7 @@ impl AgentRuntime {
                         task_progress.verification_hint()
                     ))
                 } else if !deliverable_nudged {
-                    task_progress.first_incomplete_output(&self.paths.workspace()).map(|missing| {
+                    task_progress.first_incomplete_output(&crate::desktop_project::workspace(&self.paths)).map(|missing| {
                         deliverable_nudged = true;
                         format!("声明要求的产物 `{missing}` 尚未满足。请完成并写入；如果无法完成，请明确说明原因与卡点。")
                     })
@@ -492,7 +491,10 @@ impl AgentRuntime {
                         )
                     {
                         if let Some(contract) = annotations.task_contract {
-                            task_progress.register_contract(&contract, &self.paths.workspace());
+                            task_progress.register_contract(
+                                &contract,
+                                &crate::desktop_project::workspace(&self.paths),
+                            );
                         }
                     }
                 }
@@ -544,7 +546,10 @@ impl AgentRuntime {
                         ToolCallOutput::rejected(denied)
                     };
                 if let Some(contract) = &tool_output.evidence.annotations.task_contract {
-                    task_progress.register_contract(contract, &self.paths.workspace());
+                    task_progress.register_contract(
+                        contract,
+                        &crate::desktop_project::workspace(&self.paths),
+                    );
                 }
                 task_progress.observe(
                     &tool_output.evidence,
@@ -601,8 +606,8 @@ impl AgentRuntime {
         let final_response = match answer_before_continuation {
             Some((original, revision)) => {
                 let mut reason = task_progress.verification_reason().to_string();
-                if let Some(missing) =
-                    task_progress.first_incomplete_output(&self.paths.workspace())
+                if let Some(missing) = task_progress
+                    .first_incomplete_output(&crate::desktop_project::workspace(&self.paths))
                 {
                     reason.push_str(&format!(
                         "; required output `{missing}` is missing or unchanged"
@@ -619,7 +624,8 @@ impl AgentRuntime {
         };
         let final_response = strip_fake_tool_calls(final_response.trim());
         Ok(PromptSkillLoopOutput {
-            task_contract: task_progress.contract_for_continuation(&self.paths.workspace()),
+            task_contract: task_progress
+                .contract_for_continuation(&crate::desktop_project::workspace(&self.paths)),
             tool_outcomes,
             final_response: final_response.trim().to_string(),
             trace_messages,
@@ -695,7 +701,7 @@ impl AgentRuntime {
                 || (!chat_intents.contains(&IntentCategory::Coding)
                     && !(chat_intents.len() == 1
                         && matches!(chat_intents[0], IntentCategory::Chat))))
-            && super::workspace_looks_like_code(&self.paths.workspace());
+            && super::workspace_looks_like_code(&crate::desktop_project::workspace(&self.paths));
         let mode = super::resolve_interaction_mode(
             false,
             if static_scope { &[] } else { &chat_intents },
@@ -770,7 +776,13 @@ impl AgentRuntime {
         self.record_skill_activation(active_skill, msg, persist_session_key)
             .await;
 
-        let history = self.session_store.load(persist_session_key)?;
+        let mut history = self.session_store.load(persist_session_key)?;
+        let staged = self.turn.id.as_ref().and_then(|id| {
+            let index = history
+                .iter()
+                .position(|row| row.role == "user" && row.id.as_ref() == Some(id))?;
+            Some(history.remove(index))
+        });
         let (result, mut session_metadata, allowed_tools) = self
             .run_skill_for_turn(
                 active_skill,
@@ -782,6 +794,7 @@ impl AgentRuntime {
             .await?;
         record_active_skill_name(&mut session_metadata, &active_skill.name);
         let mut updated_history = history;
+        let user_index = updated_history.len();
         persist_prompt_skill_history(
             &mut updated_history,
             &msg.content,
@@ -790,6 +803,17 @@ impl AgentRuntime {
             &result.trace_messages,
             &result.final_response,
         );
+        if let Some(user) = staged {
+            updated_history[user_index] = user;
+            if let Some(metadata) = session_metadata.as_object_mut() {
+                metadata.remove("pending_reply");
+            }
+        }
+        self.session_store.save_with_metadata(
+            persist_session_key,
+            &updated_history,
+            &session_metadata,
+        )?;
         self.end_turn(
             msg,
             persist_session_key,
@@ -797,12 +821,6 @@ impl AgentRuntime {
             None,
         )
         .await;
-        self.session_store.save_with_metadata(
-            persist_session_key,
-            &updated_history,
-            &session_metadata,
-        )?;
-
         // Skill-routed turns return before the general message pipeline. Keep
         // the same turn-end learning boundary and review scheduling semantics
         // as ordinary turns instead of silently dropping this episode.
@@ -916,11 +934,10 @@ impl AgentRuntime {
         // message here made the saved transcript show a cache reference instead
         // of the answer the user actually received.
 
-        self.end_turn(msg, persist_session_key, final_response.clone(), None)
-            .await;
-
         self.session_store
             .save_with_metadata(persist_session_key, history, session_metadata)?;
+        self.end_turn(msg, persist_session_key, final_response.clone(), None)
+            .await;
 
         if history.len() >= 6 {
             if let Some(ref store) = self.memory_store {

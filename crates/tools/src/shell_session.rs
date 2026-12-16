@@ -409,6 +409,7 @@ impl ShellSessionManager {
     pub(crate) async fn create_with_task_manager_and_sandbox(
         &self,
         workspace: &Path,
+        working_dir: &Path,
         sandbox_policy: SandboxPolicy,
         owner: SessionOwner<'_>,
         task_manager: Option<crate::TaskManagerHandle>,
@@ -434,8 +435,13 @@ impl ShellSessionManager {
             build_interactive_shell(sandbox.as_ref(), request).await?;
         #[cfg(windows)]
         let mut command = build_interactive_shell(sandbox.as_ref(), request).await?;
+        if let Some(parent) = workspace.canonicalize()?.parent() {
+            let ceiling = std::env::join_paths([parent])
+                .map_err(|error| Error::Validation(error.to_string()))?;
+            command.env("GIT_CEILING_DIRECTORIES", ceiling);
+        }
         command
-            .current_dir(workspace)
+            .current_dir(working_dir)
             .env("PYTHONDONTWRITEBYTECODE", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -494,7 +500,7 @@ impl ShellSessionManager {
             policies.insert(session_id.clone(), sandbox_policy);
         }
         if let Ok(mut cwds) = self.cwds.write() {
-            cwds.insert(session_id.clone(), Some(workspace.to_path_buf()));
+            cwds.insert(session_id.clone(), Some(working_dir.to_path_buf()));
         }
         self.ensure_background_reaper();
         Ok(session_id)
@@ -1104,6 +1110,7 @@ pub fn session_sandbox_policy(session_id: &str) -> Option<SandboxPolicy> {
 }
 
 pub(crate) struct ExecShellRequest<'a> {
+    pub workspace: &'a Path,
     pub working_dir: &'a Path,
     pub policy: SandboxPolicy,
     pub agent_id: &'a str,
@@ -1125,6 +1132,7 @@ pub(crate) async fn start_exec_shell_session(
     };
     let session_id = SHELL_SESSIONS
         .create_with_task_manager_and_sandbox(
+            request.workspace,
             request.working_dir,
             request.policy,
             owner,
@@ -1444,6 +1452,7 @@ impl Tool for ShellTool {
                             let session_id = SHELL_SESSIONS
                                 .create_with_task_manager_and_sandbox(
                                     &ctx.workspace,
+                                    &ctx.workspace,
                                     policy,
                                     caller_owner,
                                     ctx.task_manager.clone(),
@@ -1464,6 +1473,7 @@ impl Tool for ShellTool {
                         SandboxPolicy::parse(params.get("sandbox_policy").and_then(Value::as_str))?;
                     SHELL_SESSIONS
                         .create_with_task_manager_and_sandbox(
+                            &ctx.workspace,
                             &ctx.workspace,
                             policy,
                             caller_owner,

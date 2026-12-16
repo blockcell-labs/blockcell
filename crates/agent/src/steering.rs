@@ -120,6 +120,7 @@ impl ConversationMailbox {
     fn drain_for(&self, active: &InboundMessage) -> Vec<SteeringMessage> {
         let mut messages = Vec::new();
         if receipt_id(active).is_some()
+            || active.metadata.get("project_ticket").is_some()
             || active.sender_id.trim().is_empty()
             || active.metadata.get("source").is_some()
         {

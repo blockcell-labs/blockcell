@@ -141,6 +141,8 @@ pub fn build_forked_tool_schemas(disallowed_tools: &[String]) -> Vec<serde_json:
                 "parameters": {
                     "type": "object",
                     "properties": {
+                        "offset": {"type":"integer","minimum":1,"description":"First line (1-based)"},
+                        "limit": {"type":"integer","minimum":1,"maximum":2000},
                         "file_path": {
                             "type": "string",
                             "description": "The file path to read. Prefer a relative path resolved from the agent working directory, such as 'reference.md'. Do not prefix paths with 'memory/'. Absolute paths are allowed only when they remain within the allowed directory."
@@ -173,7 +175,7 @@ pub fn build_forked_tool_schemas(disallowed_tools: &[String]) -> Vec<serde_json:
             "type": "function",
             "function": {
                 "name": "grep",
-                "description": "Search for a pattern in a file. Returns matching lines (up to 100).",
+                "description": "Search regex recursively in a directory or file. Returns matching paths, lines and line numbers.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -183,10 +185,14 @@ pub fn build_forked_tool_schemas(disallowed_tools: &[String]) -> Vec<serde_json:
                         },
                         "path": {
                             "type": "string",
-                            "description": "The file path to search in. Prefer a relative path resolved from the agent working directory. Do not prefix paths with 'memory/'."
-                        }
+                            "description": "Workspace file or directory; defaults to ."
+                        },
+                        "glob": {"type":"string"},
+                        "view": {"type":"string","enum":["text","symbols","impact"],"description":"Default text. symbols finds declarations; impact groups likely uses by role. Lexical only."},
+                        "context": {"type":"integer","minimum":0,"maximum":50},
+                        "max_results": {"type":"integer","minimum":1,"maximum":100}
                     },
-                    "required": ["pattern", "path"]
+                    "required": ["pattern"]
                 }
             }
         }),
@@ -195,7 +201,7 @@ pub fn build_forked_tool_schemas(disallowed_tools: &[String]) -> Vec<serde_json:
             "type": "function",
             "function": {
                 "name": "glob",
-                "description": "Find files matching a pattern in a directory. Supports basic wildcards like *.rs, src*, etc.",
+                "description": "Recursively find files relative to the specified directory, e.g. **/*.rs.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -203,12 +209,13 @@ pub fn build_forked_tool_schemas(disallowed_tools: &[String]) -> Vec<serde_json:
                             "type": "string",
                             "description": "The glob pattern to match (e.g. '*.rs', 'src*')."
                         },
+                        "max_results": {"type":"integer","minimum":1,"maximum":100},
                         "path": {
                             "type": "string",
                             "description": "The directory path to search in. Prefer a relative path resolved from the agent working directory, such as '.'. Do not prefix paths with 'memory/'. Absolute paths are allowed only when they remain within the allowed directory."
                         }
                     },
-                    "required": ["pattern", "path"]
+                    "required": ["pattern"]
                 }
             }
         }),

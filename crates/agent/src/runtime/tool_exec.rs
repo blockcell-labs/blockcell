@@ -28,6 +28,7 @@ impl AgentRuntime {
         arguments: serde_json::Value,
         session_key: &str,
     ) -> Result<serde_json::Value> {
+        crate::desktop_project::validate(tool_name, &arguments)?;
         if !self.tool_within_capability(tool_name, &arguments) {
             return Err(blockcell_core::Error::Tool(scoped_tool_denied_result(
                 tool_name,

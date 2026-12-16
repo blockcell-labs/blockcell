@@ -35,6 +35,37 @@ filesystem_tool!(ListDirTool);
 
 // ============ read_file ============
 
+enum ReadTargets<'a> {
+    Single(&'a str),
+    Batch(Vec<&'a str>),
+}
+
+fn read_targets(params: &Value) -> Result<ReadTargets<'_>> {
+    fn nonempty_path(value: &Value) -> Result<&str> {
+        value
+            .as_str()
+            .filter(|path| !path.trim().is_empty())
+            .ok_or_else(|| Error::Validation("Each file path must be a non-empty string".into()))
+    }
+
+    match (params.get("path"), params.get("paths")) {
+        (Some(path), None) => Ok(ReadTargets::Single(nonempty_path(path)?)),
+        (Some(path), Some(Value::Array(paths))) if paths.as_slice() == std::slice::from_ref(path) => {
+            Ok(ReadTargets::Single(nonempty_path(path)?))
+        }
+        (None, Some(Value::Array(paths))) if (1..=10).contains(&paths.len()) => {
+            let files = paths.iter().map(nonempty_path).collect::<Result<_>>()?;
+            Ok(ReadTargets::Batch(files))
+        }
+        (None, Some(_)) => Err(Error::Validation(
+            "paths must contain between 1 and 10 file paths".into(),
+        )),
+        _ => Err(Error::Validation(
+            r#"Use one form only: {"path":"src/main.rs"} or {"paths":["src/main.rs","Cargo.toml"]}. Replace examples with actual file paths."#.into(),
+        )),
+    }
+}
+
 #[async_trait]
 impl Tool for ReadFileTool {
     fn coding_exposure(&self) -> crate::base_packs::CodingExposure {
@@ -58,10 +89,20 @@ impl Tool for ReadFileTool {
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string"},
+                    "path": {"type": "string", "minLength": 1, "description": "Single file. Omit paths."},
+                    "view": {"type":"string","enum":["text","outline"],"description":"outline returns lexical declarations and line numbers only; read text before editing."},
+                    "symbol": {"type":"string","description":"Optional substring filter for outline."},
+                    "if_sha256": {
+                        "description":"Full text only, when prior text is still visible. For path use one digest; for paths use an object mapping exact requested paths to digests. Omit unknown entries. Matches return unchanged instead of text.",
+                        "oneOf":[
+                            {"type":"string","pattern":"^[a-fA-F0-9]{64}$"},
+                            {"type":"object","minProperties":1,"maxProperties":10,"additionalProperties":{"type":"string","pattern":"^[a-fA-F0-9]{64}$"}}
+                        ]
+                    },
                     "paths": {
                         "type": "array",
-                        "items": {"type": "string"},
+                        "description": "Batch of files. Omit path.",
+                        "items": {"type": "string", "minLength": 1},
                         "minItems": 1,
                         "maxItems": 10
                     },
@@ -75,6 +116,7 @@ impl Tool for ReadFileTool {
                         "description": "Maximum lines to return. Set explicitly to override default data-file sampling."
                     }
                 },
+                "oneOf": [{"required": ["path"]}, {"required": ["paths"]}]
             }),
         }
     }
@@ -84,19 +126,48 @@ impl Tool for ReadFileTool {
     }
 
     fn validate(&self, params: &Value) -> Result<()> {
-        let path_key_present = params.get("path").is_some();
-        let path = params.get("path").and_then(Value::as_str);
-        let paths = params.get("paths").and_then(Value::as_array);
-        if path_key_present == paths.is_some() || (path_key_present && path.is_none()) {
+        let targets = read_targets(params)?;
+        if params
+            .get("view")
+            .is_some_and(|view| view != "outline" && view != "text")
+            || params
+                .get("symbol")
+                .is_some_and(|symbol| !symbol.is_string() || params["view"] != "outline")
+        {
             return Err(Error::Validation(
-                "Provide exactly one of path or paths".to_string(),
+                "Use view=outline with an optional symbol string or view=text".into(),
             ));
         }
-        if let Some(paths) = paths {
-            if paths.is_empty() || paths.len() > 10 || paths.iter().any(|value| !value.is_string())
+        if params["view"] == "outline"
+            && (params.get("offset").is_some() || params.get("limit").is_some())
+        {
+            return Err(Error::Validation(
+                "Use offset/limit for text, not outline".into(),
+            ));
+        }
+        if let Some(hash) = params.get("if_sha256") {
+            let valid_digest = |digest: &Value| {
+                digest.as_str().is_some_and(|value| {
+                    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
+            };
+            let valid = match targets {
+                ReadTargets::Single(_) => params.get("paths").is_none() && valid_digest(hash),
+                ReadTargets::Batch(paths) => hash.as_object().is_some_and(|entries| {
+                    !entries.is_empty()
+                        && entries.len() <= paths.len()
+                        && entries.iter().all(|(path, digest)| {
+                            paths.contains(&path.as_str()) && valid_digest(digest)
+                        })
+                }),
+            };
+            if !valid
+                || params["view"] == "outline"
+                || params.get("offset").is_some()
+                || params.get("limit").is_some()
             {
                 return Err(Error::Validation(
-                    "paths must contain between 1 and 10 strings".to_string(),
+                    "if_sha256 requires full text and a 64-digit hex digest for path or a digest map keyed by requested paths".into(),
                 ));
             }
         }
@@ -120,33 +191,17 @@ impl Tool for ReadFileTool {
     }
 
     async fn execute(&self, ctx: ToolContext, params: Value) -> Result<Value> {
-        let paths: Vec<&str> = if let Some(path) = params.get("path").and_then(Value::as_str) {
-            vec![path]
-        } else {
-            params["paths"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|path| path.as_str().unwrap())
-                .collect()
-        };
-        let mut results = Vec::with_capacity(paths.len());
-        for path in paths {
-            results.push(
-                read_file_result(
-                    self.fs.as_ref(),
-                    &ctx.workspace,
-                    path,
-                    params.get("offset").and_then(Value::as_u64),
-                    params.get("limit").and_then(Value::as_u64),
-                )
-                .await?,
-            );
-        }
-        if params.get("path").is_some() {
-            Ok(results.pop().unwrap())
-        } else {
-            Ok(json!({"files": results}))
+        self.validate(&params)?;
+        let read = |path| read_file_result(self.fs.as_ref(), &ctx.workspace, path, &params);
+        match read_targets(&params)? {
+            ReadTargets::Single(path) => read(path).await,
+            ReadTargets::Batch(paths) => {
+                let mut results = Vec::with_capacity(paths.len());
+                for path in paths {
+                    results.push(read(path).await?);
+                }
+                Ok(json!({"files": results}))
+            }
         }
     }
 }
@@ -155,9 +210,10 @@ async fn read_file_result(
     fs: &dyn FilesystemBackend,
     workspace: &Path,
     path_str: &str,
-    offset: Option<u64>,
-    limit: Option<u64>,
+    params: &Value,
 ) -> Result<Value> {
+    let offset = params.get("offset").and_then(Value::as_u64);
+    let limit = params.get("limit").and_then(Value::as_u64);
     let path = expand_path(path_str, workspace);
     match fs.kind(&path).await? {
         None => {
@@ -184,12 +240,32 @@ async fn read_file_result(
     }
 
     let content = fs.read_document(&path).await?;
+    if params["view"] == "outline" {
+        return Ok(crate::outline::outline(
+            &path,
+            &content,
+            params["symbol"].as_str(),
+        ));
+    }
     let format = crate::office::is_office_file(&path).then(|| {
         path.extension()
             .and_then(|extension| extension.to_str())
             .unwrap_or("unknown")
     });
-    Ok(read_result(&path, content, offset, limit, format))
+    let mut result = read_result(&path, content, offset, limit, format);
+    if offset.is_none() && limit.is_none() && format.is_none() && result["truncated"] != true {
+        use sha2::{Digest, Sha256};
+        let digest = hex::encode(Sha256::digest(
+            result["content"].as_str().unwrap_or_default().as_bytes(),
+        ));
+        let hashes = &params["if_sha256"];
+        let expected = hashes.as_str().or_else(|| hashes.get(path_str)?.as_str());
+        if expected.is_some_and(|hash| hash.eq_ignore_ascii_case(&digest)) {
+            return Ok(json!({"path":path,"sha256":digest,"unchanged":true}));
+        }
+        result["sha256"] = json!(digest);
+    }
+    Ok(result)
 }
 
 fn read_result(
@@ -270,6 +346,7 @@ async fn write_file_result(
         Ok(Some(FsEntryKind::File)) => "updated",
         _ => "written",
     };
+    blockcell_tool_api::write_observer::validate(&path, content)?;
     fs.write(&path, content).await?;
     Ok(json!({
         "status": status,
@@ -301,11 +378,11 @@ impl Tool for WriteFileTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "write_file".to_string(),
-            description: "Write one file or up to 10 files; never mix.".to_string(),
+            description: "Write one file or up to 10 related text files (1 MiB each); never mix. For independent documents, deliver the first alone before generating more. Emit path before content.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string"},
+                    "path": {"type": "string", "minLength": 1},
                     "content": {"type": "string"},
                     "files": {
                         "type": "array",
@@ -314,7 +391,7 @@ impl Tool for WriteFileTool {
                         "items": {
                             "type": "object",
                             "properties": {
-                                "path": {"type": "string"},
+                                "path": {"type": "string", "minLength": 1},
                                 "content": {"type": "string"}
                             },
                             "required": ["path", "content"]
@@ -330,7 +407,7 @@ impl Tool for WriteFileTool {
     }
 
     fn prompt_rule(&self, _ctx: &crate::PromptContext) -> Option<String> {
-        Some("- **write_file**: Use `path`+`content` or up to 10 `files`; batch all new-project files. Never call with `{}`. Example: `{\"path\":\"out.txt\",\"content\":\"text\"}`. To change an existing file, use `read_file` first so its current version is recorded. If a write returns FS_NOT_OBSERVED, follow its read_file instruction before retrying; the diagnostic preview alone does not record an observation. Never replace a whole file based on a truncated preview.".to_string())
+        Some("- **write_file**: Use `path`+`content` or up to 10 `files`; batch small related project files. For independent documents write the first alone in a separate step, then 2–3 short documents or one long report per step. Emit relative path before content. Never call with `{}`. Example: `{\"path\":\"out.txt\",\"content\":\"text\"}`. To change an existing file, use `read_file` first so its current version is recorded. If a write returns FS_NOT_OBSERVED, follow its read_file instruction before retrying; the diagnostic preview alone does not record an observation. Never replace a whole file based on a truncated preview.".to_string())
     }
 
     fn validate(&self, params: &Value) -> Result<()> {
@@ -347,7 +424,9 @@ impl Tool for WriteFileTool {
                     Error::Validation("files must contain between 1 and 10 objects".to_string())
                 })?;
             if files.iter().any(|file| {
-                file.get("path").and_then(Value::as_str).is_none()
+                file.get("path")
+                    .and_then(Value::as_str)
+                    .is_none_or(|path| path.trim().is_empty())
                     || file.get("content").and_then(Value::as_str).is_none()
             }) {
                 return Err(Error::Validation(
@@ -359,7 +438,7 @@ impl Tool for WriteFileTool {
         if params
             .get("path")
             .and_then(|value| value.as_str())
-            .is_none()
+            .is_none_or(|path| path.trim().is_empty())
         {
             return Err(Error::Validation(
                 "Missing required parameter: path".to_string(),
@@ -378,7 +457,11 @@ impl Tool for WriteFileTool {
     }
 
     async fn execute(&self, ctx: ToolContext, params: Value) -> Result<Value> {
+        self.validate(&params)?;
         if let Some(files) = params.get("files").and_then(Value::as_array) {
+            if let Some(result) = self.fs.write_batch(&ctx.workspace, files).await? {
+                return Ok(result);
+            }
             let mut results = Vec::with_capacity(files.len());
             for file in files {
                 let path = file["path"].as_str().unwrap();
@@ -423,13 +506,13 @@ impl Tool for EditFileTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "edit_file".to_string(),
-            description: "Replace exact old_text once; do not call this tool with `{}`."
+            description: "Replace exact old_text once. Supply old_text + new_text OR edits; do not call this tool with `{}`."
                 .to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string"},
-                    "old_text": {"type": "string"},
+                    "path": {"type": "string", "minLength": 1},
+                    "old_text": {"type": "string", "minLength": 1},
                     "new_text": {"type": "string"},
                     "edits": {
                         "type": "array",
@@ -437,13 +520,15 @@ impl Tool for EditFileTool {
                         "items": {
                             "type": "object",
                             "properties": {
-                                "old_text": {"type": "string"},
+                                "old_text": {"type": "string", "minLength": 1},
                                 "new_text": {"type": "string"}
-                            }
+                            },
+                            "required": ["old_text", "new_text"]
                         }
                     }
                 },
-                "required": ["path"]
+                "required": ["path"],
+                "oneOf": [{"required":["old_text","new_text"]},{"required":["edits"]}]
             }),
         }
     }
@@ -456,7 +541,11 @@ impl Tool for EditFileTool {
     }
 
     fn validate(&self, params: &Value) -> Result<()> {
-        if params.get("path").and_then(|v| v.as_str()).is_none() {
+        if params
+            .get("path")
+            .and_then(Value::as_str)
+            .is_none_or(|path| path.trim().is_empty())
+        {
             return Err(Error::Validation(
                 "Missing required parameter: path".to_string(),
             ));
@@ -482,47 +571,57 @@ impl Tool for EditFileTool {
         }
 
         let original = self.fs.read_to_string(&path).await?;
-        let mut new_content = original.clone();
+        let new_content = replace_edits(&path, original, &edits)?;
+        blockcell_tool_api::write_observer::validate(&path, &new_content)?;
+        self.fs.write(&path, &new_content).await?;
+        Ok(json!({"path":path,"status":"edited","edits_applied":edits.len()}))
+    }
+}
 
-        for (index, edit) in edits.iter().enumerate() {
-            let count = new_content.matches(edit.old_text).count();
-            if count == 0 {
-                let closest =
-                    crate::fuzzy_match::closest_line_context(&new_content, edit.old_text, 5)
-                        .unwrap_or_else(|| "<empty file>".to_string());
-                return Err(Error::Tool(format!(
+pub(crate) fn replace_edits(
+    path: &Path,
+    mut new_content: String,
+    edits: &[Edit<'_>],
+) -> Result<String> {
+    for (index, edit) in edits.iter().enumerate() {
+        let count = new_content.matches(edit.old_text).count();
+        if count == 0 {
+            let closest = crate::fuzzy_match::closest_line_context(&new_content, edit.old_text, 5)
+                .unwrap_or_else(|| "<empty file>".to_string());
+            return Err(Error::Tool(format!(
                     "edit {} failed: old_text not found in {}\nclosest matching context (±5 lines):\n{}",
                     index + 1,
                     path.display(),
                     closest
                 )));
-            }
-            if count > 1 {
-                return Err(Error::Tool(format!(
+        }
+        if count > 1 {
+            return Err(Error::Tool(format!(
                     "edit {} failed: old_text appears {} times in file; provide more context so it is unique",
                     index + 1,
                     count
                 )));
-            }
-            new_content = new_content.replacen(edit.old_text, edit.new_text, 1);
         }
-        self.fs.write(&path, &new_content).await?;
-
-        Ok(json!({
-            "path": path.display().to_string(),
-            "status": "edited",
-            "edits_applied": edits.len()
-        }))
+        new_content = new_content.replacen(edit.old_text, edit.new_text, 1);
     }
+    Ok(new_content)
 }
 
-struct Edit<'a> {
+pub(crate) struct Edit<'a> {
     old_text: &'a str,
     new_text: &'a str,
 }
 
-fn parse_edits(params: &Value) -> Result<Vec<Edit<'_>>> {
+pub(crate) fn parse_edits(params: &Value) -> Result<Vec<Edit<'_>>> {
     if let Some(edits) = params.get("edits") {
+        if ["old_text", "new_text", "old_string", "new_string"]
+            .iter()
+            .any(|key| params.get(*key).is_some())
+        {
+            return Err(Error::Validation(
+                "Use edits OR old_text + new_text, never both".into(),
+            ));
+        }
         let edits = edits
             .as_array()
             .filter(|edits| !edits.is_empty())
@@ -537,6 +636,15 @@ fn parse_edits(params: &Value) -> Result<Vec<Edit<'_>>> {
 }
 
 fn parse_edit(params: &Value, index: Option<usize>) -> Result<Edit<'_>> {
+    for (key, alias) in [("old_text", "old_string"), ("new_text", "new_string")] {
+        if params
+            .get(key)
+            .zip(params.get(alias))
+            .is_some_and(|(left, right)| left != right)
+        {
+            return Err(Error::Validation(format!("Conflicting {key} and {alias}")));
+        }
+    }
     let label = index
         .map(|index| format!("edit {index}"))
         .unwrap_or_else(|| "edit".to_string());

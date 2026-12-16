@@ -6,7 +6,9 @@ use blockcell_core::Config;
 
 use crate::Provider;
 
+mod catalog;
 mod plugins;
+pub use catalog::list_models;
 
 pub(crate) fn endpoint<'a>(name: &str, config: &'a ProviderConfig) -> anyhow::Result<&'a str> {
     let base = config

@@ -136,6 +136,7 @@ pub(crate) const BUILTIN_PACKAGES: &[BuiltinToolPackage] = &[
             "read_file",
             "write_file",
             "edit_file",
+            "apply_patch",
             "list_dir",
             "grep",
             "glob",
@@ -158,6 +159,7 @@ pub(crate) const BUILTIN_PACKAGES: &[BuiltinToolPackage] = &[
             "shell_poll",
             "shell_input",
             "shell_close",
+            "lsp",
             "exec_local",
             "exec_skill_script",
         ],
@@ -352,7 +354,7 @@ macro_rules! factories {
 factories! {
     filesystem => [
         ReadFileTool::default(), WriteFileTool::default(), EditFileTool::default(),
-        ListDirTool::default(), GrepTool, GlobTool,
+        crate::patch::ApplyPatch, ListDirTool::default(), GrepTool, GlobTool,
     ];
     planning => [UpdatePlanTool, GetContextRemainingTool];
     web => [WebSearchTool, WebFetchTool];
@@ -402,6 +404,7 @@ fn execution(context: &BuiltinToolContext) -> Vec<Arc<dyn Tool>> {
         Arc::new(ShellActionTool::poll()),
         Arc::new(ShellActionTool::input()),
         Arc::new(ShellActionTool::close()),
+        Arc::new(crate::lsp::LspTool),
         execution.local.clone(),
         execution.script.clone(),
     ]

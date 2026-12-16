@@ -634,7 +634,7 @@ fn build_memory_search_schema() -> serde_json::Value {
 fn build_read_file_schema() -> serde_json::Value {
     wrap_tool_schema(
         "read_file",
-        "Read the contents of a file.",
+        "Read a file. Prefer a window around a grep match for large sources.",
         serde_json::json!({
             "type": "object",
             "properties": {
@@ -642,6 +642,8 @@ fn build_read_file_schema() -> serde_json::Value {
                     "type": "string",
                     "description": "The path to the file to read"
                 },
+                "offset": {"type":"integer","minimum":1,"description":"First line (1-based)"},
+                "limit": {"type":"integer","minimum":1,"maximum":2000},
             },
             "required": ["file_path"]
         }),
@@ -651,7 +653,7 @@ fn build_read_file_schema() -> serde_json::Value {
 fn build_grep_schema() -> serde_json::Value {
     wrap_tool_schema(
         "grep",
-        "Search for a pattern in a file. Returns matching lines.",
+        "Search regex recursively in a directory or file. Returns matching paths, lines and line numbers. Start with a focused pattern instead of listing directories.",
         serde_json::json!({
             "type": "object",
             "properties": {
@@ -661,8 +663,12 @@ fn build_grep_schema() -> serde_json::Value {
                 },
                 "path": {
                     "type": "string",
-                    "description": "The file path to search in"
+                    "description": "Workspace file or directory; defaults to ."
                 },
+                "glob": {"type":"string"},
+                "view": {"type":"string","enum":["text","symbols","impact"],"description":"Default text. symbols finds declarations; impact groups likely uses by role. Lexical only."},
+                "context": {"type":"integer","minimum":0,"maximum":50},
+                "max_results": {"type":"integer","minimum":1,"maximum":100},
             },
             "required": ["pattern"]
         }),
@@ -672,7 +678,7 @@ fn build_grep_schema() -> serde_json::Value {
 fn build_glob_schema() -> serde_json::Value {
     wrap_tool_schema(
         "glob",
-        "Match files by pattern in a directory. Supports basic wildcards like *.md.",
+        "Recursively find files relative to the specified directory, e.g. **/*.ts.",
         serde_json::json!({
             "type": "object",
             "properties": {
@@ -684,6 +690,7 @@ fn build_glob_schema() -> serde_json::Value {
                     "type": "string",
                     "description": "The directory to search in"
                 },
+                "max_results": {"type":"integer","minimum":1,"maximum":100},
             },
             "required": ["pattern"]
         }),

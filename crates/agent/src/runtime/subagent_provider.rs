@@ -32,6 +32,7 @@ impl Drop for WorkspaceScopeGuard {
 
 #[derive(Clone)]
 struct SubagentInvocation {
+    project: Option<Arc<crate::desktop_project::Grant>>,
     independent: IndependentRuntime,
     group: DelegationGroup,
     target: MainSessionTarget,
@@ -101,6 +102,7 @@ impl InProcessSubagentProvider {
     pub(crate) fn for_invocation(mut self, runtime: &AgentRuntime, msg: &InboundMessage) -> Self {
         let session_key = persist_session_key_for(msg);
         self.invocation = Some(SubagentInvocation {
+            project: crate::desktop_project::current_grant(),
             independent: IndependentRuntime::bind(
                 runtime,
                 &self.parent_tools,
@@ -188,6 +190,10 @@ impl InProcessSubagentProvider {
         }
     }
 
+    fn project_grant(&self) -> Option<Arc<crate::desktop_project::Grant>> {
+        self.invocation.as_ref()?.project.clone()
+    }
+
     fn spawn_fork(&self, request: SubagentRequest) -> Result<Box<dyn SubagentHandle>> {
         use crate::forked::{run_forked_agent, CacheSafeParams, SubagentOverrides};
         use blockcell_core::types::ChatMessage;
@@ -210,6 +216,7 @@ impl InProcessSubagentProvider {
             .working_dir(self.paths.workspace());
         let prompt = request.prompt;
         let token_for_task = child_abort_token.clone();
+        let project = self.project_grant();
         let join = tokio::spawn(scope_abort_token(
             token_for_task.clone(),
             scope_agent_context(identity.clone(), async move {
@@ -255,6 +262,10 @@ impl InProcessSubagentProvider {
                 let params = builder.build().map_err(|e| {
                     blockcell_core::Error::Tool(format!("ForkedAgentParams build failed: {}", e))
                 })?;
+                let params = match project {
+                    Some(grant) => grant.restrict_child(params),
+                    None => params,
+                };
                 let result = run_forked_agent(params)
                     .await
                     .map_err(|e| blockcell_core::Error::Tool(format!("Fork failed: {}", e)))?;
@@ -340,6 +351,16 @@ impl InProcessSubagentProvider {
             ..
         } = request;
         let workspace_scope = permissions.workspace_scope;
+        let project = self.project_grant();
+        if project.is_some()
+            && (!workspace_scope.is_empty()
+                || def.isolation == Some(crate::agent_types::IsolationMode::Worktree))
+        {
+            return Err(blockcell_core::Error::PermissionDenied(
+                "Desktop project delegation is read-only; apply changes in the parent session"
+                    .into(),
+            ));
+        }
         let permit = self.acquire_slot()?;
 
         let task_id = format!("task-{}", short_uuid());
@@ -504,7 +525,10 @@ impl InProcessSubagentProvider {
                     if let Some(turns) = def.max_turns {
                         builder = builder.max_turns(turns);
                     }
-                    match builder.build() {
+                    match builder.build().map(|params| match project {
+                        Some(grant) => grant.restrict_child(params),
+                        None => params,
+                    }) {
                         Ok(p) => run_forked_agent(p).await.map_err(|e| {
                             blockcell_core::Error::Tool(format!("Forked agent error: {}", e))
                         }),

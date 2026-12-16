@@ -60,6 +60,8 @@ fn is_continuation(request: &str) -> bool {
             | "好"
             | "按这个做"
             | "接着做"
+            | "下一步"
+            | "继续刚才的任务"
             | "继续吧"
             | "continue"
             | "ok"

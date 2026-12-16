@@ -24,6 +24,19 @@ pub enum WorkspaceEffect {
     Unknown,
 }
 
+pub fn git_inspection(operation: &str) -> Option<String> {
+    let args = match operation {
+        "status" => "status --porcelain=v1 --branch",
+        "diff" => "diff --no-ext-diff --no-textconv",
+        "staged" => "diff --cached --no-ext-diff --no-textconv",
+        "log" => "log -20 --oneline --no-show-signature",
+        "show" => "show --no-ext-diff --no-textconv --no-show-signature HEAD",
+        "blame" => "blame --no-textconv",
+        _ => return None,
+    };
+    Some(format!("git --no-pager --no-optional-locks --git-dir=.git --work-tree=. -c core.fsmonitor=false {args}"))
+}
+
 /// Conservative presentation-only classification. Never used for authorization.
 /// Shell syntax, redirection, interpreters and extensible commands stay unknown.
 pub fn is_plain_read_command(command: &str) -> bool {
@@ -133,7 +146,7 @@ impl ExecutionAnnotations {
 
 pub fn task_contract_schema() -> Value {
     json!({"type":"object","description":"Requirements explicitly stated by the user. Never invent requirements or override a user prohibition. No permissions are granted.","properties":{
-        "verification":{"type":"string","enum":["allowed","required","deferred","forbidden"]},
+        "verification":{"type":"string","enum":["allowed","required","deferred","forbidden"],"description":"Task-wide policy, not the current step. Deferred and forbidden persist across turns and cannot be undone by a later tool. For a planning-only turn followed by implementation and required tests, keep required as the final goal; do not run tests during planning. Always honor explicit user deferrals and prohibitions."},
         "deliverables":{"type":"array","maxItems":32,"items":{"type":"object","properties":{"path":{"type":"string"},"required":{"type":"boolean"},"must_update":{"type":"boolean","description":"Require creation/update during this task; do not accept an old existing copy."}},"required":["path"],"additionalProperties":false}}
     },"additionalProperties":false})
 }

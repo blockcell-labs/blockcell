@@ -11,6 +11,7 @@ default = []
 napcat = ["dep:blockcell-channel-api"]
 
 [dependencies]
+url = { workspace = true }
 blockcell-core = { path = "../core" }
 blockcell-tool-api = { path = "../tool-api" }
 blockcell-runtime-api = { path = "../runtime-api" }
@@ -66,5 +67,4 @@ cbc = { version = "0.1", features = ["block-padding"] }
 cipher = { version = "0.4", features = ["alloc"] }
 libc = "0.2"
 
-[dev-dependencies]
 tempfile = { workspace = true }

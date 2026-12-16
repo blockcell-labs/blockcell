@@ -86,6 +86,7 @@ impl BrowserBackend for CdpBrowserBackend {
         match action {
             "navigate" => action_navigate(session, params).await,
             "snapshot" => action_snapshot(session, params).await,
+            "assert" => action_assert(session, params).await,
             "click" => action_click(session, params).await,
             "fill" => action_fill(session, params).await,
             "type_text" => action_type_text(session, params).await,
@@ -409,6 +410,69 @@ async fn action_scroll(session: &mut BrowserSession, params: &Value) -> Result<V
     }
 
     Ok(json!({"status": "scrolled", "direction": direction, "amount": amount}))
+}
+
+async fn action_assert(session: &mut BrowserSession, params: &Value) -> Result<Value> {
+    let expectations = json!({"selector":params["selector"],"text":params["expected_text"],"url":params["expected_url"]});
+    let expression = format!(
+        r#"((expected) => {{
+        const element = expected.selector ? document.querySelector(expected.selector) : document.body;
+        const visible = !!element && element.getClientRects().length > 0 &&
+            (element.checkVisibility ? element.checkVisibility({{opacityProperty:true,visibilityProperty:true}}) : getComputedStyle(element).visibility === 'visible');
+        return {{selector: !expected.selector || visible,
+            expected_text: !expected.text || (visible && (element.innerText || '').includes(expected.text)),
+            expected_url: !expected.url || location.href === expected.url}};
+    }})({expectations})"#
+    );
+    poll_assertion(&session.name, params, || {
+        session.cdp.evaluate_js(&expression)
+    })
+    .await
+}
+
+async fn poll_assertion<Fut>(
+    session: &str,
+    params: &Value,
+    mut evaluate: impl FnMut() -> Fut,
+) -> Result<Value>
+where
+    Fut: std::future::Future<Output = std::result::Result<Value, String>>,
+{
+    use tokio::time::{Duration, Instant};
+    let deadline = Instant::now()
+        + Duration::from_millis(params["timeout"].as_u64().unwrap_or(5000).min(10000));
+    let mut failed = vec!["page response"];
+    while Instant::now() < deadline {
+        let Ok(response) = tokio::time::timeout_at(deadline, evaluate()).await else {
+            break;
+        };
+        let response = response.map_err(cdp_err)?;
+        if response.get("exceptionDetails").is_some() || !response["result"]["value"].is_object() {
+            return Err(blockcell_core::Error::Tool(
+                "Browser assertion could not evaluate; check CSS selector and active page".into(),
+            ));
+        }
+        let checks = &response["result"]["value"];
+        failed = ["selector", "expected_text", "expected_url"]
+            .into_iter()
+            .filter(|key| checks[*key] != true)
+            .collect();
+        if failed.is_empty() {
+            let checked = ["selector", "expected_text", "expected_url"]
+                .into_iter()
+                .filter(|key| params.get(*key).is_some())
+                .collect::<Vec<_>>();
+            return Ok(json!({"passed":true,"session":session,"checked":checked}));
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep_until(deadline.min(Instant::now() + Duration::from_millis(100))).await;
+    }
+    Err(blockcell_core::Error::Tool(format!(
+        "Browser assertion timed out; unmet: {}",
+        failed.join(", ")
+    )))
 }
 
 async fn action_wait(session: &mut BrowserSession, params: &Value) -> Result<Value> {

@@ -420,6 +420,15 @@ impl ProviderPool {
     /// Unlike `acquire()`, this never falls back to another model: callers that set an
     /// explicit model override need the override to be honored or fail loudly.
     pub fn acquire_by_model(&self, model: &str) -> Option<(usize, Arc<dyn Provider>)> {
+        self.acquire_matching(None, model, &[])
+    }
+
+    pub fn acquire_matching(
+        &self,
+        provider: Option<&str>,
+        model: &str,
+        excluded: &[usize],
+    ) -> Option<(usize, Arc<dyn Provider>)> {
         let mut state = self.state.lock().unwrap_or_else(|poisoned| {
             tracing::warn!("ProviderPool 状态 Mutex 被污染，正在恢复");
             poisoned.into_inner()
@@ -428,6 +437,8 @@ impl ProviderPool {
 
         let candidates: Vec<usize> = (0..self.entries.len())
             .filter(|idx| self.entries[*idx].model == model)
+            .filter(|idx| provider.is_none_or(|name| self.entries[*idx].provider_name == name))
+            .filter(|idx| !excluded.contains(idx))
             .filter(|idx| state.health.get(idx) == Some(&EntryHealth::Healthy))
             .collect();
 

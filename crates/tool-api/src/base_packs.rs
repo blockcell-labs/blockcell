@@ -35,7 +35,10 @@ pub const CODING_DEFAULT_TOOL_NAMES: &[&str] = &[
     "read_file",
     "write_file",
     "edit_file",
+    "apply_patch",
     "shell_run",
+    "lsp",
+    "update_plan",
     "grep",
     "tool_search",
 ];

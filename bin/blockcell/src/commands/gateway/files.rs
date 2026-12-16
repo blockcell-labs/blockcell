@@ -4,6 +4,58 @@ use super::*;
 // ---------------------------------------------------------------------------
 
 pub(super) const MAX_FILE_CONTENT_BYTES: u64 = 10 * 1024 * 1024;
+
+#[derive(Deserialize)]
+pub(super) struct PreviewScope {
+    agent: Option<String>,
+}
+
+pub(super) async fn handle_preview(
+    State(state): State<GatewayState>,
+    Query(scope): Query<PreviewScope>,
+    Json(request): Json<blockcell_file_preview::Request>,
+) -> Response {
+    use blockcell_file_preview::{preview, Output};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
+    struct Cancel(Arc<AtomicBool>);
+    impl Drop for Cancel {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    let agent = match resolve_requested_agent_id(&state.config, scope.agent.as_deref()) {
+        Ok(agent) => agent,
+        Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
+    };
+    let workspace = state.paths.for_agent(&agent).workspace();
+    let _cancel = Cancel(request.cancelled.clone());
+    let Ok(permit) = SLOTS.acquire().await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let job = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        preview(&workspace, request)
+    });
+    let mut response = match tokio::time::timeout(std::time::Duration::from_secs(30), job).await {
+        Ok(Ok(Ok(Output::Json(value)))) => Json(value).into_response(),
+        Ok(Ok(Ok(Output::Bytes(bytes)))) => {
+            ([(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response()
+        }
+        Ok(Ok(Err(error))) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::json!({"error":error})),
+        )
+            .into_response(),
+        Ok(Err(_)) => (StatusCode::INTERNAL_SERVER_ERROR, "文件解析失败").into_response(),
+        Err(_) => (StatusCode::REQUEST_TIMEOUT, "文件解析超时").into_response(),
+    };
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    response
+}
 const MAX_FILE_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_FILE_UPLOAD_BYTES: usize = 10 * 1024 * 1024;
 pub(super) const MAX_FILE_UPLOAD_BODY_BYTES: usize = 16 * 1024 * 1024;

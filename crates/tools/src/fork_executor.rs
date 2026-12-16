@@ -504,8 +504,8 @@ pub fn find_skill_dir_forked(
 /// - file_edit / edit_file: 编辑文件（字符串替换）
 /// - file_write / write_file: 写入文件
 /// - exec: 执行 shell 命令
-/// - grep: 在文件中搜索模式（简化版）
-/// - glob: 匹配文件模式（简化版，支持基本通配符）
+/// - grep: 在目录或文件中搜索正则表达式
+/// - glob: 递归匹配文件模式
 /// - skill_manage: 技能管理（create/edit/patch/view/delete/write_file/remove_file）
 /// - memory_upsert: 写入/更新记忆项（需要 memory_store）
 /// - memory_query: 查询记忆项（需要 memory_store）
@@ -626,6 +626,15 @@ async fn execute_request(request: ForkToolRequest) -> Result<String, ForkedAgent
             let content = tokio::fs::read_to_string(&resolved)
                 .await
                 .map_err(ForkedAgentError::Io)?;
+
+            let content = if input.get("offset").is_some() || input.get("limit").is_some() {
+                let offset = input["offset"].as_u64().unwrap_or(1).saturating_sub(1);
+                let limit = input["limit"].as_u64().unwrap_or(100).clamp(1, 2000);
+                content.split_inclusive('\n').skip(usize::try_from(offset).unwrap_or(usize::MAX))
+                    .take(limit as usize).collect::<String>()
+            } else {
+                content
+            };
 
             // 截断过长的输出（安全处理 UTF-8 边界）
             let truncated = if content.len() > MAX_OUTPUT_CHARS {
@@ -794,72 +803,34 @@ async fn execute_request(request: ForkToolRequest) -> Result<String, ForkedAgent
             Ok(format!("Successfully wrote {}", file_path))
         },
 
-        "grep" => {
-            let pattern = input.get("pattern")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| ForkedAgentError::ToolError("Missing pattern parameter".to_string()))?;
-
-            let path = input.get("path")
-                .and_then(|v| v.as_str())
-                .unwrap_or(".");
-
-            let resolved = resolve_forked_path(path, working_dir)?;
-
-            // 简化版 grep - 只搜索单个文件
-            let content = tokio::fs::read_to_string(&resolved)
-                .await
-                .map_err(ForkedAgentError::Io)?;
-
-            let matches: Vec<&str> = content
-                .lines()
-                .filter(|line| line.contains(pattern))
-                .take(100)  // 限制结果数量
-                .collect();
-
-            if matches.is_empty() {
-                Ok(format!("No matches found for pattern '{}'", pattern))
-            } else {
-                Ok(matches.join("\n"))
-            }
-        },
-
-        "glob" => {
-            let pattern = input.get("pattern")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| ForkedAgentError::ToolError("Missing pattern parameter".to_string()))?;
-
-            let path = input.get("path")
-                .and_then(|v| v.as_str())
-                .unwrap_or(".");
-
-            // 简化版 glob - 只支持基本模式
-            let base_path = resolve_forked_path(path, working_dir)?;
-            let mut results = Vec::new();
-
-            // 使用 tokio 异步读取目录
-            match tokio::fs::read_dir(&base_path).await {
-                Ok(mut entries) => {
-                    while let Ok(Some(entry)) = entries.next_entry().await {
-                        let file_name = entry.file_name().to_string_lossy().to_string();
-                        // 简单的通配符匹配
-                        if simple_glob_match(pattern, &file_name) {
-                            results.push(entry.path().to_string_lossy().to_string());
-                        }
-                        if results.len() >= 100 {
-                            break;
-                        }
-                    }
+        "grep" | "glob" => {
+            let path = input.get("path").and_then(Value::as_str).unwrap_or(".");
+            let scope = resolve_forked_path(path, working_dir)?;
+            let root = match working_dir {
+                Some(root) => root.clone(),
+                None if scope.is_file() => scope.canonicalize()?.parent().ok_or_else(|| ForkedAgentError::ToolError("Missing search root".into()))?.to_path_buf(),
+                None => scope.clone(),
+            };
+            let mut params = input.clone();
+            params["path"] = json!(scope.canonicalize()?);
+            params["max_results"] = json!(params["max_results"].as_u64().unwrap_or(30).min(100));
+            let permit = Arc::clone(can_use_tool);
+            let admission: crate::tool_guard::NestedToolAdmission = Arc::new(move |name, args| {
+                match permit(name, args) {
+                    ToolPermission::Allow => Ok(()),
+                    ToolPermission::Deny { message } => Err(blockcell_core::Error::PermissionDenied(message)),
                 }
-                Err(e) => {
-                    tracing::warn!(error = %e, path = %base_path.display(), "[forked] Failed to read directory");
+            });
+            let grep = tool_name == "grep";
+            let result = blockcell_core::blocking::spawn_blocking(move || {
+                if grep {
+                    crate::code_search::grep_sync(root, params, admission)
+                } else {
+                    crate::code_search::glob_sync(root, params, Some(admission))
                 }
-            }
-
-            if results.is_empty() {
-                Ok(format!("No files matching '{}'", pattern))
-            } else {
-                Ok(results.join("\n"))
-            }
+            }).await.map_err(|error| ForkedAgentError::ToolError(error.to_string()))?
+                .map_err(|error| ForkedAgentError::ToolError(error.to_string()))?;
+            Ok(result.to_string())
         },
 
         // 记忆工具: memory_upsert
@@ -1681,21 +1652,6 @@ pub fn validate_skill_frontmatter(content: &str) -> Vec<String> {
     }
 
     issues
-}
-
-/// 简化的 glob 匹配
-#[doc(hidden)]
-pub fn simple_glob_match(pattern: &str, name: &str) -> bool {
-    if pattern == "*" {
-        return true;
-    }
-    if let Some(ext) = pattern.strip_prefix("*.") {
-        return name.ends_with(ext);
-    }
-    if let Some(prefix) = pattern.strip_suffix("*") {
-        return name.starts_with(prefix);
-    }
-    name == pattern
 }
 
 #[cfg(test)]

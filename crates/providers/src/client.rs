@@ -120,6 +120,20 @@ pub fn build_http_client(
     no_proxy: &[String],
     api_base: &str,
 ) -> Result<Client> {
+    http_builder(provider_proxy, global_proxy, no_proxy, api_base)
+        .build()
+        .map_err(|error| {
+            error!(%error, "Failed to build HTTP client");
+            blockcell_core::Error::Provider(format!("HTTP client creation failed: {error}"))
+        })
+}
+
+pub(crate) fn http_builder(
+    provider_proxy: Option<&str>,
+    global_proxy: Option<&str>,
+    no_proxy: &[String],
+    api_base: &str,
+) -> reqwest::ClientBuilder {
     let mut builder = Client::builder()
         .connect_timeout(Duration::from_secs(30))
         .read_timeout(Duration::from_secs(300));
@@ -144,10 +158,7 @@ pub fn build_http_client(
         }
     }
 
-    builder.build().map_err(|e| {
-        error!(error = %e, "Failed to build HTTP client");
-        blockcell_core::Error::Provider(format!("HTTP client creation failed: {}", e))
-    })
+    builder
 }
 
 pub fn build_blocking_http_client(

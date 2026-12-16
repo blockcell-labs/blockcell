@@ -121,6 +121,8 @@ enum Commands {
         /// 撞端口（Address already in use）并连带整个网关回滚。
         #[arg(long)]
         no_webui: bool,
+        #[arg(long, hide = true)]
+        desktop_project_stdin: bool,
     },
 
     /// Run environment diagnostics
@@ -998,7 +1000,11 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             port,
             host,
             no_webui,
+            desktop_project_stdin,
         } => {
+            if desktop_project_stdin {
+                blockcell_agent::desktop_project::listen_to_desktop();
+            }
             commands::gateway::run(host, port, no_webui).await?;
         }
 

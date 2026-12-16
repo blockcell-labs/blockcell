@@ -404,7 +404,21 @@ impl AgentRuntime {
         self.record_tool_attempt(tool_call, &inv.args, msg, true)
             .await;
 
+        if inv.call.name == "list_tasks" && crate::desktop_project::active() {
+            if let Some((ids, wait)) = self.turn.delegations.wait_targets(&inv.args) {
+                let token = blockcell_core::current_abort_token()
+                    .unwrap_or_else(|| self.abort_token.clone());
+                tokio::select! {
+                    _ = token.cancelled() => {},
+                    _ = tokio::time::timeout(wait, self.task_manager.wait_for_group(&ids)) => {},
+                }
+            }
+        }
+
         let mut ctx = self.build_tool_context(msg, active_skill_dir);
+        if inv.call.name == "shell" {
+            ctx.session_key = crate::desktop_project::shell_session(&ctx.session_key);
+        }
         if inv.call.name == "exec" {
             if let Some(working_dir) = inv.args.get("working_dir").and_then(|value| value.as_str())
             {
@@ -418,8 +432,72 @@ impl AgentRuntime {
                 }
             }
         }
-        let outcome = self.execute_guarded_tool(&mut inv, ctx, prefetched).await;
-        let evidence = self
+        let mut outcome = self.execute_guarded_tool(&mut inv, ctx, prefetched).await;
+        let mut current_diagnostics = Vec::new();
+        if self.turn.coding.enabled
+            && inv.call.name == "update_plan"
+            && outcome.outcome == ToolOutcome::Succeeded
+        {
+            self.turn.coding.observe_plan(&outcome.result_json["steps"]);
+        }
+        if self.turn.coding.enabled
+            && !self.turn.coding.review
+            && matches!(inv.call.name.as_str(), "shell" | "exec" | "job_output")
+            && outcome.result_json["exit_code"]
+                .as_i64()
+                .is_some_and(|code| code != 0)
+        {
+            let inline = outcome.result_str.len() < 32768
+                && outcome.result_str == outcome.result_json.to_string();
+            current_diagnostics = coding_workflow::diagnostics(
+                &mut outcome.result_json,
+                &crate::desktop_project::workspace(&self.paths),
+            );
+            self.turn.coding.invalidate_diagnostics();
+            if !current_diagnostics.is_empty() {
+                self.turn
+                    .coding
+                    .diagnostics
+                    .clone_from(&current_diagnostics);
+                if inline {
+                    outcome.result_str = outcome.result_json.to_string();
+                }
+            }
+        }
+        if self.turn.coding.enabled
+            && !outcome.is_error()
+            && matches!(inv.call.name.as_str(), "read_file" | "list_dir")
+        {
+            let targets = self
+                .extract_path_accesses(&inv.call.name, &inv.args)
+                .into_iter()
+                .map(|access| {
+                    let path = self.resolve_path(&access.path);
+                    if inv.call.name == "list_dir" {
+                        path.join("AGENTS.md")
+                    } else {
+                        path
+                    }
+                })
+                .collect::<Vec<_>>();
+            let rules = self.coding_rules(&targets, &msg.channel);
+            if inv.call.name == "read_file" {
+                let root = crate::desktop_project::workspace(&self.paths);
+                for target in &targets {
+                    if let Ok(path) = target.strip_prefix(&root) {
+                        self.turn
+                            .coding
+                            .inspected
+                            .insert(path.display().to_string());
+                    }
+                }
+            }
+            if !rules.is_empty() && outcome.result_json.is_object() {
+                outcome.result_json["project_rules"] = json!(rules);
+                outcome.result_str = outcome.result_json.to_string();
+            }
+        }
+        let mut evidence = self
             .tool_registry
             .get(&inv.call.name)
             .map(|tool| {
@@ -433,6 +511,14 @@ impl AgentRuntime {
             })
             .unwrap_or_default();
 
+        evidence.diagnostics = current_diagnostics;
+        if self.turn.coding.enabled
+            && evidence.failed
+            && evidence.check_candidate
+            && evidence.diagnostics.is_empty()
+        {
+            self.turn.coding.invalidate_diagnostics();
+        }
         self.after_tool_execute(&inv, &outcome).await;
         let learning_hint = self.classify_tool_outcome(tool_call, &outcome).await;
         self.record_tool_result(&inv, &outcome).await;
@@ -471,10 +557,18 @@ impl AgentRuntime {
                 AdmissionStage::ExplicitConfirmation => self.guard_explicit_confirmation(inv).await,
             }?;
         }
+        if inv.call.name == "apply_patch"
+            || (inv.call.name == "write_file" && inv.args.get("files").is_some())
+        {
+            self.guard_file_observation(inv)?;
+        }
         Ok(())
     }
 
     fn guard_execution_contract(&self, inv: &ToolInvocation<'_>) -> GuardResult {
+        if self.turn.coding.review && !coding_workflow::review_allows(&inv.call.name, &inv.args) {
+            return Err("Read-only review rejected the final tool arguments".into());
+        }
         let Some(tool) = self.tool_registry.get(&inv.call.name) else {
             return Ok(());
         };
@@ -662,7 +756,7 @@ impl AgentRuntime {
             }
             used.insert(key)
         } else {
-            self.confirm_dangerous_operation(tool_name, items, msg)
+            self.confirm_dangerous_operation(tool_name, args, items, msg)
                 .await
         }
     }
@@ -674,6 +768,11 @@ impl AgentRuntime {
             .services
             .toggle_settings(&self.paths)
             .disabled_for_skill(name);
+        if name == "apply_patch"
+            && (disabled.tools.contains("write_file") || disabled.tools.contains("edit_file"))
+        {
+            return Err(disabled_tool_result(name));
+        }
         if blockcell_core::tool_policy::invocation_names(inv.original_name, &inv.args)
             .any(|candidate| disabled.tools.contains(candidate))
         {
@@ -693,6 +792,57 @@ impl AgentRuntime {
         }
         if !self.tool_within_capability(&inv.call.name, &inv.args) {
             return Err(scoped_tool_denied_result(&inv.call.name));
+        }
+        if inv.call.name == "apply_patch" {
+            if let Some(tool) = self.tool_registry.get("apply_patch") {
+                tool.validate(&inv.args)
+                    .map_err(|error| error.to_string())?;
+            }
+            crate::desktop_project::validate("apply_patch", &inv.args)
+                .map_err(|error| error.to_string())?;
+            for file in inv.args["files"].as_array().into_iter().flatten() {
+                if file["delete"] == true || file.get("move_to").is_some() {
+                    let operation = if file["delete"] == true {
+                        "delete"
+                    } else {
+                        "move"
+                    };
+                    let args = json!({"action":operation,"path":file["path"],"destination":file["move_to"]});
+                    if !self.tool_within_capability("file_ops", &args)
+                        || self
+                            .services
+                            .toggle_settings(&self.paths)
+                            .disabled_for_skill("file_ops")
+                            .tools
+                            .contains("file_ops")
+                    {
+                        return Err(scoped_tool_denied_result("file_ops"));
+                    }
+                    if let PolicyOutcome::Denied(reason) = self
+                        .check_tool_policy("file_ops", "file_ops", &args, inv.msg)
+                        .await
+                    {
+                        return Err(reason);
+                    }
+                }
+                let base = if file.get("edits").is_some() {
+                    "edit_file"
+                } else {
+                    "write_file"
+                };
+                for path in [file["path"].as_str(), file["move_to"].as_str()]
+                    .into_iter()
+                    .flatten()
+                {
+                    let mut args = file.clone();
+                    args["path"] = json!(path);
+                    if let PolicyOutcome::Denied(reason) =
+                        self.check_tool_policy(base, base, &args, inv.msg).await
+                    {
+                        return Err(reason);
+                    }
+                }
+            }
         }
         match self
             .check_tool_policy(inv.original_name, &inv.call.name, &inv.args, inv.msg)
@@ -793,7 +943,34 @@ impl AgentRuntime {
         .map_err(|reason| crate::error::path_access_denied(&inv.call.name, &reason))
     }
 
-    fn guard_file_observation(&self, inv: &ToolInvocation<'_>) -> GuardResult {
+    fn guard_file_observation(&mut self, inv: &ToolInvocation<'_>) -> GuardResult {
+        if self.turn.coding.enabled
+            && matches!(
+                inv.call.name.as_str(),
+                "write_file" | "edit_file" | "apply_patch"
+            )
+        {
+            let targets = self
+                .extract_path_accesses(&inv.call.name, &inv.args)
+                .into_iter()
+                .map(|access| self.resolve_path(&access.path))
+                .collect::<Vec<_>>();
+            let rules = self.coding_rules(&targets, &inv.msg.channel);
+            if !rules.is_empty() {
+                return Err(json!({"code":"PROJECT_RULES_CHANGED","error":"Review newly applicable repository guidance before retrying. No files written.","project_rules":rules}).to_string());
+            }
+        }
+        if inv.call.name == "apply_patch" {
+            for file in inv.args["files"].as_array().into_iter().flatten() {
+                if let Some(path) = file["path"]
+                    .as_str()
+                    .filter(|_| file.get("content").is_none())
+                {
+                    self.guard_file_observation_path(inv, path)?;
+                }
+            }
+            return Ok(());
+        }
         if !matches!(inv.call.name.as_str(), "edit_file" | "write_file") {
             return Ok(());
         }
@@ -839,7 +1016,7 @@ impl AgentRuntime {
             .unwrap_or_else(|error| error.into_inner())
             .entries
             .get(&key)
-            .copied();
+            .cloned();
         match observed {
             None if inv.call.name == "edit_file" && is_file => {
                 let content = observed_text(observer.as_ref(), &path).unwrap_or_default();
@@ -849,8 +1026,13 @@ impl AgentRuntime {
                 Err(file_observation_required(observer.as_ref(), &path))
             }
             None => Err(file_observation_required(observer.as_ref(), &path)),
-            Some(observed)
-                if current.as_ref().ok().and_then(|version| *version) != Some(observed) =>
+            Some((observed, digest))
+                if current.as_ref().ok().and_then(|version| *version) != Some(observed)
+                    || digest.as_ref().is_some_and(|expected| {
+                        !observer
+                            .read_snapshot(&path)
+                            .is_ok_and(|snapshot| snapshot.sha256 == *expected)
+                    }) =>
             {
                 let still_matches = inv.call.name == "edit_file"
                     && observed_text(observer.as_ref(), &path)
@@ -882,11 +1064,16 @@ impl AgentRuntime {
 
     pub(super) fn record_file_observations(&self, session_key: &str, paths: &[String]) {
         for path in paths {
-            self.update_file_observation(session_key, path);
+            self.update_file_observation(session_key, path, None);
         }
     }
 
-    fn update_file_observation(&self, session_key: &str, path: &str) {
+    fn update_file_observation(
+        &self,
+        session_key: &str,
+        path: &str,
+        read: Option<&serde_json::Value>,
+    ) {
         const MAX_FILE_OBSERVATIONS: usize = 4096;
 
         let path = self.resolve_observed_file_path(path);
@@ -902,7 +1089,16 @@ impl AgentRuntime {
             .unwrap_or_else(|error| error.into_inner());
         state.order.retain(|existing| existing != &key);
         state.order.push_back(key.clone());
-        state.entries.insert(key, version);
+        let digest = read.and_then(|result| {
+            result["sha256"].as_str().map(str::to_owned).or_else(|| {
+                state
+                    .entries
+                    .get(&key)
+                    .filter(|(prior, _)| *prior == version)
+                    .and_then(|(_, digest)| digest.clone())
+            })
+        });
+        state.entries.insert(key, (version, digest));
         while state.entries.len() > MAX_FILE_OBSERVATIONS {
             if let Some(oldest) = state.order.pop_front() {
                 state.entries.remove(&oldest);
@@ -1079,6 +1275,13 @@ impl AgentRuntime {
             );
             let (response_tx, response_rx) = tokio::sync::oneshot::channel();
             let request = ConfirmRequest {
+                description: super::approval_description::describe(
+                    &inv.call.name,
+                    &inv.args,
+                    self.tool_registry
+                        .execution_environment(&inv.call.name, &inv.args)
+                        .as_str(),
+                ),
                 tool_name: inv.call.name.clone(),
                 paths: vec![detail],
                 response_tx,
@@ -1190,7 +1393,7 @@ impl AgentRuntime {
             _ => return false,
         }
 
-        let workspace_root = resolve_for_policy(&self.paths.workspace());
+        let workspace_root = resolve_for_policy(&crate::desktop_project::workspace(&self.paths));
         let session_key = persist_session_key_for(inv.msg);
         let authorized_dirs = self
             .session_state
@@ -1255,7 +1458,15 @@ impl AgentRuntime {
     }
 
     pub(super) fn sandbox_writable_roots_for_session(&self, session_key: &str) -> Vec<PathBuf> {
-        let mut roots = vec![resolve_for_policy(&self.paths.workspace())];
+        let mut roots = vec![resolve_for_policy(&crate::desktop_project::workspace(
+            &self.paths,
+        ))];
+        if crate::desktop_project::active() {
+            roots.retain(|root| {
+                self.path_policy.evaluate(root, PathOp::Write) != PolicyAction::Deny
+            });
+            return roots;
+        }
         roots.extend(self.path_policy.allowed_write_roots());
         let authorized_dirs = self
             .session_state
@@ -1293,7 +1504,7 @@ impl AgentRuntime {
             TaskOrigin::new(msg.session_key(), self.agent_id.as_deref()),
         ));
 
-        let workspace = self.paths.workspace();
+        let workspace = crate::desktop_project::workspace(&self.paths);
         let mut config = self.config.clone();
         config.agents.defaults.workspace = workspace.to_string_lossy().into_owned();
         blockcell_runtime_api::ToolContext {
@@ -1385,7 +1596,7 @@ impl AgentRuntime {
                 &persist_session_key_for(inv.msg),
             )
             .await;
-        if tool_name == "shell" && shell_action_is_run(&inv.args) {
+        if !self.turn.coding.review && tool_name == "shell" && shell_action_is_run(&inv.args) {
             if let Some(reason) = shell_sandbox_escalation_reason(&result) {
                 let approved = self
                     .approve_dangerous_operation(
@@ -1522,24 +1733,45 @@ impl AgentRuntime {
             }
         }
 
+        if tool_call.name == "read_file"
+            && (inv.args["view"] == "outline" || outcome.result_json["unchanged"] == true)
+        {
+            return;
+        }
         if matches!(
             tool_call.name.as_str(),
-            "read_file" | "write_file" | "edit_file"
+            "read_file" | "write_file" | "edit_file" | "apply_patch"
         ) {
             if let Some(path) = inv.args.get("path").and_then(serde_json::Value::as_str) {
-                self.update_file_observation(&inv.msg.session_key(), path);
+                self.update_file_observation(
+                    &inv.msg.session_key(),
+                    path,
+                    (tool_call.name == "read_file").then_some(&outcome.result_json),
+                );
             }
             if tool_call.name == "read_file" {
-                if let Some(paths) = inv.args.get("paths").and_then(serde_json::Value::as_array) {
-                    for path in paths.iter().filter_map(serde_json::Value::as_str) {
-                        self.update_file_observation(&inv.msg.session_key(), path);
+                if let (Some(paths), Some(files)) = (
+                    inv.args["paths"].as_array(),
+                    outcome.result_json["files"].as_array(),
+                ) {
+                    for (path, file) in paths.iter().zip(files) {
+                        if file["unchanged"] == true || !file["content"].is_string() {
+                            continue;
+                        }
+                        if let Some(path) = path.as_str() {
+                            self.update_file_observation(&inv.msg.session_key(), path, Some(file));
+                        }
                     }
                 }
             }
-            if tool_call.name == "write_file" {
+            if matches!(tool_call.name.as_str(), "write_file" | "apply_patch") {
                 if let Some(files) = inv.args.get("files").and_then(serde_json::Value::as_array) {
-                    for path in files.iter().filter_map(|file| file["path"].as_str()) {
-                        self.update_file_observation(&inv.msg.session_key(), path);
+                    for path in files
+                        .iter()
+                        .flat_map(|file| [file["path"].as_str(), file["move_to"].as_str()])
+                        .flatten()
+                    {
+                        self.update_file_observation(&inv.msg.session_key(), path, None);
                     }
                 }
             }
@@ -1548,7 +1780,7 @@ impl AgentRuntime {
         // Detect writes to the skills directory and trigger hot-reload + Dashboard refresh
         if matches!(
             tool_call.name.as_str(),
-            "write_file" | "edit_file" | "skill_manage"
+            "write_file" | "edit_file" | "apply_patch" | "skill_manage"
         ) {
             let mut changed_paths = inv
                 .args
@@ -1556,12 +1788,21 @@ impl AgentRuntime {
                 .and_then(|value| value.as_str())
                 .map(|path| vec![path])
                 .unwrap_or_default();
-            if tool_call.name == "write_file" {
+            if matches!(tool_call.name.as_str(), "write_file" | "apply_patch") {
                 if let Some(files) = inv.args.get("files").and_then(serde_json::Value::as_array) {
-                    changed_paths.extend(files.iter().filter_map(|file| file["path"].as_str()));
+                    changed_paths.extend(
+                        files
+                            .iter()
+                            .flat_map(|file| [file["path"].as_str(), file["move_to"].as_str()])
+                            .flatten(),
+                    );
                 }
             }
             for path_str in changed_paths {
+                if self.turn.coding.enabled && tool_call.name != "skill_manage" {
+                    self.turn.coding.invalidate_diagnostics();
+                    self.turn.coding.written.insert(path_str.to_owned());
+                }
                 let resolved = self.resolve_path(path_str);
                 let skills_dir = self.paths.skills_dir();
                 let in_skills = resolved.starts_with(&skills_dir)

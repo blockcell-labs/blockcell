@@ -86,6 +86,14 @@ impl ActiveMessageTasks {
             ),
             owner: self.background.clone(),
         };
+        if msg.channel == "ws" && msg.metadata.get("model_selection").is_some() {
+            if let Some(pool) = &runtime.chat_pool {
+                message.runtime.provider_pool = pool
+                    .borrow()
+                    .clone()
+                    .unwrap_or_else(|| ProviderPool::from_entries(Vec::new()));
+            }
+        }
         let route = if let Some(registry) = &runtime.active_steering_registry {
             registry
                 .lock()

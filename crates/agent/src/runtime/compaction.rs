@@ -382,6 +382,16 @@ impl AgentRuntime {
             &mut recovery_message,
             _session_key,
         );
+        if is_auto && self.turn.coding.session_key.as_deref() == Some(_session_key) {
+            recovery_message.push_str(
+                &self.turn.coding.compact_progress(
+                    self.turn
+                        .verification_reason
+                        .as_deref()
+                        .unwrap_or("unknown"),
+                ),
+            );
+        }
 
         // ========== 8. 构建 CompactResult（初始 token 估算） ==========
         let mut post_compact_tokens = estimate_messages_tokens(&[

@@ -120,6 +120,130 @@ fn push_path(accesses: &mut Vec<PathAccess>, args: &serde_json::Value, field: &s
     }
 }
 
+fn node_arithmetic(command: &str) -> Option<String> {
+    let literal = command
+        .strip_prefix("node -e ")
+        .or_else(|| command.strip_prefix("node --input-type=module -e "))?;
+    let quote = literal.chars().next()?;
+    if !matches!(quote, '\'' | '"') {
+        return None;
+    }
+    let script = literal.strip_prefix(quote)?.strip_suffix(quote)?;
+    if script.contains([quote, '`', '$', '\\']) || script.contains("//") || script.contains("/*") {
+        return None;
+    }
+    static DIVISION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"\b[A-Za-z_][A-Za-z_0-9]*[ \t]+(/[ \t]+)[0-9]+\b").unwrap()
+    });
+    let delimiter = if quote == '\'' { '"' } else { '\'' };
+    let mut normalized = command.to_owned();
+    let mut offset = command.len() - script.len() - 1;
+    if script.matches(delimiter).count() % 2 != 0 {
+        return None;
+    }
+    for (index, part) in script.split(delimiter).enumerate() {
+        if index % 2 == 0 {
+            for capture in DIVISION.captures_iter(part) {
+                let index = offset + capture.get(1)?.start();
+                normalized.replace_range(index..index + 1, " ");
+            }
+        }
+        offset += part.len() + 1;
+    }
+    (normalized != command).then_some(normalized)
+}
+
+fn literal_python_body(command: &str) -> Option<(usize, &str)> {
+    let invocation = command
+        .strip_prefix("PYTHONDONTWRITEBYTECODE=1 ")
+        .unwrap_or(command);
+    let args = invocation
+        .strip_prefix("python3 ")
+        .or_else(|| invocation.strip_prefix("python "))?;
+    if let Some(body) = args
+        .strip_prefix("-B ")
+        .unwrap_or(args)
+        .strip_prefix("-c '")
+    {
+        let body = body.strip_suffix('\'')?;
+        if body.contains(['\'', '\\']) || body.contains("\"\"\"") {
+            return None;
+        }
+        return Some((command.len() - body.len() - 1, body));
+    }
+    let (header, rest) = command.split_once('\n')?;
+    let header = header
+        .strip_prefix("PYTHONDONTWRITEBYTECODE=1 ")
+        .unwrap_or(header);
+    let header = header.split_whitespace().collect::<Vec<_>>();
+    let delimiter = match header.as_slice() {
+        ["python" | "python3", "-", delimiter] | ["python" | "python3", "-B", "-", delimiter] => {
+            delimiter.strip_prefix("<<'")?.strip_suffix('\'')?
+        }
+        _ => return None,
+    };
+    if delimiter.is_empty()
+        || !delimiter
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+    {
+        return None;
+    }
+    let mut body_len = 0;
+    let mut lines = rest.split('\n');
+    loop {
+        let line = lines.next()?;
+        if line == delimiter {
+            break;
+        }
+        body_len += line.len() + 1;
+    }
+    Some((command.len() - rest.len(), &rest[..body_len]))
+}
+
+fn script_route_literals(command: &str) -> Option<String> {
+    let (offset, script) = literal_python_body(command)?;
+    static ROUTE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r#"(?m)(?:^[ \t]*(?:try:[ \t]+)?(?:assert[ \t]+|\w+[ \t]*=[ \t]*)?|[:;][ \t]+assert[ \t]+)"#,
+            r#"(?:\w+\.)?(?:dispatch|request_route)\([ \t]*(?:'(/[a-zA-Z][\w-]{0,62})'|"(/[a-zA-Z][\w-]{0,62})")[ \t]*,"#,
+        )).unwrap()
+    });
+    static ERROR_ASSERTION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r#"(?m)(?:^|:)[ \t]*assert[ \t]+\w+\.args[ \t]*==[ \t]*\([ \t]*"#,
+            r#"(?:'(/[a-zA-Z][\w-]{0,62})'|"(/[a-zA-Z][\w-]{0,62})")[ \t]*,[ \t]*\)[ \t]*$"#,
+        )).unwrap()
+    });
+    let mut routes = HashSet::new();
+    let mut ranges = Vec::new();
+    for captures in ROUTE.captures_iter(script) {
+        let literal = captures.get(1).or_else(|| captures.get(2))?;
+        if Path::new(literal.as_str())
+            .symlink_metadata()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        {
+            routes.insert(literal.as_str());
+            ranges.push(literal.range());
+        }
+    }
+    if ranges.is_empty() {
+        return None;
+    }
+    for captures in ERROR_ASSERTION.captures_iter(script) {
+        let literal = captures.get(1).or_else(|| captures.get(2))?;
+        if routes.contains(literal.as_str()) {
+            ranges.push(literal.range());
+        }
+    }
+    ranges.sort_unstable_by_key(|range| range.start);
+    let mut normalized = command.to_owned();
+    for range in ranges.into_iter().rev() {
+        normalized.replace_range(offset + range.start..offset + range.end, "");
+    }
+    Some(normalized)
+}
+
 fn sandboxed_shell_expansion(
     command: &str,
     cwd: &Path,
@@ -151,6 +275,9 @@ fn sandboxed_shell_expansion(
                 .all(|c| c.is_ascii_alphanumeric() || "_./-".contains(c))
     };
     let command = command.trim();
+    if let Some(normalized) = script_route_literals(command).or_else(|| node_arithmetic(command)) {
+        return Some((normalized, Vec::new()));
+    }
     // Lookup results are allowed only as an executable, never as a read operand.
     let lookup =
         regex::Regex::new(r"^\$\((?:command -v|which) ([A-Za-z0-9_-]+)\)([ A-Za-z0-9_./-]*)$")
@@ -264,10 +391,10 @@ impl super::AgentRuntime {
         build_nested_path_admission_with_runtime(
             self.services.tool_runtime(),
             self.path_policy.clone(),
-            self.paths.workspace(),
+            crate::desktop_project::workspace(&self.paths),
             ctx.active_skill_dir.clone(),
             Arc::clone(&self.session_state.authorized_dirs),
-            session_key.to_string(),
+            crate::desktop_project::shell_session(session_key),
             ctx.session_key.clone(),
         )
     }
@@ -300,7 +427,7 @@ impl super::AgentRuntime {
         let Some(command) = args.get("command").and_then(serde_json::Value::as_str) else {
             return fallback();
         };
-        let workspace = self.paths.workspace();
+        let workspace = crate::desktop_project::workspace(&self.paths);
         let session = args.get("session_id").and_then(serde_json::Value::as_str);
         let cwd = if tool_name == "shell" {
             match session.and_then(|id| self.services.tool_runtime().session_cwd(id)) {
@@ -347,6 +474,16 @@ impl super::AgentRuntime {
             return fallback();
         };
         let mut normalized = args.clone();
+        if command.starts_with("python")
+            || command.starts_with("PYTHONDONTWRITEBYTECODE=1 ")
+            || command.starts_with("node ")
+        {
+            extra.extend(fallback().into_iter().filter(|access| {
+                self.path_policy
+                    .evaluate(&self.resolve_path(&access.path), access.op)
+                    == PolicyAction::Deny
+            }));
+        }
         normalized["command"] = serde_json::Value::String(command);
         extra.extend(extract_path_accesses_with_runtime(
             self.services.tool_runtime().as_ref(),
@@ -457,13 +594,13 @@ impl super::AgentRuntime {
         } else if Path::new(path_str).is_absolute() {
             PathBuf::from(path_str)
         } else {
-            self.paths.workspace().join(path_str)
+            crate::desktop_project::workspace(&self.paths).join(path_str)
         }
     }
 
     /// Check if a resolved path is inside the safe workspace directory.
     pub(super) fn is_path_safe(&self, resolved: &std::path::Path) -> bool {
-        path_is_safe_for_workspace(&self.paths.workspace(), resolved)
+        path_is_safe_for_workspace(&crate::desktop_project::workspace(&self.paths), resolved)
     }
 
     /// Check whether a resolved path falls within a directory authorized in
@@ -478,6 +615,9 @@ impl super::AgentRuntime {
         op: PathOp,
         session_key: &str,
     ) -> bool {
+        if crate::desktop_project::active() {
+            return false;
+        }
         let authorized_dirs = self
             .session_state
             .authorized_dirs
@@ -494,6 +634,9 @@ impl super::AgentRuntime {
         op: PathOp,
         session_key: &str,
     ) {
+        if crate::desktop_project::active() {
+            return;
+        }
         // If the path is a directory, authorize it directly.
         // If it's a file, authorize its parent directory.
         let dir = if resolved.is_dir() {
@@ -712,6 +855,17 @@ impl super::AgentRuntime {
         if let Some(confirm_tx) = &self.confirm_tx {
             let (response_tx, response_rx) = tokio::sync::oneshot::channel();
             let request = ConfirmRequest {
+                description: {
+                    let mut description = super::approval_description::describe(
+                        tool_name,
+                        args,
+                        self.tool_registry
+                            .execution_environment(tool_name, args)
+                            .as_str(),
+                    );
+                    description["path_confirmation"] = serde_json::json!(true);
+                    description
+                },
                 tool_name: tool_name.to_string(),
                 paths: confirm_paths
                     .iter()
@@ -753,7 +907,7 @@ impl super::AgentRuntime {
                     "path access was denied by the user",
                     "PATH_ACCESS_DENIED",
                     &confirm_paths,
-                    &self.paths.workspace(),
+                    &crate::desktop_project::workspace(&self.paths),
                 )),
                 Ok(Err(_)) => {
                     warn!("Confirmation channel closed, denying access");
@@ -761,7 +915,7 @@ impl super::AgentRuntime {
                         "path confirmation channel closed",
                         "PATH_CONFIRMATION_UNAVAILABLE",
                         &confirm_paths,
-                        &self.paths.workspace(),
+                        &crate::desktop_project::workspace(&self.paths),
                     ))
                 }
                 Err(_) => {
@@ -770,7 +924,7 @@ impl super::AgentRuntime {
                         "path confirmation timed out",
                         "PATH_CONFIRMATION_TIMEOUT",
                         &confirm_paths,
-                        &self.paths.workspace(),
+                        &crate::desktop_project::workspace(&self.paths),
                     ))
                 }
             }
@@ -799,7 +953,7 @@ impl super::AgentRuntime {
                 "paths": confirm_paths.iter().map(|access| access.path.clone()).collect::<Vec<_>>(),
                 "scope": "invocation",
                 "tool_available": true,
-                "workspace": self.paths.workspace().display().to_string(),
+                "workspace": crate::desktop_project::workspace(&self.paths).display().to_string(),
                 "unresolved_expressions": unresolved,
                 "alternative": alternative
             })
@@ -821,6 +975,7 @@ impl super::AgentRuntime {
     pub(super) async fn confirm_dangerous_operation(
         &mut self,
         tool_name: &str,
+        args: &serde_json::Value,
         items: Vec<String>,
         msg: &InboundMessage,
     ) -> bool {
@@ -830,6 +985,13 @@ impl super::AgentRuntime {
         if let Some(confirm_tx) = &self.confirm_tx {
             let (response_tx, response_rx) = tokio::sync::oneshot::channel();
             let request = ConfirmRequest {
+                description: super::approval_description::describe(
+                    tool_name,
+                    args,
+                    self.tool_registry
+                        .execution_environment(tool_name, args)
+                        .as_str(),
+                ),
                 tool_name: tool_name.to_string(),
                 paths: items,
                 response_tx,

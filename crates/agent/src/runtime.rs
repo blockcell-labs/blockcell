@@ -82,6 +82,9 @@ pub mod path_security;
 // --- submodules extracted from the original monolithic runtime.rs ---
 pub mod agent_loop;
 mod background_tasks;
+mod coding;
+mod coding_workflow;
+pub(crate) use coding_workflow::{collapse_read, visible_file_reads};
 mod compaction;
 #[cfg(test)]
 mod contact_query_services_tests;
@@ -103,12 +106,16 @@ mod ghost_services_tests;
 mod hook_audit_tests;
 mod lightweight_handle;
 mod message_dispatch;
+pub(crate) use message_dispatch::service_retry_delay_ms;
+mod work_activity;
+mod approval_description;
 mod message_task;
 mod post_sampling;
 pub mod pre_step;
 mod prefetch;
 mod process_message_inner;
 mod process_message_phases;
+mod recovery;
 mod run_loop;
 pub mod services;
 #[cfg(test)]
@@ -158,32 +165,18 @@ impl ToolCallOutput {
 }
 
 /// 回合内的工具调用守卫，主循环与技能循环共用：
-/// - 单工具调用上限（`maxToolIterations` / `maxToolIterationsByTool`）；
-/// - 回合总调用上限：取 `max(default_limit, 按工具上限的最大值)`，
-///   `maxToolIterations` 由此同时构成单回合成本硬上限，
-///   而显式放宽某工具的上限（如 exec: 500）仍被尊重；
 /// - 同一调用（工具名 + 参数）连续未成功达到阈值即停止。
 struct ToolLoopGuard {
-    default_limit: u32,
-    limits_by_tool: HashMap<String, u32>,
     global_limit: u32,
     call_counts: HashMap<String, u32>,
     total_calls: u32,
-    last_signature: Option<String>,
+    last_signature: Option<[u8; 32]>,
     consecutive_failures: u32,
 }
 
 impl ToolLoopGuard {
-    fn new(default_limit: u32, limits_by_tool: HashMap<String, u32>) -> Self {
-        let global_limit = limits_by_tool
-            .values()
-            .copied()
-            .max()
-            .unwrap_or(0)
-            .max(default_limit);
+    fn new(global_limit: u32) -> Self {
         Self {
-            default_limit,
-            limits_by_tool,
             global_limit,
             call_counts: HashMap::new(),
             total_calls: 0,
@@ -198,15 +191,11 @@ impl ToolLoopGuard {
 
     /// 计入一次调用；超过该工具的调用上限或回合总上限时返回作为工具结果的拒绝内容。
     fn admit(&mut self, tool_name: &str) -> std::result::Result<(), String> {
-        let limit = self
-            .limits_by_tool
-            .get(tool_name)
-            .copied()
-            .unwrap_or(self.default_limit);
+        let limit = self.global_limit;
         let count = self.call_counts.entry(tool_name.to_string()).or_insert(0);
         *count += 1;
         self.total_calls += 1;
-        if *count <= limit && self.total_calls <= self.global_limit {
+        if self.total_calls <= limit {
             return Ok(());
         }
         if *count > limit {
@@ -215,7 +204,7 @@ impl ToolLoopGuard {
                 "error": format!("Tool '{}' exceeded max call limit ({}).", tool_name, limit),
                 "tool": tool_name,
                 "limit": limit,
-                "hint": "Reduce repeated tool calls or adjust maxToolIterationsByTool."
+                "hint": "Reduce repeated tool calls or adjust maxToolIterations."
             })
             .to_string());
         }
@@ -229,30 +218,8 @@ impl ToolLoopGuard {
         .to_string())
     }
 
-    /// Check a candidate against the guard plus calls already reserved by a
-    /// single prefetch batch. The batch executes concurrently, so it cannot
-    /// call `admit` one-by-one; keeping these reservations prevents a batch
-    /// from overshooting the per-tool or global budget.
-    fn would_admit_batch(
-        &self,
-        tool_name: &str,
-        pending: &HashMap<String, u32>,
-        pending_total: u32,
-    ) -> bool {
-        if self.total_calls.saturating_add(pending_total) >= self.global_limit {
-            return false;
-        }
-        let limit = self
-            .limits_by_tool
-            .get(tool_name)
-            .copied()
-            .unwrap_or(self.default_limit);
-        self.call_counts
-            .get(tool_name)
-            .copied()
-            .unwrap_or(0)
-            .saturating_add(pending.get(tool_name).copied().unwrap_or(0))
-            < limit
+    fn would_admit_batch(&self, pending_total: u32) -> bool {
+        self.total_calls.saturating_add(pending_total) < self.global_limit
     }
 
     /// 记录调用结论；同一调用连续未成功达到阈值时返回 `true`。
@@ -263,8 +230,13 @@ impl ToolLoopGuard {
             return false;
         }
 
-        let signature = format!("{}\0{}", call.name, call.arguments);
-        if self.last_signature.as_deref() == Some(signature.as_str()) {
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new();
+        digest.update(call.name.as_bytes());
+        digest.update([0]);
+        digest.update(call.arguments.to_string().as_bytes());
+        let signature = digest.finalize().into();
+        if self.last_signature == Some(signature) {
             self.consecutive_failures = self.consecutive_failures.saturating_add(1);
         } else {
             self.last_signature = Some(signature);
@@ -272,6 +244,12 @@ impl ToolLoopGuard {
         }
 
         self.consecutive_failures >= MAX_IDENTICAL_TOOL_FAILURES
+    }
+
+    fn recovery_hint(&self) -> Option<&'static str> {
+        (self.consecutive_failures + 1 == MAX_IDENTICAL_TOOL_FAILURES).then_some(
+            "The same tool call failed twice. A third identical failure stops this turn. Inspect the error and correct the cause before retrying. Never bypass approvals or policy. If the outcome is uncertain, reconcile side effects first. If blocked, report the blocker and remaining work.",
+        )
     }
 }
 /// 默认直接可见的工具：文件读写与检索、命令执行、能力发现、技能入口、联网。
@@ -286,6 +264,7 @@ pub(crate) const CORE_EXPOSURE_TOOL_NAMES: &[&str] = &[
     "read_file",
     "write_file",
     "edit_file",
+    "apply_patch",
     "list_dir",
     "grep",
     "glob",
@@ -417,6 +396,7 @@ pub struct CompactContext<'a> {
 /// A request sent from the runtime to the UI layer asking the user to confirm
 /// an operation that accesses paths outside the safe workspace directory.
 pub struct ConfirmRequest {
+    pub description: serde_json::Value,
     pub tool_name: String,
     pub paths: Vec<String>,
     pub response_tx: tokio::sync::oneshot::Sender<bool>,
@@ -2483,7 +2463,7 @@ fn overwrite_last_assistant_message(history: &mut [ChatMessage], new_text: &str)
 /// Session-scoped observations used by the final file-write admission checks.
 #[derive(Default)]
 struct FileObservationState {
-    entries: HashMap<(String, PathBuf), FileVersion>,
+    entries: HashMap<(String, PathBuf), (FileVersion, Option<String>)>,
     order: VecDeque<(String, PathBuf)>,
 }
 
@@ -2534,10 +2514,23 @@ impl DelegationGroup {
             .unwrap_or_else(|error| error.into_inner())
             .clone()
     }
+
+    fn wait_targets(
+        &self,
+        args: &serde_json::Value,
+    ) -> Option<(HashSet<String>, std::time::Duration)> {
+        let millis = args["wait_ms"].as_u64()?.min(90_000);
+        let mut ids = self.snapshot();
+        if let Some(id) = args.get("task_id") {
+            ids.retain(|candidate| Some(candidate.as_str()) == id.as_str());
+        }
+        (millis > 0 && !ids.is_empty()).then(|| (ids, std::time::Duration::from_millis(millis)))
+    }
 }
 
 #[derive(Default)]
 struct TurnState {
+    coding: coding::CodingState,
     delivery_error: std::sync::OnceLock<String>,
     delegations: DelegationGroup,
     id: Option<String>,
@@ -2554,6 +2547,7 @@ pub struct AgentRuntime {
     paths: Paths,
     context_builder: ContextBuilder,
     provider_pool: Arc<ProviderPool>,
+    chat_pool: Option<tokio::sync::watch::Receiver<Option<Arc<ProviderPool>>>>,
     /// Layer4 压缩时生成摘要的策略。
     context_compactor: Arc<dyn crate::compact::ContextCompactor>,
     /// agent/pre-step 中内置策略之后运行的可注册策略链。
@@ -2778,6 +2772,13 @@ impl AgentRuntime {
     /// Unknown but configured tools still reach normal validation/Unknown-tool
     /// errors; the registry remains the authority on whether they can execute.
     fn tool_within_capability(&self, name: &str, args: &serde_json::Value) -> bool {
+        if name == "apply_patch"
+            && ["write_file", "edit_file"]
+                .iter()
+                .any(|base| !self.tool_within_capability(base, args))
+        {
+            return false;
+        }
         let Some(effective) = effective_tool_name(name, args) else {
             return false;
         };
@@ -2831,6 +2832,13 @@ impl AgentRuntime {
                 &self.config.agents.defaults.allowed_mcp_tools,
                 name,
             )
+    }
+
+    pub fn bind_chat_pool(
+        &mut self,
+        pool: tokio::sync::watch::Receiver<Option<Arc<ProviderPool>>>,
+    ) {
+        self.chat_pool = Some(pool);
     }
 
     pub fn set_forced_interaction_mode(&mut self, mode: Option<InteractionMode>) {
@@ -2991,6 +2999,7 @@ impl AgentRuntime {
             paths,
             context_builder,
             provider_pool,
+            chat_pool: None,
             context_compactor: Arc::new(crate::compact::ModelSummaryCompactor),
             pre_step_policies: crate::runtime_kernel::WaterfallChain::new(),
             tool_registry,
@@ -3082,6 +3091,7 @@ impl AgentRuntime {
             paths: self.paths.clone(),
             context_builder: self.context_builder.clone(),
             provider_pool: Arc::clone(&self.provider_pool),
+            chat_pool: None,
             context_compactor: Arc::clone(&self.context_compactor),
             pre_step_policies: self.pre_step_policies.clone(),
             tool_registry: self.tool_registry.clone(),

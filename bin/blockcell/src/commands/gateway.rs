@@ -171,8 +171,12 @@ impl WsEvent {
 // Shared state passed to HTTP/WS handlers
 // ---------------------------------------------------------------------------
 
+type ChatPools =
+    HashMap<String, tokio::sync::watch::Sender<Option<Arc<blockcell_providers::ProviderPool>>>>;
+
 #[derive(Clone)]
 struct GatewayState {
+    chat_pools: Arc<ChatPools>,
     inbound_tx: mpsc::Sender<InboundMessage>,
     task_manager: TaskManager,
     config: Config,
@@ -216,6 +220,14 @@ impl axum::extract::FromRef<GatewayState> for Arc<ToolRegistry> {
 }
 
 impl GatewayState {
+    fn chat_models(&self, agent: &str) -> Vec<blockcell_providers::PoolEntryStatus> {
+        self.chat_pools
+            .get(agent)
+            .and_then(|sender| sender.borrow().clone())
+            .map(|pool| pool.status_summary())
+            .unwrap_or_default()
+    }
+
     fn load_config_or_snapshot(&self) -> Config {
         Config::load(&self.paths.config_file()).unwrap_or_else(|_| self.config.clone())
     }
@@ -785,6 +797,7 @@ pub(super) async fn run_with_plan(
     let mut command_tools = HashMap::new();
     let mut cron_services_map = HashMap::new();
     let mut residents = Vec::with_capacity(resolved_agents.len());
+    let mut chat_pools = ChatPools::new();
     for (agent, plan) in &resolved_agents {
         let id = &agent.id;
         let setup = async {
@@ -792,9 +805,14 @@ pub(super) async fn run_with_plan(
                 super::runtime_builder::resolve_agent(&config, &paths, id)?;
             agent_paths.ensure_dirs()?;
             let pool = blockcell_providers::create_provider_pool(&agent_config)?;
-            let prepared = RuntimeBuilder::Gateway
+            let mut prepared = RuntimeBuilder::Gateway
                 .prepare(id, plan, &agent_config, &agent_paths, &pool, &mcp_manager)
                 .await?;
+            let (sender, receiver) = tokio::sync::watch::channel(
+                (!agent_config.agents.defaults.model_pool.is_empty()).then_some(pool),
+            );
+            prepared.runtime.bind_chat_pool(receiver);
+            chat_pools.insert(id.clone(), sender);
             Ok::<_, anyhow::Error>((prepared, agent_config, agent_paths))
         }
         .await;
@@ -1006,6 +1024,7 @@ pub(super) async fn run_with_plan(
         },
     );
     let gateway_state = GatewayState {
+        chat_pools: Arc::new(chat_pools),
         inbound_tx: inbound_tx.clone(),
         task_manager,
         config: config.clone(),
@@ -1065,6 +1084,7 @@ pub(super) async fn run_with_plan(
             get(handle_plugin_catalog).put(handle_plugin_selection),
         )
         .route("/v1/config/provider-presets", get(handle_provider_presets))
+        .route("/v1/config/provider-models", post(handle_provider_models))
         .route(
             "/v1/config/test-provider",
             post(handle_config_test_provider),
@@ -1176,9 +1196,14 @@ pub(super) async fn run_with_plan(
         )
         // Pool status
         .route("/v1/pool/status", get(handle_pool_status))
+        .route("/v1/git/commit-message", post(handle_git_commit_message))
         // P2: Files
         .route("/v1/files", get(handle_files_list))
         .route("/v1/files/content", get(handle_files_content))
+        .route(
+            "/v1/files/preview",
+            post(handle_preview).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
         .route("/v1/files/download", get(handle_files_download))
         .route("/v1/files/serve", get(handle_files_serve))
         .route(

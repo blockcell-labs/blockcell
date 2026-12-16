@@ -278,6 +278,11 @@ impl ChatMessage {
 #[derive(Debug, Clone)]
 pub enum StreamChunk {
     Activity,
+    ToolPreview {
+        index: usize,
+        name: Option<String>,
+        delta: String,
+    },
     /// 文本内容增量
     TextDelta {
         delta: String,

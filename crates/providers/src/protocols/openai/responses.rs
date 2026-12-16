@@ -809,11 +809,28 @@ async fn responses_event(
             }
         }),
         "response.function_call_arguments.delta" if event["delta"].is_string() => {
-            Some(StreamChunk::Activity)
+            Some(match event["output_index"].as_u64() {
+                Some(index) => StreamChunk::ToolPreview {
+                    index: index as usize,
+                    name: None,
+                    delta: event["delta"].as_str().unwrap_or_default().to_owned(),
+                },
+                None => StreamChunk::Activity,
+            })
         }
-        "response.output_item.added" if event["item"]["type"] == "function_call" => {
-            Some(StreamChunk::Activity)
-        }
+        "response.output_item.added" if event["item"]["type"] == "function_call" => Some(
+            match (
+                event["output_index"].as_u64(),
+                event["item"]["name"].as_str(),
+            ) {
+                (Some(index), Some(name)) => StreamChunk::ToolPreview {
+                    index: index as usize,
+                    name: Some(name.to_owned()),
+                    delta: String::new(),
+                },
+                _ => StreamChunk::Activity,
+            },
+        ),
         _ => None,
     };
     if let Some(chunk) = chunk {

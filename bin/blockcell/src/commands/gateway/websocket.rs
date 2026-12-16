@@ -106,6 +106,13 @@ fn ws_event_visible_to_connection(
     };
 
     let event_type = event.event_type.as_deref().unwrap_or("");
+    if event_type.starts_with("artifact_")
+        && (event.ws_connection_id.as_deref() != Some(connection_id)
+            || connection_id.is_empty()
+            || event.agent_id.as_deref().unwrap_or_default().is_empty())
+    {
+        return false;
+    }
     if matches!(
         event_type,
         "skills_updated"
@@ -461,6 +468,41 @@ pub(super) async fn handle_ws_connection(socket: WebSocket, state: GatewayState)
                                 None => "default".to_string(),
                             };
 
+                            let project = parsed.get("project_ticket");
+                            if let Some(ticket) = project {
+                                if !ticket
+                                    .as_str()
+                                    .is_some_and(|value| uuid::Uuid::parse_str(value).is_ok())
+                                    || !media.is_empty()
+                                    || content.starts_with('/')
+                                    || client_chat_id.trim().is_empty()
+                                    || client_chat_id == "default"
+                                {
+                                    let _ = direct_tx.send(serde_json::json!({
+                                        "type":"error", "channel":"ws", "message":"项目请求无效，项目执行不支持工作区附件或斜杠指令",
+                                        "chat_id":client_chat_id, "agent_id":resolved_agent_id,
+                                    }).to_string()).await;
+                                    continue;
+                                }
+                            }
+                            let selection = parsed.get("model_selection");
+                            if let Some(route) = selection {
+                                let allowed =
+                                    state.chat_models(&resolved_agent_id).iter().any(|entry| {
+                                        !entry.provider.is_empty()
+                                            && !entry.model.is_empty()
+                                            && route["provider"].as_str()
+                                                == Some(entry.provider.as_str())
+                                            && route["model"].as_str() == Some(entry.model.as_str())
+                                    });
+                                if !allowed {
+                                    let _ = direct_tx.send(serde_json::json!({
+                                        "type":"error", "channel":"ws", "message":"所选模型不在当前智能体的模型池中，请重新选择或切回自动路由",
+                                        "chat_id":client_chat_id, "agent_id":resolved_agent_id,
+                                    }).to_string()).await;
+                                    continue;
+                                }
+                            }
                             if !media.is_empty() {
                                 let workspace =
                                     state.paths.for_agent(&resolved_agent_id).workspace();
@@ -600,6 +642,12 @@ pub(super) async fn handle_ws_connection(socket: WebSocket, state: GatewayState)
                                 }
                             }
 
+                            if let Some(route) = selection {
+                                ws_metadata["model_selection"] = serde_json::json!({"provider":route["provider"], "model":route["model"]});
+                            }
+                            if let Some(ticket) = project {
+                                ws_metadata["project_ticket"] = ticket.clone();
+                            }
                             let inbound = InboundMessage {
                                 channel: "ws".to_string(),
                                 account_id: None,
@@ -628,8 +676,10 @@ pub(super) async fn handle_ws_connection(socket: WebSocket, state: GatewayState)
                             if !request_id.is_empty() {
                                 let mut confirmations = state.pending_confirms.lock().await;
                                 let map = &mut confirmations.pending;
-                                map.retain(|_, p| !p.response_tx.is_closed());
-                                let allowed = if let Some(pending) = map.get(&request_id) {
+                                let allowed = if let Some(pending) = map
+                                    .get(&request_id)
+                                    .filter(|pending| !pending.response_tx.is_closed())
+                                {
                                     let subscriptions = subscriptions.lock().await;
                                     ws_confirm_response_allowed(
                                         &subscriptions,

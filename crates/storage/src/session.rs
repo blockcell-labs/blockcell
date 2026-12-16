@@ -140,19 +140,25 @@ impl SessionStore {
     }
 
     pub fn load(&self, session_key: &str) -> Result<Vec<ChatMessage>> {
+        self.load_snapshot(session_key)
+            .map(|(messages, _)| messages)
+    }
+
+    pub fn load_snapshot(&self, session_key: &str) -> Result<(Vec<ChatMessage>, Value)> {
         let path = self.read_path(session_key);
 
         if !path.exists() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), serde_json::json!({})));
         }
 
-        self.read_messages(&path)
+        self.read_snapshot(&path)
     }
 
-    fn read_messages(&self, path: &std::path::Path) -> Result<Vec<ChatMessage>> {
+    fn read_snapshot(&self, path: &std::path::Path) -> Result<(Vec<ChatMessage>, Value)> {
         let file = File::open(path)?;
         let reader = BufReader::new(file);
         let mut messages = Vec::new();
+        let mut metadata = serde_json::json!({});
 
         for line in reader.lines() {
             let line = line?;
@@ -164,16 +170,16 @@ impl SessionStore {
                 Ok(SessionLine::Message(msg)) => {
                     messages.push(msg);
                 }
-                Ok(SessionLine::Metadata { .. }) => {
-                    // Skip metadata line
-                }
+                Ok(SessionLine::Metadata {
+                    metadata: value, ..
+                }) => metadata = value,
                 Err(e) => {
                     debug!(error = %e, "Failed to parse session line, skipping");
                 }
             }
         }
 
-        Ok(messages)
+        Ok((messages, metadata))
     }
 
     /// 读取 session 文件外层的时间戳（created_at, updated_at）
@@ -264,7 +270,7 @@ impl SessionStore {
         // 不合并，避免整段历史复活。与 append 共用同一把文件锁，读-改-写原子完成。
         let mut merged = messages.to_vec();
         if path.exists() {
-            if let Ok(on_disk) = self.read_messages(&path) {
+            if let Ok((on_disk, _)) = self.read_snapshot(&path) {
                 let disk_pos: std::collections::HashMap<&str, usize> = on_disk
                     .iter()
                     .enumerate()
@@ -568,6 +574,10 @@ impl blockcell_runtime_api::session::SessionStoreOps for SessionStore {
         SessionStore::load(self, session_key)
     }
 
+    fn load_snapshot(&self, session_key: &str) -> Result<(Vec<ChatMessage>, Value)> {
+        SessionStore::load_snapshot(self, session_key)
+    }
+
     fn load_timestamps(&self, session_key: &str) -> Result<(Option<String>, Option<String>)> {
         SessionStore::load_timestamps(self, session_key)
     }
@@ -591,6 +601,31 @@ impl blockcell_runtime_api::session::SessionStoreOps for SessionStore {
 
     fn append(&self, session_key: &str, message: &ChatMessage) -> Result<()> {
         SessionStore::append(self, session_key, message)
+    }
+
+    fn update_reply_draft(&self, session_key: &str, turn_id: &str, text: &str) -> Result<()> {
+        let path = self.paths.session_file(session_key);
+        let _lock = lock_exclusive(&path)?;
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        let Some(end) = bytes.iter().position(|byte| *byte == b'\n') else {
+            return Ok(());
+        };
+        let mut header: Value = serde_json::from_slice(&bytes[..end])?;
+        let Some(pending) = header.pointer_mut("/metadata/pending_reply") else {
+            return Ok(());
+        };
+        if pending["turn_id"].as_str() != Some(turn_id) || pending["text"].as_str() == Some(text) {
+            return Ok(());
+        }
+        pending["text"] = Value::String(text.to_owned());
+        let mut updated = serde_json::to_vec(&header)?;
+        updated.extend_from_slice(&bytes[end..]);
+        write_session_bytes_atomically(&path, &updated)?;
+        Ok(())
     }
 
     fn clear(&self, session_key: &str) -> Result<bool> {

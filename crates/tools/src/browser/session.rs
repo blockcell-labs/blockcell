@@ -199,16 +199,22 @@ impl SessionManager {
             "Launching browser for session"
         );
 
-        let child = Command::new(&browser_path)
+        let mut child = Command::new(&browser_path)
             .args(&args)
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::null())
             .kill_on_drop(true)
             .spawn()
             .map_err(|e| format!("Failed to launch {}: {}", engine.name(), e))?;
 
         // Wait for CDP to be ready (browser-level)
-        let _browser_ws_url = wait_for_cdp_ready(debug_port, 15).await?;
+        tokio::select! {
+            status = child.wait() => {
+                let status = status.map_err(|error| error.to_string())?;
+                return Err(format!("{} exited before CDP was ready: {status}", engine.name()));
+            }
+            ready = wait_for_cdp_ready(debug_port, 15) => { ready?; }
+        }
 
         // Connect to the page target (not browser-level) so Page.enable etc. work
         let page_ws_url = get_page_ws_url(debug_port).await?;
@@ -392,12 +398,22 @@ async fn find_free_port() -> Result<u16, String> {
     Ok(port)
 }
 
+fn local_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(2))
+        .build()
+        .map_err(|error| error.to_string())
+}
+
 /// Wait for Chrome's CDP endpoint to become available.
 /// Polls /json/version until it responds, up to `timeout_secs`.
 async fn wait_for_cdp_ready(port: u16, timeout_secs: u64) -> Result<String, String> {
     let start = std::time::Instant::now();
     let timeout = std::time::Duration::from_secs(timeout_secs);
     let url = format!("http://127.0.0.1:{}/json/version", port);
+    let client = local_client()?;
 
     loop {
         if start.elapsed() > timeout {
@@ -407,7 +423,7 @@ async fn wait_for_cdp_ready(port: u16, timeout_secs: u64) -> Result<String, Stri
             ));
         }
 
-        if let Ok(resp) = reqwest::get(&url).await {
+        if let Ok(resp) = client.get(&url).send().await {
             if let Ok(body) = resp.json::<Value>().await {
                 if let Some(ws_url) = body.get("webSocketDebuggerUrl").and_then(|v| v.as_str()) {
                     return Ok(ws_url.to_string());
@@ -423,6 +439,7 @@ async fn wait_for_cdp_ready(port: u16, timeout_secs: u64) -> Result<String, Stri
 /// Chrome exposes /json/list which lists all targets (pages).
 /// Retries a few times since the page target may not appear immediately.
 pub async fn get_page_ws_url(port: u16) -> Result<String, String> {
+    let client = local_client()?;
     let url = format!("http://127.0.0.1:{}/json/list", port);
 
     for attempt in 0..10 {
@@ -430,7 +447,7 @@ pub async fn get_page_ws_url(port: u16) -> Result<String, String> {
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         }
 
-        let resp = match reqwest::get(&url).await {
+        let resp = match client.get(&url).send().await {
             Ok(r) => r,
             Err(_) => continue,
         };
@@ -454,6 +471,7 @@ pub async fn get_page_ws_url(port: u16) -> Result<String, String> {
 
 /// Resolve a targetId to its WebSocket debugger URL via /json/list.
 pub async fn get_target_ws_url(port: u16, target_id: &str) -> Result<String, String> {
+    let client = local_client()?;
     let url = format!("http://127.0.0.1:{}/json/list", port);
 
     for attempt in 0..10 {
@@ -461,7 +479,7 @@ pub async fn get_target_ws_url(port: u16, target_id: &str) -> Result<String, Str
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         }
 
-        let resp = match reqwest::get(&url).await {
+        let resp = match client.get(&url).send().await {
             Ok(r) => r,
             Err(_) => continue,
         };

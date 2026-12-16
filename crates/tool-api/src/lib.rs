@@ -12,6 +12,7 @@ pub mod mcp;
 pub mod registry;
 pub mod runtime;
 pub mod sandbox;
+pub mod write_observer;
 pub const MCP_SEARCH_TOOL_NAME: &str = "mcp_search_tools";
 
 pub fn expand_path(path: &str, workspace: &std::path::Path) -> std::path::PathBuf {

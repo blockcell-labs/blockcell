@@ -11,6 +11,7 @@ name = "blockcell"
 path = "src/main.rs"
 
 [dependencies]
+blockcell-file-preview = { path = "../../crates/file-preview" }
 blockcell-core = { path = "../../crates/core" }
 blockcell-dream = { path = "../../crates/dream" }
 blockcell-agent = { path = "../../crates/agent", default-features = false }

@@ -36,6 +36,14 @@ pub struct FsEntry {
 
 #[async_trait]
 pub trait FilesystemBackend: Send + Sync {
+    async fn write_batch(
+        &self,
+        _workspace: &Path,
+        _files: &[serde_json::Value],
+    ) -> Result<Option<serde_json::Value>> {
+        Ok(None)
+    }
+
     /// Hold across the complete read/modify/write operation. Custom backends
     /// default to conservative process-wide serialization; remote implementations
     /// should override this with a server-side transaction or lease.
@@ -72,6 +80,14 @@ pub struct LocalFilesystem;
 
 #[async_trait]
 impl FilesystemBackend for LocalFilesystem {
+    async fn write_batch(
+        &self,
+        workspace: &Path,
+        files: &[serde_json::Value],
+    ) -> Result<Option<serde_json::Value>> {
+        crate::patch::apply(workspace, files, true).await.map(Some)
+    }
+
     async fn lock_for_write(&self, path: &Path) -> Result<Box<dyn Send>> {
         let path = path.to_path_buf();
         let guard = blockcell_core::blocking::spawn_blocking(move || {

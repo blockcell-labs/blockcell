@@ -27,7 +27,7 @@ impl AgentTypeDefinitionTemplates for AgentTypeDefinition {
         Self {
             agent_type: "explore".to_string(),
             when_to_use: "Fast agent specialized for exploring codebases. Use this when you need to quickly find files by patterns (eg. \"src/components/**/*.tsx\"), search code for keywords (eg. \"API endpoints\"), or answer questions about the codebase (eg. \"how do API endpoints work?\"). When calling this agent, specify the desired thoroughness level: \"quick\" for basic searches, \"medium\" for moderate exploration, or \"very thorough\" for comprehensive analysis across multiple locations and naming conventions.".to_string(),
-            disallowed_tools: ["agent", "spawn", "write_file", "edit_file", "exec"].iter().map(|s| s.to_string()).collect(),
+            disallowed_tools: ["agent", "spawn", "write_file", "edit_file", "apply_patch", "exec"].iter().map(|s| s.to_string()).collect(),
             max_turns: Some(20),
             system_prompt_template: Some(EXPLORE_SYSTEM_PROMPT.to_string()),
             one_shot: true,
@@ -51,7 +51,7 @@ impl AgentTypeDefinitionTemplates for AgentTypeDefinition {
         Self {
             agent_type: "plan".to_string(),
             when_to_use: "Software architect agent for designing implementation plans. Use this when you need to plan the implementation strategy for a task. Returns step-by-step plans, identifies critical files, and considers architectural trade-offs.".to_string(),
-            disallowed_tools: ["agent", "spawn", "write_file", "edit_file", "exec"].iter().map(|s| s.to_string()).collect(),
+            disallowed_tools: ["agent", "spawn", "write_file", "edit_file", "apply_patch", "exec"].iter().map(|s| s.to_string()).collect(),
             max_turns: Some(30),
             system_prompt_template: Some(PLAN_SYSTEM_PROMPT.to_string()),
             one_shot: true,
@@ -109,7 +109,7 @@ impl AgentTypeDefinitionTemplates for AgentTypeDefinition {
         Self {
             agent_type: "reviewer".to_string(),
             when_to_use: "Read-only code reviewer for checking a completed diff. Returns severity-ordered findings with file and line references.".to_string(),
-            disallowed_tools: ["agent", "spawn", "write_file", "edit_file", "exec"]
+            disallowed_tools: ["agent", "spawn", "write_file", "edit_file", "apply_patch", "exec"]
                 .iter()
                 .map(|tool| tool.to_string())
                 .collect(),
@@ -135,7 +135,7 @@ impl AgentTypeDefinitionTemplates for AgentTypeDefinition {
         Self {
             agent_type: "tester".to_string(),
             when_to_use: "Test execution specialist that runs requested tests, lint, and builds without modifying code. Returns structured pass/fail diagnostics.".to_string(),
-            disallowed_tools: ["agent", "spawn", "write_file", "edit_file", "exec"]
+            disallowed_tools: ["agent", "spawn", "write_file", "edit_file", "apply_patch", "exec"]
                 .iter()
                 .map(|tool| tool.to_string())
                 .collect(),
@@ -157,7 +157,7 @@ impl AgentTypeDefinitionTemplates for AgentTypeDefinition {
             agent_type: "verification".to_string(),
             when_to_use: "Verification specialist for testing and validating implementations. Tries to break the implementation.".to_string(),
             disallowed_tools: [
-                "agent", "spawn", "write_file", "edit_file", "exec", "shell", "skill_manage",
+                "agent", "spawn", "write_file", "edit_file", "apply_patch", "exec", "shell", "skill_manage",
             ]
             .iter()
             .map(|s| s.to_string())

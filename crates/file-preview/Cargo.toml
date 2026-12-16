@@ -1,0 +1,15 @@
+[package]
+name = "blockcell-file-preview"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+zip.workspace = true
+tar.workspace = true
+flate2.workspace = true
+tempfile.workspace = true
+calamine.workspace = true
+image = { workspace = true, features = ["png", "jpeg", "gif", "bmp", "ico", "tiff"] }

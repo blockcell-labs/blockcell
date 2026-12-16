@@ -312,8 +312,21 @@ pub(super) async fn handle_evolution_tool_evolutions(
 }
 
 /// GET /v1/pool/status — return model pool configuration and runtime status
-pub(super) async fn handle_pool_status(State(state): State<GatewayState>) -> impl IntoResponse {
-    let defaults = &state.config.agents.defaults;
+pub(super) async fn handle_pool_status(
+    State(state): State<GatewayState>,
+    Query(query): Query<AgentScopedQuery>,
+) -> impl IntoResponse {
+    let resolved = query
+        .agent
+        .as_deref()
+        .and_then(|agent| state.config.resolve_agent_spec(agent));
+    if query.agent.is_some() && resolved.is_none() {
+        return Json(serde_json::json!({"error":"未找到智能体"}));
+    }
+    let defaults = resolved
+        .as_ref()
+        .map(|agent| &agent.defaults)
+        .unwrap_or(&state.config.agents.defaults);
     let using_pool = !defaults.model_pool.is_empty();
 
     // Build pool entries from config for status display
@@ -342,8 +355,15 @@ pub(super) async fn handle_pool_status(State(state): State<GatewayState>) -> imp
         })]
     };
 
+    let selection_entries: Vec<_> = state
+        .chat_models(query.agent.as_deref().unwrap_or("default"))
+        .into_iter()
+        .map(|entry| serde_json::json!({"provider": entry.provider, "model": entry.model}))
+        .collect();
     Json(serde_json::json!({
+        "selection_entries": selection_entries,
         "using_pool": using_pool,
+        "model_selection": true,
         "entries": entries,
         "evolution_model": defaults.evolution_model,
         "evolution_provider": defaults.evolution_provider,

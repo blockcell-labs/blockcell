@@ -11,6 +11,8 @@ use crate::tool_guard::{
 };
 use crate::{Tool, ToolContext, ToolSchema};
 
+mod analysis;
+
 const DEFAULT_MAX_RESULTS: usize = 200;
 const MAX_RESULTS: usize = 2_000;
 const MAX_OUTPUT_BYTES: usize = 256 * 1024;
@@ -112,11 +114,21 @@ fn admit_grep_path(admission: &NestedToolAdmission, path: &Path) -> Result<()> {
     admission("grep", &json!({"path": path}))
 }
 
-fn grep_sync(root: PathBuf, params: Value, admission: NestedToolAdmission) -> Result<Value> {
+pub(crate) fn grep_sync(
+    root: PathBuf,
+    params: Value,
+    admission: NestedToolAdmission,
+) -> Result<Value> {
     GrepTool.validate(&params)?;
     let root = root.canonicalize()?;
     let search_path = match params.get("path").and_then(Value::as_str) {
-        Some(path) => root.join(path).canonicalize()?,
+        Some(path) => root.join(path).canonicalize().map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                Error::Tool("GREP_PATH_NOT_FOUND: no search was run. Use list_dir to verify the directory, or glob to locate the file before retrying. Put wildcard filters in glob, not path.".into())
+            } else {
+                error.into()
+            }
+        })?,
         None => root.clone(),
     };
     if !search_path.starts_with(&root) {
@@ -135,6 +147,9 @@ fn grep_sync(root: PathBuf, params: Value, admission: NestedToolAdmission) -> Re
         .unwrap_or(0)
         .min(50) as usize;
     let result_limit = max_results(&params);
+    let view = params["view"].as_str().unwrap_or("text");
+    let mut analysis = analysis::Analysis::default();
+    let analysis_limit = result_limit.min(64);
     let mut matches = Vec::new();
     let mut total_matches = 0usize;
 
@@ -169,6 +184,16 @@ fn grep_sync(root: PathBuf, params: Value, admission: NestedToolAdmission) -> Re
             Ok(content) => content,
             Err(_) => continue,
         };
+        if view != "text" {
+            analysis.collect(
+                view,
+                &relative_path(&root, entry.path()),
+                &content,
+                &regex,
+                analysis_limit,
+            );
+            continue;
+        }
         let lines: Vec<&str> = content.lines().collect();
         for (index, line) in lines.iter().enumerate() {
             if !regex.is_match(line) {
@@ -190,22 +215,49 @@ fn grep_sync(root: PathBuf, params: Value, admission: NestedToolAdmission) -> Re
         }
     }
 
+    if view != "text" {
+        (matches, total_matches) = analysis.finish(analysis_limit);
+    }
     capped_grep_result(matches, total_matches, &relative_path(&root, &search_path))
 }
 
-fn glob_sync(root: PathBuf, params: Value) -> Result<Value> {
+pub(crate) fn glob_sync(
+    root: PathBuf,
+    params: Value,
+    admission: Option<NestedToolAdmission>,
+) -> Result<Value> {
+    let root = root.canonicalize()?;
+    let scope = root
+        .join(params["path"].as_str().unwrap_or("."))
+        .canonicalize()?;
+    if !scope.starts_with(&root) {
+        return Err(Error::PermissionDenied(
+            "glob path must remain within the workspace".into(),
+        ));
+    }
     let pattern = required_string(&params, "pattern")?;
     let file_glob = build_glob(Some(pattern))?;
     let result_limit = max_results(&params);
     let mut files = Vec::new();
 
-    for entry in walker(&root) {
+    for entry in walker(&scope) {
         let entry = match entry {
             Ok(entry) if entry.file_type().is_some_and(|kind| kind.is_file()) => entry,
             _ => continue,
         };
-        if !path_matches(&root, entry.path(), file_glob.as_ref()) {
+        if !path_matches(&scope, entry.path(), file_glob.as_ref()) {
             continue;
+        }
+        if let Some(check) = &admission {
+            let Ok(candidate) = entry.path().canonicalize() else {
+                continue;
+            };
+            let Some(path) = candidate.to_str() else {
+                continue;
+            };
+            if !candidate.starts_with(&root) || check("glob", &json!({"path":path})).is_err() {
+                continue;
+            }
         }
         let metadata = match entry.metadata() {
             Ok(metadata) => metadata,
@@ -270,11 +322,12 @@ impl Tool for GrepTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "grep".to_string(),
-            description: "Search file contents with regex. path selects a workspace file or directory; glob filters workspace-relative filenames. context adds surrounding lines. Results report search_path and truncation.".to_string(),
+            description: "Search file contents with regex. Use path only for a known workspace file or directory; omit it if unsure. glob filters workspace-relative filenames. context adds surrounding lines. Results report search_path and truncation.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "pattern": {"type": "string"},
+                    "view": {"type":"string","enum":["text","symbols","impact"],"description":"Default text. symbols searches indexed declaration names by regex. impact groups lexical matches by likely role, not resolved types. Both return compact locations, at most 64."},
                     "path": {"type": "string", "minLength": 1},
                     "glob": {"type": "string"},
                     "context": {"type": "integer", "minimum": 0, "maximum": 50},
@@ -299,6 +352,14 @@ impl Tool for GrepTool {
         }
         if params.get("path").is_some() {
             required_string(params, "path")?;
+        }
+        if params
+            .get("view")
+            .is_some_and(|view| !matches!(view.as_str(), Some("text" | "symbols" | "impact")))
+        {
+            return Err(Error::Validation(
+                "grep view must be text, symbols or impact".into(),
+            ));
         }
         let pattern = required_string(params, "pattern")?;
         Regex::new(pattern)
@@ -357,7 +418,7 @@ impl Tool for GlobTool {
     }
 
     async fn execute(&self, ctx: ToolContext, params: Value) -> Result<Value> {
-        blockcell_core::blocking::spawn_blocking(move || glob_sync(ctx.workspace, params))
+        blockcell_core::blocking::spawn_blocking(move || glob_sync(ctx.workspace, params, None))
             .await
             .map_err(|e| Error::Tool(format!("glob worker failed: {e}")))?
     }

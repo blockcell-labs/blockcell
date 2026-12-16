@@ -482,6 +482,16 @@ pub fn allowed_without_verification(params: &Value) -> bool {
     else {
         return false;
     };
+    if params["sandbox_policy"] == "read-only"
+        && params.get("session_id").is_none()
+        && params.get("working_dir").is_none()
+        && params.get("cmd").is_none()
+        && ["status", "diff", "staged"].iter().any(|operation| {
+            blockcell_tool_api::evidence::git_inspection(operation).as_deref() == Some(command)
+        })
+    {
+        return true;
+    }
     let Some(segments) = status_preserving_segments(command) else {
         return false;
     };

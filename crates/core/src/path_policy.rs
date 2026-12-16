@@ -28,10 +28,9 @@ impl PathOp {
             "list_dir" => PathOp::List,
             "exec" => PathOp::Exec,
             // write-class tools
-            "write_file" | "edit_file" | "file_ops" | "data_process" | "audio_transcribe"
-            | "chart_generate" | "office_write" | "video_process" | "health_api" | "encrypt" => {
-                PathOp::Write
-            }
+            "write_file" | "edit_file" | "apply_patch" | "file_ops" | "data_process"
+            | "audio_transcribe" | "chart_generate" | "office_write" | "video_process"
+            | "health_api" | "encrypt" => PathOp::Write,
             _ => PathOp::Read,
         }
     }

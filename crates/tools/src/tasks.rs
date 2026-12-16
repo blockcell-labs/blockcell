@@ -26,6 +26,10 @@ impl Tool for ListTasksTool {
             parameters: json!({
                 "type": "object",
                 "properties": {
+                    "wait_ms": {
+                        "type":"integer", "minimum":0, "maximum":90000,
+                        "description":"Desktop project: wait up to this many milliseconds for this turn's delegated tasks before listing. Use 0 for immediate status."
+                    },
                     "task_id": {
                         "type": "string",
                         "description": "Optional: get details for a specific task by ID"

@@ -74,7 +74,6 @@ fn example_config() -> anyhow::Result<String> {
     "defaults": {
       "maxTokens": 8192,
       "temperature": 0.7,
-      "maxToolIterations": 20,
       "maxContextTokens": 1048576,
       "reasoningEffort": "high",
       "modelPool": [
@@ -178,7 +177,8 @@ fn example_config() -> anyhow::Result<String> {
 }
 "#,
     )?;
-    json["providers"] = serde_json::to_value(blockcell_core::Config::default().providers)?;
+    let config = blockcell_core::Config::default();
+    json["providers"] = serde_json::to_value(config.providers)?;
     Ok(stringify_json5_pretty(&json)?)
 }
 

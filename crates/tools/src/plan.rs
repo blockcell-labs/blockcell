@@ -180,7 +180,7 @@ pub fn render_plan_for_recovery(session_key: &str) -> Option<String> {
 #[async_trait]
 impl Tool for UpdatePlanTool {
     fn coding_exposure(&self) -> crate::base_packs::CodingExposure {
-        crate::base_packs::CodingExposure::full()
+        crate::base_packs::CodingExposure::primary()
     }
 
     fn accepts_execution_annotations(&self) -> bool {
@@ -221,12 +221,14 @@ impl Tool for UpdatePlanTool {
     async fn execute(&self, ctx: ToolContext, params: Value) -> Result<Value> {
         let items = parse_plan(&params)?;
         let rendered = render_plan(&items, "Current Plan");
+        let steps = json!(items);
         let (changed, revision) = update_plan(&ctx.session_key, items);
         Ok(json!({
             "task_contract": params.get("task_contract"),
             "changed": changed,
             "revision": revision,
             "plan": rendered,
+            "steps": steps,
         }))
     }
 }

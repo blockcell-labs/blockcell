@@ -18,6 +18,21 @@ pub(super) struct WsConfirmations {
 }
 
 impl WsConfirmations {
+    fn expire(&mut self, events: &broadcast::Sender<String>) {
+        for (id, pending) in self
+            .pending
+            .extract_if(|_, pending| pending.response_tx.is_closed())
+        {
+            let scope = pending.scope;
+            let _ = events.send(
+                serde_json::json!({"type":"confirm_expired", "request_id":id,
+                "channel":"ws", "agent_id":scope.agent_id, "chat_id":scope.chat_id,
+                "ws_connection_id":scope.ws_connection_id})
+                .to_string(),
+            );
+        }
+    }
+
     pub(super) fn set_mode(
         &mut self,
         scope: &PendingWsConfirmScope,
@@ -161,7 +176,7 @@ impl ConfirmationService {
                 },
                 _ = shutdown.recv() => break,
                 _ = cleanup.tick() => {
-                    self.ws.lock().await.pending.retain(|_, pending| !pending.response_tx.is_closed());
+                    self.ws.lock().await.expire(&events);
                     self.channels.lock().await.retain(|_, pending| !pending.response_tx.is_closed());
                     continue;
                 }
@@ -210,7 +225,6 @@ impl ConfirmationService {
                 return;
             }
             let map = &mut state.pending;
-            map.retain(|_, p| !p.response_tx.is_closed());
             map.insert(
                 request_id.clone(),
                 PendingWsConfirm {
@@ -223,6 +237,7 @@ impl ConfirmationService {
             "type": "confirm_request",
             "request_id": request_id,
             "tool_name": req.tool_name,
+            "description": req.description,
             "paths": req.paths,
             "agent_id": agent_id,
             "channel": "ws",
