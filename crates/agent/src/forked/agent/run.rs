@@ -175,6 +175,7 @@ pub async fn run_forked_agent(
         .then_some(params.cache_safe_params.model.as_str());
     let provider = match acquire_provider_with_retry(
         provider_pool,
+        params.provider_name.as_deref(),
         params.model.as_deref(),
         preferred_cache_model,
         path_hint,
@@ -199,6 +200,18 @@ pub async fn run_forked_agent(
             return Err(e);
         }
     };
+
+    if let Some((manager, id)) = &params.collaboration {
+        let served = provider_pool.identity_for_provider(&provider);
+        manager
+            .update_collaboration(id, |trace| {
+                if let Some(route) = served {
+                    trace.provider = route.provider;
+                    trace.model = route.model;
+                }
+            })
+            .await;
+    }
 
     // 模型覆盖提示（当自定义 Agent 指定了特定模型时）
     if let Some(ref model_override) = params.model {
@@ -433,6 +446,14 @@ pub async fn run_forked_agent(
         if !response.usage.is_null() {
             let (input, output, cache_read, cache_creation) = extract_forked_usage(&response.usage);
             total_usage.accumulate(input, output, cache_read, cache_creation);
+            if let Some((manager, id)) = &params.collaboration {
+                let tokens = total_usage
+                    .input_tokens
+                    .saturating_add(total_usage.output_tokens);
+                manager
+                    .update_collaboration(id, |trace| trace.tokens = Some(tokens))
+                    .await;
+            }
         }
 
         // 提取内容
@@ -556,6 +577,50 @@ pub async fn run_forked_agent(
                 }
 
                 let tool_started = Instant::now();
+                if let Some((manager, id)) = &params.collaboration {
+                    let path = tool_input
+                        .get("file_path")
+                        .or_else(|| tool_input.get("path"))
+                        .and_then(|value| value.as_str())
+                        .filter(|path| path.len() <= 1024)
+                        .and_then(|path| {
+                            let path = std::path::Path::new(path);
+                            let local = if path.is_absolute() {
+                                path.strip_prefix(params.working_dir.as_ref()?).ok()?
+                            } else {
+                                path
+                            };
+                            if local
+                                .components()
+                                .any(|part| matches!(part, std::path::Component::ParentDir))
+                            {
+                                return None;
+                            }
+                            Some(
+                                local
+                                    .strip_prefix(".")
+                                    .unwrap_or(local)
+                                    .to_string_lossy()
+                                    .replace('\\', "/"),
+                            )
+                        });
+                    manager
+                        .update_collaboration(id, |trace| {
+                            trace.calls += 1;
+                            if trace.steps.len() >= 64 {
+                                trace.steps.remove(0);
+                            }
+                            trace.steps.push(
+                                blockcell_runtime_api::task_record::CollaborationStep {
+                                    tool: tool_name.chars().take(64).collect(),
+                                    path,
+                                    success: None,
+                                    elapsed_ms: None,
+                                },
+                            );
+                        })
+                        .await;
+                }
                 let policy_denied =
                     !tool_in_scope(tool_name, params.tools.as_deref(), &params.disallowed_tools)
                         || matches!(
@@ -715,6 +780,26 @@ pub async fn run_forked_agent(
 
                 // 构建工具结果消息，包含详细的错误上下文
                 let tool_success = tool_result.is_ok();
+                if let Some((manager, id)) = &params.collaboration {
+                    let elapsed = tool_started.elapsed().as_millis() as u64;
+                    manager
+                        .update_collaboration(id, |trace| {
+                            if let Some(step) = trace.steps.last_mut() {
+                                step.success = Some(tool_success);
+                                step.elapsed_ms = Some(elapsed);
+                                if tool_success
+                                    && matches!(tool_name.as_str(), "write_file" | "edit_file")
+                                {
+                                    if let Some(path) = &step.path {
+                                        if trace.files.len() < 128 && !trace.files.contains(path) {
+                                            trace.files.push(path.clone());
+                                        }
+                                    }
+                                }
+                            }
+                        })
+                        .await;
+                }
                 if !tool_success {
                     had_tool_error = true;
                 }
@@ -1034,6 +1119,7 @@ pub(crate) fn inject_preloaded_skills_with_executor(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn acquire_provider_with_retry(
     provider_pool: &Arc<ProviderPool>,
+    provider_name: Option<&str>,
     model_override: Option<&str>,
     preferred_cache_model: Option<&str>,
     path_hint: Option<&Path>,
@@ -1054,7 +1140,7 @@ pub(crate) async fn acquire_provider_with_retry(
         }
 
         let acquired = if let Some(model) = model_override {
-            provider_pool.acquire_by_model(model)
+            provider_pool.acquire_matching(provider_name, model, &[])
         } else if let Some(cache_model) = preferred_cache_model {
             provider_pool.acquire_by_model(cache_model).or_else(|| {
                 if attempt == 0 {

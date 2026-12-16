@@ -317,7 +317,7 @@ impl AgentRuntime {
             .await
     }
 
-    async fn run_tool_pipeline(
+    pub(super) async fn run_tool_pipeline(
         &mut self,
         tool_call: &ToolCallRequest,
         msg: &InboundMessage,
@@ -404,7 +404,9 @@ impl AgentRuntime {
         self.record_tool_attempt(tool_call, &inv.args, msg, true)
             .await;
 
-        if inv.call.name == "list_tasks" && crate::desktop_project::active() {
+        if inv.call.name == "list_tasks"
+            && (crate::desktop_project::active() || self.turn.team.is_some())
+        {
             if let Some((ids, wait)) = self.turn.delegations.wait_targets(&inv.args) {
                 let token = blockcell_core::current_abort_token()
                     .unwrap_or_else(|| self.abort_token.clone());
@@ -415,6 +417,18 @@ impl AgentRuntime {
             }
         }
 
+        if inv.call.name == "agent" && crate::desktop_project::active() {
+            if let Some(team) = &self.turn.team {
+                team.parent.get_or_init(|| {
+                    let (steering, sender) = SteeringChannel::new(1);
+                    tokio::sync::Mutex::new(self.fork_for_message_task(
+                        steering,
+                        sender,
+                        self.abort_token.child(),
+                    ))
+                });
+            }
+        }
         let mut ctx = self.build_tool_context(msg, active_skill_dir);
         if inv.call.name == "shell" {
             ctx.session_key = crate::desktop_project::shell_session(&ctx.session_key);
@@ -566,6 +580,36 @@ impl AgentRuntime {
     }
 
     fn guard_execution_contract(&self, inv: &ToolInvocation<'_>) -> GuardResult {
+        if let Some(scope) = &self.turn.child_scope {
+            if matches!(inv.call.name.as_str(), "edit_file" | "write_file") {
+                let path = inv.args["path"]
+                    .as_str()
+                    .ok_or("Missing child write path")?;
+                if inv.args.get("files").is_some()
+                    || !scope
+                        .iter()
+                        .any(|entry| entry.allows(&self.resolve_path(path)))
+                {
+                    return Err("Write outside delegated scope".into());
+                }
+            }
+        } else if crate::desktop_project::active()
+            && self
+                .task_manager
+                .workspace_busy(&crate::desktop_project::workspace(&self.paths))
+            && matches!(
+                inv.call.name.as_str(),
+                "write_file"
+                    | "edit_file"
+                    | "apply_patch"
+                    | "shell"
+                    | "exec"
+                    | "shell_run"
+                    | "shell_input"
+            )
+        {
+            return Err("Project edits are in progress. Wait with list_tasks before writing or running commands.".into());
+        }
         if self.turn.coding.review && !coding_workflow::review_allows(&inv.call.name, &inv.args) {
             return Err("Read-only review rejected the final tool arguments".into());
         }
@@ -1557,7 +1601,7 @@ impl AgentRuntime {
             )),
             agent_identity: blockcell_core::current_agent_context(),
             skill_mutex: Some(self.skill_mutex.clone()),
-            agent_type_registry: Some(Arc::new(self.agent_type_registry.clone())
+            agent_type_registry: Some(Arc::new(self.turn_registry().clone())
                 as blockcell_runtime_api::AgentTypeRegistryHandle),
             evolution_workflow_store: self
                 .evolution_workflow_store

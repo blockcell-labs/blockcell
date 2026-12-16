@@ -280,6 +280,8 @@ impl Default for AgentDefaults {
 #[serde(rename_all = "camelCase")]
 pub struct AgentsConfig {
     #[serde(default)]
+    pub team: TeamConfig,
+    #[serde(default)]
     pub defaults: AgentDefaults,
     #[serde(default)]
     pub ghost: GhostConfig,
@@ -287,6 +289,126 @@ pub struct AgentsConfig {
     /// If empty, runtime falls back to a single implicit "default" agent.
     #[serde(default)]
     pub list: Vec<AgentProfileConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct TeamConfig {
+    pub lead_name: String,
+    pub lead_prompt: String,
+    pub strategy: String,
+    pub default_mode: String,
+    pub max_parallel: usize,
+    pub members: Vec<TeamMember>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct TeamMember {
+    pub icon: String,
+    pub color: String,
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub prompt: String,
+    pub provider: String,
+    pub model: String,
+    pub enabled: bool,
+    pub writable: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TeamRequest {
+    pub mode: String,
+    #[serde(default)]
+    pub ids: Vec<String>,
+}
+
+impl Default for TeamConfig {
+    fn default() -> Self {
+        Self {
+            max_parallel: 3,
+            lead_name: "主智能体".into(),
+            lead_prompt: String::new(),
+            strategy: "balanced".into(),
+            default_mode: "auto".into(),
+            members: Self::builtins().to_vec(),
+        }
+    }
+}
+
+impl TeamConfig {
+    pub fn builtins() -> &'static [TeamMember] {
+        static ROLES: std::sync::OnceLock<Vec<TeamMember>> = std::sync::OnceLock::new();
+        ROLES.get_or_init(|| {
+            serde_json::from_str(include_str!("team_roles.json")).expect("built-in team roles")
+        })
+    }
+
+    pub fn validate(&self) -> crate::Result<()> {
+        if !matches!(self.strategy.as_str(), "balanced" | "parallel" | "minimal")
+            || !matches!(self.default_mode.as_str(), "auto" | "solo")
+            || self.lead_name.trim().is_empty()
+            || self.lead_name.chars().count() > 32
+            || self.lead_prompt.chars().count() > 4000
+        {
+            return Err(crate::Error::Validation("主智能体或协作设置无效".into()));
+        }
+        if !(1..=5).contains(&self.max_parallel) || self.members.len() > 32 {
+            return Err(crate::Error::Validation(
+                "协作并发数须为 1–5，最多 32 个角色".into(),
+            ));
+        }
+        let mut aliases = std::collections::HashSet::new();
+        aliases.insert(self.lead_name.trim().to_lowercase());
+        for member in &self.members {
+            let id = &member.id;
+            if !(3..=50).contains(&id.len())
+                || id.starts_with('-')
+                || id.ends_with('-')
+                || matches!(id.as_str(), "auto" | "solo" | "coder")
+                || !id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+                || member.name.is_empty()
+                || member
+                    .name
+                    .chars()
+                    .any(|ch| ch.is_whitespace() || ch == '@')
+                || member.name.chars().count() > 32
+                || member.description.len() > 1024
+                || member.prompt.len() > 16384
+                || member.provider.trim().is_empty() != member.model.trim().is_empty()
+                || !aliases.insert(id.to_owned())
+                || (!member.name.eq_ignore_ascii_case(id)
+                    && !aliases.insert(member.name.to_lowercase()))
+            {
+                return Err(crate::Error::Validation(format!(
+                    "智能体名称或 ID 无效、重复，或模型配置不完整：{id}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn select(&self, value: serde_json::Value) -> crate::Result<Self> {
+        self.validate()?;
+        let request: TeamRequest = serde_json::from_value(value)?;
+        let mut team = self.clone();
+        team.members.retain(|member| {
+            member.enabled && (request.mode == "auto" || request.ids.contains(&member.id))
+        });
+        match request.mode.as_str() {
+            "auto" | "solo" if request.ids.is_empty() => Ok(team),
+            "selected" if !request.ids.is_empty() && team.members.len() == request.ids.len() => {
+                Ok(team)
+            }
+            _ => Err(crate::Error::Validation(
+                "协作模式无效或智能体已停用，请重新选择".into(),
+            )),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

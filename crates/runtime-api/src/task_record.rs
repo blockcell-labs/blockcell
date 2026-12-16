@@ -32,9 +32,31 @@ impl std::fmt::Display for TaskStatus {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Collaboration {
+    pub name: String,
+    pub provider: String,
+    pub model: String,
+    pub project: Option<String>,
+    pub tokens: Option<u64>,
+    pub calls: usize,
+    pub steps: Vec<CollaborationStep>,
+    pub files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CollaborationStep {
+    pub tool: String,
+    pub path: Option<String>,
+    pub success: Option<bool>,
+    pub elapsed_ms: Option<u64>,
+}
+
 /// A background task tracked by the TaskManager.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collaboration: Option<Collaboration>,
     pub id: String,
     pub label: String,
     pub task_description: String,

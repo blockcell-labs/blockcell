@@ -191,17 +191,38 @@ mod workspace_scope_tests {
 }
 
 impl TaskManager {
+    fn lock_key(path: &std::path::Path) -> PathBuf {
+        if cfg!(any(target_os = "macos", windows)) {
+            PathBuf::from(path.to_string_lossy().to_lowercase())
+        } else {
+            path.to_owned()
+        }
+    }
+
+    pub(crate) fn workspace_busy(&self, root: &std::path::Path) -> bool {
+        let root = Self::lock_key(root);
+        self.workspace_locks
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .keys()
+            .any(|path| path.starts_with(&root))
+    }
+
     /// Atomically claim a set of file/directory paths for a background coder.
     pub fn try_acquire_workspace_scope(
         &self,
         task_id: &str,
         scope: &[PathBuf],
     ) -> Result<(), Error> {
+        let scope = scope
+            .iter()
+            .map(|path| Self::lock_key(path))
+            .collect::<Vec<_>>();
         let mut locks = self
             .workspace_locks
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        for requested in scope {
+        for requested in &scope {
             if let Some((path, owner)) = locks.iter().find(|(path, _)| {
                 requested.as_path() == path.as_path()
                     || requested.starts_with(path)
@@ -215,7 +236,7 @@ impl TaskManager {
             }
         }
         for path in scope {
-            locks.insert(path.clone(), task_id.to_string());
+            locks.insert(path, task_id.to_string());
         }
         Ok(())
     }
@@ -528,6 +549,7 @@ impl TaskManager {
         one_shot: bool,
     ) -> TaskInfo {
         let info = TaskInfo {
+            collaboration: None,
             id: task_id.to_string(),
             label: label.to_string(),
             task_description: description.to_string(),
@@ -646,6 +668,7 @@ impl TaskManager {
     ) -> TaskInfo {
         let now = Utc::now();
         let info = TaskInfo {
+            collaboration: None,
             id: task_id.to_string(),
             label: label.to_string(),
             task_description: description.to_string(),
@@ -701,6 +724,20 @@ impl TaskManager {
         if let Some(task) = updated {
             self.emit_lifecycle_event(&task, "running");
             self.persist_if_configured(&task).await;
+        }
+    }
+
+    pub(crate) async fn update_collaboration(
+        &self,
+        id: &str,
+        update: impl FnOnce(&mut blockcell_runtime_api::task_record::Collaboration),
+    ) {
+        let mut tasks = self.tasks.lock().await;
+        if let Some(task) = tasks
+            .get_mut(id)
+            .filter(|task| !is_terminal_status(&task.status))
+        {
+            update(task.collaboration.get_or_insert_with(Default::default));
         }
     }
 

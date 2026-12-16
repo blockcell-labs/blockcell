@@ -645,6 +645,43 @@ pub(super) async fn handle_ws_connection(socket: WebSocket, state: GatewayState)
                             if let Some(route) = selection {
                                 ws_metadata["model_selection"] = serde_json::json!({"provider":route["provider"], "model":route["model"]});
                             }
+                            if let Some(team) = parsed.get("team") {
+                                let path = state.paths.config_file();
+                                let request = team.clone();
+                                let selected =
+                                    blockcell_core::blocking::spawn_blocking(move || {
+                                        blockcell_core::config::Config::load(&path)?
+                                            .agents
+                                            .team
+                                            .select(request)
+                                    })
+                                    .await;
+                                let routes = state.chat_models(&resolved_agent_id);
+                                match selected {
+                                    Ok(Ok(mut roles)) => {
+                                        let available =
+                                            |role: &blockcell_core::config::TeamMember| {
+                                                role.provider.is_empty()
+                                                    || routes.iter().any(|entry| {
+                                                        entry.provider == role.provider
+                                                            && entry.model == role.model
+                                                    })
+                                            };
+                                        if team["mode"] == "auto" {
+                                            roles.members.retain(available);
+                                        } else if !roles.members.iter().all(available) {
+                                            let _ = direct_tx.send(serde_json::json!({"type":"error", "channel":"ws", "message":"智能体指定模型不在当前模型池中，请重新选择", "chat_id":client_chat_id, "agent_id":resolved_agent_id}).to_string()).await;
+                                            continue;
+                                        }
+                                        ws_metadata["team_roles"] = serde_json::json!(roles);
+                                        ws_metadata["team_mode"] = team["mode"].clone();
+                                    }
+                                    _ => {
+                                        let _ = direct_tx.send(serde_json::json!({"type":"error", "channel":"ws", "message":"协作配置无效，请检查角色是否启用、模型是否在当前模型池中", "chat_id":client_chat_id, "agent_id":resolved_agent_id}).to_string()).await;
+                                        continue;
+                                    }
+                                }
+                            }
                             if let Some(ticket) = project {
                                 ws_metadata["project_ticket"] = ticket.clone();
                             }

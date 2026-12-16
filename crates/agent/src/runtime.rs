@@ -126,6 +126,7 @@ mod session_state;
 mod skill_session;
 mod subagent;
 mod subagent_provider;
+mod team;
 mod task_progress;
 mod tool_exec;
 #[cfg(test)]
@@ -2530,6 +2531,8 @@ impl DelegationGroup {
 
 #[derive(Default)]
 struct TurnState {
+    team: Option<Arc<team::Team>>,
+    child_scope: Option<Vec<crate::forked::WorkspaceScopeEntry>>,
     coding: coding::CodingState,
     delivery_error: std::sync::OnceLock<String>,
     delegations: DelegationGroup,
@@ -3091,7 +3094,7 @@ impl AgentRuntime {
             paths: self.paths.clone(),
             context_builder: self.context_builder.clone(),
             provider_pool: Arc::clone(&self.provider_pool),
-            chat_pool: None,
+            chat_pool: self.chat_pool.clone(),
             context_compactor: Arc::clone(&self.context_compactor),
             pre_step_policies: self.pre_step_policies.clone(),
             tool_registry: self.tool_registry.clone(),

@@ -71,6 +71,7 @@ const PROVIDER_RETRY_MAX_DELAY_MS: u64 = 2000;
 /// **警告**: 如果 `provider_pool` 为 `None`，`run_forked_agent` 会返回 `NoProviderAvailable` 错误。
 #[allow(deprecated)]
 pub struct ForkedAgentParams {
+    pub(crate) collaboration: Option<(crate::task_manager::TaskManager, String)>,
     /// 子代理查询循环的初始消息
     pub prompt_messages: Vec<ChatMessage>,
     /// 缓存安全参数
@@ -137,6 +138,7 @@ pub struct ForkedAgentParams {
     pub tools: Option<Vec<String>>,
     /// 模型覆盖 (None = inherit from parent)
     pub model: Option<String>,
+    pub provider_name: Option<String>,
     /// 预加载的技能列表
     pub skills: Vec<String>,
     /// MCP 服务器引用列表
@@ -207,6 +209,7 @@ impl ForkedAgentParams {
             workspace_scope: Vec::new(),
             event_tx: None,
             progress_tx: None,
+            collaboration: None,
             tool_schemas: Vec::new(),
             task_id: None,
             memory_store: None,
@@ -217,6 +220,7 @@ impl ForkedAgentParams {
             skill_mutex: None,
             tools: None,
             model: None,
+            provider_name: None,
             skills: Vec::new(),
             mcp_servers: Vec::new(),
             initial_prompt: None,
@@ -671,6 +675,7 @@ impl ForkedAgentParamsBuilder {
             workspace_scope: self.workspace_scope,
             event_tx: self.event_tx,
             progress_tx: self.progress_tx,
+            collaboration: None,
             tool_schemas,
             task_id: self.task_id,
             memory_store: self.memory_store,
@@ -681,6 +686,7 @@ impl ForkedAgentParamsBuilder {
             skill_mutex: self.skill_mutex,
             tools: self.tools,
             model: self.model,
+            provider_name: None,
             skills: self.skills,
             mcp_servers: self.mcp_servers,
             initial_prompt: self.initial_prompt,

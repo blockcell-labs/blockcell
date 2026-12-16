@@ -6,6 +6,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 const MICRO_USD_PER_CENT: u64 = 10_000;
 const MICRO_USD_PER_USD: u64 = 1_000_000;
 const MAX_ACTIVE_SUBAGENTS: usize = 4;
+const TEAM_RESERVED_SLOTS: usize = 1;
 
 #[derive(Debug)]
 #[must_use]
@@ -133,7 +134,9 @@ impl BudgetTracker {
         let subagents = parent
             .as_ref()
             .map(|tracker| tracker.subagents.clone())
-            .unwrap_or_else(|| Arc::new(Semaphore::new(MAX_ACTIVE_SUBAGENTS)));
+            .unwrap_or_else(|| {
+                Arc::new(Semaphore::new(MAX_ACTIVE_SUBAGENTS + TEAM_RESERVED_SLOTS))
+            });
         let request_gate = parent
             .as_ref()
             .and_then(|tracker| tracker.request_gate.clone())
@@ -164,10 +167,19 @@ impl BudgetTracker {
         self.parent.is_some()
     }
 
+    pub async fn acquire_team_slot(&self) -> OwnedSemaphorePermit {
+        self.subagents
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("session semaphore is never closed")
+    }
+
     pub fn try_acquire_subagent(&self) -> Result<OwnedSemaphorePermit, BudgetExhaustedError> {
         self.subagents
             .clone()
-            .try_acquire_owned()
+            .try_acquire_many_owned((1 + TEAM_RESERVED_SLOTS) as u32)
+            .map(|mut permits| permits.split(1).expect("acquired at least one slot"))
             .map_err(|_| BudgetExhaustedError {
                 message: format!(
                     "Session subagent concurrency limit reached ({MAX_ACTIVE_SUBAGENTS})"

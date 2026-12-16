@@ -32,6 +32,9 @@ impl Drop for WorkspaceScopeGuard {
 
 #[derive(Clone)]
 struct SubagentInvocation {
+    team: Option<Arc<team::Team>>,
+    message: InboundMessage,
+    chat_pool: Option<Arc<ProviderPool>>,
     project: Option<Arc<crate::desktop_project::Grant>>,
     independent: IndependentRuntime,
     group: DelegationGroup,
@@ -92,7 +95,7 @@ impl InProcessSubagentProvider {
             event_tx: runtime.event_tx.clone(),
             outbound_tx: runtime.outbound_tx.clone(),
             abort_token: runtime.abort_token.clone(),
-            agent_type_registry: runtime.agent_type_registry.clone(),
+            agent_type_registry: runtime.turn_registry().clone(),
             system_prompt_snapshots: runtime.context_builder.system_prompt_snapshot_reader(),
             event_bus: runtime.event_bus.clone(),
             agent_id: runtime.agent_id.clone(),
@@ -102,6 +105,12 @@ impl InProcessSubagentProvider {
     pub(crate) fn for_invocation(mut self, runtime: &AgentRuntime, msg: &InboundMessage) -> Self {
         let session_key = persist_session_key_for(msg);
         self.invocation = Some(SubagentInvocation {
+            team: runtime.turn.team.clone(),
+            message: msg.clone(),
+            chat_pool: runtime
+                .chat_pool
+                .as_ref()
+                .and_then(|pool| pool.borrow().clone()),
             project: crate::desktop_project::current_grant(),
             independent: IndependentRuntime::bind(
                 runtime,
@@ -352,7 +361,20 @@ impl InProcessSubagentProvider {
         } = request;
         let workspace_scope = permissions.workspace_scope;
         let project = self.project_grant();
-        if project.is_some()
+        let team = self.invocation.as_ref().and_then(|inv| inv.team.clone());
+        let role = team
+            .as_ref()
+            .and_then(|team| team.roles.members.iter().find(|role| role.id == agent_type));
+        let writable = role.is_some_and(|role| role.writable)
+            && project.is_some()
+            && !workspace_scope.is_empty();
+        if team.is_some() && !workspace_scope.is_empty() && !writable {
+            return Err(blockcell_core::Error::PermissionDenied(
+                "当前角色或项目未授权写入，请省略 workspace_scope 以只读执行".into(),
+            ));
+        }
+        if !writable
+            && project.is_some()
             && (!workspace_scope.is_empty()
                 || def.isolation == Some(crate::agent_types::IsolationMode::Worktree))
         {
@@ -361,12 +383,15 @@ impl InProcessSubagentProvider {
                     .into(),
             ));
         }
-        let permit = self.acquire_slot()?;
-
+        let permit = team.is_none().then(|| self.acquire_slot()).transpose()?;
         let task_id = format!("task-{}", short_uuid());
-        let workspace = self.paths.workspace();
+        let workspace = if let Some(grant) = &project {
+            grant.checked_scope(&workspace_scope)?
+        } else {
+            self.paths.workspace()
+        };
         let workspace_scope_entries = resolve_typed_workspace_scope(&workspace, &workspace_scope);
-        let workspace_guard = if agent_type == "coder" {
+        let workspace_guard = if team.is_none() && agent_type == "coder" {
             if workspace_scope_entries.is_empty() {
                 return Err(blockcell_core::Error::Validation(
                     "coder agent requires a non-empty workspace_scope".to_string(),
@@ -420,6 +445,49 @@ impl InProcessSubagentProvider {
         let isolation = self.workspace_isolation.clone();
         let def = def.clone();
         let mut builder = self.child_builder(disallowed_tools);
+        let provider_name = role
+            .filter(|role| !role.provider.is_empty())
+            .map(|role| role.provider.clone());
+        let mut queue = None;
+        if let (Some(team), Some(inv)) = (&team, &self.invocation) {
+            if inv.group.snapshot().len() >= 32 {
+                return Err(blockcell_core::Error::Validation(
+                    "每轮最多分配 32 个协作任务".into(),
+                ));
+            }
+            queue = Some((team.slots.clone(), inv.budget.clone()));
+            if provider_name.is_some() {
+                if let Some(pool) = &inv.chat_pool {
+                    builder = builder.provider_pool(pool.clone());
+                }
+            }
+            if writable {
+                let parent = team.parent.get().ok_or_else(|| {
+                    blockcell_core::Error::PermissionDenied("Missing project context".into())
+                })?;
+                let (steering, sender) = SteeringChannel::new(1);
+                let mut runtime = parent.lock().await.fork_for_message_task(
+                    steering,
+                    sender,
+                    child_abort_token.clone(),
+                );
+                runtime.turn.child_scope = Some(workspace_scope_entries.clone());
+                runtime.turn.coding.enabled = true;
+                builder = builder.tool_executor(Arc::new(team::ProjectTools {
+                    delegate: self.fork_tool_executor.clone(),
+                    runtime: tokio::sync::Mutex::new(runtime),
+                    msg: inv.message.clone(),
+                    grant: project.clone().unwrap(),
+                }));
+            }
+        }
+        let collaborative = team.is_some();
+        let role_name = role.map(|role| role.name.clone());
+        let parent_system_prompt = if collaborative {
+            String::new()
+        } else {
+            parent_system_prompt
+        };
         if !def.skills.is_empty() {
             builder = builder.skills_dir(self.paths.skills_dir());
         }
@@ -450,8 +518,61 @@ impl InProcessSubagentProvider {
                     child_abort_token.clone(),
                 )
                 .await;
+            if let Some(name) = role_name {
+                let key = project.as_ref().map(|grant| grant.collaboration_key());
+                task_manager
+                    .update_collaboration(&task_id, |trace| {
+                        trace.name = name;
+                        trace.project = key;
+                    })
+                    .await;
+            }
             if ready_tx.send(()).is_err() {
                 child_abort_token.cancel();
+            }
+            let mut workspace_guard = workspace_guard;
+            let _slots = if let Some((slots, budget)) = queue {
+                let acquire = async {
+                    task_manager.set_progress(&task_id, "等待协作席位").await;
+                    let slot = slots
+                        .acquire_owned()
+                        .await
+                        .expect("turn semaphore is never closed");
+                    let permit = budget.acquire_team_slot().await;
+                    if writable {
+                        let paths = workspace_scope_entries
+                            .iter()
+                            .map(|entry| entry.path.clone())
+                            .collect::<Vec<_>>();
+                        while task_manager
+                            .try_acquire_workspace_scope(&task_id, &paths)
+                            .is_err()
+                        {
+                            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                        }
+                        workspace_guard = Some(WorkspaceScopeGuard {
+                            manager: task_manager.clone(),
+                            task_id: task_id.clone(),
+                        });
+                    }
+                    (slot, permit)
+                };
+                tokio::select! {
+                    biased;
+                    _ = child_abort_token.cancelled() => { let _ = task_manager.set_cancelled(&task_id,"Cancelled while queued").await; return; },
+                    result = tokio::time::timeout(std::time::Duration::from_secs(300),acquire) => match result {
+                        Ok(slots) => Some(slots),
+                        Err(_) => { task_manager.try_fail(&task_id,"协作排队超时").await; return; }
+                    }
+                }
+            } else {
+                None
+            };
+            if collaborative {
+                tokio::select! {
+                    _ = child_abort_token.cancelled() => { let _ = task_manager.set_cancelled(&task_id,"Cancelled before execution").await; return; },
+                    _ = task_manager.set_progress(&task_id,"执行中") => {}
+                }
             }
             tokio::select! {
                 biased;
@@ -525,9 +646,15 @@ impl InProcessSubagentProvider {
                     if let Some(turns) = def.max_turns {
                         builder = builder.max_turns(turns);
                     }
-                    match builder.build().map(|params| match project {
-                        Some(grant) => grant.restrict_child(params),
-                        None => params,
+                    match builder.build().map(|mut params| {
+                        params.provider_name = provider_name;
+                        if collaborative {
+                            params.collaboration = Some((task_manager.clone(), task_id.clone()));
+                        }
+                        match project {
+                            Some(grant) => grant.restrict_team_child(params, writable),
+                            None => params,
+                        }
                     }) {
                         Ok(p) => run_forked_agent(p).await.map_err(|e| {
                             blockcell_core::Error::Tool(format!("Forked agent error: {}", e))
@@ -587,6 +714,9 @@ impl InProcessSubagentProvider {
                     )
                 }
             };
+            if collaborative {
+                return;
+            }
             deliver_subagent_result_to_origin(
                 &channel,
                 &chat_id,
@@ -622,6 +752,16 @@ impl SubagentProvider for InProcessSubagentProvider {
     }
 
     async fn spawn(&self, request: SubagentRequest) -> Result<Box<dyn SubagentHandle>> {
+        if self
+            .invocation
+            .as_ref()
+            .is_some_and(|inv| inv.team.is_some())
+            && !matches!(&request.kind,SubagentKind::Typed{agent_type} if self.agent_type_registry.get(agent_type).is_some())
+        {
+            return Err(blockcell_core::Error::PermissionDenied(
+                "本轮不允许调用该智能体".into(),
+            ));
+        }
         match request.kind.clone() {
             SubagentKind::Independent => self.spawn_independent(request).await,
             SubagentKind::Fork => self.spawn_fork(request),

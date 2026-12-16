@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub(crate) struct Grant {
     root: PathBuf,
     id: String,
@@ -84,7 +84,8 @@ pub(crate) async fn claim(token: &str, agent: &str, chat: &str) -> Result<Grant>
 pub(crate) async fn scope<F: Future>(grant: Grant, future: F) -> F::Output {
     let grant = Arc::new(grant);
     let writer = Arc::clone(&grant);
-    let observer: write_observer::Observer = Arc::new(move |path, text| writer.validate_write(path, text));
+    let observer: write_observer::Observer =
+        Arc::new(move |path, text| writer.validate_write(path, text));
     CURRENT
         .scope(grant, write_observer::scope(observer, future))
         .await
@@ -154,9 +155,45 @@ pub(crate) fn validate(tool: &str, args: &serde_json::Value) -> Result<()> {
 }
 
 impl Grant {
+    pub(crate) fn collaboration_key(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let root = self.root.to_string_lossy().replace('\\', "/");
+        format!(
+            "{:x}",
+            Sha256::digest(root.trim_end_matches('/').as_bytes())
+        )
+    }
+
+    pub(crate) fn checked_scope(&self, paths: &[String]) -> Result<PathBuf> {
+        if !self.valid_root()? || paths.len() > 64 {
+            return Err(denied());
+        }
+        for raw in paths {
+            let path = Path::new(raw);
+            if raw.trim().is_empty()
+                || raw.contains('\\')
+                || path
+                    .components()
+                    .any(|part| !matches!(part, std::path::Component::Normal(_)))
+            {
+                return Err(denied());
+            }
+            self.relative(&self.root.join(path))?;
+        }
+        Ok(self.root.clone())
+    }
+
     pub(crate) fn restrict_child(
         self: Arc<Self>,
+        params: crate::forked::ForkedAgentParams,
+    ) -> crate::forked::ForkedAgentParams {
+        self.restrict_team_child(params, false)
+    }
+
+    pub(crate) fn restrict_team_child(
+        self: Arc<Self>,
         mut params: crate::forked::ForkedAgentParams,
+        writable: bool,
     ) -> crate::forked::ForkedAgentParams {
         use crate::forked::ToolPermission;
         params.working_dir = Some(self.root.clone());
@@ -166,21 +203,28 @@ impl Grant {
             .rev()
             .find(|msg| msg.role == "user")
         {
-            if let Some(text) = task.content.as_str() {
+            if let Some(text) = task.content.as_str().filter(|_| !writable) {
                 task.content = serde_json::Value::String(format!(
                     "Read-only project investigation. Start with a focused recursive grep (regex, path defaults to .) or glob **/filename. Avoid directory-by-directory listings. Read the matching source, report exact paths and symbols concisely, then stop.\n{text}"
                 ));
             }
         }
         params.tool_schemas.retain(|schema| {
-            matches!(
-                schema["function"]["name"].as_str(),
-                Some("read_file" | "list_dir" | "glob" | "grep")
-            )
+            (writable
+                && matches!(
+                    schema["function"]["name"].as_str(),
+                    Some("write_file" | "edit_file")
+                ))
+                || matches!(
+                    schema["function"]["name"].as_str(),
+                    Some("read_file" | "list_dir" | "glob" | "grep")
+                )
         });
         let parent = params.can_use_tool;
         params.can_use_tool = Arc::new(move |name, args| {
-            if self.allows_child_read(name, args) {
+            if self.allows_child_read(name, args)
+                || (writable && matches!(name, "write_file" | "edit_file"))
+            {
                 parent(name, args)
             } else {
                 ToolPermission::Deny {
@@ -245,7 +289,9 @@ impl Grant {
         }
         self.relative(path)?;
         if text.len() > LIMIT || text.contains('\0') {
-            return Err(Error::Validation("项目仅支持写入不超过 1 MiB 的文本文件".into()));
+            return Err(Error::Validation(
+                "项目仅支持写入不超过 1 MiB 的文本文件".into(),
+            ));
         }
         match path.symlink_metadata() {
             Ok(meta) if meta.is_file() && meta.len() <= LIMIT as u64 => {

@@ -185,6 +185,7 @@ pub(super) async fn handle_session_get(
                         "tool_call_id": message.tool_call_id, "reasoning_content": message.reasoning_content,
                         "media": annotation.and_then(|entry| entry.get("media")),
                         "outcome": annotation.and_then(|entry| entry.get("outcome")),
+                        "collaboration_task": annotation.and_then(|entry| entry.get("collaboration_task")),
                     })
                 })
                 .collect();

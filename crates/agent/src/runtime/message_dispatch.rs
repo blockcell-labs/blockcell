@@ -738,6 +738,7 @@ impl AgentRuntime {
 
     async fn process_scoped_message(&mut self, msg: InboundMessage) -> Result<String> {
         self.turn = TurnState::default();
+        self.turn.team = team::Team::for_message(&msg)?;
         // Wrap execution in AbortToken + AgentIdentity context so:
         // - forked sub-agents inherit cancellation via current_abort_token().child()
         // - the agent tool can check can_spawn_subagent() via current_agent_context()
@@ -755,6 +756,18 @@ impl AgentRuntime {
                 agent_loop.run(agent_loop::TurnContext::new(self, msg)),
             )
             .await;
+            if self.turn.team.is_some() {
+                for id in self.turn.delegations.snapshot() {
+                    if self
+                        .task_manager
+                        .get_task(&id)
+                        .await
+                        .is_some_and(|task| !crate::task_manager::is_terminal_status(&task.status))
+                    {
+                        let _ = self.task_manager.cancel_task(&id).await;
+                    }
+                }
+            }
             // 无论 loop 实现如何退出（含错误提前返回），已开始的回合都必须以 turn/end 关闭。
             if self.turn.id.is_some() {
                 let (final_response, error) = match &result {

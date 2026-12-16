@@ -801,6 +801,7 @@ impl Config {
     /// Apply the same semantic checks to startup and every configuration write.
     pub fn validate(&self) -> Result<()> {
         plugins::validate(self)?;
+        self.agents.team.validate()?;
         let mut directories = std::collections::HashMap::new();
         for id in self
             .known_agent_ids()
