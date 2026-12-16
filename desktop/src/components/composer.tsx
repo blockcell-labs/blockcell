@@ -1,4 +1,6 @@
 import { Dropdown } from './Dropdown';
+import { colors, teamConfig } from '../lib/team';
+import { Fragment } from 'react';
 import { createContext, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type Ref, type RefObject } from 'react';
 import { Icon, type IconName } from './icons';
 import { store, useApp } from '../lib/store';
@@ -18,6 +20,8 @@ const KIND_ICON: Record<ContextRef['kind'], IconName> = {
 };
 
 interface MenuItem {
+  group?: string;
+  color?: string;
   id: string;
   icon: IconName;
   name: string;
@@ -82,6 +86,8 @@ export function Composer({ ref }: { ref: Ref<ComposerHandle> }) {
   const app = useApp();
   const sendKey = app.enterSends ? '回车' : '⌘⏎';
   const draftKey = JSON.stringify([app.agentId, app.activeId]);
+  const roles = useMemo(() => teamConfig(app.config).members.filter(role => role.enabled), [app.config]);
+  const choice = store.teamChoice;
   const saved = store.drafts.get(draftKey);
   const [value, setValue] = useState(saved?.value ?? '');
   const [quotes, setQuotes] = useState<string[]>(saved?.quotes ?? []);
@@ -168,20 +174,24 @@ export function Composer({ ref }: { ref: Ref<ComposerHandle> }) {
         ]
       : MENTIONS;
     const local = (matches?.items ?? []).slice(0, 6).map<MenuItem>(hit => ({
-      id: `project-${hit.path}`, icon: hit.folder ? 'i-folder' : 'i-file', name: hit.path,
+      id: `project-${hit.path}`, group:'项目文件', icon: hit.folder ? 'i-folder' : 'i-file', name: hit.path,
       desc: `项目${hit.folder ? '目录' : '文件'} · 仅引用路径`,
       insert: `项目${hit.folder ? '目录' : '文件'} ${JSON.stringify(hit.path)} `,
     }));
-    return [...local, ...mentions
+    const members = choice === 'solo' ? [] : roles.filter(role => !q || `${role.name} ${role.id}`.toLowerCase().includes(q))
+      .map<MenuItem>(role => ({id:`team-${role.id}`, group:'协作智能体', icon:role.icon, color:colors[role.color], name:role.name, desc:`智能体 · ${role.description}`,
+        ref:{kind:'agent', id:`team-${role.id}`, name:role.name, icon:role.icon}}));
+    return [...members, ...local, ...mentions
       .filter((m) => !q || m.name.toLowerCase().includes(q))
       .map((m) => ({
         id: m.id,
+        group: m.kind === 'skill' ? '技能' : m.kind === 'agent' ? '智能体' : '工作区文件',
         icon: m.icon as IconName,
         name: m.name,
         desc: m.desc,
         ref: { id: m.id, name: m.name, kind: m.kind, icon: m.icon, path: m.path, bytes: m.bytes },
       }))];
-  }, [menu, app.live, app.files, app.skills, matches]);
+  }, [menu, app.live, app.files, app.skills, matches, roles, choice]);
 
   // 真实模式下 @ 菜单需要工作区文件清单，进过一次文件页就有了；没有就顺手拉一次
   useEffect(() => {
@@ -258,8 +268,13 @@ export function Composer({ ref }: { ref: Ref<ComposerHandle> }) {
     const snippets = project?.snippets.slice() ?? [];
     const prompt = [value.trim(), ...snippets.map(item => item.content)].filter(Boolean).join('\n\n') || (chips.some(chip => chip.kind === 'file') ? '请查看附件。' : '');
     if (!prompt) return;
-    const text = [...quotes.map(quote => quote.replace(/^/gm, '> ')), prompt].join('\n\n');
-    const refs = [...chips];
+    const members = chips.filter(chip => chip.kind === 'agent' && chip.id.startsWith('team-'));
+    if (members.length && choice === 'solo') return store.toast('单智能体模式不分工，请切换协作模式或移除角色');
+    if (members.some(chip => !roles.some(role => `team-${role.id}` === chip.id && role.name === chip.name))) {
+      return store.toast('协作角色已更名或停用，请移除后重新选择');
+    }
+    const text = [...quotes.map(quote => quote.replace(/^/gm, '> ')), [...members.map(chip => `@${chip.name}`), prompt].join(' ')].join('\n\n');
+    const refs = chips.filter(chip => !members.includes(chip));
     if (project?.info.trusted && refs.some(chip => chip.kind === 'file')) return store.toast('项目执行不使用默认工作区附件，请从项目编辑器引用代码');
     if (refs.some(chip => chip.localFile)) {
       if (app.conn !== 'ready') return store.toast('请在网关连接后发送附件');
@@ -377,16 +392,19 @@ export function Composer({ ref }: { ref: Ref<ComposerHandle> }) {
           <div className="cmenu-list">
             {items.length === 0 && <div className="p-empty">没有匹配项</div>}
             {items.map((item, i) => (
+              <Fragment key={item.id}>
+              {item.group && item.group !== items[i-1]?.group && <div className="cm-section">{item.group}</div>}
               <button
-                key={item.id}
+                ref={node => { if (node && menu.index === i) node.scrollIntoView({block:'nearest'}); }}
                 className={`cm-item${i === menu.index ? ' sel' : ''}`}
                 onMouseEnter={() => setMenu({ ...menu, index: i })}
                 onClick={() => applyItem(item)}
               >
-                <Icon name={item.icon} />
+                <Icon name={item.icon} style={{color:item.color}} />
                 <span className="cm-name">{item.name}</span>
                 <span className="cm-desc">{item.desc}</span>
               </button>
+              </Fragment>
             ))}
           </div>
           <div className="cmenu-foot">Esc 关闭 · 输入关键字过滤</div>
@@ -406,16 +424,18 @@ export function Composer({ ref }: { ref: Ref<ComposerHandle> }) {
           <button type="button" className="icon-btn" disabled={uploading} aria-label="移除引用" onClick={() => setQuotes(previous => previous.filter(item => item !== quote))}><Icon name="i-x" /></button>
         </div>)}
         <div className={`ctx-chips${chips.length ? ' has' : ''}`}>
-          {chips.map((chip) => (
-            <span className="ctx-chip" key={chip.id} title={chip.path ?? chip.name}>
-              <Icon name={KIND_ICON[chip.kind]} />
-              <span>{chip.name}</span>
+          {chips.map((chip) => {
+            const role = chip.kind === 'agent' && roles.find(item => `team-${item.id}` === chip.id);
+            return <span className={`ctx-chip${role ? ' team-chip' : ''}`} key={chip.id} style={role ? {color:colors[role.color]} : undefined}
+              title={role ? `${role.description} · ${role.model ? `${role.provider} / ${role.model}` : '跟随会话模型'}` : chip.path ?? chip.name}>
+              <Icon name={role ? role.icon : KIND_ICON[chip.kind]} />
+              <span>{role && '@'}{chip.name}</span>
               {chip.localFile && <small>{uploading ? '上传中' : '发送时上传'}</small>}
               <button type="button" disabled={uploading} aria-label={`移除 ${chip.name}`} onClick={() => setChips((prev) => prev.filter((c) => c.id !== chip.id))}>
                 <Icon name="i-x" />
               </button>
-            </span>
-          ))}
+            </span>;
+          })}
         </div>
 
         <textarea
@@ -485,6 +505,15 @@ export function Composer({ ref }: { ref: Ref<ComposerHandle> }) {
           </div>}
 
           <ChatModelMenu key={app.agentId} />
+          <Dropdown variant="ghost" className="chip-btn team-choice" label="协作模式" icon="i-cell" value={choice}
+            title="按会话选择协作方式，也可在消息中 @多个智能体" choose={value => {
+              if (value !== ':manage') return store.setTeamChoice(value);
+              store.setView('settings'); store.setFilter('settings','team');
+            }}
+            caption={choice === 'auto' ? '智能协作' : choice === 'solo' ? '单智能体' : roles.find(role => role.id === choice)?.name ?? '重新选择'}
+            items={[{value:'solo',label:'单智能体',detail:'仅主智能体执行'}, {value:'auto',label:'智能协作',detail:'按需分工，可 @多位角色'},
+              ...roles.map(role => ({value:role.id, label:role.name, icon:role.icon, iconColor:colors[role.color], group:'指定智能体', detail:role.model ? `${role.provider} / ${role.model}` : '跟随会话'})),
+              {value:':manage',label:'管理智能体',icon:'i-settings',group:'设置'}]} />
 
           <span className={`queue-chip${app.queued ? ' show' : ''}`}>已排队 {app.queued}</span>
 

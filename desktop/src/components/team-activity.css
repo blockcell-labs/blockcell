@@ -1,0 +1,29 @@
+.team-live, .team-task { border:1px solid var(--line); background:var(--panel-2); border-radius:10px; padding:10px 12px; margin:8px 0; color:var(--fg-2); font-size:12px; line-height:1.55; overflow-wrap:anywhere; }
+.team-live { max-width:540px; padding:8px; }
+.team-live > div, .team-live button, .team-task > div:first-child, .team-task li, .team-files > div, .team-summary, .team-identity { display:flex; align-items:center; gap:8px; }
+.team-live > div, .team-task > div:first-child, .team-task li { justify-content:space-between; }
+.team-live > div { padding:2px 6px 6px; color:var(--fg-3); }
+.team-live b, .team-task b { color:var(--fg); font-weight:550; }
+.team-live button { width:100%; padding:6px; text-align:left; border-radius:6px; }
+.team-live button:hover, .team-summary:hover { background:var(--hover); }
+.team-identity { min-width:0; max-width:45%; }
+.team-identity b, .team-live button > span:nth-child(2), .team-files button:first-child { white-space:nowrap; text-overflow:ellipsis; overflow:hidden; min-width:0; }
+.team-live button > span:nth-child(2), .team-files button:first-child { flex:1; text-align:left; }
+.team-live small, .team-task small { flex:none; color:var(--fg-3); font-size:11px; }
+:is(.team-live,.team-task) [data-state=done] { color:var(--green); }
+:is(.team-live,.team-task) [data-state=fail] { color:var(--red); }
+:is(.team-live,.team-task) [data-state=run] { color:var(--blue); }
+.team-summary { color:var(--fg-2); font-size:12px; padding:6px 8px; margin:4px 0 8px; border:1px solid var(--line); border-radius:7px; text-align:left; }
+.team-summary .ico, .team-identity .ico { flex:none; }
+.team-running, .team-count { color:var(--rust); background:var(--rust-soft); border-radius:12px; font-size:11px; padding:2px 7px; white-space:nowrap; }
+.team-count { margin-left:4px; padding:1px 5px; }
+.ctx-chip.team-chip { background:color-mix(in srgb,currentColor 10%,transparent); border-color:color-mix(in srgb,currentColor 22%,transparent); }
+.ctx-chip.team-chip .ico { color:inherit; }
+.team-task:focus { outline:none; background:var(--panel-3); }
+.team-task > div:first-child { margin-bottom:5px; }
+.team-task ol { padding:0; margin:7px 0; max-height:220px; overflow:auto; }
+.team-task li { padding:4px 0; border-top:1px solid var(--line); }
+.team-files { margin:8px 0; color:var(--fg-3); }
+.team-files button { font-size:11px; padding:4px 0; color:var(--blue); }
+.team-files button:disabled { color:var(--fg-2); }
+.team-files button:enabled:hover { text-decoration:underline; }

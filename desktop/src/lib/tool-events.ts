@@ -19,14 +19,15 @@ function display(value: unknown, limit: number): string {
 }
 
 function changes(name: string, result: Fields): ToolCall['changes'] {
-  if (name === 'write_file' && Array.isArray(result.files)) {
+  if ((name === 'write_file' || name === 'apply_patch') && Array.isArray(result.files)) {
     return result.files.slice(0, 100).flatMap(entry => fields(entry).ok === true
       ? changes(name, fields(fields(entry).result)) ?? [] : []);
   }
   const path = result.path ?? result.to;
   if (typeof path !== 'string' || !path || path.length > 1024 || result.type === 'directory') return [];
   let action: string | undefined;
-  if (name === 'write_file' && typeof result.bytes_written === 'number') {
+  if (name === 'apply_patch' && result.status === 'deleted') action = '删除';
+  else if ((name === 'write_file' || name === 'apply_patch') && typeof result.bytes_written === 'number') {
     action = result.status === 'created' ? '新增' : result.status === 'updated' ? '修改' : '写入';
   } else if (name === 'edit_file' && result.status === 'edited') action = '修改';
   else if (name === 'file_ops') {
@@ -40,6 +41,13 @@ function changes(name: string, result: Fields): ToolCall['changes'] {
 }
 
 const commandTools = new Set(['exec', 'shell', 'shell_run', 'shell_poll', 'exec_command', 'verify', 'write_stdin', 'job_output']);
+
+function checkKind(params: Fields): ToolCall['checkKind'] {
+  const command = params.command ?? params.cmd;
+  if (typeof command !== 'string' || params.commands || /[\r\n]/.test(command)) return;
+  if (/^(?:npm (?:run )?test|pnpm test|yarn test|cargo test|go test(?: \.\/\.\.\.)?|pytest|python3? -m pytest|flutter test)$/.test(command.trim())) return '测试';
+  if (/^(?:(?:npm|pnpm) run build|yarn build|cargo build|go build(?: \.\/\.\.\.)?)$/.test(command.trim())) return '构建';
+}
 
 function safeLabel(text: string) {
   return text.replace(/(?:authorization|bearer|password|passwd|secret|token|api[_-]?key|cookie|private[_-]?key|credential)\b.*/gi, '[已隐藏]')
@@ -112,10 +120,17 @@ export function decodeTool(data: Fields): ToolCall | null {
   const id = JSON.stringify([data.turn_id, data.step, callId]);
   if (data.type === 'tool_call_start') {
     const params = fields(data.params);
-    return { id, name, status: 'run', args: name === 'update_plan' ? '' : display(params, 240), summary: '执行中', body: '',
+    return { id, callId, name, status: 'run', args: name === 'update_plan' ? '' : display(params, 240), summary: '执行中', body: '',
+      ...(commandTools.has(name) && {checkKind:checkKind(params)}),
+      ...(name === 'write_file' && typeof params.content === 'string' && !params.files && {
+        createdLines: params.content ? params.content.replace(/\n$/, '').split('\n').length : 0,
+      }),
       environment: typeof data.environment === 'string' ? data.environment : undefined };
   }
-  const result = fields(data.result);
+  let result = fields(data.result);
+  if (name === 'agent' && typeof data.result === 'string') {
+    try { result = fields(JSON.parse(data.result)); } catch { result = {}; }
+  }
   const locations = codeLocations(name, result);
   const nonzero = commandTools.has(name) && result.running !== true && typeof result.exit_code === 'number' && result.exit_code !== 0;
   const partial = name === 'write_file' && Array.isArray(result.files) && result.files.some(entry => fields(entry).ok === false);
@@ -130,6 +145,8 @@ export function decodeTool(data: Fields): ToolCall | null {
     : status === 'rejected' ? '未执行' : '执行失败';
   const plan = name === 'update_plan' && status === 'ok' ? planSteps(result.steps) : undefined;
   return { id, callId, name, status, changes: files, locations, plan, args: '', summary, body: name === 'update_plan' ? '' : display(data.result, 4096),
+    ...(commandTools.has(name) && result.running !== true && !result.timed_out && typeof result.exit_code === 'number' && {exitCode:result.exit_code}),
+    ...(name === 'agent' && (status === 'ok' || status === 'unknown') && typeof result.task_id === 'string' && {taskId:result.task_id}),
     duration: typeof elapsed === 'number' && elapsed >= 0 ? (elapsed < 1000 ? `${elapsed} ms` : `${(elapsed / 1000).toFixed(2)} s`) : undefined };
 }
 
@@ -141,6 +158,7 @@ export function mergeTool(previous: ToolCall[], tool: ToolCall): ToolCall[] {
   const start = tool.status === 'run' ? tool : current;
   const end = tool.status === 'run' ? current : tool;
   const updated = [...previous];
-  updated[index] = { ...end, args: start.args, environment: start.environment };
+  updated[index] = { ...end, args: start.args, environment: start.environment, checkKind: start.checkKind };
+  if (end.changes?.length === 1 && end.changes[0].action === '新增') updated[index].createdLines = start.createdLines;
   return updated;
 }

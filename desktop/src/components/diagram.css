@@ -1,0 +1,16 @@
+.diagram, .diagram dialog { min-width: 0; border: 1px solid var(--line); border-radius: 9px; background: var(--panel); color: var(--fg); overflow: hidden; }
+.diagram { margin: 10px 0; }
+.diagram dialog { margin: auto; padding: 0; width: 96vw; height: 94vh; max-width: 96vw; max-height: 94vh; }
+.diagram dialog[open] { display: flex; flex-direction: column; }
+.diagram dialog::backdrop { background: #0008; }
+.diagram-bar, .diagram-zoom { display: flex; align-items: center; flex-wrap: wrap; gap: 3px; padding: 5px 8px; font-size: 12px; color: var(--fg-2); user-select: none; }
+.diagram-bar { background: var(--panel-2); }
+.diagram-bar strong { margin-right: auto; }
+.diagram-zoom { justify-content: flex-end; }
+.diagram-bar button, .diagram-zoom button, .md .diagram-bar a { padding: 4px 7px; color: inherit; border-radius: 5px; text-decoration: none; }
+.diagram button:hover, .diagram-bar a:hover, .diagram-bar [aria-pressed=true] { background: var(--panel-3); color: var(--fg); }
+.diagram-canvas { max-height: 56vh; overflow: auto; padding: 10px; }
+.diagram .diagram-canvas img { display: block; max-width: none; height: auto; margin: auto; }
+.diagram dialog .diagram-canvas, .diagram dialog .md-pre { flex: 1; max-height: none; overflow: auto; }
+.diagram-error, .diagram-loading { padding: 12px; color: var(--fg-3); font-size: 12px; }
+.diagram-error { color: var(--amber); }

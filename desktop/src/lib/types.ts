@@ -27,6 +27,10 @@ export type ConnState = 'connecting' | 'ready' | 'demo' | 'error';
 export interface CodeLocation { path: string; line: number; column?: number; message: string }
 
 export interface ToolCall {
+  exitCode?: number;
+  checkKind?: '测试' | '构建';
+  createdLines?: number;
+  taskId?: string;
   callId?: string;
   id: string;
   name: string;
@@ -99,6 +103,8 @@ export interface ChatMessage {
   activities?: WorkActivity[];
   drafts?: ArtifactDraft[];
   startedAt?: number;
+  finishedAt?: number;
+  lastToolAt?: number;
   artifact?: ArtifactRef;
   /** 被用户停止 */
   stopped?: boolean;
@@ -189,6 +195,7 @@ export type GatewayEvent = { agentId?: string } & (
 export interface ModelSelection { provider: string; model: string }
 
 export interface ChatRequest {
+  team?: import('./team').TeamRequest;
   projectTicket?: string;
   modelSelection?: ModelSelection;
   chatId: string;

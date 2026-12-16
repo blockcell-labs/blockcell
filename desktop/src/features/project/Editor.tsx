@@ -5,7 +5,7 @@ import { basicSetup } from 'codemirror';
 import { Compartment, EditorState, StateEffect } from '@codemirror/state';
 import { Decoration, EditorView, highlightWhitespace, ViewPlugin, type DecorationSet, type ViewUpdate } from '@codemirror/view';
 import { gotoLine, openSearchPanel, selectNextOccurrence } from '@codemirror/search';
-import { copyLineDown, copyLineUp, moveLineDown, moveLineUp, toggleLineComment } from '@codemirror/commands';
+import { copyLineDown, copyLineUp, moveLineDown, moveLineUp, selectAll, toggleLineComment } from '@codemirror/commands';
 import { javascript } from '@codemirror/lang-javascript';
 import { html } from '@codemirror/lang-html';
 import { css } from '@codemirror/lang-css';
@@ -157,6 +157,33 @@ export default function Editor({ project, tab, save, saveAll, compare, reload, j
   }, [menu]);
   const mixed = /\r(?!\n)/.test(tab.base) || (tab.base.includes('\r\n') && /(^|[^\r])\n/.test(tab.base));
   const editable = project.info.trusted && !mixed;
+  const selected = menu && editor.current?.state.selection.ranges.some(range => !range.empty);
+  async function clipboard(action: '复制' | '剪切' | '粘贴') {
+    const view = editor.current;
+    if (!view) return;
+    const state = view.state;
+    const mutate = action !== '复制';
+    if (mutate && (!editable || state.readOnly)) return;
+    try {
+      let text = '';
+      if (action === '粘贴') {
+        text = await navigator.clipboard.readText();
+        if (!text) return;
+      } else {
+        const content = state.selection.ranges.filter(range => !range.empty).map(range => state.sliceDoc(range.from, range.to));
+        if (!content.length) return;
+        await navigator.clipboard.writeText(content.join(state.lineBreak));
+      }
+      if (view !== editor.current || !view.dom.isConnected) return;
+      if (mutate) {
+        if (!project.info.trusted || view.state.readOnly || view.state.doc !== state.doc || !view.state.selection.eq(state.selection)) {
+          return store.toast('文档或选区已变化，请重新操作');
+        }
+        view.dispatch({...view.state.replaceSelection(text.replace(/\r\n?|\n/g, state.lineBreak)), userEvent: action === '剪切' ? 'delete.cut' : 'input.paste', scrollIntoView:true});
+      }
+      view.focus();
+    } catch { store.toast(`${action}失败，请检查剪贴板权限或使用键盘快捷键`); }
+  }
   const conflicted = isConflict(project.codes.get(tab.path));
   const blocks = useMemo(() => conflicted ? conflictBlocks(tab.text) : [], [conflicted, tab.text]);
   const block = blocks[0];
@@ -383,7 +410,12 @@ export default function Editor({ project, tab, save, saveAll, compare, reload, j
       if (event.key === 'Enter') { const match = outline.find(item => item.name.toLowerCase().includes(filter.toLowerCase())); if (match) jumpTo(match.line); }
     }} /><button onClick={() => setFilter(undefined)}>关闭</button>
       {outline.filter(item => item.name.toLowerCase().includes(filter.toLowerCase())).map(item => <button key={item.line} onClick={() => jumpTo(item.line)}>{item.line} · {item.name}</button>)}</div>}
-    {menu && <div className="editor-popup" ref={popup} style={menu} role="group" aria-label="编辑器操作" onClick={event => { if ((event.target as Element).closest('button')) showMenu(undefined); }}>
+    {menu && <div className="editor-popup" ref={popup} style={menu} role="group" aria-label="编辑器操作" onMouseDown={event => event.preventDefault()} onClick={event => { if ((event.target as Element).closest('button')) showMenu(undefined); }}>
+      <button disabled={!selected} onClick={() => void clipboard('复制')}>复制<kbd aria-hidden="true">⌘C</kbd></button>
+      {editable && <button disabled={!selected} onClick={() => void clipboard('剪切')}>剪切<kbd aria-hidden="true">⌘X</kbd></button>}
+      {editable && <button onClick={() => void clipboard('粘贴')}>粘贴<kbd aria-hidden="true">⌘V</kbd></button>}
+      <button onClick={() => { selectAll(editor.current!); editor.current!.focus(); }}>全选<kbd aria-hidden="true">⌘A</kbd></button>
+      <hr />
       {canPreview && previewSide && <button onClick={previewSide}>在右侧预览</button>}
       <button onClick={insert}>引用代码</button>
       <button onClick={() => openSearchPanel(editor.current!)}>查找与替换 ⌘F</button>

@@ -81,7 +81,7 @@ log "node $(node -v) · ${CARGO_VERSION} · ${TRIPLE}（channel ${CHANNEL}）"
 
 # ---------- 2. 依赖 ----------
 cd "$HERE"
-if [ ! -d node_modules ]; then
+if [ ! -d node_modules ] || [ ! -f node_modules/mermaid/dist/mermaid.min.js ]; then
   log "安装前端依赖（首次会慢一点）"
   npm install
 fi

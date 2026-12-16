@@ -1339,7 +1339,8 @@ pre.code .n {
   max-width: min(180px, 32%);
 }
 .ui-options[aria-label="会话模型"] { max-width: min(320px, 92vw); }
-.model-link span, .pane-title, .p-label {
+.team-choice { min-width: 32px; max-width: 118px; }
+.team-choice span, .model-link span, .pane-title, .p-label {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1766,8 +1767,33 @@ pre.code .n {
 }
 .run-hint, .local-link { color: var(--fg-2); cursor: pointer; }
 .local-link, .run-hint:hover { text-decoration: underline; text-underline-offset: 3px; }
-.output-links { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
-.output-links button { max-width: 100%; overflow-wrap: anywhere; white-space: normal; }
+.turn-activity:empty, .turn-activity .team-live + .work-activity:not(:has(.draft-progress,.work-preview)) { display: none; }
+.delivery { margin-top: 12px; padding: 9px 12px; border: 1px solid var(--line); background: var(--panel-2); border-radius: 10px; color: var(--fg-2); font-size: 12px; }
+.delivery > div { display: flex; align-items: center; flex-wrap: wrap; gap: 5px 12px; }
+.delivery strong { color: var(--fg); font-weight: 600; }
+.delivery > button { display: flex; gap: 9px; max-width: 100%; padding: 4px 0; align-items: baseline; overflow-wrap: anywhere; text-align: left; }
+.delivery small { flex: none; color: var(--fg-3); }
+.delivery > div:last-child { margin-top: 4px; color: var(--blue); }
+.delivery button:enabled:hover, .reply-fold:hover { text-decoration: underline; text-underline-offset: 3px; }
+.delivery .quick-icon { margin-left: auto; }
+.question-rail { position: sticky; top: 16%; z-index: 3; height: 0; margin-right: -12px; }
+.question-rail nav { position: absolute; right: 0; top: 0; }
+.question-rail nav > button { width: 18px; height: 54px; display: grid; place-items: center; }
+.question-rail nav > button span { width: 10px; height: 36px; background: repeating-linear-gradient(var(--fg-3) 0 2px, transparent 2px 7px); opacity: .6; }
+.question-list { position: absolute; right: 100%; top: 0; width: min(250px, 42vw); max-height: min(45vh, 360px); overflow-y: auto; overscroll-behavior: contain; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 5px; box-shadow: 0 6px 26px #0002; }
+.question-list button { display: flex; align-items: center; gap: 8px; width: 100%; padding: 7px; border-radius: 6px; color: var(--fg-2); font-size: 12px; }
+.question-list small { color: var(--fg-3); }
+.question-list span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.question-list button:hover { background: var(--hover); }
+.question-list button[aria-current=true] { color: var(--rust); background: var(--rust-soft); }
+.question-list button:last-child { position: sticky; bottom: -5px; background: var(--panel); color: var(--blue); }
+.md .local-link { max-width: 100%; overflow-wrap: anywhere; text-align: start; }
+.msg .md .md-h:not(:first-child) { margin: 18px 0 6px; }
+.reply-fold { color: var(--fg-3); font-size: 12px; margin-bottom: 6px; }
+.table-wrap { min-width: 0; position: relative; }
+.table-wrap > .quick-icon { position: absolute; right: 4px; top: 3px; background: var(--panel); opacity: 0; }
+.table-wrap:is(:hover,:focus-within) > .quick-icon { opacity: 1; }
+.table-wrap:has(> .quick-icon) th:last-child { padding-right: 36px; }
 .run-history { margin-bottom: 18px; }
 .run-history summary { cursor: pointer; color: var(--fg-2); margin: 10px 0; }
 .insp .card { max-width: 100%; margin: 6px 0; }
@@ -4417,6 +4443,7 @@ button.fname .spin {
 .project-recent span { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .project-recent small { margin-left: auto; white-space: nowrap; }
 @container (max-width: 480px) {
+  .team-choice span, .team-choice .ico:last-of-type { display: none; }
   .project-mode .scen-grid { grid-template-columns: 1fr; gap: 5px; margin-top: 12px; }
   .project-mode .scen { padding: 7px; }
   .project-mode .empty-mark { width: 36px; height: 36px; margin-bottom: 8px; }

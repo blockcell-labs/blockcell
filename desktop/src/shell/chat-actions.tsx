@@ -1,4 +1,5 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
+import { taskBelongsTo } from '../lib/history';
 import { useMenuFocus } from '../components/focus';
 import { Icon } from '../components/icons';
 import { folderLabel, workspaceFile } from '../lib/native-files';
@@ -38,6 +39,17 @@ export function ChatActions() {
   const menuRef = useMenuFocus(menu, () => setMenu(false));
 
   const messages = app.messages[app.activeId] ?? [];
+  const active = session ? app.tasks.filter(task => task.agentType && !task.terminal && taskBelongsTo(task, session)).length : 0;
+  const delegated = messages.at(-1)?.tools?.some(tool => tool.name === 'agent');
+  const tracking = active > 0 || (session?.state === 'run' && (delegated || app.inspTab === 'run' && app.inspector));
+  useEffect(() => {
+    if (!app.live || !session) return;
+    const refresh = () => { if (!store.getSnapshot().loads.tasks.loading) store.refresh('tasks'); };
+    if (tracking || delegated || (app.inspector && app.inspTab === 'run')) refresh();
+    if (!tracking) return;
+    const timer = window.setInterval(refresh, 2000);
+    return () => window.clearInterval(timer);
+  }, [app.live, session?.id, app.agentId, tracking, delegated, app.inspector, app.inspTab]);
   const emptyThread = app.activeId === 'new' || messages.length === 0;
   let lastReply: ChatMessage | undefined;
   if (menu) {
@@ -50,6 +62,7 @@ export function ChatActions() {
   }
 
   return <>
+    {!!active && !app.inspector && <button className="team-running" onClick={() => store.setInspTab('run')} title="查看协作任务">协作中 · {active}</button>}
     {store.output.project ? <button className="icon-btn" title="在当前项目中新建会话 ⌘N" aria-label="新建会话" onClick={() => store.newSession()}>
       <Icon name="i-plus" />
     </button> : <button className="icon-btn" title={folderLabel} aria-label={folderLabel} onClick={() => void workspaceFile(app.agentId, '.', 'open_directory')}>

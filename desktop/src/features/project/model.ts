@@ -135,7 +135,7 @@ export class Project {
     directory: '', include: '', exclude: '', collapsed: new Set<string>(),
     cache: new Map<SearchKind, { key: string; results: SearchResults }>(),
   };
-  locationRequest?: { path: string; line: number; column?: number };
+  locationRequest?: { path: string; line: number; column?: number; diff?: 'working' | 'staged' | 'new_diff' };
   rules = '';
   todos: { title: string; done: boolean }[] = [];
   info: ProjectInfo;

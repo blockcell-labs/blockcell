@@ -1,10 +1,35 @@
-import { createContext, useContext, type ReactNode } from 'react';
+import { createContext, useContext, useState, type ReactNode } from 'react';
+import { projectLocation } from '../lib/chat-output';
 import { artifactPath } from '../lib/artifacts';
 import { store } from '../lib/store';
 import { CopyButton } from './CopyButton';
+import { Diagram } from './diagram';
+import { usePreviewSelection } from './preview-selection';
 
 export const ArtifactLinks = createContext<string[]>([]);
 const Passive = createContext(false);
+const ProjectRoot = createContext<string | undefined>(undefined);
+
+function FileReference({text, children}: {text:string; children:ReactNode}) {
+  const root = useContext(ProjectRoot);
+  const location = root && projectLocation(text);
+  if (!location) return children;
+  return <button className="local-link" title={`在项目中打开 ${text}`} onClick={() => {
+    const project = store.output.project;
+    if (!project || project.root !== root) return;
+    project.locationRequest = location;
+    store.setInspTab('project');
+    project.update();
+  }}>{children}</button>;
+}
+
+function Prose({text}: {text:string}) {
+  const root = useContext(ProjectRoot);
+  if (!root || !text.includes('.')) return text;
+  const parts = text.split(/((?:^|(?<=[\s（(，：、]))(?:\.\/)?[\w@+.-]+(?:\/[\w@+.-]+)*\.[a-zA-Z0-9]{1,16}(?::\d+(?::\d+)?)?(?=$|[\s,，：。)）;；、！]|\.$))/g);
+  return parts.map((part,index) => index % 2 && (part.includes('/') || part.includes(':') || /\.(?:tsx?|jsx?|rs|py|go|md|html|css|json|toml|vue|yaml|yml|java|cpp|swift)$/i.test(part))
+    ? <FileReference key={index} text={part}>{part}</FileReference> : part);
+}
 
 function ExternalLink({ href, label }: { href: string; label?: string }) {
   return useContext(Passive) ? <span>{label}</span> : <a href={href} target="_blank" rel="noreferrer noopener">{label}</a>;
@@ -12,8 +37,10 @@ function ExternalLink({ href, label }: { href: string; label?: string }) {
 
 function LocalLink({ href, label }: { href: string; label?: string }) {
   const paths = useContext(ArtifactLinks);
+  const passive = useContext(Passive);
+  if (passive) return <span>{label}</span>;
   const path = artifactPath(href);
-  return path && paths.includes(path) ? <button className="local-link" onClick={() => store.openArtifact(path)}>{label}</button> : <span>{label}</span>;
+  return path && paths.includes(path) ? <button className="local-link" onClick={() => store.openArtifact(path)}>{label}</button> : <FileReference text={href}><span>{label}</span></FileReference>;
 }
 
 /**
@@ -27,7 +54,7 @@ function LocalLink({ href, label }: { href: string; label?: string }) {
  * 不拼 HTML 字符串。
  */
 
-const FENCE = /^```(\w*)\s*$/;
+const FENCE = /^```([\w+#.-]*)\s*$/;
 const HEADING = /^(#{1,4})\s+(.*)$/;
 const UL = /^\s*[-*+]\s+(.*)$/;
 const OL = /^\s*(\d+)[.)]\s+(.*)$/;
@@ -71,7 +98,7 @@ function tableHeader(line: string, separator?: string): TableHeader | undefined 
 type Block =
   | ({ kind: 'table'; rows: string[][] } & TableHeader)
   | { kind: 'p'; text: string }
-  | { kind: 'code'; lang: string; text: string }
+  | { kind: 'code'; lang: string; text: string; closed:boolean }
   | { kind: 'h'; level: number; text: string }
   | { kind: 'ul'; items: string[] }
   | { kind: 'ol'; items: string[] }
@@ -96,12 +123,13 @@ function parseBlocks(src: string): Block[] {
       const lang = fence[1] ?? '';
       const body: string[] = [];
       i += 1;
-      while (i < lines.length && !FENCE.test(lines[i])) {
+      while (i < lines.length && !/^```\s*$/.test(lines[i])) {
         body.push(lines[i]);
         i += 1;
       }
-      i += 1; // 吃掉结束围栏（流式时可能还没来，忽略即可）
-      blocks.push({ kind: 'code', lang, text: body.join('\n') });
+      const closed = i < lines.length;
+      if (closed) i += 1;
+      blocks.push({ kind: 'code', lang, text: body.join('\n'), closed });
       continue;
     }
 
@@ -186,7 +214,7 @@ function isBlockStart(line: string): boolean {
   );
 }
 
-const INLINE = /(\*\*[^*]+\*\*|__[^_]+__|`[^`]+`|\*[^*\n]+\*|_[^_\n]+_|\[[^\]]+\]\([^)\s]+\))/g;
+const INLINE = /(\*\*[^*]+\*\*|__[^_]+__|`[^`]+`|\*[^*\n]+\*|(?<!\w)_[^_\n]+_(?!\w)|\[[^\]]+\]\([^)\s]+\))/g;
 
 function renderInline(text: string, keyBase: string): ReactNode[] {
   const out: ReactNode[] = [];
@@ -195,16 +223,16 @@ function renderInline(text: string, keyBase: string): ReactNode[] {
   for (const match of text.matchAll(INLINE)) {
     const token = match[0];
     const at = match.index ?? 0;
-    if (at > last) out.push(text.slice(last, at));
+    if (at > last) out.push(<Prose key={`${keyBase}-p${at}`} text={text.slice(last, at)} />);
     const key = `${keyBase}-i${n++}`;
 
     if (token.startsWith('**') || token.startsWith('__')) {
-      out.push(<strong key={key}>{token.slice(2, -2)}</strong>);
+      out.push(<strong key={key}><Prose text={token.slice(2, -2)} /></strong>);
     } else if (token.startsWith('`')) {
       out.push(
-        <code className="md-code" key={key}>
+        <FileReference key={key} text={token.slice(1,-1)}><code className="md-code">
           {token.slice(1, -1)}
-        </code>,
+        </code></FileReference>,
       );
     } else if (token.startsWith('[')) {
       const link = /^\[([^\]]+)\]\(([^)\s]+)\)$/.exec(token);
@@ -222,7 +250,7 @@ function renderInline(text: string, keyBase: string): ReactNode[] {
     }
     last = at + token.length;
   }
-  if (last < text.length) out.push(text.slice(last));
+  if (last < text.length) out.push(<Prose key={`${keyBase}-tail`} text={text.slice(last)} />);
   return out;
 }
 
@@ -237,30 +265,45 @@ function renderText(text: string, keyBase: string): ReactNode[] {
   return out;
 }
 
-export function plainText(text: string) {
-  const inline = (line: string) => line.replace(INLINE, token => {
+function inlineText(line: string) {
+  return line.replace(INLINE, token => {
     if (token.startsWith('[')) return token.slice(1, token.indexOf(']('));
     const trim = token.startsWith('**') || token.startsWith('__') ? 2 : 1;
     return token.slice(trim, -trim);
   });
+}
+
+function tableText(block: Extract<Block, {kind:'table'}>) {
+  return [block.headers, ...block.rows].map(row => row.map(inlineText).join('\t')).join('\n');
+}
+
+export function plainText(text: string) {
   return parseBlocks(text).map(block => {
-    if (block.kind === 'table') return [block.headers, ...block.rows].map(row => row.map(inline).join('\t')).join('\n');
+    if (block.kind === 'table') return tableText(block);
     if (block.kind === 'code') return block.text;
     if (block.kind === 'hr') return '—';
-    if ('items' in block) return block.items.map((item, index) => `${block.kind === 'ol' ? `${index + 1}.` : '•'} ${inline(item)}`).join('\n');
-    return inline(block.text);
+    if ('items' in block) return block.items.map((item, index) => `${block.kind === 'ol' ? `${index + 1}.` : '•'} ${inlineText(item)}`).join('\n');
+    return inlineText(block.text);
   }).join('\n\n');
 }
 
-export function Markdown({ text, foldCode = false, passive = false }: { text: string; foldCode?: boolean; passive?: boolean }) {
+export function Markdown({ text, foldCode = false, passive = false, compact, projectRoot, preview }: { text: string; foldCode?: boolean; passive?: boolean; compact?:boolean; projectRoot?:string; preview?:boolean }) {
+  const [collapsed, collapse] = useState(false);
+  const selection = usePreviewSelection();
   const blocks = parseBlocks(text);
+  const long = foldCode && (blocks.length > 18 || text.length > 4000);
   return (
-    <Passive.Provider value={passive}><div className="md">
+    <ProjectRoot.Provider value={passive ? undefined : projectRoot}><Passive.Provider value={passive}>
+    {long && <button className="reply-fold" aria-expanded={!collapsed} onClick={() => collapse(!collapsed)}>{collapsed ? '展开完整回复' : '收起长回复'}</button>}
+    {selection.popup}
+    <div className="md" hidden={long && collapsed} onContextMenu={preview && !passive ? selection.onContextMenu : undefined}>
       {blocks.map((block, idx) => {
         const key = `b${idx}`;
         switch (block.kind) {
           case 'table':
-            return <div key={key} className="md-table">
+            return <div key={key} className="table-wrap">
+              {!passive && <CopyButton label="复制表格" text={tableText(block)} />}
+              <div className="md-table">
               <table>
                 <thead><tr>{block.headers.map((cell, column) => (
                   <th key={column} scope="col" style={{ textAlign: block.align[column] }}>{renderInline(cell, `${key}-h${column}`)}</th>
@@ -269,8 +312,12 @@ export function Markdown({ text, foldCode = false, passive = false }: { text: st
                   <td key={column} style={{ textAlign: block.align[column] }}>{renderInline(cell, `${key}-${index}-${column}`)}</td>
                 ))}</tr>)}</tbody>
               </table>
-            </div>;
+            </div></div>;
           case 'code': {
+            const language = block.lang.toLowerCase().replace(/^flowchart\.js$/, 'flowchart');
+            if (block.closed && (language === 'mermaid' || language === 'flowchart')) {
+              return <Diagram key={key} language={language} text={block.text} passive={passive} />;
+            }
             const code = (
               <div className="md-code-block" key={key}>
                 <div className="md-code-tools"><span>{block.lang || '代码'}</span>{!passive && <CopyButton text={block.text} label="复制代码" />}</div>
@@ -278,7 +325,7 @@ export function Markdown({ text, foldCode = false, passive = false }: { text: st
               </div>
             );
             const lines = foldCode ? block.text.split('\n').length : 0;
-            return lines > 12 ? <details className="folded-code" key={key}>
+            return lines > (compact ? 15 : 20) ? <details className="folded-code" key={key}>
               <summary>{block.lang || '代码'} · {lines} 行</summary>{code}
             </details> : code;
           }
@@ -318,6 +365,6 @@ export function Markdown({ text, foldCode = false, passive = false }: { text: st
             return <p key={key}>{renderText(block.text, key)}</p>;
         }
       })}
-    </div></Passive.Provider>
+    </div></Passive.Provider></ProjectRoot.Provider>
   );
 }

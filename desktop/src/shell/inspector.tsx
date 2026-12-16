@@ -7,6 +7,7 @@ import { ToolCard } from '../components/tool-card';
 import type { CodeLocation } from '../lib/types';
 import { codingActivity, latestPlan } from '../lib/tool-events';
 import { taskBelongsTo } from '../lib/history';
+import { TeamTasks } from '../components/team-activity';
 import { approvalsOf, decision } from '../lib/approval';
 import { association } from '../features/project/sessions';
 import { choose } from '../features/project/navigator';
@@ -74,7 +75,10 @@ export function Inspector({ files }: { files: Artifact[] }) {
   const changes = useMemo(() => app.inspTab === 'run' ? [] : messages.flatMap(message =>
     message.tools?.flatMap(tool => tool.changes ?? []) ?? []), [messages, app.inspTab]);
   const session = app.sessions.find(item => item.id === app.activeId);
-  const tasks = session ? app.tasks.filter(task => !task.terminal && taskBelongsTo(task, session)) : [];
+  const related = session ? app.tasks.filter(task => taskBelongsTo(task, session)) : [];
+  const tasks = related.filter(task => !task.terminal && !task.agentType);
+  const teamTasks = store.teamTasks(messages.flatMap(message => message.tools ?? []));
+  const activeTeam = teamTasks.filter(task => !task.terminal).length;
   const previous = messages.slice(0, position).filter(message => message.tools?.length || message.approval || message.plan?.length);
   const runTarget = store.output.runTarget;
   useEffect(() => {
@@ -83,6 +87,8 @@ export function Inspector({ files }: { files: Artifact[] }) {
     if (target) {
       const history = target.closest('details');
       if (history) history.open = true;
+      const details = target.querySelector('details');
+      if (runTarget.startsWith('task:') && details) details.open = true;
       target.scrollIntoView({ block: 'nearest' });
       target.focus({ preventScroll: true });
     }
@@ -148,6 +154,7 @@ export function Inspector({ files }: { files: Artifact[] }) {
             onClick={() => store.setInspTab(id)}
           >
             {label}{id === 'out' && files.length > 0 ? ` ${files.length}` : ''}
+            {id === 'run' && activeTeam > 0 && <span className="team-count" title={`${activeTeam} 个协作任务进行中`}>{activeTeam}</span>}
           </button>
         ))}
         <span className="spacer" />
@@ -164,6 +171,7 @@ export function Inspector({ files }: { files: Artifact[] }) {
       </Suspense>}
       {(app.inspTab === 'run' || (project && visitedRun)) && (
           <div className="insp-body insp-run" hidden={app.inspTab !== 'run'}>
+            {!!teamTasks.length && <TeamTasks tasks={teamTasks} />}
             <div className="insp-sec" data-run-id={last?.id} tabIndex={-1}>
               <h4>运行时间线</h4>
               <div className="timeline">
@@ -180,7 +188,7 @@ export function Inspector({ files }: { files: Artifact[] }) {
                   <div className="tl-top"><b>{task.title}</b><span className="ms">{task.progress === null ? task.stateLabel : `${task.progress}%`}</span></div>
                   <div className="tl-desc">{task.stage || task.foot[1]}{task.totalTools !== undefined && ` · ${task.totalTools} 次工具调用`}</div>
                 </div>)}
-                {!plan.length && !tools.some(tool => !tool.plan) && !approvals.length && !tasks.length && (
+                {!plan.length && !tools.some(tool => !tool.plan) && !approvals.length && !tasks.length && !teamTasks.length && (
                   <div className="tl-empty">
                     还没有工具调用。任务跑起来后，每一步都会出现在这里。
                   </div>

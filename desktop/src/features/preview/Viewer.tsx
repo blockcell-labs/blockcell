@@ -100,7 +100,7 @@ export function Viewer({ file, files, agent, output = false, member, revealChat,
               node.scrollTop = restore.current;
               restore.current = undefined;
             }
-          }}><Markdown text={text ?? ''} /></div> :
+          }}><Markdown text={text ?? ''} preview /></div> :
           value.kind === 'pdf' ? <Pdf bytes={value.bytes!} /> :
           value.kind === 'sheet' || value.kind === 'csv' ? <Workbook location={location} text={text} /> :
           value.kind === 'archive' || value.kind === 'document' ? <Package location={location} documentMode={value.kind === 'document'} /> :

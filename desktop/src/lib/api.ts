@@ -132,6 +132,7 @@ export interface HealthResponse {
 }
 
 export interface TaskInfo {
+  collaboration?: import('./collaboration').Collaboration;
   id: string;
   label: string;
   task_description: string;
@@ -182,6 +183,7 @@ export interface ProviderProbe {
 }
 
 export interface SessionMessage {
+  collaboration_task?: TaskInfo | null;
   role: string;
   content: unknown;
   media?: unknown;

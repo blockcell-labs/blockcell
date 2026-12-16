@@ -221,6 +221,8 @@
 .editor-status, .editor-popup > div { display: flex; align-items: center; gap: 5px; }
 .editor-popup { position: absolute; z-index: 8; top: 58px; right: 6px; width: min(185px, 98%); max-height: min(350px, calc(100% - 60px)); overflow: auto; padding: 5px; border: 1px solid var(--line-2); border-radius: 9px; background: var(--panel); box-shadow: var(--shadow); }
 .editor-popup > button { width: 100%; }
+.editor-popup kbd { margin-left: auto; color: var(--fg-3); font: inherit; }
+.editor-popup hr { border: 0; border-top: 1px solid var(--line); margin: 4px; }
 .editor-popup button[aria-pressed=true] { color: var(--green); background: var(--green-soft); }
 .project-symbols { max-height: 36%; padding: 6px; overflow: auto; border-bottom: 1px solid var(--line); }
 .project-symbols input { padding: 6px; border: 1px solid var(--line-2); border-radius: 6px; background: var(--bg-2); color: var(--fg); width: 100%; }

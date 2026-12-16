@@ -1,5 +1,6 @@
 import { useMemo, useRef, useState, type ReactNode } from 'react';
 import Prism from 'prismjs';
+import { usePreviewSelection } from '../../components/preview-selection';
 import 'prismjs/components/prism-typescript';
 import 'prismjs/components/prism-python';
 import 'prismjs/components/prism-rust';
@@ -27,6 +28,7 @@ export default function Code({ text, name, json }: { text: string; name: string;
     const count = body.split('\n', 10001).length;
     return count > 10000 ? '' : Array.from({ length: count }, (_, index) => index + 1).join('\n');
   }, [body, wrap]);
+  const selection = usePreviewSelection();
   const highlighted = useMemo(() => {
     const ext = name.split('.').pop()!.toLowerCase();
     const grammar = Prism.languages[languages[ext] ?? ext];
@@ -46,7 +48,7 @@ export default function Code({ text, name, json }: { text: string; name: string;
     onKeyDown={event => { if (event.key === 'Enter' && hits.length) next(); }} />
     {query && <button disabled={!hits.length} onClick={next}>{hits.length ? `${hit + 1} / ${hits.length}` : '无匹配'}</button>}
     <button aria-pressed={wrap} onClick={() => toggle(!wrap)}>自动换行</button></div>
-    <div className="output-content code-preview">{numbers && <pre className="line-numbers" aria-hidden="true">{numbers}</pre>}<pre ref={pre} className="file-pre" style={{ whiteSpace: wrap ? 'pre-wrap' : 'pre' }}>{hits.length ? <>
+    {selection.popup}<div className="output-content code-preview" onContextMenu={selection.onContextMenu}>{numbers && <pre className="line-numbers" aria-hidden="true">{numbers}</pre>}<pre ref={pre} className="file-pre" style={{ whiteSpace: wrap ? 'pre-wrap' : 'pre' }}>{hits.length ? <>
       {hits.map((position, index) => <span key={position}>{body.slice(index ? hits[index - 1] + query.length : 0, position)}<mark className={index === hit ? 'current' : ''}>{query}</mark></span>)}
       {body.slice(hits[hits.length - 1] + query.length)}</> : highlighted}</pre></div></>;
 }

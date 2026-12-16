@@ -9,6 +9,8 @@ import { collectArtifacts } from '../lib/artifacts';
 import type { ChatMessage, ToolCall } from '../lib/types';
 import { WorkActivity } from './work-activity';
 import { ApprovalCard } from './approval-card';
+import { TeamActivity } from './team-activity';
+import { Delivery, TeamDelivery } from './delivery';
 function Recover({ messageId, tools }: { messageId: string; tools: ToolCall[] }) {
   const failed = tools.find((t) => t.status === 'fail');
   if (!failed) return (
@@ -56,6 +58,7 @@ function MessageActions({ msg, latest }: { msg: ChatMessage; latest?: boolean })
     <IconButton icon="i-copy" label="复制消息" copied={copied} onClick={() => void copy(msg.text)} />
     {user && composer && <IconButton icon="i-edit" label="编辑并重新发送" onClick={() => composer.current?.append(msg.text)} />}
     {!user && composer && <IconButton icon="i-quote" label="引用回复" onClick={() => composer.current?.quote(msg.text)} />}
+    {!user && latest && composer && !store.historyOnly && !msg.failed && !msg.stopped && !msg.incomplete && <IconButton icon="i-play" label="继续执行" onClick={() => store.continueReply(msg.id)} />}
     {!user && composer && !msg.failed && !msg.stopped && !msg.incomplete && <IconButton icon="i-refresh" label="重新生成" onClick={() => void store.regenerate(msg.id)} />}
     {!user && <ActionMenu label="更多消息操作">
       <button role="menuitem" onClick={() => void copy(plainText(msg.text))}>复制为纯文本</button>
@@ -72,7 +75,7 @@ function MessageActions({ msg, latest }: { msg: ChatMessage; latest?: boolean })
 export const MessageRow = memo(function MessageRow({ msg, compact, latest, projectRoot }: { msg: ChatMessage; compact?: boolean; latest?: boolean; projectRoot?: string }) {
   if (msg.role === 'user') {
     return (
-      <div className="msg user">
+      <div className="msg user" data-question={msg.id}>
         <div className="msg-body">
           <p>{msg.text}</p>
           {msg.refs?.filter(ref => ref.kind === 'file' && ref.path).map(ref => (
@@ -85,9 +88,11 @@ export const MessageRow = memo(function MessageRow({ msg, compact, latest, proje
   }
 
   const files = collectArtifacts([msg], projectRoot).filter(file => !file.draft);
-  const shortcuts = files.filter(file => !msg.text.includes(`](${file.path})`) && !msg.text.includes(`](./${file.path})`));
+  const changed = msg.tools?.some(tool => tool.changes?.length);
+  const root = projectRoot && (msg.projectTurn === projectRoot || files.some(file => file.project)) ? projectRoot : undefined;
   const waiting = msg.approval && !msg.approval.resolution;
-  if (!msg.text.trim() && !msg.streaming && !msg.failed && !msg.stopped && !msg.incomplete && !waiting && !files.length) return null;
+  const delegated = msg.tools?.some(tool => tool.taskId);
+  if (!msg.text.trim() && !msg.streaming && !msg.failed && !msg.stopped && !msg.incomplete && !waiting && !files.length && !delegated && !changed) return null;
   const active = msg.tools?.find(tool => tool.status === 'run');
   return (
     <div className="msg ai">
@@ -98,19 +103,21 @@ export const MessageRow = memo(function MessageRow({ msg, compact, latest, proje
         <div className="msg-head">
           <span className="who">BlockCell</span>
           {!msg.streaming && msg.meta && <span className="meta">{msg.meta}</span>}
+          {msg.finishedAt && msg.startedAt && msg.finishedAt >= msg.startedAt && <span className="meta">耗时 {Math.max(1,Math.round((msg.finishedAt-msg.startedAt)/1000))} 秒</span>}
           <span className="time">{msg.time}</span>
         </div>
 
+        <div className="turn-activity">
+          {delegated && <TeamActivity tools={msg.tools!} />}
+          {msg.streaming && (!msg.text.trim() || active || msg.activities?.length || !!msg.drafts?.length) && !waiting && <WorkActivity msg={msg} />}
+        </div>
         {msg.text.trim() ? <ArtifactLinks.Provider value={files.map(file => file.path)}>
-          <Markdown text={msg.text} foldCode={compact && !msg.streaming} />
+          <Markdown text={msg.text} projectRoot={root} foldCode={!msg.streaming} compact={compact} />
         </ArtifactLinks.Provider> : null}
-        {msg.streaming && (!msg.text.trim() || active || msg.activities?.length || !!msg.drafts?.length) && !waiting && <WorkActivity msg={msg} />}
         {msg.approval && (waiting || msg.streaming) && <ApprovalCard key={msg.approval.requestId} approval={msg.approval} />}
-        {!msg.streaming && shortcuts.length > 0 && <div className="output-links">
-          {shortcuts.slice(0, 3).map(file => <button key={file.path} className="btn" title={file.path}
-            onClick={() => store.openArtifact(file.path)}><Icon name="i-file" />{file.name} · 查看</button>)}
-          {shortcuts.length > 3 && <button className="btn" onClick={() => store.setInspTab('out')}>全部 {files.length} 个文件</button>}
-        </div>}
+        {!msg.streaming && !waiting && !msg.failed && !msg.stopped && !msg.incomplete && (!msg.projectTurn || root) &&
+          (delegated ? <TeamDelivery msg={msg} files={files} root={root ?? (!msg.projectTurn ? projectRoot : undefined)} /> :
+            (files.length > 0 || changed) && <Delivery msg={msg} files={files} root={root} />)}
 
         {/* 有待处理的授权时先让人决策，恢复动作等拒绝后再出现 */}
         {msg.failed && !(msg.approval && !msg.approval.resolution) && (

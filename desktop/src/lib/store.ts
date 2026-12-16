@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from 'react';
+import { teamConfig, teamRequest, type TeamRequest } from './team';
 import { proposalText } from '../features/project/assistant';
 import { association, lastProjectChat } from '../features/project/sessions';
 import type { Project } from '../features/project/model';
@@ -55,6 +56,7 @@ import type {
   Gateway,
   GatewayEvent,
   SessionSummary,
+  ToolCall,
   ThemeMode,
   ViewId,
 } from './types';
@@ -419,7 +421,7 @@ function readDeepLink(): Partial<AppState> {
 }
 
 type AgentChat = Pick<AppState, 'sessions' | 'messages' | 'activeId' | 'approvals'>;
-type Turn = { content: string; refs: ContextRef[]; modelSelection?: ModelSelection; project?: OutputState['project']; onReply?: (reply: ChatMessage) => void };
+type Turn = { content: string; refs: ContextRef[]; team?: TeamRequest; modelSelection?: ModelSelection; project?: OutputState['project']; onReply?: (reply: ChatMessage) => void };
 type Run = {
   agentId: string; id: string; chatId: string; started: number; queue: Turn[];
   delta?: string; frame?: number;
@@ -432,6 +434,7 @@ const scopedLoads: LoadKey[] = ['sessions', 'tasks', 'memory', 'files', 'stats',
 class Store {
   readonly drafts = new Map<string, { value: string; chips: ContextRef[]; planOnly: boolean; quotes?: string[] }>();
   private readonly chatModels = new Map<string, ModelSelection | null>();
+  private readonly teams = new Map<string, string>();
   private readonly preferredModels = new Map<string, ModelSelection | null>();
   private state: AppState;
   private readonly listeners = new Set<() => void>();
@@ -749,6 +752,7 @@ class Store {
     this.cancelSessionRefresh();
     this.drafts.clear();
     this.chatModels.clear();
+    this.teams.clear();
     this.preferredModels.clear();
     for (const project of new Set([...this.outputs.values()].map(output => output.project))) project?.close();
     this.outputs.clear();
@@ -812,6 +816,16 @@ class Store {
     if (this.state.view === 'chat' && this.chatModel) return this.chatModel.model;
     if (this.state.conn === 'ready') return this.state.health?.model ?? '—';
     return this.state.conn === 'demo' ? 'claude-sonnet-4.5' : '—';
+  }
+
+  get teamChoice(): string {
+    return this.teams.get(runKey(this.state.agentId, this.state.activeId)) ??
+      (this.state.activeId === 'new' ? teamConfig(this.state.config).defaultMode : 'auto');
+  }
+
+  setTeamChoice(choice: string): void {
+    this.teams.set(runKey(this.state.agentId, this.state.activeId), choice);
+    this.set({});
   }
 
   get chatModel(): ModelSelection | undefined {
@@ -1067,16 +1081,45 @@ class Store {
     void this.load(key);
   }
 
+  private readonly archivedTasks = new WeakMap<ToolCall, TaskCard>();
+
+  teamTasks(tools: ToolCall[]): TaskCard[] {
+    const session = this.state.sessions.find(item => item.id === this.state.activeId);
+    if (!session) return [];
+    const found = new Map<string,TaskCard>();
+    for (const tool of tools) {
+      const task = this.archivedTasks.get(tool);
+      if (task && taskBelongsTo(task, session)) found.set(task.id, task);
+    }
+    for (const task of this.state.tasks) {
+      if (task.agentType && taskBelongsTo(task, session)) found.set(task.id, task);
+    }
+    return [...found.values()];
+  }
+
+  private rememberTasks(messages: ChatMessage[], tasks: TaskCard[]) {
+    const ended = new Map(tasks.filter(task => task.terminal && task.collaboration).map(task => [task.id, task]));
+    if (!ended.size) return;
+    for (const message of messages) {
+      for (const tool of message.tools ?? []) {
+        const task = tool.taskId && ended.get(tool.taskId);
+        if (task && tool.name === 'agent') this.archivedTasks.set(tool, task);
+      }
+    }
+  }
+
   private taskCards(rows: TaskInfo[], agent: string): TaskCard[] {
     const previous = new Map(this.state.tasks.map(task => [task.id, task]));
-    return rows.filter(row => (row.agent_id ?? 'default') === agent).map(row => {
+    const cards = rows.filter(row => (row.agent_id ?? 'default') === agent).map(row => {
       const task = toTaskCard(row);
       const prior = this.taskUpdates.get(runKey(task.sessionId ?? '', task.id)) ?? previous.get(task.id);
       if (!prior || prior.agent !== agent || prior.sessionId !== task.sessionId) return task;
-      return { ...task, totalTokens: prior.totalTokens, totalTools: prior.totalTools,
+      return { ...task, totalTokens: task.totalTokens ?? prior.totalTokens, totalTools: task.totalTools ?? prior.totalTools,
         stage: task.terminal ? undefined : prior.stage,
         progress: task.terminal ? task.progress : prior.stage ? prior.progress ?? task.progress : task.progress ?? prior.progress ?? null };
     });
+    this.rememberTasks(this.state.messages[this.state.activeId] ?? [], cards);
+    return cards;
   }
 
   private async fetch(key: LoadKey, current: () => boolean): Promise<void> {
@@ -1393,7 +1436,11 @@ class Store {
       swap(this.outputs);
       swap(this.drafts);
       swap(this.chatModels);
-    } else if (!this.drafts.has(key)) this.chatModels.delete(key);
+      swap(this.teams);
+    } else if (!this.drafts.has(key)) {
+      this.chatModels.delete(key);
+      this.teams.delete(key);
+    }
     if (project) {
       const output = this.sessionOutput('new');
       output.project = project;
@@ -1456,6 +1503,7 @@ class Store {
         throw new Error('返回的会话与当前选择不一致');
       }
       const messages = historyMessages(id, detail.messages);
+      this.rememberTasks(messages, detail.messages.flatMap(row => row.role === 'tool' && row.collaboration_task ? [toTaskCard(row.collaboration_task)] : []));
       const cache = { ...this.state.messages, [id]: messages };
       this.historyCache.add(messages);
       const inactive = Object.keys(cache).filter(key => key !== this.state.activeId && this.historyCache.has(cache[key]));
@@ -1509,6 +1557,7 @@ class Store {
       if (session.serverId) await API.deleteSession(session.serverId, agent);
       this.drafts.delete(runKey(agent, id));
       this.chatModels.delete(runKey(agent, id));
+      this.teams.delete(runKey(agent, id));
       if (output) this.releaseProject(output);
       if (desktopSession(session)) association(chatId, agent, null);
       this.outputs.delete(runKey(agent, id));
@@ -1525,7 +1574,14 @@ class Store {
 
   /* ------- 发送 / 停止 ------- */
 
-  send(text: string, refs: ContextRef[] = []): boolean {
+  continueReply(id: string) {
+    const last = this.activeMessages().at(-1);
+    if (!last || last.id !== id || last.role !== 'assistant' || last.streaming || last.failed || last.incomplete || last.stopped ||
+        this.state.running || this.historyOnly || this.permissionBusy || this.activeMessages().some(msg => msg.approval && !msg.approval.resolution)) return;
+    this.send('继续');
+  }
+
+  send(text: string, refs: ContextRef[] = [], retryRole?: string): boolean {
     if (this.historyOnly) return false;
     if (this.permissionChange?.agent === this.state.agentId && this.permissionChange.chat === this.permissionChat) {
       this.toast('请等待权限更新完成');
@@ -1563,6 +1619,13 @@ class Store {
       return false;
     }
     const turn: Turn = { content, refs, modelSelection: this.chatModel, project };
+    const team = teamConfig(this.state.config);
+    const choice = retryRole ?? this.teamChoice;
+    if (!['auto','solo'].includes(choice) && !team.members.some(role => role.enabled && role.id === choice)) {
+      this.toast('所选智能体已停用或删除，请重新选择');
+      return false;
+    }
+    turn.team = teamRequest(team, choice, retryRole ? '' : content);
     if (local && proposing && suggestion) {
       suggestion.phase = 'waiting';
       local.update();
@@ -1588,6 +1651,8 @@ class Store {
       if (local?.info.recentId) association(id, agentId, local.info.recentId);
       this.outputs.delete(runKey(agentId, 'new'));
       if (turn.modelSelection) this.chatModels.set(runKey(agentId, id), turn.modelSelection);
+      this.teams.set(runKey(agentId, id), this.teamChoice);
+      this.teams.delete(runKey(agentId, 'new'));
       this.chatModels.delete(runKey(agentId, 'new'));
       this.draftChats.delete(agentId);
       const title = content.length > 22 ? `${content.slice(0, 22)}…` : content;
@@ -2180,7 +2245,7 @@ class Store {
       const res = await API.saveConfig(next);
       this.set({ savedRevision: res.revision, config: { ...maskProviderKeys(next), _revision: res.revision },
         configDraft: this.state.configDraft === next ? null : this.state.configDraft });
-      this.toast('已保存到 config.json5，会话模型列表已更新');
+      this.toast('已保存到 config.json5，会话模型和智能体设置已更新');
       return true;
     } catch (error) {
       this.toast(`保存失败：${messageOf(error)}`);
@@ -2524,9 +2589,11 @@ class Store {
 
       case 'tool_update':
       case 'tool_call_started':
+        if (event.tool.taskId && !this.state.loads.tasks.loading) this.refresh('tasks');
         this.patchStreaming(run, (msg) => ({
           ...msg,
           tools: mergeTool(msg.tools ?? [], event.tool),
+          lastToolAt: Date.now(),
           drafts: settleDrafts(msg, event.tool),
         }));
         break;
@@ -2585,6 +2652,7 @@ class Store {
           // 斜杠命令与不流式的回复只有 content，没有 token 流；此时用它兜底
           text: msg.text || event.content || msg.text,
           streaming: false,
+          finishedAt: Date.now(),
           meta: event.meta ?? '已完成',
         }));
         const next = run.queue.shift();

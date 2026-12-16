@@ -42,5 +42,5 @@ export default function Preview({ project, tab, interactive = false }: { project
   if (typeof data !== 'string') return <Pdf bytes={data} />;
   if (tab.media || ext === 'svg') return <img className="project-image" alt={tab.path} src={data} />;
   if (/^html?$/.test(ext)) return <iframe className="project-html" title={interactive ? '交互预览' : '静态预览'} sandbox={interactive && project.info.trusted ? 'allow-scripts' : ''} referrerPolicy="no-referrer" srcDoc={data} />;
-  return <div className="output-content project-markdown"><Markdown text={data} /></div>;
+  return <div className="output-content project-markdown"><Markdown text={data} preview /></div>;
 }

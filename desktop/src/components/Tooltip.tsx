@@ -37,7 +37,13 @@ export function Tooltip() {
     document.addEventListener('mouseout', leave);
     document.addEventListener('focusin', enter);
     document.addEventListener('focusout', leave);
-    const stops = ['pointerdown', 'scroll', 'keydown', 'resize', 'blur'];
+    function onScroll(event: Event) {
+      if (!target || (event.target instanceof Element && !event.target.contains(target))) return;
+      if (!visible && target.matches(':hover,:focus-visible')) return;
+      hide();
+    }
+    window.addEventListener('scroll', onScroll, true);
+    const stops = ['pointerdown', 'keydown', 'resize', 'blur'];
     stops.forEach(type => window.addEventListener(type, hide, true));
     return () => {
       clearTimeout(timer);
@@ -45,6 +51,7 @@ export function Tooltip() {
       document.removeEventListener('mouseout', leave);
       document.removeEventListener('focusin', enter);
       document.removeEventListener('focusout', leave);
+      window.removeEventListener('scroll', onScroll, true);
       stops.forEach(type => window.removeEventListener(type, hide, true));
     };
   }, []);

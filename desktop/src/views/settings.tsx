@@ -6,6 +6,8 @@ import { SettingRow as Row, Switch } from '../components/fields';
 import { Busy, LoadError, Skeleton } from '../components/ui';
 import { configBool, configNumber, configString, configValue, modelSaveError, withConfigValue } from '../lib/config';
 import { ModelSettings } from './model-settings';
+import { TeamSettings } from './team-settings';
+import { teamConfig, teamError } from '../lib/team';
 import { store, useApp } from '../lib/store';
 import { ChannelPanel, PersonaPanel, RawConfigModal } from './settings-panels';
 import { DesktopPanel } from './desktop-panel';
@@ -28,7 +30,7 @@ export function SettingsView() {
   const app = useApp();
   const draft = app.configDraft;
   const section = app.filters.settings ?? 'model';
-  const shared = ['model', 'perm', 'memory', 'advanced'].includes(section);
+  const shared = ['model', 'team', 'perm', 'memory', 'advanced'].includes(section);
   const [rawOpen, setRawOpen] = useState(false);
 
   const dirty = draft !== null;
@@ -44,7 +46,7 @@ export function SettingsView() {
   const maxIterations = configValue(doc, budgetPath);
   const invalidBudget = maxIterations !== undefined && (typeof maxIterations !== 'number' || !Number.isInteger(maxIterations) || maxIterations < 1 || maxIterations > 0xffffffff);
   const modelConfigError = useMemo(() => draft && app.config ? modelSaveError(draft, app.config) : '', [draft, app.config]);
-  const modelError = invalidBudget ? '工具调用次数上限必须是 1 至 4294967295 的整数' : modelConfigError;
+  const modelError = invalidBudget ? '工具调用次数上限必须是 1 至 4294967295 的整数' : modelConfigError || teamError(teamConfig(doc));
 
   function patch(path: string[], value: unknown): void {
     if (!doc || saving || !app.live) return;
@@ -102,7 +104,7 @@ export function SettingsView() {
       </div>}
 
       {shared && !dirty && app.savedRevision && app.savedRevision === app.config?._revision && (
-        <div className="setup-guide" role="status">配置已保存。会话可选模型已更新，自动路由和其他设置需重启网关生效。
+        <div className="setup-guide" role="status">配置已保存。智能体设置从下一条消息生效，自动路由等设置需重启网关生效。
           <button className="btn" onClick={() => store.setView('chat')}>返回会话</button>
         </div>
       )}
@@ -134,6 +136,7 @@ export function SettingsView() {
 
       {!firstLoad && (
         <div className="set-grid">
+          {section === 'team' && doc && <TeamSettings doc={doc} disabled={!app.live || saving || stale} change={value => patch(['agents', 'team'], value)} />}
           {section === 'model' && <div className="panel" id="set-model">
             <div className="panel-head">
               <b>模型</b>

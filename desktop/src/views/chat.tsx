@@ -8,6 +8,48 @@ import type { ChatMessage } from '../lib/types';
 const PAGE_SIZE = 60;
 const readingPositions = new WeakMap<ChatMessage, { start: number; top: number }>();
 
+function QuestionNav({messages, root, jump}: {messages: ChatMessage[]; root: RefObject<HTMLDivElement | null>; jump: (index:number) => void}) {
+  const [open, show] = useState(false);
+  const [current, select] = useState('');
+  const trigger = useRef<HTMLButtonElement>(null);
+  const list = useRef<HTMLDivElement>(null);
+  const questions = messages.flatMap((message,index) => message.role === 'user' && message.text.trim() ? [{message,index}] : []);
+  useLayoutEffect(() => {
+    if (!open || !root.current) return;
+    const pane = root.current.closest('.pane-body')!;
+    const nodes = root.current.querySelectorAll<HTMLElement>('[data-question]');
+    const update = () => {
+      const top = pane.getBoundingClientRect().top + 32;
+      let low = 0, high = nodes.length;
+      while (low < high) {
+        const mid = Math.floor((low + high) / 2);
+        if (nodes[mid].getBoundingClientRect().top <= top) low = mid + 1;
+        else high = mid;
+      }
+      select(nodes[Math.max(0,low-1)]?.dataset.question ?? '');
+    };
+    update();
+    pane.addEventListener('scroll', update);
+    return () => pane.removeEventListener('scroll', update);
+  }, [open, root, messages.length]);
+  useLayoutEffect(() => {
+    const active = list.current?.querySelector<HTMLElement>('[aria-current=true]');
+    if (active && list.current) list.current.scrollTop = active.offsetTop - list.current.clientHeight / 2;
+  }, [open,current]);
+  if (questions.length <= 5) return null;
+  return <div className="question-rail"><nav aria-label="对话问题" onMouseEnter={() => show(true)}
+    onMouseLeave={event => { if (!event.currentTarget.contains(document.activeElement)) show(false); }}
+    onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) show(false); }}
+    onKeyDown={event => { if (event.key === 'Escape') { trigger.current?.focus(); show(false); event.stopPropagation(); } }}>
+    <button ref={trigger} aria-label="问题导航" aria-expanded={open} onFocus={() => show(true)} onClick={() => show(true)}><span /></button>
+    {open && <div ref={list} className="question-list">
+      {questions.map(({message,index}, order) => <button key={message.id} aria-current={current === message.id}
+        onClick={() => { show(false); jump(index); }}><small>{order+1}</small><span>{message.text.slice(0,120)}</span></button>)}
+      <button onClick={() => { show(false); jump(-1); }}>回到最新</button>
+    </div>}
+  </nav></div>;
+}
+
 function SelectionActions({ root }: { root: RefObject<HTMLDivElement | null> }) {
   const composer = useContext(MessageComposer);
   const [selected, show] = useState<{ text: string; top: number; left: number }>();
@@ -62,10 +104,22 @@ export const ChatView = memo(function ChatView({ messages, compact, projectRoot 
   const following = useRef(!saved);
   const [paused, setPaused] = useState(Boolean(saved));
   const visibleStart = useRef(start);
-  let latest: ChatMessage | undefined;
-  for (let index = messages.length - 1; index >= start; index--) {
-    const message = messages[index];
-    if (message.role === 'assistant' && message.text.trim() && !message.streaming) { latest = message; break; }
+  const latest = messages.at(-1);
+  const pending = useRef<string | null>(null);
+  function locate() {
+    const root = rootRef.current!;
+    const pane = root.closest('.pane-body')!;
+    const node = root.querySelector(`[data-question="${CSS.escape(pending.current!)}"]`);
+    pending.current = null;
+    if (node) pane.scrollTop += node.getBoundingClientRect().top - pane.getBoundingClientRect().top - 14;
+  }
+  function jump(index:number) {
+    const pane = rootRef.current!.closest('.pane-body')!;
+    following.current = index < 0;
+    if (index < 0) { setPaused(false); pane.scrollTop = pane.scrollHeight; return; }
+    pending.current = messages[index].id;
+    if (index < start) setStart(Math.max(0,index - PAGE_SIZE + 1));
+    else locate();
   }
 
   useLayoutEffect(() => {
@@ -94,6 +148,7 @@ export const ChatView = memo(function ChatView({ messages, compact, projectRoot 
 
   useLayoutEffect(() => {
     visibleStart.current = start;
+    if (pending.current) { locate(); return; }
     const previous = anchor.current;
     if (!previous) return;
     const pane = rootRef.current!.closest('.pane-body')!;
@@ -104,6 +159,7 @@ export const ChatView = memo(function ChatView({ messages, compact, projectRoot 
   return (
     <section className="view" ref={rootRef}>
       <SelectionActions root={rootRef} />
+      <QuestionNav messages={messages} root={rootRef} jump={jump} />
       <div className="stream">
         {start > 0 && (
           <button className="btn earlier" onClick={() => {
@@ -119,12 +175,7 @@ export const ChatView = memo(function ChatView({ messages, compact, projectRoot 
       </div>
       {paused && (
         <div className="jump-latest">
-          <button className="btn primary" onClick={() => {
-            const pane = rootRef.current!.closest('.pane-body')!;
-            following.current = true;
-            setPaused(false);
-            pane.scrollTop = pane.scrollHeight;
-          }}>回到最新消息</button>
+          <button className="btn primary" onClick={() => jump(-1)}>回到最新消息</button>
         </div>
       )}
     </section>

@@ -212,6 +212,7 @@ export class WsGateway implements Gateway {
       content: composeContent(req),
       ...(req.projectTicket ? { project_ticket: req.projectTicket } : {}),
       ...(req.modelSelection ? { model_selection: req.modelSelection } : {}),
+      ...(req.team ? { team: req.team } : {}),
       ...(media?.length ? { media } : {}),
     });
   }

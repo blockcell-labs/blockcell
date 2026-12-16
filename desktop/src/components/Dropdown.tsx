@@ -2,7 +2,7 @@ import { useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom';
 import { Icon, type IconName } from './icons';
 
-type Item = { value: string; label: string; disabled?: boolean; detail?: string; group?: string; warning?: boolean; icon?: IconName; badge?: ReactNode; searchText?: string };
+type Item = { value: string; label: string; disabled?: boolean; detail?: string; group?: string; warning?: boolean; icon?: IconName; iconColor?: string; badge?: ReactNode; searchText?: string };
 
 export function Dropdown({ label, placeholder, items, value, disabled, choose, searchable, variant = 'compact', className = '', icon, title, caption }: {
   searchable?: boolean;
@@ -78,7 +78,7 @@ export function Dropdown({ label, placeholder, items, value, disabled, choose, s
     {filtered.map((item, index) => <div key={item.value} role="none">
       {item.group && item.group !== filtered[index - 1]?.group && <div className="ui-group">{item.group}</div>}
       <button type="button" role="menuitem" aria-label={item.label} tabIndex={-1} aria-current={value === item.value} disabled={item.disabled} data-warning={item.warning}
-        title={item.label} onClick={() => { dismiss(); choose(item.value); }}>{item.icon && <Icon name={item.icon} />}<span>{item.label}{item.detail && <small>{item.detail}</small>}</span>{item.badge && <small>{item.badge}</small>}{value === item.value && <Icon name="i-check" />}</button>
+        title={item.label} onClick={() => { dismiss(); choose(item.value); }}>{item.icon && <Icon name={item.icon} style={{color:item.iconColor}} />}<span>{item.label}{item.detail && <small>{item.detail}</small>}</span>{item.badge && <small>{item.badge}</small>}{value === item.value && <Icon name="i-check" />}</button>
     </div>)}</div>, document.body)}
   </>;
 }

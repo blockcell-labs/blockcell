@@ -113,6 +113,7 @@ export default function ProjectPanel({ project, active }: { project: Project; ac
     const target = project.locationRequest;
     if (!active || !target) return;
     project.locationRequest = undefined;
+    if (target.diff) { void compare(target.diff, target.path, `差异 · ${target.path}`); return; }
     void open(target.path, false, target.line, undefined, target.column);
   }, [active, project, project.locationRequest]);
   useEffect(() => {

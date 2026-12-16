@@ -6,6 +6,9 @@
 import type { ContextRef } from './types';
 
 export interface TaskCard {
+  collaboration?: import('./collaboration').Collaboration;
+  created?: number;
+  completed?: number;
   id: string;
   title: string;
   state: 'run' | 'wait' | 'done' | 'fail' | 'cancelled';
@@ -272,7 +275,7 @@ export const MEMORY: MemoryGroup[] = [
 
 export interface FileRow {
   name: string;
-  type: 'doc' | 'sheet' | 'code' | 'dir' | 'other';
+  type: 'doc' | 'sheet' | 'code' | 'dir' | 'image' | 'media' | 'archive' | 'other';
   size: string;
   source: string;
   time: string;

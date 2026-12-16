@@ -69,6 +69,11 @@ export function toTaskCard(task: TaskInfo): TaskCard {
     originChannel: task.origin_channel,
     originAccountId: task.origin_account_id ?? undefined,
     agentType: task.agent_type ?? undefined,
+    collaboration: task.collaboration,
+    totalTools: task.collaboration?.calls,
+    totalTokens: task.collaboration?.tokens ?? undefined,
+    created: Date.parse(task.created_at),
+    completed: task.completed_at ? Date.parse(task.completed_at) : undefined,
     result: task.result,
     error: task.error,
     terminal:
