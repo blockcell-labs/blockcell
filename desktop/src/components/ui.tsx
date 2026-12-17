@@ -4,55 +4,10 @@
  * 这些件只负责"怎么呈现"，不碰数据 —— 数据由 store 给。
  * 三处一致性要求：骨架屏的形状要接近真实内容、错误条必须带重试、危险确认默认焦点在取消。
  */
-import { useEffect, useState, type ReactNode } from 'react';
+import type { ReactNode } from 'react';
 import { useDialogFocus } from './focus';
 import { Icon, type IconName } from './icons';
 import { store, useApp } from '../lib/store';
-
-/* ---------------- 顶部加载进度条 ---------------- */
-
-/**
- * 任意数据源在加载就亮一条进度条（标题栏下沿 2px）。
- *
- * 只有真的在等接口才出现，不假装：忙 → 爬到 88%，闲 → 推到 100% 停一下再**卸载**。
- * 收尾用卸载而不是靠 opacity 过渡，因为过渡一旦没跑完（低帧率、后台窗口、
- * 无头环境），元素就会卡在满宽那一条上，看着像永远加载不完。
- */
-export function RouteProgress() {
-  const app = useApp();
-  const busy = Object.values(app.loads).some((load) => load.loading);
-  const [phase, setPhase] = useState<'idle' | 'run' | 'done'>('idle');
-  const [width, setWidth] = useState(0);
-
-  useEffect(() => {
-    if (busy) {
-      setPhase('run');
-      setWidth(8);
-      // 先给一小段，再爬到 88%：接口快时也能看见一眼，慢时不会卡在 100% 假装完了
-      const timer = window.setTimeout(() => setWidth(88), 80);
-      return () => window.clearTimeout(timer);
-    }
-    setPhase((prev) => {
-      if (prev !== 'run') return prev;
-      setWidth(100);
-      return 'done';
-    });
-  }, [busy]);
-
-  useEffect(() => {
-    if (phase !== 'done') return;
-    const timer = window.setTimeout(() => setPhase('idle'), 260);
-    return () => window.clearTimeout(timer);
-  }, [phase]);
-
-  if (phase === 'idle') return null;
-
-  return (
-    <div className="route-progress on" role="progressbar" aria-label="加载中">
-      <i style={{ width: `${width}%` }} />
-    </div>
-  );
-}
 
 /* ---------------- 骨架屏 ---------------- */
 

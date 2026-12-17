@@ -4,11 +4,12 @@ import { useMenuFocus } from '../components/focus';
 import { Icon } from '../components/icons';
 import { store, useApp } from '../lib/store';
 import { listModel } from '../lib/view-meta';
-import { desktopSession, readAgents, matchesHistory } from '../lib/history';
+import { desktopSession, readAgents, matchesHistory, taskBelongsTo } from '../lib/history';
+import { approvalsOf } from '../lib/approval';
 import type { SessionSummary, ViewId } from '../lib/types';
 import { isTauri } from '../lib/tauri';
-import { navigateProject, useRecentProjects, type RecentProject } from '../features/project/navigator';
-import { RecentProjects, projectMatches, useCollapsed } from './recent-projects';
+import { navigateProject, useRecentProjects } from '../features/project/navigator';
+import { RecentProjects, SessionSignal, projectMatches, useCollapsed } from './recent-projects';
 
 const PLACEHOLDER: Record<ViewId, string> = {
   chat: '搜索会话或已加载内容',
@@ -43,28 +44,32 @@ export function ContextList() {
   const mainSearch = app.view === 'skills' || app.view === 'memory';
   const filterGroups = ['dashboard', 'settings', 'about', 'files'].includes(app.view);
   const rows = (model?.rows ?? []).filter(row => !filterGroups || store.matchesPageQuery(row.name, row.meta));
-  const { groups, linked } = useMemo(() => {
+  const { groups, sessions } = useMemo(() => {
+    const term = query.trim().toLowerCase();
     const groups = new Map<string, SessionSummary[]>();
-    const linked = new Map<string, RecentProject>();
-    if (canNavigate) {
-      const byId = new Map(recent.items.map(item => [item.id, item]));
-      for (const session of app.sessions) {
-        const project = byId.get(store.projectId(session) ?? '');
-        if (!project) continue;
-        linked.set(session.id, project);
+    const sessions: SessionSummary[] = [];
+    const byId = new Map(recent.items.map(item => [item.id, item]));
+    for (const session of app.sessions) {
+      const project = canNavigate ? byId.get(store.projectId(session) ?? '') : undefined;
+      if (term && isChat && !session.title.toLowerCase().includes(term) &&
+          !(project && projectMatches(project, term)) && !matchesHistory(app.messages[session.id], term)) continue;
+      const approval = app.approvals && app.messages[session.id]?.some(msg => approvalsOf(msg).some(item => !item.resolution));
+      const related = app.tasks.filter(task => taskBelongsTo(task, session));
+      const row = { ...session };
+      if (approval) row.state = 'wait';
+      else if (related.some(task => task.state === 'run' || task.state === 'wait')) row.state = 'run';
+      else if (related.some(task => task.unread && task.state === 'fail')) row.notice = 'failed';
+      else if (related.some(task => task.unread)) row.notice ??= 'unread';
+      if (!project) sessions.push(row);
+      else {
         if (!groups.has(project.id)) groups.set(project.id, []);
-        groups.get(project.id)!.push(session);
+        groups.get(project.id)!.push(row);
       }
     }
-    return { groups, linked };
-  }, [canNavigate, recent.items, app.sessions, app.agentId, app.activeId, store.output.project]);
-  const sessions = useMemo(() => {
-    const term = query.trim().toLowerCase();
-    return !term || !isChat ? app.sessions : app.sessions.filter(session => {
-      const project = linked.get(session.id);
-      return session.title.toLowerCase().includes(term) || (project && projectMatches(project, term)) || matchesHistory(app.messages[session.id], term);
-    });
-  }, [app.sessions, app.messages, query, isChat, linked]);
+    for (const group of groups.values()) group.sort((left, right) =>
+      (right.updatedAt ?? Number.MAX_SAFE_INTEGER) - (left.updatedAt ?? Number.MAX_SAFE_INTEGER));
+    return { groups, sessions };
+  }, [canNavigate, recent.items, app.sessions, app.tasks, app.approvals, app.agentId, app.activeId, store.output.project, query, isChat, app.messages]);
   const sessionsLoad = app.loads.sessions;
 
   useEffect(() => {
@@ -73,6 +78,67 @@ export function ContextList() {
 
   const sessionMenuRef = useMenuFocus(!!menu, () => setMenu(null));
   const agentMenuRef = useMenuFocus(agentMenu, () => setAgentMenu(false));
+
+  function sessionRow(s: SessionSummary, project?: string) {
+    const renaming = editing?.id === s.id;
+    return (
+      <button
+        key={s.id}
+        aria-current={app.activeId === s.id || undefined}
+        className={`sess${app.activeId === s.id ? ' active' : ''}`}
+        onClick={() => {
+          if (renaming) return;
+          if (project) void navigateProject(project, s.id).then(ok => { if (ok) layout?.dismiss(); });
+          else { layout?.dismiss(); store.selectSession(s.id); }
+        }}
+        onDoubleClick={() => setEditing({ id: s.id, value: s.title })}
+        onKeyDown={(e) => {
+          if (renaming || (e.key !== 'ContextMenu' && !(e.shiftKey && e.key === 'F10'))) return;
+          e.preventDefault();
+          const rect = e.currentTarget.getBoundingClientRect();
+          setMenu({ id: s.id, x: rect.left + 20, y: rect.bottom });
+        }}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          e.currentTarget.focus();
+          setMenu({ id: s.id, x: e.clientX, y: e.clientY });
+        }}
+        title={project ? s.title : '双击改名，右键更多操作'}
+      >
+        <SessionSignal session={s} />
+        <span className="s-txt">
+          {renaming ? (
+            <input
+              ref={editRef}
+              className="rename-input"
+              value={editing.value}
+              onClick={(e) => e.stopPropagation()}
+              onChange={(e) => setEditing({ id: s.id, value: e.target.value })}
+              onBlur={commitRename}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  commitRename();
+                }
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  setEditing(null);
+                }
+              }}
+            />
+          ) : (
+            <b>{s.title}</b>
+          )}
+          {!project && <span>
+            {s.state === 'wait' ? '等我处理 · ' : s.state === 'run' ? '运行中 · ' : ''}
+            {!desktopSession(s) && `${s.channel}${s.accountId ? ` / ${s.accountId}` : ''} · `}{s.preview}
+          </span>}
+        </span>
+        <span className="time">{s.time}</span>
+      </button>
+    );
+  }
 
   function commitRename(): void {
     if (!editing) return;
@@ -173,7 +239,7 @@ export function ContextList() {
         )}
       </div>
 
-      {canNavigate && <RecentProjects items={recent.items} error={recent.error} groups={groups} />}
+      {canNavigate && <RecentProjects items={recent.items} error={recent.error} groups={groups} sessionRow={sessionRow} />}
       <div className="list-label">
         {canNavigate ? <button className="nav-group" id="listLabel" aria-expanded={showSessions} disabled={!!query.trim()} onClick={toggleSessions}>
           <Icon name={showSessions ? 'i-chev-d' : 'i-chev-r'} />最近会话</button> :
@@ -192,70 +258,7 @@ export function ContextList() {
           </div>
         )}
 
-        {isChat &&
-          sessions.map((s) => {
-            const renaming = editing?.id === s.id;
-            const project = linked.get(s.id);
-            return (
-              <button
-                key={s.id}
-                className={`sess${app.activeId === s.id ? ' active' : ''}`}
-                onClick={() => {
-                  if (renaming) return;
-                  if (project) void navigateProject(project.id, s.id).then(ok => { if (ok) layout?.dismiss(); });
-                  else { layout?.dismiss(); store.selectSession(s.id); }
-                }}
-                onDoubleClick={() => setEditing({ id: s.id, value: s.title })}
-                onKeyDown={(e) => {
-                  if (renaming || (e.key !== 'ContextMenu' && !(e.shiftKey && e.key === 'F10'))) return;
-                  e.preventDefault();
-                  const rect = e.currentTarget.getBoundingClientRect();
-                  setMenu({ id: s.id, x: rect.left + 20, y: rect.bottom });
-                }}
-                onContextMenu={(e) => {
-                  e.preventDefault();
-                  // 必须拦住冒泡：window 上的「点别处关菜单」监听是在本次渲染后才挂上的，
-                  // 不拦的话同一个 contextmenu 事件会立刻把刚开的菜单关掉。
-                  e.stopPropagation();
-                  e.currentTarget.focus();
-                  setMenu({ id: s.id, x: e.clientX, y: e.clientY });
-                }}
-                title="双击改名，右键更多操作"
-              >
-                <span className={`st ${s.state}`} />
-                <span className="s-txt">
-                  {renaming ? (
-                    <input
-                      ref={editRef}
-                      className="rename-input"
-                      value={editing.value}
-                      onClick={(e) => e.stopPropagation()}
-                      onChange={(e) => setEditing({ id: s.id, value: e.target.value })}
-                      onBlur={commitRename}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') {
-                          e.preventDefault();
-                          commitRename();
-                        }
-                        if (e.key === 'Escape') {
-                          e.preventDefault();
-                          setEditing(null);
-                        }
-                      }}
-                    />
-                  ) : (
-                    <b>{s.title}</b>
-                  )}
-                  <span>
-                    {s.state === 'wait' ? '等我处理 · ' : s.state === 'run' ? '运行中 · ' : ''}
-                    {project ? <><Icon name="i-folder" />{project.alias || project.name}</> : <>
-                      {!desktopSession(s) && `${s.channel}${s.accountId ? ` / ${s.accountId}` : ''} · `}{s.preview}</>}
-                  </span>
-                </span>
-                <span className="time">{s.time}</span>
-              </button>
-            );
-          })}
+        {isChat && sessions.map(session => sessionRow(session))}
 
         {!isChat &&
           rows.map((row, i) => {
@@ -290,7 +293,7 @@ export function ContextList() {
 
         {isChat && sessions.length === 0 && !sessionsLoad.loading && (
           <div className="p-empty">
-            {query ? '没有匹配的会话' : app.live ? '还没有会话，发一条消息就会新建' : '没有会话'}
+            {query ? '没有匹配的会话' : groups.size ? '暂无普通会话' : app.live ? '还没有会话，发一条消息就会新建' : '没有会话'}
           </div>
         )}
 

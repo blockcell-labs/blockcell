@@ -287,6 +287,9 @@ pub enum StreamChunk {
     TextDelta {
         delta: String,
     },
+    SummaryDelta {
+        delta: String,
+    },
     /// 推理内容增量 (思考过程，如 DeepSeek reasoning)
     ReasoningDelta {
         delta: String,

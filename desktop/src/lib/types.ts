@@ -27,6 +27,7 @@ export type ConnState = 'connecting' | 'ready' | 'demo' | 'error';
 export interface CodeLocation { path: string; line: number; column?: number; message: string }
 
 export interface ToolCall {
+  work?: { paths?: string[]; target?: string; action?: string; line?: number; end?: number; detail?: string };
   exitCode?: number;
   checkKind?: '测试' | '构建';
   createdLines?: number;
@@ -90,6 +91,7 @@ export interface ArtifactRef {
 
 export interface ChatMessage {
   projectTurn?: string;
+  reviewTurn?: string;
   refs?: ContextRef[];
   id: string;
   role: 'user' | 'assistant';
@@ -101,6 +103,7 @@ export interface ChatMessage {
   approval?: Approval;
   approvalHistory?: Approval[];
   activities?: WorkActivity[];
+  workSummary?: string;
   drafts?: ArtifactDraft[];
   startedAt?: number;
   finishedAt?: number;
@@ -117,6 +120,7 @@ export interface ChatMessage {
 
 export interface SessionSummary {
   id: string;
+  notice?: 'unread' | 'failed';
   updatedAt?: number;
   title: string;
   preview: string;
@@ -167,6 +171,7 @@ export type GatewayEvent = { agentId?: string } & (
   | DraftEvent
   | { type: 'permission_state'; chatId: string; changeId: string; mode?: string; error?: string; approved: string[] }
   | { type: 'token'; chatId: string; delta: string }
+  | { type: 'work_summary'; chatId: string; summary: string }
   /** content 是网关给的整段最终文本（斜杠命令只有这个，没有 token 流） */
   | { type: 'message_done'; chatId: string; meta?: string; content?: string }
   | { type: 'error'; chatId: string; message: string }

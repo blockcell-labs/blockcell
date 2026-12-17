@@ -151,7 +151,7 @@ export function Inspector({ files }: { files: Artifact[] }) {
           <button
             key={id}
             className={`insp-tab${app.inspTab === id ? ' on' : ''}`}
-            onClick={() => store.setInspTab(id)}
+            onClick={() => id === 'out' ? store.browseArtifacts('landing') : store.setInspTab(id)}
           >
             {label}{id === 'out' && files.length > 0 ? ` ${files.length}` : ''}
             {id === 'run' && activeTeam > 0 && <span className="team-count" title={`${activeTeam} 个协作任务进行中`}>{activeTeam}</span>}

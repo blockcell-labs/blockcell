@@ -65,7 +65,7 @@ export function CommandPalette() {
         id: 'a-tray',
         group: '操作',
         icon: 'i-tray',
-        label: '打开托盘面板',
+        label: '打开工作动态',
         kbd: shortcuts.tray.kbd,
         run: shortcuts.tray.run,
       },

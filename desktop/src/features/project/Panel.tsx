@@ -159,6 +159,8 @@ export default function ProjectPanel({ project, active }: { project: Project; ac
     project.rememberLayout();
   }
   async function open(path: string, reload = false, line?: number, position?: number, column?: number, length?: number) {
+    const review = project.review.files.get(path);
+    if (review && !line && position === undefined) line = review.blocks[0]?.line;
     const existing = project.tabs.find(item => item.path === path);
     if (existing && !reload) return activate(path, line, position, column, length);
     if (!existing && project.tabs.length >= 12) return store.toast('最多打开 12 个文件，请先关闭部分标签');
@@ -227,6 +229,7 @@ export default function ProjectPanel({ project, active }: { project: Project; ac
       tab.base = text;
       tab.conflict = false;
       void project.refresh();
+      void project.review.load();
     } catch (error) { store.toast(String(error)); }
     finally { tab.saving = false; project.update(); }
   }
@@ -267,6 +270,7 @@ export default function ProjectPanel({ project, active }: { project: Project; ac
             onDrop={event => { event.preventDefault(); project.moveTab(dragging.current, item.path); dragging.current = ''; }}>
             <button title={item.path} onDoubleClick={() => concentrate(!zen)} onClick={() => activate(item.path)}>
               {project.pinned.has(item.path) ? <Icon name="i-pin" /> : <FileIcon path={item.path} />}<span>{tabLabel(project.tabs,item)}</span>{item.base !== item.text && '●'}
+              {project.review.files.has(item.path) && <i className="review-dot" title="AI 修改待审阅" />}
             </button>
             <button aria-label={`关闭 ${item.path}`} disabled={item.saving} onClick={() => close(item)}><Icon name="i-x" /></button>
           </div>)}

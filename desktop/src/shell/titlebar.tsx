@@ -6,6 +6,7 @@ import { isTauri as inNativeWindow } from '../lib/tauri';
 
 export function TitleBar() {
   const app = useApp();
+  const count = store.activityCount;
   const label = NAV.find((n) => n.id === app.view)?.label ?? '会话';
   const isTauri = inNativeWindow();
 
@@ -65,13 +66,14 @@ export function TitleBar() {
 
         <button
           className="tb-icon"
-          title="托盘面板 ⌘⇧T"
+          title="工作动态 ⌘⇧T"
+          aria-label={count ? `工作动态，${count} 条` : '工作动态'}
           aria-controls="tray-panel"
           onClick={() => store.setTray(!app.tray)}
           aria-expanded={app.tray}
         >
           <Icon name="i-bell" />
-          {store.totalApprovals > 0 && <span className="dot" />}
+          {count > 0 && <span className={`dot${store.totalApprovals ? ' urgent' : ''}`}>{count > 99 ? '99+' : count}</span>}
         </button>
 
         <button

@@ -5,14 +5,14 @@ export interface NavItem {
   id: ViewId;
   label: string;
   icon: IconName;
-  group: '主' | '能力' | '系统';
+  group: '主' | '能力' | '系统' | '通知';
   kbd?: string;
 }
 
 /** 图标栏一级入口。低频能力不塞进一级，全部在这里有归属。 */
 export const NAV: NavItem[] = [
   { id: 'chat', label: '会话', icon: 'i-chat', group: '主', kbd: '⌘1' },
-  { id: 'tasks', label: '任务', icon: 'i-tasks', group: '主', kbd: '⌘2' },
+  { id: 'tasks', label: '任务记录', icon: 'i-tasks', group: '通知', kbd: '⌘2' },
   { id: 'dashboard', label: '仪表盘', icon: 'i-dash', group: '主', kbd: '⌘3' },
   { id: 'evolution', label: '自进化', icon: 'i-dna', group: '能力' },
   { id: 'skills', label: '技能', icon: 'i-skill', group: '能力' },
@@ -29,7 +29,7 @@ export const NAV: NavItem[] = [
  */
 export const VIEW_TITLES: Record<ViewId, string> = {
   chat: '会话',
-  tasks: '任务',
+  tasks: '任务记录',
   dashboard: '仪表盘',
   evolution: '自进化',
   skills: '技能',

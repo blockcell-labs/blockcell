@@ -359,6 +359,8 @@ pub(super) struct Activities<'a> {
     agent: &'a str,
     chat: &'a str,
     calls: HashMap<usize, Activity>,
+    summary: String,
+    summary_sent: Option<Instant>,
 }
 
 impl<'a> Activities<'a> {
@@ -379,7 +381,42 @@ impl<'a> Activities<'a> {
             agent,
             chat: &msg.chat_id,
             calls: HashMap::new(),
+            summary: String::new(),
+            summary_sent: None,
         }
+    }
+
+    pub(super) fn summary(&mut self, delta: &str) {
+        let Some((tx, connection)) = self.route else {
+            return;
+        };
+        if delta.is_empty() {
+            return;
+        }
+        self.summary.push_str(delta);
+        if self.summary.len() > 4096 {
+            let start = self.summary.ceil_char_boundary(self.summary.len() - 4096);
+            self.summary = self.summary[start..].to_owned();
+        }
+        if self
+            .summary_sent
+            .is_some_and(|last| last.elapsed() < Duration::from_millis(120))
+            && !delta.ends_with(['。', '.', '！', '？', '\n'])
+        {
+            return;
+        }
+        let summary = self
+            .summary
+            .lines()
+            .filter(|line| !sensitive(line))
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.summary_sent = Some(Instant::now());
+        let _ = tx.send(
+            serde_json::json!({"type":"work_summary","channel":"ws","ws_connection_id":connection,
+            "agent_id":self.agent,"chat_id":self.chat,"summary":summary})
+            .to_string(),
+        );
     }
 
     pub(super) fn update(&mut self, index: usize, tool: &str, delta: &str) {
@@ -505,6 +542,10 @@ impl Drop for Activities<'_> {
         let Some((tx, connection)) = self.route else {
             return;
         };
+        if self.summary_sent.is_some() {
+            let _ = tx.send(serde_json::json!({"type":"work_summary","channel":"ws","ws_connection_id":connection,
+                "agent_id":self.agent,"chat_id":self.chat,"summary":""}).to_string());
+        }
         for activity in self.calls.values() {
             let _ = tx.send(serde_json::json!({"type":"activity_end","channel":"ws","ws_connection_id":connection,
                 "agent_id":self.agent,"chat_id":self.chat,"activity_id":activity.id}).to_string());

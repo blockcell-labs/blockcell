@@ -20,9 +20,9 @@ function image(svg: unknown) {
   return new Blob([result], {type:'image/svg+xml;charset=utf-8'});
 }
 
-async function render(language:string, text:string, dark:boolean, signal:AbortSignal) {
+async function render(language:string, text:string, dark:boolean, signal:AbortSignal, direction?:string) {
   signal.throwIfAborted();
-  const source = diagramSource(language,text);
+  const source = diagramSource(language,text,direction);
   const nonce = crypto.randomUUID();
   const frame = document.createElement('iframe');
   frame.setAttribute('sandbox','allow-scripts');
@@ -52,8 +52,8 @@ async function render(language:string, text:string, dark:boolean, signal:AbortSi
   }
 }
 
-export function renderDiagram(language:string, text:string, dark:boolean, signal:AbortSignal) {
-  const result = queue.then(() => render(language,text,dark,signal));
+export function renderDiagram(language:string, text:string, dark:boolean, signal:AbortSignal, direction?:string) {
+  const result = queue.then(() => render(language,text,dark,signal,direction));
   queue = result.then(() => undefined, () => undefined);
   return result;
 }

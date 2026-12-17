@@ -24,6 +24,7 @@ import { store } from '../../lib/store';
 import { isConflict, reference, type Project, type Tab } from './model';
 import { symbols, conflictBlocks } from './code';
 import { sections, type Suggestion } from './assistant';
+import { InlineReview, reviewField } from './review/Inline';
 
 function language(path: string) {
   const name = path.split('/').pop()!.toLowerCase();
@@ -210,7 +211,7 @@ export default function Editor({ project, tab, save, saveAll, compare, reload, j
     const state = previous?.state ?? EditorState.create({ doc: tab.text, extensions: [
       EditorState.lineSeparator.of(tab.text.includes('\r\n') ? '\r\n' : '\n'),
       EditorState.readOnly.of(!editable), EditorView.editable.of(editable), basicSetup, grammar.of(language(syntaxPath)), colors,
-      options.of(preferences(project.preferences)), markers.of([]),
+      options.of(preferences(project.preferences)), markers.of([]), reviewField,
       editable ? EditorState.languageData.of(() => [{ autocomplete: completeAnyWord }]) : [],
       code ? diagnostics(project, tab) : [],
     ] });
@@ -434,6 +435,7 @@ export default function Editor({ project, tab, save, saveAll, compare, reload, j
       <button aria-pressed={prefs.spaces} onClick={() => project.configure({ spaces: !prefs.spaces })}>显示空白字符</button>
       <div><button onClick={() => zoom(-1)}>A−</button><button onClick={() => zoom(0)}>{prefs.font}px</button><button onClick={() => zoom(1)}>A＋</button></div>
     </div>}
+    <InlineReview project={project} tab={tab} editor={editor} />
     <div className="project-editor" ref={parent} style={{ fontSize: prefs.font }} onContextMenu={event => {
       if (!(event.target as Element).closest('.cm-content,.cm-gutters')) return;
       event.preventDefault();

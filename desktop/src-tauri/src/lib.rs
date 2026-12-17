@@ -16,7 +16,10 @@ struct DesktopState {
 }
 
 #[tauri::command]
-async fn ensure_gateway(window: tauri::WebviewWindow) -> Result<serde_json::Value, String> {
+async fn ensure_gateway(
+    window: tauri::WebviewWindow,
+    progress: tauri::ipc::Channel<&'static str>,
+) -> Result<serde_json::Value, String> {
     if window.label() != "main" {
         return Err("仅主窗口可以连接本地网关".into());
     }
@@ -24,7 +27,29 @@ async fn ensure_gateway(window: tauri::WebviewWindow) -> Result<serde_json::Valu
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<DesktopState>();
         let mut manager = state.gateway.lock().map_err(|_| "网关管理器不可用")?;
-        manager.ensure()
+        manager.ensure(|stage| {
+            let _ = progress.send(stage);
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn open_gateway_logs(window: tauri::WebviewWindow) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("仅主窗口可以打开日志目录".into());
+    }
+    tauri::async_runtime::spawn_blocking(|| {
+        let workspace = workspace_files::local_roots()
+            .and_then(|mut roots| roots.remove("default"))
+            .or_else(|| dirs::home_dir().map(|home| home.join(".blockcell/workspace")))
+            .ok_or("无法定位工作区")?;
+        let logs = workspace.join("logs");
+        if !logs.is_dir() {
+            return Err("尚未生成日志目录".into());
+        }
+        workspace_files::show(&logs, false)
     })
     .await
     .map_err(|error| error.to_string())?
@@ -122,6 +147,7 @@ pub fn run() {
         ))
         .invoke_handler(tauri::generate_handler![
             ensure_gateway,
+            open_gateway_logs,
             #[cfg(target_os = "macos")]
             project::choose_project,
             #[cfg(target_os = "macos")]

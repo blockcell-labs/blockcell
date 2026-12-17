@@ -347,7 +347,9 @@ async fn write_file_result(
         _ => "written",
     };
     blockcell_tool_api::write_observer::validate(&path, content)?;
+    let pending = blockcell_tool_api::write_observer::begin(&[(&path, Some(content))]).await?;
     fs.write(&path, content).await?;
+    blockcell_tool_api::write_observer::finish(pending)?;
     Ok(json!({
         "status": status,
         "path": path.display().to_string(),
@@ -573,7 +575,9 @@ impl Tool for EditFileTool {
         let original = self.fs.read_to_string(&path).await?;
         let new_content = replace_edits(&path, original, &edits)?;
         blockcell_tool_api::write_observer::validate(&path, &new_content)?;
+        let pending = blockcell_tool_api::write_observer::begin(&[(&path, Some(&new_content))]).await?;
         self.fs.write(&path, &new_content).await?;
+        blockcell_tool_api::write_observer::finish(pending)?;
         Ok(json!({"path":path,"status":"edited","edits_applied":edits.len()}))
     }
 }

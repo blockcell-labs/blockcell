@@ -7,6 +7,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+blockcell-change-review = { path = "../change-review" }
 blockcell-core = { path = "../core" }
 blockcell-model-api = { path = "../model-api" }
 blockcell-runtime-api = { path = "../runtime-api" }

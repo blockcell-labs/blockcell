@@ -1,20 +1,9 @@
-import { useMemo, useRef, useState, type ReactNode } from 'react';
-import Prism from 'prismjs';
+import { useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import SourceText from './SourceText';
 import { usePreviewSelection } from '../../components/preview-selection';
-import 'prismjs/components/prism-typescript';
-import 'prismjs/components/prism-python';
-import 'prismjs/components/prism-rust';
-import 'prismjs/components/prism-json';
-import 'prismjs/components/prism-bash';
 
-const languages: Record<string, string> = { js: 'javascript', mjs: 'javascript', ts: 'typescript', py: 'python', rs: 'rust', sh: 'bash', html: 'markup', xml: 'markup' };
-function tokens(value: Prism.TokenStream): ReactNode {
-  if (typeof value === 'string') return value;
-  if (Array.isArray(value)) return value.map((part, index) => <span key={index}>{tokens(part)}</span>);
-  return <span className={`token ${value.type}`}>{tokens(value.content)}</span>;
-}
-
-export default function Code({ text, name, json }: { text: string; name: string; json?: boolean }) {
+export default function Code({ text, name, json, toolbar }: { text: string; name: string; json?: boolean; toolbar: HTMLDivElement | null }) {
   const [query, search] = useState('');
   const [wrap, toggle] = useState(/\.(txt|log|md|markdown|rst)$/i.test(name));
   const [hit, select] = useState(0);
@@ -29,12 +18,6 @@ export default function Code({ text, name, json }: { text: string; name: string;
     return count > 10000 ? '' : Array.from({ length: count }, (_, index) => index + 1).join('\n');
   }, [body, wrap]);
   const selection = usePreviewSelection();
-  const highlighted = useMemo(() => {
-    const ext = name.split('.').pop()!.toLowerCase();
-    const grammar = Prism.languages[languages[ext] ?? ext];
-    if (!grammar || body.length > 48000 || typeof grammar !== 'object') return body;
-    try { return tokens(Prism.tokenize(body, grammar)); } catch { return body; }
-  }, [body, name]);
   const hits = useMemo(() => {
     const positions: number[] = [];
     if (query) for (let start = body.indexOf(query); start >= 0 && positions.length < 500; start = body.indexOf(query, start + query.length)) positions.push(start);
@@ -44,11 +27,16 @@ export default function Code({ text, name, json }: { text: string; name: string;
     const index = (hit + 1) % hits.length;
     select(index); pre.current?.querySelectorAll('mark')[index]?.scrollIntoView({ block: 'center' });
   }
-  return <><div className="pv-tools"><input type="search" placeholder="查找文本" value={query} onChange={event => { search(event.target.value); select(0); }}
+  const tools = <><input type="search" aria-label="查找文本" placeholder="查找文本" value={query} onChange={event => { search(event.target.value); select(0); }}
     onKeyDown={event => { if (event.key === 'Enter' && hits.length) next(); }} />
-    {query && <button disabled={!hits.length} onClick={next}>{hits.length ? `${hit + 1} / ${hits.length}` : '无匹配'}</button>}
-    <button aria-pressed={wrap} onClick={() => toggle(!wrap)}>自动换行</button></div>
-    {selection.popup}<div className="output-content code-preview" onContextMenu={selection.onContextMenu}>{numbers && <pre className="line-numbers" aria-hidden="true">{numbers}</pre>}<pre ref={pre} className="file-pre" style={{ whiteSpace: wrap ? 'pre-wrap' : 'pre' }}>{hits.length ? <>
-      {hits.map((position, index) => <span key={position}>{body.slice(index ? hits[index - 1] + query.length : 0, position)}<mark className={index === hit ? 'current' : ''}>{query}</mark></span>)}
-      {body.slice(hits[hits.length - 1] + query.length)}</> : highlighted}</pre></div></>;
+    {query && <button className="code-hits" data-tip="下一个匹配 · Enter" disabled={!hits.length} onClick={next}>{hits.length ? `${hit + 1}/${hits.length}` : '无匹配'}</button>}
+    <button className="code-wrap" aria-label="自动换行" data-tip="自动换行" aria-pressed={wrap} onClick={() => toggle(!wrap)}>{toolbar ?
+      <svg className="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M3 5h18M3 11h14a4 4 0 0 1 0 8h-4m3-3-3 3 3 3M3 18h5" /></svg> : '自动换行'}</button></>;
+  return <>{toolbar ? createPortal(tools, toolbar) : <div className="pv-tools">{tools}</div>}
+    {selection.popup}<div className="output-content code-preview" onContextMenu={selection.onContextMenu}>
+      {numbers && <pre className="line-numbers" aria-hidden="true">{numbers}</pre>}
+      <pre ref={pre} className="file-pre" style={{ whiteSpace: wrap ? 'pre-wrap' : 'pre' }}>
+        <SourceText name={name} text={body} hits={hits} length={query.length} current={hit} />
+      </pre>
+    </div></>;
 }

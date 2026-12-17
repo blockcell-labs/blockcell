@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { TaskDetail } from '../views/tasks';
 import { approvalsOf } from '../lib/approval';
 import { Icon, type IconName } from '../components/icons';
 import { store, useApp } from '../lib/store';
@@ -12,13 +13,21 @@ interface TrayItem {
   sub: string;
   time: string;
   open: () => void;
+  task?: TaskCard;
+  unread?: boolean;
 }
+
+const sections = { alert: '待处理', run: '进行中', ok: '已完成' };
+const groups = Object.keys(sections) as TrayItem['kind'][];
 
 export function Tray() {
   const app = useApp();
   const panel = useRef<HTMLDivElement>(null);
+  const [filter, select] = useState<TrayItem['kind'] | 'all'>('all');
+  const [detail, showDetail] = useState<string>();
+  useEffect(() => { showDetail(undefined); }, [app.agentId]);
   useEffect(() => {
-    if (!app.tray) return;
+    if (!app.tray) { select('all'); return; }
     const previous = document.activeElement;
     panel.current?.focus({ preventScroll: true });
     const outside = (event: Event) => {
@@ -35,7 +44,6 @@ export function Tray() {
     };
   }, [app.tray]);
 
-  // 托盘只列真实存在的事：待审批的卡片 + 任务列表里的运行中/失败项
   const items = useMemo<TrayItem[]>(() => {
     if (!app.tray) return [];
     const out: TrayItem[] = [];
@@ -64,98 +72,80 @@ export function Tray() {
         } });
     }
 
-    for (const task of app.tasks) {
-      if (out.length >= 6) break;
-      if (task.state === 'run') {
-        out.push({
-          id: `run-${task.id}`,
-          kind: 'run',
-          icon: 'i-play',
-          title: task.title,
-          sub: task.foot[1] || '正在执行',
-          time: task.foot[0],
-          open: () => openTask(task),
-        });
-      } else if (task.state === 'fail') {
-        out.push({
-          id: `fail-${task.id}`,
-          kind: 'alert',
-          icon: 'i-x',
-          title: task.title,
-          sub: task.foot[1] || '执行失败',
-          time: task.foot[0],
-          open: () => openTask(task),
-        });
-      } else if (task.state === 'wait') {
-        out.push({
-          id: `wait-${task.id}`,
-          kind: 'alert',
-          icon: 'i-clock',
-          title: task.title,
-          sub: '排队中',
-          time: task.foot[0],
-          open: () => openTask(task),
-        });
-      }
+    for (const session of store.activitySessions) {
+      const failed = session.notice === 'failed';
+      const running = !session.notice;
+      out.push({ id: `session-${session.id}`, kind: running ? 'run' : failed ? 'alert' : 'ok', unread: !running,
+        icon: running ? 'i-play' : failed ? 'i-x' : 'i-check', title: session.title,
+        sub: running ? '后台会话 · 正在执行' : failed ? '会话执行失败' : '会话已有新回复',
+        time: session.time, open: () => { store.selectSession(session.id); store.markActiveSessionRead(); } });
     }
 
-    return out.slice(0, 6);
-  }, [app.tray, app.messages, app.tasks, app.agentId, store.totalApprovals]);
+    const tasks = [...app.tasks].sort((left, right) => Number(!!right.unread) - Number(!!left.unread) ||
+      (right.completed ?? right.created ?? 0) - (left.completed ?? left.created ?? 0));
+    for (const task of tasks) {
+      if (task.state === 'cancelled') continue;
+      const kind = task.state === 'fail' ? 'alert' : task.state === 'done' ? 'ok' : 'run';
+      const progress = task.state === 'run' && task.progress !== null ? ` ${task.progress}%` : '';
+      out.push({ id: `task-${task.id}`, kind, task, unread: task.unread,
+        icon: kind === 'alert' ? 'i-x' : kind === 'ok' ? 'i-check' : task.state === 'wait' ? 'i-clock' : 'i-play',
+        title: task.title, time: task.foot[0],
+        sub: [task.agentType || task.agent, task.stateLabel + progress, task.stage].filter(Boolean).join(' · '),
+        open: () => { store.markActivityRead(task.id); showDetail(task.id); } });
+    }
+    return out;
+  }, [app.tray, app.messages, app.sessions, app.tasks, app.agentId, app.activeId, app.view, store.totalApprovals]);
 
-  function openTask(task: TaskCard): void {
-    if (task.sessionId) store.openTaskSession(task);
-    else store.setView('tasks');
-  }
-
+  const selected = detail && app.tasks.find(task => task.id === detail);
+  if (selected) return <TaskDetail task={selected} onClose={() => showDetail(undefined)} />;
   if (!app.tray) return null;
-
+  const unread = items.some(item => item.unread);
+  const visible = filter === 'all' ? items : items.filter(item => item.kind === filter);
+  const load = app.loads.tasks;
   return (
-    <div className="tray show" role="dialog" aria-label="托盘面板" id="tray-panel" ref={panel} tabIndex={-1}>
+    <div className="tray show" role="dialog" aria-label="工作动态" id="tray-panel" ref={panel} tabIndex={-1}>
       <div className="tray-head">
-        <b>待我处理</b>
-        <span className={`pill ${items.length > 0 ? 'wait' : 'run'}`}>
-          {store.totalApprovals > 0 ? `${store.totalApprovals} 个待审批` : items.length > 0 ? `${items.length} 条待看` : '全部处理完'}
-        </span>
+        <b>工作动态</b>
+        {store.totalApprovals > 0 && <span className="pill wait">{store.totalApprovals} 个待审批</span>}
+        <button disabled={!unread} onClick={() => store.markActivityRead()}>全部已读</button>
       </div>
-      <div className="tray-body">
-        {items.length === 0 && (
-          <div className="tl-empty" style={{ padding: '14px 12px' }}>
-            当前没有待处理的审批或已加载任务。
-          </div>
-        )}
-        {items.map((item) => (
-          <button
-            className={`tray-item ${item.kind}`}
-            key={item.id}
-            onClick={() => {
-              store.setTray(false);
-              item.open();
-            }}
-          >
-            <span className="t-ico">
-              <Icon name={item.icon} />
-            </span>
-            <span className="t-txt">
-              <b>{item.title}</b>
-              <span>{item.sub}</span>
-            </span>
-            <span className="t-time">{item.time}</span>
-          </button>
-        ))}
+      <div className="tray-filters" role="group" aria-label="动态筛选">
+        <button aria-pressed={filter === 'all'} onClick={() => select('all')}>全部</button>
+        {groups.map(kind => <button key={kind} aria-pressed={filter === kind} onClick={() => select(kind)}>
+          {sections[kind]} <span>{items.filter(item => item.kind === kind).length}</span>
+        </button>)}
+      </div>
+      <div className="tray-body" key={filter}>
+        {load.error && <div className="tl-empty">任务刷新失败，请重试</div>}
+        {!visible.length && !load.error && <div className="tl-empty">
+          {load.loading && !load.at ? '正在加载…' : filter === 'all' ? '全部处理完' : `暂无${sections[filter]}的动态`}
+        </div>}
+        {groups.map(kind => {
+          const rows = visible.filter(item => item.kind === kind);
+          if (!rows.length) return null;
+          return <section key={kind}>
+            {filter === 'all' && <h4>{sections[kind]}</h4>}
+            {rows.map(item => {
+              const task = item.task;
+              const stopping = task && app.pending[`task:cancel:${task.id}`];
+              return <div key={item.id} className={`tray-item ${kind}${item.unread ? ' unread' : ''}`}>
+                <button className="tray-open" onClick={() => { store.setTray(false); item.open(); }}>
+                  <span className="t-ico"><Icon name={item.icon} /></span>
+                  <span className="t-txt"><b title={item.title}>{item.title}</b><span>{item.sub}</span></span>
+                  <span className="t-time">{item.time}</span>
+                </button>
+                {task && kind === 'run' && <button className="tray-stop" disabled={stopping} title={`停止：${item.title}`}
+                  onClick={() => void store.cancelTask(task.id)}>{stopping ? '停止中' : '停止'}</button>}
+              </div>;
+            })}
+          </section>;
+        })}
       </div>
       <div className="tray-foot">
-        <button className="btn" onClick={() => store.refresh('tasks')}>
-          刷新
-        </button>
-        <button
-          className="btn primary"
-          onClick={() => {
-            store.setView('tasks');
-            store.setTray(false);
-          }}
-        >
-          查看全部任务
-        </button>
+        <button className="btn" disabled={load.loading} onClick={() => store.refresh('tasks')}>刷新</button>
+        <button className="btn" onClick={() => {
+          store.setView('tasks'); store.setFilter('tasks', 'all'); store.setPageQuery('');
+        }}>查看全部任务记录</button>
       </div>
     </div>
   );

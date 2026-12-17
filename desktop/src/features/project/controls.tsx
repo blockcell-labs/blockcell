@@ -33,6 +33,13 @@ export function ProjectBar({ project }: { project: Project }) {
   const { status, info } = project;
   const { agentId, chat } = useChatKey();
   useEffect(() => {
+    if (!project.running) return;
+    const timer = setInterval(() => {
+      if (!document.hidden && project.running) void project.review.load();
+    }, 1800);
+    return () => clearInterval(timer);
+  }, [project, project.running]);
+  useEffect(() => {
     if (!info.recentId) return;
     association(chat, agentId, info.recentId);
     lastProjectChat(agentId, info.recentId, chat);

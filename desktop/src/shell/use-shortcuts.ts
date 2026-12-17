@@ -21,7 +21,7 @@ export const shortcuts = {
   back: { kbd: '⌘[', label: '后退', run: () => store.movePage('back') },
   forward: { kbd: '⌘]', label: '前进', run: () => store.movePage('forward') },
   inspector: { kbd: '⌘I', label: '切换检查器', run: () => store.toggleInspector() },
-  tray: { kbd: '⌘⇧T', label: '切换托盘面板', run: () => store.toggleTray() },
+  tray: { kbd: '⌘⇧T', label: '切换工作动态', run: () => store.toggleTray() },
   theme: { kbd: '⌘⇧L', label: '切换主题', run: () => store.toggleTheme() },
   stop: { kbd: '⌘.', label: '停止当前生成', run: () => store.stop() },
 };
@@ -34,6 +34,7 @@ export const bindings = [
 export function useShortcuts(): void {
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
+      if (store.getSnapshot().bootStage) return;
       if (event.isComposing || event.keyCode === 229 || event.defaultPrevented) return;
       if (document.querySelector('[aria-modal="true"]')) return;
       if (event.key === 'Escape') {

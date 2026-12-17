@@ -35,11 +35,13 @@ function PaneHead({ slot }: { slot: (node: HTMLDivElement | null) => void }) {
       <div className="t">
         <h1>
           <span className="pane-title" title={isChat ? session?.title : title}>{isChat ? (session?.title ?? '新会话') : title}</span>
-          {isChat && app.running && (
-            <span className="pill run">
-              <span className="live" />
-              运行中
-            </span>
+          {isChat && app.running && !waiting && (
+            <button className="run-status" data-tip="查看运行详情" onClick={() => {
+              store.output.runTarget = app.messages[app.activeId]?.at(-1)?.id;
+              store.setInspTab('run');
+            }}>
+              <span aria-hidden="true" />正在处理
+            </button>
           )}
           {isChat && waiting && (
             <span className="pill wait">

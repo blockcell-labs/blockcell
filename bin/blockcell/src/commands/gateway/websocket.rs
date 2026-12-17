@@ -106,7 +106,7 @@ fn ws_event_visible_to_connection(
     };
 
     let event_type = event.event_type.as_deref().unwrap_or("");
-    if event_type.starts_with("artifact_")
+    if (event_type.starts_with("artifact_") || event_type == "work_summary")
         && (event.ws_connection_id.as_deref() != Some(connection_id)
             || connection_id.is_empty()
             || event.agent_id.as_deref().unwrap_or_default().is_empty())

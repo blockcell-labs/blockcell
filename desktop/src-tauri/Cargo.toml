@@ -29,6 +29,7 @@ dirs = "6"
 sha2 = "0.10"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+blockcell-change-review = { path = "../../crates/change-review" }
 base64 = "0.22"
 notify = "8.2"
 objc2-foundation = { version = "0.3", default-features = false, features = ["NSFileManager", "NSURL", "NSString", "NSError"] }

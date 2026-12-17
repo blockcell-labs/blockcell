@@ -506,6 +506,7 @@ version = "0.1.8"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
+ "blockcell-change-review",
  "blockcell-core",
  "blockcell-host-services",
  "blockcell-kernel",
@@ -539,6 +540,16 @@ dependencies = [
  "tracing",
  "uuid",
  "which",
+]
+
+[[package]]
+name = "blockcell-change-review"
+version = "0.1.8"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "uuid",
 ]
 
 [[package]]

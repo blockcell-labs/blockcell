@@ -12,8 +12,8 @@ export function StatusBar() {
       : conn === 'demo'
         ? '演示网关'
         : conn === 'connecting'
-          ? '正在连接网关'
-          : '网关未连接';
+          ? '正在重新连接网关'
+          : app.reconnecting ? '网关未连接 · 自动重连中' : '网关未连接';
   const view = NAV.find((n) => n.id === app.view);
   // 真实网关才有的值用 /v1/health；拿不到的（延迟、token 用量）宁可显示 — 也不编数字
   const model = store.modelLabel;

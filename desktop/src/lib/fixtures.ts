@@ -6,6 +6,7 @@
 import type { ContextRef } from './types';
 
 export interface TaskCard {
+  unread?: boolean;
   collaboration?: import('./collaboration').Collaboration;
   created?: number;
   completed?: number;

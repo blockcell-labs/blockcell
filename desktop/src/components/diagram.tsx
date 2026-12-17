@@ -6,7 +6,7 @@ import './diagram.css';
 
 const theme = () => store.getSnapshot().theme;
 
-export function Diagram({language,text,passive}: {language:string; text:string; passive:boolean}) {
+export function Diagram({language,text,passive,direction}: {language:string; text:string; passive:boolean; direction?:string}) {
   const dark = useSyncExternalStore(store.subscribe, theme) === 'dark';
   const host = useRef<HTMLElement>(null);
   const modal = useRef<HTMLDialogElement>(null);
@@ -28,13 +28,13 @@ export function Diagram({language,text,passive}: {language:string; text:string; 
     const controller = new AbortController();
     let objectURL = '';
     display(''); fail('');
-    renderDiagram(language,text,dark,controller.signal).then(blob => {
+    renderDiagram(language,text,dark,controller.signal,direction).then(blob => {
       if (!controller.signal.aborted) { objectURL = URL.createObjectURL(blob); display(objectURL); }
     }).catch(reason => {
       if (!controller.signal.aborted) fail(reason instanceof Error ? reason.message : '图表渲染失败');
     });
     return () => { controller.abort(); if (objectURL) URL.revokeObjectURL(objectURL); };
-  }, [visible,language,text,dark]);
+  }, [visible,language,text,dark,direction]);
   const code = !!error || source;
   const content = <>
     <div className="diagram-bar">

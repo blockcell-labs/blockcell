@@ -36,12 +36,13 @@ impl GatewayManager {
             .ok_or_else(|| "未找到该智能体的本地工作区，请检查配置并重启桌面端".into())
     }
 
-    pub fn ensure(&mut self) -> Result<serde_json::Value, String> {
+    pub fn ensure(&mut self, progress: impl Fn(&'static str)) -> Result<serde_json::Value, String> {
         if self.closed {
             return Err("桌面端正在退出".into());
         }
         if let Some(handle) = self.handle.as_mut() {
             if handle.running()? {
+                progress("health");
                 if !health_ok(handle.port) {
                     return Err("网关进程仍在运行，但暂时没有响应，请稍后重试".into());
                 }
@@ -49,7 +50,8 @@ impl GatewayManager {
             }
             self.handle.take();
         }
-        let handle = GatewayHandle::spawn()?;
+        progress("spawn");
+        let handle = GatewayHandle::spawn(progress)?;
         let connection = handle.connection();
         self.handle = Some(handle);
         Ok(connection)
@@ -69,7 +71,7 @@ pub struct GatewayHandle {
 }
 
 impl GatewayHandle {
-    pub fn spawn() -> Result<Self, String> {
+    fn spawn(progress: impl Fn(&'static str)) -> Result<Self, String> {
         let port = free_port().map_err(|e| format!("找不到可用端口: {e}"))?;
         let binary = resolve_binary()?;
 
@@ -87,22 +89,36 @@ impl GatewayHandle {
                 "--no-webui",
             ])
             .stdout(Stdio::null())
-            .stderr(Stdio::inherit());
+            .stderr(Stdio::piped());
         #[cfg(target_os = "macos")]
         command.arg("--desktop-project-stdin").stdin(Stdio::piped());
         #[cfg(not(target_os = "macos"))]
         command.stdin(Stdio::null());
-        let child = command
+        let mut child = command
             .spawn()
             .map_err(|e| format!("启动 {} 失败: {e}", binary.display()))?;
 
+        let stderr = child.stderr.take().ok_or("无法读取网关启动信息")?;
         let mut handle = Self {
             workspaces: Default::default(),
             child: Some(child),
             port,
             token: None,
         };
-        handle.wait_healthy(Duration::from_secs(12))?;
+        let (sender, reason) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("gateway-stderr".into())
+            .spawn(move || {
+                let _ = sender.send(forward_stderr(stderr, std::io::stderr()));
+            })
+            .map_err(|error| format!("无法读取网关启动信息: {error}"))?;
+        progress("health");
+        if let Err(message) = handle.wait_healthy(Duration::from_secs(12)) {
+            if let Ok(Some(cause)) = reason.recv_timeout(Duration::from_millis(100)) {
+                return Err(format!("{cause}：{message}"));
+            }
+            return Err(message);
+        }
         handle.workspaces = crate::workspace_files::local_roots().unwrap_or_default();
         handle.token = Some(
             read_api_token()
@@ -195,6 +211,31 @@ impl Drop for GatewayHandle {
         }
         let _ = child.kill();
         let _ = child.wait();
+    }
+}
+
+fn forward_stderr(mut input: impl Read, mut output: impl Write) -> Option<&'static str> {
+    let mut buffer = [0; 4096];
+    let mut tail = Vec::new();
+    loop {
+        match input.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => {
+                let _ = output.write_all(&buffer[..count]);
+                tail.extend_from_slice(&buffer[..count]);
+                tail.drain(..tail.len().saturating_sub(8192));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    let text = String::from_utf8_lossy(&tail).to_ascii_lowercase();
+    if text.contains("failed to load config") || text.contains("failed to parse config") {
+        Some("网关配置读取失败")
+    } else if text.contains("address already in use") || text.contains("端口已被占用") {
+        Some("网关端口已被占用")
+    } else {
+        None
     }
 }
 

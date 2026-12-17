@@ -11,6 +11,7 @@ import { WorkActivity } from './work-activity';
 import { ApprovalCard } from './approval-card';
 import { TeamActivity } from './team-activity';
 import { Delivery, TeamDelivery } from './delivery';
+import { ReviewFiles } from '../features/project/review/Review';
 function Recover({ messageId, tools }: { messageId: string; tools: ToolCall[] }) {
   const failed = tools.find((t) => t.status === 'fail');
   if (!failed) return (
@@ -92,10 +93,12 @@ export const MessageRow = memo(function MessageRow({ msg, compact, latest, proje
   const root = projectRoot && (msg.projectTurn === projectRoot || files.some(file => file.project)) ? projectRoot : undefined;
   const waiting = msg.approval && !msg.approval.resolution;
   const delegated = msg.tools?.some(tool => tool.taskId);
-  if (!msg.text.trim() && !msg.streaming && !msg.failed && !msg.stopped && !msg.incomplete && !waiting && !files.length && !delegated && !changed) return null;
+  if (!msg.reviewTurn && !msg.text.trim() && !msg.streaming && !msg.failed && !msg.stopped && !msg.incomplete && !waiting && !files.length && !delegated && !changed) return null;
   const active = msg.tools?.find(tool => tool.status === 'run');
+  const working = msg.streaming && !waiting;
+  const typing = working && !!msg.text.trim() && !active && !msg.activities?.length && !msg.drafts?.length;
   return (
-    <div className="msg ai">
+    <div className={`msg ai${typing ? ' streaming-text' : ''}`}>
       <div className="av">
         <Icon name="i-cell" />
       </div>
@@ -109,7 +112,7 @@ export const MessageRow = memo(function MessageRow({ msg, compact, latest, proje
 
         <div className="turn-activity">
           {delegated && <TeamActivity tools={msg.tools!} />}
-          {msg.streaming && (!msg.text.trim() || active || msg.activities?.length || !!msg.drafts?.length) && !waiting && <WorkActivity msg={msg} />}
+          {working && <WorkActivity msg={msg} />}
         </div>
         {msg.text.trim() ? <ArtifactLinks.Provider value={files.map(file => file.path)}>
           <Markdown text={msg.text} projectRoot={root} foldCode={!msg.streaming} compact={compact} />
@@ -133,6 +136,7 @@ export const MessageRow = memo(function MessageRow({ msg, compact, latest, proje
             </button>}
           </div>
         )}
+        {!msg.streaming && msg.reviewTurn && root && store.output.project && <ReviewFiles project={store.output.project} turn={msg.reviewTurn} />}
         <MessageActions msg={msg} latest={latest} />
       </div>
     </div>

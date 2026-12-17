@@ -81,6 +81,7 @@ fn resolve(root: &Path, relative: &str) -> Result<PathBuf, String> {
 #[serde(rename_all = "snake_case")]
 pub enum Operation {
     OpenDirectory,
+    OpenDocument,
     RevealFile,
     CopyPath,
 }
@@ -105,6 +106,7 @@ pub async fn workspace_file(
             .workspace(&agent)?;
         let target = resolve(&root, &path)?;
         match operation {
+            Operation::OpenDocument => return open_document(&target).map(|_| String::new()),
             Operation::CopyPath => return Ok(target.to_string_lossy().into_owned()),
             Operation::OpenDirectory if !target.is_dir() => return Err("目标不是文件夹".into()),
             Operation::RevealFile if !target.is_file() => return Err("目标不是普通文件".into()),
@@ -115,6 +117,30 @@ pub async fn workspace_file(
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+#[cfg(target_os = "macos")]
+fn document_allowed(target: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let extension = target.extension().and_then(|part| part.to_str()).unwrap_or_default().to_ascii_lowercase();
+    matches!(extension.as_str(), "pdf" | "docx" | "xlsx" | "pptx" | "txt" | "md" | "csv" | "png" | "jpg" | "jpeg" | "gif" | "webp" | "mp3" | "wav" | "mp4" | "mov")
+        && target.symlink_metadata().is_ok_and(|info| info.is_file() && info.permissions().mode() & 0o111 == 0)
+}
+
+pub(crate) fn open_document(target: &Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    if document_allowed(target) {
+        return std::process::Command::new("/usr/bin/open")
+            .arg(target)
+            .status()
+            .map_err(|error| error.to_string())?
+            .success()
+            .then_some(())
+            .ok_or_else(|| "未能用系统应用打开文件".into());
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = target;
+    Err("请使用内置预览查看此文件".into())
 }
 
 pub(crate) fn show(target: &Path, reveal: bool) -> Result<(), String> {

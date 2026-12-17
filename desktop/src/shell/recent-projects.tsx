@@ -1,4 +1,4 @@
-import { useContext, useEffect, useRef, useState } from 'react';
+import { useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import { Icon } from '../components/icons';
 import { Popup, type Point } from '../features/project/Workbench';
 import { navigateProject, recentAction, refreshProjects, type RecentAction, type RecentProject } from '../features/project/navigator';
@@ -22,8 +22,37 @@ export function projectMatches(item: RecentProject, query: string) {
   return [item.name, item.alias].some(value => value?.toLowerCase().includes(query));
 }
 
-export function RecentProjects({ items, groups, error }: {
+const expansionKey = 'sidebar.expandedProjects';
+
+const signals = { wait: '等待授权', run: '正在执行', failed: '执行失败', unread: '已完成，尚未查看' };
+
+function signalOf(session: SessionSummary) {
+  return session.state === 'done' ? session.notice : session.state;
+}
+
+export function SessionSignal({ session }: { session: SessionSummary }) {
+  const signal = signalOf(session);
+  if (!signal) return null;
+  return <span className={`st ${signal}`} role="img" aria-label={signals[signal]} data-tip={signals[signal]}>{signal === 'failed' ? '!' : null}</span>;
+}
+
+function readExpanded(): Set<string> {
+  try {
+    const ids = JSON.parse(localStorage.getItem(expansionKey) ?? '[]');
+    if (Array.isArray(ids)) return new Set(ids.filter(id => typeof id === 'string'));
+  } catch { return new Set(); }
+  return new Set();
+}
+
+function toggleId(previous: Set<string>, id: string) {
+  const next = new Set(previous);
+  if (!next.delete(id)) next.add(id);
+  return next;
+}
+
+export function RecentProjects({ items, groups, error, sessionRow }: {
   items: RecentProject[]; groups: Map<string, SessionSummary[]>; error?: string;
+  sessionRow: (session: SessionSummary, project: string) => ReactNode;
 }) {
   const app = useApp();
   const layout = useContext(SessionLayout);
@@ -31,20 +60,29 @@ export function RecentProjects({ items, groups, error }: {
   const query = app.pageQuery.trim().toLowerCase();
   const [collapsed, toggle] = useCollapsed('projects');
   const [more, showMore] = useState(false);
-  const [expanded, expand] = useState(current);
-  const [all, showAll] = useState(false);
+  const [expanded, expand] = useState(readExpanded);
+  const [foldedResults, foldResults] = useState(new Set<string>());
+  const [all, showAll] = useState(new Set<string>());
   const [menu, popup] = useState<{ item: RecentProject; point: Point }>();
   const [editing, edit] = useState<string>();
   const [paths, setPaths] = useState(new Map<string, string>());
   const list = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    if (layout?.open && current) { expand(current); showAll(false); }
-    if (!layout?.open) popup(undefined);
-  }, [current, layout?.open]);
+    if (current) expand(previous => previous.has(current) ? previous : new Set(previous).add(current));
+  }, [current, app.activeId]);
   useEffect(() => {
-    if (expanded && !query) list.current?.querySelector('[aria-expanded=true]')?.scrollIntoView({ block: 'nearest' });
-  }, [expanded, query, layout?.open]);
-  const matching = query ? items.filter(item => projectMatches(item, query)) : items;
+    try { localStorage.setItem(expansionKey, JSON.stringify([...expanded])); } catch { return; }
+  }, [expanded]);
+  useEffect(() => { foldResults(new Set()); }, [query]);
+  useEffect(() => {
+    if (!layout?.open) popup(undefined);
+  }, [layout?.open]);
+  useEffect(() => {
+    if (!current || query || !layout?.open) return;
+    const active = list.current?.querySelector('.project-threads [aria-current=true]') ?? list.current?.querySelector('.project-link.current');
+    active?.scrollIntoView({ block: 'nearest' });
+  }, [current, app.activeId, query, layout?.open, items]);
+  const matching = query ? items.filter(item => projectMatches(item, query) || groups.has(item.id)) : items;
   const visible = more || query ? matching : matching.slice(0, 5);
   if (!more && !query && current && !visible.some(item => item.id === current)) {
     const active = items.find(item => item.id === current);
@@ -58,7 +96,10 @@ export function RecentProjects({ items, groups, error }: {
     try {
       const path = await recentAction(id, operation, value);
       if (path) await copyText(path, '项目路径');
-      if (operation === 'remove') store.toast('已移除快捷入口，文件和会话均保留');
+      if (operation === 'remove') {
+        expand(previous => { const next = new Set(previous); next.delete(id); return next; });
+        store.toast('已移除快捷入口，文件和会话均保留');
+      }
     } catch (reason) { store.toast(String(reason)); }
   }
   function lookup(id: string) {
@@ -66,8 +107,12 @@ export function RecentProjects({ items, groups, error }: {
       if (path) setPaths(previous => new Map(previous).set(id, path));
     }).catch(() => undefined);
   }
-  function reveal(id: string, full = false) {
-    expand(id); showAll(full);
+  function reveal(id: string) {
+    store.setPageQuery('');
+    if (collapsed) toggle();
+    if (items.findIndex(item => item.id === id) >= 5) showMore(true);
+    expand(previous => new Set(previous).add(id));
+    showAll(previous => new Set(previous).add(id));
   }
   return <section className="recent-projects" aria-label="最近项目">
     <div className="list-label">
@@ -82,30 +127,33 @@ export function RecentProjects({ items, groups, error }: {
       {visible.map(item => {
         const name = item.alias || item.name;
         const sessions = groups.get(item.id) ?? [];
-        const status = sessions.some(session => session.state === 'wait') ? '待审批' : sessions.some(session => session.state === 'run') ? '运行中' : '';
         const selected = current === item.id;
-        const unfolded = expanded === item.id && !query;
+        const unfolded = query ? !foldedResults.has(item.id) : expanded.has(item.id);
+        const full = all.has(item.id);
+        const threads = full || query ? sessions : sessions.slice(0, 5);
+        const active = selected && sessions.find(session => session.id === app.activeId);
+        if (active && !threads.includes(active)) threads.splice(4, 1, active);
+        const hidden = !unfolded ? sessions : threads === sessions ? [] : sessions.filter(session => !threads.includes(session));
+        const status = hidden.find(session => session.state === 'wait') ?? hidden.find(session => session.notice === 'failed') ??
+          hidden.find(session => session.state === 'run') ?? hidden.find(session => session.notice === 'unread');
         return <div key={item.id}>
           <div className={`project-link${selected ? ' current' : ''}`} onContextMenu={event => {
             if (editing) return;
             event.preventDefault(); event.stopPropagation();
             popup({ item, point: { x: event.clientX, y: event.clientY } });
           }}>
-            <button aria-label={`展开项目 ${name}`} aria-expanded={unfolded} onClick={() => {
-              if (query) store.setPageQuery('');
-              if (unfolded) expand(undefined); else reveal(item.id);
-            }}><Icon name={unfolded ? 'i-chev-d' : 'i-chev-r'} /></button>
             {editing === item.id ? <input autoFocus aria-label="项目显示名称" maxLength={64} className="rename-input"
               defaultValue={name} onFocus={event => event.currentTarget.select()} onBlur={() => edit(undefined)}
               onKeyDown={event => {
                 if (event.nativeEvent.isComposing) return;
                 if (event.key === 'Enter') { void action(item.id, 'rename', event.currentTarget.value.trim()); edit(undefined); }
                 if (event.key === 'Escape') { event.preventDefault(); edit(undefined); }
-              }} /> : <button className="project-name" aria-current={selected || undefined} aria-label={`返回项目 ${name}`}
+              }} /> : <button className="project-name" aria-expanded={unfolded} aria-label={`${unfolded ? '收起' : '展开'}项目 ${name}`}
               onPointerEnter={() => lookup(item.id)} onFocus={() => lookup(item.id)} title={paths.get(item.id) || item.name}
-              onClick={() => void go(item.id)}>
-              <Icon name={selected ? 'i-folder-open' : 'i-folder'} /><span>{name}</span>
-              {item.pinned && <Icon name="i-pin" />}{status && <small className={status === '待审批' ? 'waiting' : ''}>{status}</small>}
+              onClick={() => (query ? foldResults : expand)(previous => toggleId(previous, item.id))}>
+              <Icon name={unfolded ? 'i-chev-d' : 'i-chev-r'} />
+              <Icon name={unfolded ? 'i-folder-open' : 'i-folder'} /><span>{name}</span>
+              {item.pinned && <Icon name="i-pin" />}{status && <SessionSignal session={status} />}
             </button>}
             <button className="project-shortcut" aria-label={`在 ${name} 新建会话`} data-tip="新建项目会话" onClick={() => void go(item.id, 'new')}><Icon name="i-plus" /></button>
             <button className="project-shortcut" aria-label={`管理项目 ${name}`} aria-haspopup="menu" data-tip="更多操作" onClick={event => {
@@ -114,18 +162,19 @@ export function RecentProjects({ items, groups, error }: {
             }}><Icon name="i-more" /></button>
           </div>
           {unfolded && <div className="project-threads">
-            {!sessions.length && <small>{app.loads.sessions.loading ? '正在读取会话…' : '暂无项目会话'}</small>}
-            {sessions.slice(0, all ? sessions.length : 3).map(session => <button key={session.id} title={session.title}
-              aria-current={session.id === app.activeId || undefined} onClick={() => void go(item.id, session.id)}>{session.title}</button>)}
-            {sessions.length > 3 && <button className="history-more" onClick={() => showAll(!all)}>{all ? '收起' : `查看全部 ${sessions.length} 个会话 ›`}</button>}
+            {!sessions.length && (app.loads.sessions.loading ? <small>正在读取会话…</small> :
+              <button className="history-more" onClick={() => void go(item.id, 'new')}>＋ 新建会话</button>)}
+            {threads.map(session => sessionRow(session, item.id))}
+            {!query && sessions.length > 5 && <button className="history-more" onClick={() => showAll(previous => toggleId(previous, item.id))}>{full ? '收起会话' : `查看更多会话 (${sessions.length}) ›`}</button>}
           </div>}
         </div>;
       })}
       {!query && items.length > 5 && <button className="history-more" onClick={() => showMore(!more)}>{more ? '收起项目' : `查看更多项目 (${items.length}) ›`}</button>}
     </div>}
     {menu && <Popup point={menu.point} close={() => popup(undefined)} items={[
+      ['打开项目', () => void go(menu.item.id)],
       ['新建项目会话', () => void go(menu.item.id, 'new')],
-      ['查看全部会话', () => { store.setPageQuery(''); reveal(menu.item.id, true); }],
+      ['查看全部会话', () => reveal(menu.item.id)],
       [menu.item.pinned ? '取消置顶' : '置顶项目', () => void action(menu.item.id, menu.item.pinned ? 'unpin' : 'pin')],
       ['修改显示名称', () => edit(menu.item.id)],
       ['在 Finder 中打开', () => void action(menu.item.id, 'reveal')],

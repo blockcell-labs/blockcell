@@ -413,6 +413,12 @@ impl AgentRuntime {
                                     }
                                     match chunk {
                                         StreamChunk::Activity => received_event = true,
+                                        StreamChunk::SummaryDelta { delta } => {
+                                            received_event = true;
+                                            if !emitted_text_delta {
+                                                activities.summary(&delta);
+                                            }
+                                        }
                                         StreamChunk::ToolPreview { index, name, delta } => {
                                             received_event = true;
                                             activities.update(

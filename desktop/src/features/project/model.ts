@@ -1,4 +1,5 @@
 import type { Location, Suggestion } from './assistant';
+import { ReviewState } from './review/model.ts';
 import type { SearchFilters, SearchKind, SearchResults } from './search';
 
 export interface ProjectInfo { id: string; name: string; trusted: boolean; temporaryTrust?: boolean; recentId?: string; watching?: boolean }
@@ -95,6 +96,7 @@ interface ProjectChat {
 }
 
 export class Project {
+  review = new ReviewState(this);
   revealChat?: () => void;
   private chats = new WeakMap<object, ProjectChat>();
   private chat: ProjectChat = { snippets: [] };
@@ -351,18 +353,18 @@ export class Project {
     const { invoke } = await import('@tauri-apps/api/core');
     return invoke<T>('project_action', { id: this.info.id, action, path, ...extra });
   }
-  async ticket(agent: string, chat: string) {
+  async ticket(agent: string, chat: string, turn: string) {
     if (!this.info.trusted) throw Error('只读项目不能执行任务');
     if (!this.running) throw Error('任务已取消');
     if (this.dirty || this.busy) throw Error('请先保存项目文件并等待操作完成');
     const { invoke } = await import('@tauri-apps/api/core');
-    return invoke<string>('project_ticket', { id: this.info.id, agent, chat });
+    return invoke<string>('project_ticket', { id: this.info.id, agent, chat, turn });
   }
   async synchronize() {
     const token = ++this.sync;
     this.treeVersion++;
     this.update();
-    const refreshed = this.refresh();
+    const refreshed = Promise.all([this.refresh(), this.review.load()]);
     await Promise.all(this.tabs.map(async tab => {
       if (tab.media || tab.saving) return;
       const original = tab.base;

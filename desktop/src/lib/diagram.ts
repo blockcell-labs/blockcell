@@ -1,13 +1,14 @@
-export function diagramSource(language: string, text: string) {
+export function diagramSource(language: string, text: string, direction = 'TD') {
   const source = text.trim();
   if (!source || source.length > 50000) throw Error('图表为空或超过 5 万字符');
   if (/^---|%%\s*\{|(?:^|[;\n])\s*(?:click|links?|href|callback)\s|<\/?(?:img|script|iframe|object|a|style|svg|image)\b|(?:javascript|data|https?|file):|url\s*\(/i.test(source)) {
     throw Error('图表包含不支持的配置或外部资源');
   }
   if (language === 'mermaid' || /^(?:graph|flowchart)\s/i.test(source)) return source;
-  if (!source.includes('=>')) return `flowchart TD\n${source}`;
+  const header = `flowchart ${direction}`;
+  if (!source.includes('=>')) return `${header}\n${source}`;
   const nodes = new Map<string,string>();
-  const output = ['flowchart TD'];
+  const output = [header];
   const links: string[] = [];
   for (const raw of source.split('\n')) {
     const line = raw.trim();

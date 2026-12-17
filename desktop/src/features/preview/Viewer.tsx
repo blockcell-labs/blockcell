@@ -35,6 +35,7 @@ export function Viewer({ file, files, agent, output = false, member, revealChat,
   const [width, setWidth] = useState('');
   const [interactive, setInteractive] = useState(output && (!project || project.info.trusted));
   const [source, showSource] = useState(false);
+  const [codeTools, setCodeTools] = useState<HTMLDivElement | null>(null);
   const [refresh, reload] = useState(0);
   const [offset, seek] = useState(0);
   const [encoding, setEncoding] = useState('');
@@ -60,6 +61,7 @@ export function Viewer({ file, files, agent, output = false, member, revealChat,
   const start = value?.start ?? 0;
   return <div className="preview-engine">
     <div className="output-actions">
+      {output && <div className="code-tools" ref={setCodeTools} />}
       {canSwitch && <><button aria-pressed={!source} onClick={() => showSource(false)}>{value.kind === 'markdown' ? '渲染' : '预览'}</button>
         <button aria-pressed={source} onClick={() => showSource(true)}>源码</button></>}
       {output && value?.kind === 'html' && !source && <Dropdown label="预览尺寸" value={width} choose={setWidth} items={[
@@ -67,12 +69,12 @@ export function Viewer({ file, files, agent, output = false, member, revealChat,
         { value: '768', label: '平板', detail: '768 px' }, { value: '390', label: '手机', detail: '390 px' },
       ]} />}
       {value?.kind === 'html' && !member && !output && <button aria-pressed={interactive} onClick={() => setInteractive(!interactive)}>{interactive ? '停止交互' : '启用交互'}</button>}
-      {!project && text !== undefined && value?.kind !== 'file' && (!canSwitch || source || !output || value?.kind === 'csv') && <Dropdown label="文本编码" value={encoding} choose={setEncoding} items={[
+      {!project && text !== undefined && value?.kind !== 'file' && (!canSwitch || source || !output || value?.kind === 'csv') && <Dropdown label="文本编码" icon={output ? 'i-globe' : undefined} value={encoding} choose={setEncoding} items={[
         { value: '', label: '自动编码' }, { value: 'utf-8', label: 'UTF-8' }, { value: 'gb18030', label: 'GB18030' },
         { value: 'big5', label: 'Big5' }, { value: 'utf-16le', label: 'UTF-16 LE' }, { value: 'utf-16be', label: 'UTF-16 BE' },
         { value: 'windows-1252', label: 'Windows-1252' },
       ]} />}
-      <span className="spacer" />
+      <div className="spacer" />
       <button data-tip="刷新预览" aria-label="刷新预览" onClick={refreshFile}><Icon name="i-refresh" /></button>
       {text !== undefined && (!output || source || !canSwitch) && <CopyButton text={text} label={output ? '复制源码' : '复制正文'} />}
       {project ? <button data-tip={folderLabel} aria-label={folderLabel} onClick={() => void pathAction(project, file.path, 'reveal')}><Icon name="i-folder" /></button>
@@ -94,7 +96,7 @@ export function Viewer({ file, files, agent, output = false, member, revealChat,
     {error ? <div className="insp-empty" role="alert">无法预览：{error} <button className="btn" onClick={refreshFile}>重试</button></div>
       : !value ? <div className="insp-empty" role="status">正在读取文件…</div> : <PreviewBoundary key={refresh}><Suspense fallback={<div className="insp-empty">加载查看器…</div>}>
         {value.kind === 'html' && <HtmlFrame content={value} name={file.name} width={width} hidden={source} interactive={interactive} onInteraction={setInteracted} revealChat={revealChat} />}
-        {source && canSwitch ? <Code text={text ?? ''} name={file.name} /> :
+        {source && canSwitch ? <Code text={text ?? ''} name={file.name} toolbar={codeTools} /> :
           value.kind === 'html' ? null : value.kind === 'markdown' ? <div className="output-content" ref={node => {
             if (node && restore.current !== undefined) {
               node.scrollTop = restore.current;
@@ -106,7 +108,7 @@ export function Viewer({ file, files, agent, output = false, member, revealChat,
           value.kind === 'archive' || value.kind === 'document' ? <Package location={location} documentMode={value.kind === 'document'} /> :
           value.bytes ? <Media content={value} name={file.name} /> : <>
             {value.kind === 'file' && <div className="pv-tools">暂不支持直接预览 · 仅显示前 512 字节</div>}
-            <Code text={text ?? ''} name={file.name} json={value.kind === 'json'} />
+            <Code text={text ?? ''} name={file.name} json={value.kind === 'json'} toolbar={codeTools} />
           </>}
       </Suspense></PreviewBoundary>}
     {output && <footer className="output-info"><span data-tip={file.path}>{file.name}</span>

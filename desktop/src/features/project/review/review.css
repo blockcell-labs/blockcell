@@ -1,0 +1,45 @@
+.review-dot { display: inline-block; flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--blue); }
+.review-files, .review-card { min-width: 0; font-size: 12px; color: var(--fg-2); }
+.review-files { padding: 6px 3px; border-bottom: 1px solid var(--line); margin-bottom: 6px; }
+.review-entry { display: flex; min-width: 0; align-items: center; }
+.review-entry small:is([data-status=updated],[data-status=unavailable]) { color: var(--amber); }
+.review-entry small:is([data-status=overlap],[data-status=missing],[data-status=unmerged]) { color: var(--red); }
+.review-entry small[data-status=rebased] { color: var(--blue); }
+.review-entry button:first-child { flex: 1; min-width: 0; }
+.review-entry button + button { flex: none; width: auto !important; color: var(--blue); }
+.review-card { margin: 10px 0; padding: 10px 12px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; }
+:is(.review-files,.review-card) summary { cursor: pointer; font-weight: 600; padding: 4px; }
+:is(.review-files,.review-card) small { font: 11px var(--mono); color: var(--fg-3); white-space: nowrap; }
+:is(.review-files,.review-card) details > div { max-height: 180px; overflow: auto; }
+:is(.review-files,.review-card) details button { display: flex; align-items: center; gap: 6px; padding: 5px 4px; width: 100%; }
+:is(.review-files,.review-card) details span { flex: 1; text-align: left; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; direction: rtl; unicode-bidi: plaintext; }
+:is(.review-files,.review-card) footer, .review-decisions { display: flex; align-items: center; gap: 4px; }
+:is(.review-files,.review-card) footer { flex-wrap: wrap; margin-top: 6px; }
+:is(.review-files,.review-card) .review-decisions { margin-left: auto; }
+.review-card button { padding: 5px 7px; color: var(--fg-2); border-radius: 6px; }
+.review-card button:hover { background: var(--panel-3); }
+.review-card button:disabled, .project-panel .review-decisions button:disabled { opacity: .48; cursor: default; }
+.review-result { display: block; color: var(--fg-3); margin: 8px 0; }
+.project-pane { container: review-pane / inline-size; }
+.project-content .project-tools.review-toolbar { min-width: 0; flex-wrap: wrap; overflow: visible; }
+.review-toolbar > span { min-width: 0; }
+.review-toolbar .review-decisions { margin-left: auto; }
+.review-widget { user-select: none; color: var(--fg-3); }
+.review-widget > div { position: sticky; left: var(--review-gutter, 0px); width: max-content; display: flex; align-items: center; gap: 6px; padding: 2px 4px; white-space: nowrap; font: 11px/1.5 var(--sans); }
+.review-widget small { font: inherit; font-variant-numeric: tabular-nums; }
+.project-panel .review-widget button { justify-content: center; height: 24px; min-width: 24px; gap: 4px; padding: 0 6px; font-size: 11px; }
+@container review-pane (width < 420px) {
+  .review-widget button span, .review-toolbar .review-stats { display: none; }
+}
+@container review-pane (width < 280px) {
+  .review-widget small, .review-toolbar .review-unit, .review-toolbar .review-decisions button span { display: none; }
+  .review-toolbar .review-decisions button:first-child::before { content: '✕'; }
+  .review-toolbar .review-decisions button:last-child::before { content: '✓'; }
+  .project-panel .review-toolbar button { justify-content: center; width: 24px; height: 24px; padding: 0; }
+}
+.review-widget pre { margin: 0; font: inherit; white-space: pre; max-height: 200px; overflow: auto; color: var(--fg-2); padding: 0 4px; border-left: 2px solid var(--red); background: color-mix(in srgb,var(--red) 12%,transparent); }
+.review-widget mark { color: inherit; background: color-mix(in srgb,var(--red) 24%,transparent); }
+.project-editor .cm-line.review-added { background: color-mix(in srgb,var(--green) 11%,transparent); box-shadow: inset 2px 0 var(--green); }
+.review-word { background: color-mix(in srgb,var(--green) 21%,transparent); }
+.review-decisions button:last-child, .project-panel .review-widget .review-accept { color: var(--green); background: color-mix(in srgb,var(--green) 10%,transparent); }
+.review-decisions button:first-child:hover, .project-panel .review-widget .review-reject:hover { color: var(--red); background: color-mix(in srgb,var(--red) 10%,transparent); }

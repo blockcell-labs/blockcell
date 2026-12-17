@@ -11,11 +11,17 @@ export function hasGatewayTarget(): boolean {
 
 type Target = { url: string; token: string };
 
-export async function resolveGatewayTarget(): Promise<Target> {
+export type BootStage = 'init' | 'check' | 'spawn' | 'health' | 'socket' | 'prepare';
+
+export async function resolveGatewayTarget(progress?: (stage: 'spawn' | 'health') => void): Promise<Target> {
   const native = isTauri();
-  const config = native
-    ? await (await import('@tauri-apps/api/core')).invoke<NonNullable<Window['__BLOCKCELL__']>>('ensure_gateway')
-    : window.__BLOCKCELL__;
+  let config = window.__BLOCKCELL__;
+  if (native) {
+    const { Channel, invoke } = await import('@tauri-apps/api/core');
+    config = await invoke<NonNullable<Window['__BLOCKCELL__']>>('ensure_gateway', {
+      progress: new Channel<'spawn' | 'health'>(progress),
+    });
+  }
   if (native || config !== undefined) {
     if (config?.error) throw new Error(config.error);
     if (!config?.wsUrl || !/^wss?:\/\//i.test(config.wsUrl)) throw new Error('网关地址不合法');
@@ -68,10 +74,13 @@ export async function probeGateway(
   const timer = window.setTimeout(abort, timeoutMs);
   try {
     const res = await fetch(health, { signal: controller.signal });
+    if (res.status === 401 || res.status === 403) throw new Error('网关鉴权失败');
     if (!res.ok) return { ok: false, health: null };
     const body = (await res.json().catch(() => null)) as GatewayHealth | null;
     return { ok: body?.status === 'ok', health: body };
-  } catch {
+  } catch (error) {
+    if (controller.signal.aborted) throw new Error('网关健康检查超时');
+    if (error instanceof Error && error.message === '网关鉴权失败') throw error;
     return { ok: false, health: null };
   } finally {
     signal.removeEventListener('abort', abort);
@@ -102,6 +111,7 @@ export class WsGateway implements Gateway {
   private retryTimer: number | null = null;
   /** 最近一次失败的可读原因，store 用它给出可操作提示 */
   lastError = '';
+  retrying = false;
 
   constructor(private target: Target, private readonly refresh: () => Promise<Target>) {}
 
@@ -138,6 +148,7 @@ export class WsGateway implements Gateway {
       if (socket !== this.socket) return;
       this.clearHandshake();
       this.lastError = '';
+      this.retrying = false;
       openedAt = Date.now();
       this.setState('ready');
     });
@@ -154,6 +165,7 @@ export class WsGateway implements Gateway {
       if (openedAt !== undefined && Date.now() - openedAt >= 10000) this.attempt = 0;
       // 4401 = token 不对。重连没有意义，直接停在错误态让人看到。
       if (ev.code === 4401) {
+        this.retrying = false;
         this.lastError = '鉴权失败（4401）：请检查网关令牌';
         this.setState('error');
         return;
@@ -166,6 +178,7 @@ export class WsGateway implements Gateway {
     if (this.closedByUser) return;
     const delays = [1600, 3200, 6400, 8000];
     const delay = delays[this.attempt++];
+    this.retrying = !!delay;
     this.lastError = delay ? `${reason}，将自动重连` : `${reason}，请手动重试`;
     this.setState('error');
     if (!delay) return;
@@ -288,6 +301,9 @@ function decodeEvent(data: Record<string, unknown>): GatewayEvent | null {
         approved: Array.isArray(data.approved) ? data.approved.filter(item => typeof item === 'string') : [] };
     case 'token':
       return { type: 'token', chatId, delta: str(data.delta) ?? str(data.content) ?? str(data.text) ?? '' };
+    case 'work_summary':
+      if (!str(data.agent_id)?.trim() || typeof data.summary !== 'string' || data.summary.length > 4096) return null;
+      return { type, chatId, summary: redact(data.summary.replace(/[\x00-\x09\x0b-\x1f\u202a-\u202e\u2066-\u2069]/g, '')).trim() };
     case 'message_done':
       if (data.background_delivery === true) return null;
       return { type: 'message_done', chatId, meta: str(data.meta), content: str(data.content) };

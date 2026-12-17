@@ -327,10 +327,17 @@ pub(crate) async fn apply(root: &Path, files: &[Value], batch: bool) -> Result<V
     for path in paths.into_values() {
         guards.push(LocalFilesystem.lock_for_write(path).await?);
     }
+    let tracked = changes
+        .iter()
+        .map(|change| (change.path.as_path(), change.after.as_deref()))
+        .collect::<Vec<_>>();
+    let pending = blockcell_tool_api::write_observer::begin(&tracked).await?;
     let root = root.to_owned();
     blockcell_core::blocking::spawn_blocking(move || {
         let _guards = guards;
-        commit(&root, &changes)
+        let result = commit(&root, &changes)?;
+        blockcell_tool_api::write_observer::finish(pending)?;
+        Ok(result)
     })
     .await
     .map_err(|error| Error::Tool(error.to_string()))?

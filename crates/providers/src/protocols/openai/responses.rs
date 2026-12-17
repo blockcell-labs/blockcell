@@ -610,15 +610,6 @@ impl OpenAIResponsesProvider {
                         thought_signature,
                     });
                 }
-                "reasoning" => {
-                    if let Some(summary) = item.get("summary").and_then(|v| v.as_array()) {
-                        for part in summary {
-                            if let Some(text) = part.get("text").and_then(|v| v.as_str()) {
-                                reasoning_parts.push(text.to_string());
-                            }
-                        }
-                    }
-                }
                 _ => {}
             }
         }
@@ -802,10 +793,10 @@ async fn responses_event(
         | "response.reasoning_summary_text.delta"
         | "response.reasoning_text.delta" => event["delta"].as_str().map(|delta| {
             let delta = delta.to_owned();
-            if event_type == "response.output_text.delta" {
-                StreamChunk::TextDelta { delta }
-            } else {
-                StreamChunk::ReasoningDelta { delta }
+            match event_type {
+                "response.output_text.delta" => StreamChunk::TextDelta { delta },
+                "response.reasoning_summary_text.delta" => StreamChunk::SummaryDelta { delta },
+                _ => StreamChunk::ReasoningDelta { delta },
             }
         }),
         "response.function_call_arguments.delta" if event["delta"].is_string() => {

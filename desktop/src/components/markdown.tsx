@@ -54,7 +54,8 @@ function LocalLink({ href, label }: { href: string; label?: string }) {
  * 不拼 HTML 字符串。
  */
 
-const FENCE = /^```([\w+#.-]*)\s*$/;
+const FENCE = /^ {0,3}(`{3,})[ \t]*([^`]*)$/;
+const FENCE_END = /^ {0,3}(`{3,})[ \t]*$/;
 const HEADING = /^(#{1,4})\s+(.*)$/;
 const UL = /^\s*[-*+]\s+(.*)$/;
 const OL = /^\s*(\d+)[.)]\s+(.*)$/;
@@ -120,10 +121,13 @@ function parseBlocks(src: string): Block[] {
 
     const fence = FENCE.exec(line);
     if (fence) {
-      const lang = fence[1] ?? '';
+      const width = fence[1].length;
+      const lang = fence[2].trim();
       const body: string[] = [];
       i += 1;
-      while (i < lines.length && !/^```\s*$/.test(lines[i])) {
+      while (i < lines.length) {
+        const end = FENCE_END.exec(lines[i]);
+        if (end && end[1].length >= width) break;
         body.push(lines[i]);
         i += 1;
       }
@@ -314,9 +318,9 @@ export function Markdown({ text, foldCode = false, passive = false, compact, pro
               </table>
             </div></div>;
           case 'code': {
-            const language = block.lang.toLowerCase().replace(/^flowchart\.js$/, 'flowchart');
-            if (block.closed && (language === 'mermaid' || language === 'flowchart')) {
-              return <Diagram key={key} language={language} text={block.text} passive={passive} />;
+            const flow = /^flowchart(?:\.js)?(?:\s+(TD|LR|BT|RL|TB))?$/i.exec(block.lang);
+            if (block.closed && (flow || block.lang.toLowerCase() === 'mermaid')) {
+              return <Diagram key={key} language={flow ? 'flowchart' : 'mermaid'} direction={flow?.[1]?.toUpperCase()} text={block.text} passive={passive} />;
             }
             const code = (
               <div className="md-code-block" key={key}>

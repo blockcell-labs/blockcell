@@ -16,6 +16,7 @@ pub(crate) struct Grant {
     id: String,
     agent: String,
     chat: String,
+    review: Option<blockcell_change_review::Scope>,
     dev: u64,
     ino: u64,
 }
@@ -86,9 +87,16 @@ pub(crate) async fn scope<F: Future>(grant: Grant, future: F) -> F::Output {
     let writer = Arc::clone(&grant);
     let observer: write_observer::Observer =
         Arc::new(move |path, text| writer.validate_write(path, text));
-    CURRENT
-        .scope(grant, write_observer::scope(observer, future))
-        .await
+    let task = write_observer::scope(observer, future);
+    if grant.review.is_some() {
+        let owner = grant.clone();
+        let tracker: write_observer::Tracker = Arc::new(move |files| owner.track(files));
+        CURRENT
+            .scope(grant, write_observer::tracked(tracker, task))
+            .await
+    } else {
+        CURRENT.scope(grant, task).await
+    }
 }
 
 pub(crate) fn active() -> bool {
@@ -282,7 +290,77 @@ impl Grant {
         Ok(relative)
     }
 
+    fn track(&self, files: &[(&Path, Option<&str>)]) -> Result<write_observer::Finish> {
+        use blockcell_change_review::{eligible, Baseline, Check, Entry, Journal};
+        let scope = self.review.as_ref().ok_or_else(denied)?;
+        if !self.valid_root()? {
+            return Err(denied());
+        }
+        let baseline = Baseline::read(&self.root)?;
+        let journal = Journal::open(&scope.directory)?;
+        let mut pending = Vec::new();
+        for &(path, after) in files {
+            let relative = self.relative(path)?.to_str().ok_or_else(denied)?;
+            if !eligible(relative) {
+                continue;
+            }
+            if baseline.unmerged(relative) {
+                return Err(Error::Validation(format!(
+                    "{relative} 存在 Git 合并冲突，请先处理"
+                )));
+            }
+            let prior = journal.get(relative)?;
+            let Some(after) = after else {
+                pending.push((relative.to_owned(), None));
+                continue;
+            };
+            let current = self.checked_text(path, after)?;
+            if current.as_deref() == Some(after) {
+                continue;
+            }
+            let before = if let Some(entry) = prior {
+                match baseline.check(&entry)? {
+                    Check::Pending if current.as_ref() == Some(&entry.after) => entry.before,
+                    Check::Committed if current.as_ref() == Some(&entry.after) => current,
+                    _ => {
+                        return Err(Error::Validation(format!(
+                            "{relative} 存在外部修改，请先审阅该文件"
+                        )))
+                    }
+                }
+            } else {
+                current
+            };
+            let next = if before.as_deref() == Some(after) {
+                None
+            } else {
+                Some(journal.prepare(&Entry {
+                    path: relative.into(),
+                    before,
+                    after: after.into(),
+                    turn: scope.turn.clone(),
+                    head: baseline.head.clone(),
+                    revision: uuid::Uuid::new_v4().to_string(),
+                })?)
+            };
+            pending.push((relative.to_owned(), next));
+        }
+        Ok(Box::new(move || {
+            for (path, entry) in pending {
+                match entry {
+                    Some(entry) => entry.publish()?,
+                    None => journal.remove(&path)?,
+                }
+            }
+            Ok(())
+        }))
+    }
+
     fn validate_write(&self, path: &Path, text: &str) -> Result<()> {
+        self.checked_text(path, text).map(|_| ())
+    }
+
+    fn checked_text(&self, path: &Path, text: &str) -> Result<Option<String>> {
         const LIMIT: usize = 1024 * 1024;
         if !self.valid_root()? {
             return Err(denied());
@@ -306,10 +384,10 @@ impl Grant {
                 if before.len() > LIMIT || before.contains('\0') {
                     return Err(denied());
                 }
+                Ok(Some(before))
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            _ => return Err(denied()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            _ => Err(denied()),
         }
-        Ok(())
     }
 }

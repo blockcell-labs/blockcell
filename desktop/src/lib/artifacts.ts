@@ -97,6 +97,8 @@ export function primaryArtifact(files: Artifact[]): Artifact | undefined {
 }
 
 export interface OutputState {
+  browsing?: 'landing' | 'list';
+  listOptions?: import('./output-list').ListOptions;
   runTarget?: string;
   tabs: string[];
   active?: string;
@@ -109,7 +111,9 @@ export interface OutputState {
   project?: import('../features/project/model').Project;
 }
 
-export function syncOutput(state: OutputState, files: Artifact[]) {
+export function syncOutput(state: OutputState, files: Artifact[], liveTurn?: string) {
+  const generated = state.browsing === 'landing' && liveTurn ? primaryArtifact(files.filter(file =>
+    file.turn === liveTurn && !file.draft && /\.html?$/i.test(file.name) && state.known.get(file.path) !== file.revision)) : undefined;
   const next = new Map(files.map(file => [file.path, file.revision]));
   const added = files.filter(file => !state.known.has(file.path));
   const updated = state.updated ??= new Set();
@@ -121,6 +125,15 @@ export function syncOutput(state: OutputState, files: Artifact[]) {
   state.tabs = state.tabs.filter(path => next.has(path));
   if (state.active && !next.has(state.active)) state.active = state.tabs[0];
   if (state.reading && !next.has(state.reading.path)) state.reading = undefined;
+  if (state.browsing) {
+    if (generated) {
+      state.browsing = undefined;
+      if (!state.tabs.includes(generated.path)) state.tabs.push(generated.path);
+      state.active = state.automatic = generated.path;
+      updated.delete(generated.path);
+    }
+    return;
+  }
   if (/\.html?$/i.test(state.active ?? '') && added.every(file => /\.(css|m?js)$/i.test(file.name))) return;
   const incoming = added.filter(file => file.draft).at(-1);
   if (incoming) {

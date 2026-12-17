@@ -2,6 +2,7 @@ import { useSyncExternalStore } from 'react';
 import { teamConfig, teamRequest, type TeamRequest } from './team';
 import { proposalText } from '../features/project/assistant';
 import { association, lastProjectChat } from '../features/project/sessions';
+import { resumeProject } from '../features/project/navigator';
 import type { Project } from '../features/project/model';
 import { MockGateway } from './mock-gateway';
 import { mergeTool } from './tool-events';
@@ -11,7 +12,7 @@ import { settleDrafts, syncOutput, updateDrafts, type Artifact, type OutputState
 import { isTauri } from './tauri';
 import { checkAttachments, uploadWorkspaceFile, validPath } from './attachments';
 import { WsGateway, hasGatewayTarget, probeGateway, resolveGatewayTarget } from './ws-gateway';
-import type { GatewayHealth } from './ws-gateway';
+import type { BootStage, GatewayHealth } from './ws-gateway';
 import { API, ApiError, apiReady, configureApi, resetApi } from './api';
 import type {
   ConfigDocument,
@@ -131,7 +132,8 @@ export interface AppState {
   tray: boolean;
   conn: ConnState;
   gatewayKind: 'ws' | 'mock';
-  /** 桌面壳把网关拉起来就失败了（不是"没配网关"）：非空时顶部显示错误条，绝不展示演示数据 */
+  bootStage: BootStage | null;
+  reconnecting: boolean;
   bootError: string;
   connectionError: string;
   threadError: string;
@@ -451,7 +453,7 @@ class Store {
   private readonly taskUpdates = new Map<string, Partial<TaskCard>>();
   private scope = 0;
   private restoring = true;
-  private resumeTarget?: { agent: string; session: string };
+  private resumeTarget?: { agent: string; session: string | null; chat?: string; project?: string | null };
   private readonly historyCache = new WeakSet<ChatMessage[]>();
   private toastTimer: number | null = null;
   private memoryTimer: number | null = null;
@@ -485,6 +487,7 @@ class Store {
     if (!this.sharedProject(output)) output.project.close();
     delete output.project;
     if (output.manual === 'project') output.manual = 'run';
+    if (output === this.output && this.state.live && !this.restoring) this.rememberSession();
   }
 
   private belongsToProject(session: SessionSummary, project: NonNullable<OutputState['project']>) {
@@ -548,7 +551,8 @@ class Store {
   syncArtifacts(files: Artifact[], entering: boolean): void {
     const output = this.output;
     if (!entering && files.length === output.known.size && files.every(file => output.known.get(file.path) === file.revision)) return;
-    syncOutput(output, files);
+    const last = this.state.messages[this.state.activeId]?.at(-1);
+    syncOutput(output, files, last?.streaming ? last.id : undefined);
     if (output.manual === 'closed') this.set({ inspector: false });
     else if (output.manual) this.set({ inspector: true, inspTab: output.manual });
     else if (files.length && this.state.live) this.set({ inspector: true, inspTab: 'out' });
@@ -556,10 +560,19 @@ class Store {
     else this.set({});
   }
 
+  browseArtifacts(mode: 'landing' | 'list' = 'list'): void {
+    const output = this.output;
+    output.active = output.automatic = undefined;
+    output.browsing = mode;
+    output.pinnedSelection = false;
+    this.setInspTab('out');
+  }
+
   openArtifact(path: string, follow = false): void {
     const output = this.output;
     if (!output.known.has(path)) return this.toast('文件已删除或不在当前会话中');
     if (!output.tabs.includes(path)) output.tabs.push(path);
+    output.browsing = undefined;
     output.active = path;
     output.automatic = follow ? path : undefined;
     output.pinnedSelection = !follow;
@@ -575,6 +588,7 @@ class Store {
     if (mode === 'one') output.tabs.splice(index, 1);
     else if (mode === 'right') output.tabs.splice(index + 1);
     else output.tabs = mode === 'others' ? [path] : [];
+    if (!output.tabs.length || output.browsing) return this.browseArtifacts();
     if (!output.active || !output.tabs.includes(output.active)) output.active = output.tabs[index] ?? output.tabs.at(-1);
     output.automatic = undefined;
     output.pinnedSelection = !!output.active;
@@ -612,6 +626,8 @@ class Store {
       tray: false,
       conn: mock.state,
       gatewayKind: mock.kind,
+      bootStage: null,
+      reconnecting: false,
       bootError: '',
       connectionError: '',
       threadError: '',
@@ -657,7 +673,7 @@ class Store {
 
     if (hasGatewayTarget()) {
       this.clearDemoData();
-      this.set({ gatewayKind: 'ws', conn: 'connecting', apiBase: '' });
+      this.set({ gatewayKind: 'ws', conn: 'connecting', apiBase: '', bootStage: 'init' });
       return;
     }
     this.wire(mock);
@@ -665,21 +681,29 @@ class Store {
   }
 
   private wire(gw: Gateway): void {
-    let connectedBefore = false;
+    let revision = 0;
     this.offEvent?.();
     this.offState?.();
     this.offState = gw.onState((conn) => {
+      const current = ++revision;
       if (conn !== 'ready') {
         this.cancelSessionRefresh();
         this.resetPermissions();
       }
-      this.set({ conn, connectionError: gw instanceof WsGateway ? gw.lastError : '' });
+      const reconnecting = gw instanceof WsGateway && gw.retrying;
+      const connectionError = gw instanceof WsGateway ? gw.lastError : '';
+      this.set({ conn, connectionError, reconnecting,
+        bootError: this.state.bootStage && conn === 'error' && !reconnecting ? connectionError : '' });
       if (conn === 'ready') {
-        if (connectedBefore) this.toast('已重新连接到网关');
-        connectedBefore = true;
-        void this.load('sessions');
-        void this.load('config');
+        if (this.state.bootStage) this.set({ bootStage: 'prepare' });
+        else this.toast('已重新连接到网关');
+        const initial = Promise.all([this.load('sessions'), this.load('config')]);
         void this.ensureLoaded(this.state.view);
+        void initial.then(() => {
+          if (!this.disposed && this.gateway === gw && current === revision && this.state.bootStage) {
+            this.set({ bootStage: null });
+          }
+        });
       }
       if (conn === 'error') {
         for (const run of this.runs.values()) this.failRun(run, '连接已断开，请重连后重试');
@@ -705,16 +729,23 @@ class Store {
     const { signal } = this.connection;
     this.resetPermissions();
     this.gateway.disconnect();
-    this.set({ conn: 'connecting', bootError: '', connectionError: '' });
+    this.set({ conn: 'connecting', bootError: '', connectionError: '', reconnecting: false,
+      bootStage: this.state.bootStage ? 'check' : null });
     const refresh = async () => {
-      const target = await resolveGatewayTarget();
+      if (this.state.bootStage) this.set({ bootStage: 'check' });
+      const target = await resolveGatewayTarget(stage => {
+        if (!signal.aborted && (this.state.bootStage === 'check' || this.state.bootStage === 'spawn')) {
+          this.set({ bootStage: stage });
+        }
+      });
       if (signal.aborted) throw new Error('连接已取消');
+      if (this.state.bootStage) this.set({ bootStage: 'health' });
       const probe = await probeGateway(target.url, signal);
       if (signal.aborted) throw new Error('连接已取消');
       if (!probe.ok) throw new Error('网关健康检查未通过，请确认服务已就绪。');
       const origin = new URL(target.url).origin.replace(/^ws/, 'http');
       configureApi(origin, target.token);
-      this.set({ health: probe.health, apiBase: origin, live: true });
+      this.set({ health: probe.health, apiBase: origin, live: true, bootStage: this.state.bootStage ? 'socket' : null });
       if (this.restoring) this.readResumeTarget();
       return target;
     };
@@ -728,7 +759,7 @@ class Store {
     } catch (error) {
       if (signal.aborted) return;
       const message = error instanceof Error ? error.message : String(error);
-      this.set({ conn: 'error', connectionError: message, bootError: this.state.live ? '' : message });
+      this.set({ conn: 'error', connectionError: message, bootError: this.state.bootStage ? message : '' });
     }
   }
 
@@ -1028,6 +1059,30 @@ class Store {
     return total;
   }
 
+  get activitySessions(): SessionSummary[] {
+    const { tasks, sessions, view, activeId, messages, approvals } = this.state;
+    return sessions.filter(session => {
+      if (session.notice) return true;
+      if (session.state !== 'run' || (view === 'chat' && session.id === activeId)) return false;
+      if (approvals && messages[session.id]?.some(msg => approvalsOf(msg).some(item => !item.resolution))) return false;
+      return !tasks.some(task => (task.state === 'run' || task.state === 'wait') && taskBelongsTo(task, session));
+    });
+  }
+
+  get activityCount(): number {
+    const { tasks } = this.state;
+    return this.totalApprovals + tasks.filter(task => task.unread || task.state === 'run' || task.state === 'wait').length +
+      this.activitySessions.length;
+  }
+
+  markActivityRead(taskId?: string): void {
+    const { tasks, sessions } = this.state;
+    this.set({
+      tasks: tasks.map(task => task.unread && (!taskId || task.id === taskId) ? { ...task, unread: false } : task),
+      sessions: taskId ? sessions : sessions.map(session => session.notice ? { ...session, notice: undefined } : session),
+    });
+  }
+
   get desktopActivity() {
     const tasks = this.state.tasks.filter(task => task.state === 'run' || task.state === 'wait').length;
     return { connected: this.state.conn === 'ready', approvals: this.totalApprovals,
@@ -1059,7 +1114,7 @@ class Store {
       await this.fetch(key, current);
       if (!current()) return;
       this.setLoad(key, { loading: false, error: null, at: Date.now() });
-      if (key === 'config' || key === 'sessions') this.restoreSession();
+      if (key === 'config' || key === 'sessions') await this.restoreSession();
     } catch (error) {
       if (current()) this.setLoad(key, { loading: false, error: messageOf(error) });
     }
@@ -1112,6 +1167,11 @@ class Store {
     const previous = new Map(this.state.tasks.map(task => [task.id, task]));
     const cards = rows.filter(row => (row.agent_id ?? 'default') === agent).map(row => {
       const task = toTaskCard(row);
+      const last = previous.get(task.id);
+      if (last && last.agent === agent && last.sessionId === task.sessionId &&
+          (task.state === 'done' || task.state === 'fail')) {
+        task.unread = last.unread || last.state === 'run' || last.state === 'wait';
+      }
       const prior = this.taskUpdates.get(runKey(task.sessionId ?? '', task.id)) ?? previous.get(task.id);
       if (!prior || prior.agent !== agent || prior.sessionId !== task.sessionId) return task;
       return { ...task, totalTokens: task.totalTokens ?? prior.totalTokens, totalTools: task.totalTools ?? prior.totalTools,
@@ -1225,7 +1285,7 @@ class Store {
       const hit = byChat.get(key);
       if (hit) {
         // 保留本地 id：消息表按它做键，换了键对话窗口会突然清空
-        merged.push({ ...hit, id: local.id, state: local.state });
+        merged.push({ ...hit, id: local.id, state: local.state, notice: local.notice });
         byChat.delete(key);
       } else if (!local.serverId || local.state !== 'done') {
         // 本地新建、还没落库的会话：留在列表顶部
@@ -1333,6 +1393,7 @@ class Store {
     if (this.state.view !== 'chat') return;
     this.output.manual = tab;
     this.set({ inspector: true, inspTab: tab });
+    if (this.state.live && !this.restoring) this.rememberSession();
   }
 
   setPalette(open: boolean): void {
@@ -1341,10 +1402,11 @@ class Store {
 
   setTray(open: boolean): void {
     this.set({ tray: open });
+    if (open && this.state.live && !this.state.loads.tasks.loading) void this.load('tasks');
   }
 
   toggleTray(): void {
-    this.set({ tray: !this.state.tray });
+    this.setTray(!this.state.tray);
   }
 
   /* ------- 确认框 ------- */
@@ -1372,7 +1434,9 @@ class Store {
   private readResumeTarget(): void {
     try {
       const saved = JSON.parse(window.localStorage.getItem(this.resumeKey) ?? 'null');
-      if (typeof saved?.agent === 'string' && typeof saved.session === 'string' && saved.agent && saved.session) {
+      if (typeof saved?.agent === 'string' && saved.agent &&
+          ((typeof saved.session === 'string' && saved.session) ||
+           (saved.session === null && typeof saved.project === 'string' && saved.project))) {
         this.resumeTarget = saved;
         return;
       }
@@ -1383,14 +1447,17 @@ class Store {
   private rememberSession(): void {
     const { activeId, agentId, sessions } = this.state;
     const current = sessions.find(item => item.id === activeId);
+    const project = isTauri() ? this.outputs.get(runKey(agentId, activeId))?.project?.info.recentId ?? null : undefined;
     try {
       if (current?.serverId && desktopSession(current) && current.agent === agentId) {
-        window.localStorage.setItem(this.resumeKey, JSON.stringify({ agent: agentId, session: current.serverId }));
+        window.localStorage.setItem(this.resumeKey, JSON.stringify({ agent: agentId, session: current.serverId, project }));
+      } else if (project && (activeId === 'new' || (current?.agent === agentId && current.chatId && !current.serverId))) {
+        window.localStorage.setItem(this.resumeKey, JSON.stringify({ agent: agentId, session: null, chat: current?.chatId, project }));
       } else window.localStorage.removeItem(this.resumeKey);
     } catch { return; }
   }
 
-  private restoreSession(): void {
+  private async restoreSession(): Promise<void> {
     const target = this.resumeTarget;
     if (!this.restoring || !target || !this.state.config || this.disposed) return;
     if (this.drafts.has(runKey(this.state.agentId, this.state.activeId)) || this.permissionChat ||
@@ -1401,11 +1468,23 @@ class Store {
     }
     if (this.state.agentId !== target.agent) return this.switchAgent(target.agent);
     if (!this.state.loads.sessions.at || this.state.loads.sessions.loading) return;
-    this.restoring = false;
-    const match = this.state.sessions.find(item => desktopSession(item) && item.serverId === target.session);
-    if (!match) return this.rememberSession();
-    this.set({ activeId: match.id, threadError: '', inspector: this.state.view === 'chat' && this.showInspector(match.id) });
-    void this.loadThread(match.id);
+    this.resumeTarget = undefined;
+    const match = this.state.sessions.find(item => desktopSession(item) && item.agent === target.agent &&
+      (target.session ? item.serverId === target.session : !!target.chat && item.chatId === target.chat));
+    try {
+      if (target.session && !match) return;
+      if (match) {
+        this.set({ activeId: match.id, threadError: '', inspector: this.state.view === 'chat' && this.showInspector(match.id) });
+        void this.loadThread(match.id);
+      }
+      const project = target.project === undefined && match ? this.projectId(match) : target.project;
+      if (isTauri() && typeof project === 'string' && project && this.state.view === 'chat') {
+        await resumeProject(project, () => this.restoring && !this.disposed);
+      }
+    } finally {
+      this.restoring = false;
+      if (!this.disposed) this.rememberSession();
+    }
   }
 
   newSession(inherit = true): void {
@@ -1458,6 +1537,17 @@ class Store {
     this.set({ view: 'chat', activeId: 'new', inspector: !!project, ...(project && { inspTab: 'project' as const }),
       tray: false, newSessionSeq: this.state.newSessionSeq + 1 });
     return true;
+  }
+
+  markActiveSessionRead(): void {
+    const { view, activeId, sessions } = this.state;
+    if (view !== 'chat' || window.document?.hidden) return;
+    const current = sessions.find(item => item.id === activeId);
+    if (!current) return;
+    const related = (task: TaskCard) => task.unread && taskBelongsTo(task, current);
+    if (!current.notice && !this.state.tasks.some(related)) return;
+    this.set({ sessions: sessions.map(item => item === current ? { ...item, notice: undefined } : item),
+      tasks: this.state.tasks.map(task => related(task) ? { ...task, unread: false } : task) });
   }
 
   selectSession(id: string): void {
@@ -1680,13 +1770,13 @@ class Store {
     const reply: ChatMessage = {
       id: uid('m'), role: 'assistant', text: '', time: clock(), meta: '正在规划…',
       streaming: true, startedAt: run.started, plan: [], tools: [],
-      ...(turn.project && { projectTurn: turn.project.root ?? 'unresolved' }),
+      ...(turn.project && { projectTurn: turn.project.root ?? 'unresolved', reviewTurn: crypto.randomUUID() }),
     };
     const previous = [...(messages[id] ?? [])];
     const last = previous.at(-1);
     if (last?.incomplete && last.stopped) previous[previous.length - 1] = { ...last, stopped: false };
     this.updateChat(agentId, {
-      sessions: sessions.map(item => item.id === id ? { ...item, state: 'run', preview: '正在执行…', updatedAt: Date.now() } : item),
+      sessions: sessions.map(item => item.id === id ? { ...item, state: 'run', notice: undefined, preview: '正在执行…', updatedAt: Date.now() } : item),
       messages: { ...messages, [id]: [...previous, user, reply] },
     });
     const { project, onReply, ...request } = turn;
@@ -1695,7 +1785,7 @@ class Store {
     project.running = true;
     project.update();
     const gateway = this.gateway;
-    void project.ticket(agentId, run.chatId).then(projectTicket => {
+    void project.ticket(agentId, run.chatId, reply.reviewTurn!).then(projectTicket => {
       if (this.runs.get(runKey(agentId, id)) !== run) return;
       if (!projectTicket || gateway !== this.gateway || !(gateway instanceof WsGateway) || !gateway.canSend) throw Error('项目授权失效，请重新连接网关');
       gateway.chat({ chatId: run.chatId, agentId, ...request, projectTicket });
@@ -2394,7 +2484,7 @@ class Store {
     this.switchAgent(id);
   }
 
-  private switchAgent(id: string): void {
+  private switchAgent(id: string): Promise<void> | undefined {
     if (id === this.state.agentId) return;
     this.cancelSessionRefresh();
     this.taskUpdates.clear();
@@ -2417,9 +2507,10 @@ class Store {
       dashboard: { cards: [], chart: [], recent: [] }, filters: {}, tray: false, palette: false,
     });
     this.toast(`已切到智能体 ${id}`);
-    void this.load('sessions');
+    const sessionsReady = this.load('sessions');
     if (next.activeId !== 'new' && !next.messages[next.activeId]) void this.loadThread(next.activeId);
     this.ensureLoaded(this.state.view);
+    return sessionsReady;
   }
 
   /* ------- Toast ------- */
@@ -2489,6 +2580,7 @@ class Store {
     let updated = fn(delta ? {
       ...target, text: target.text + delta, meta: target.meta === '正在规划…' ? '正在输出' : target.meta,
     } : target);
+    if (updated.workSummary && (!updated.streaming || updated.text.trim())) delete updated.workSummary;
     run.onReply?.(updated);
     if (!updated.streaming) run.onReply = undefined;
     const expired = updated.streaming ? 0 : approvalsOf(updated).filter(entry => !entry.resolution).length;
@@ -2528,7 +2620,7 @@ class Store {
     this.retainQueue(run);
     const { sessions } = this.chat(run.agentId);
     this.updateChat(run.agentId, {
-      sessions: sessions.map(item => item.id === run.id ? { ...item, state: 'done', preview: '发送失败' } : item),
+      sessions: sessions.map(item => item.id === run.id ? { ...item, state: 'done', notice: 'failed', preview: '发送失败' } : item),
     });
     if (this.state.agentId === run.agentId) this.toast(`网关错误：${message}`);
   }
@@ -2564,6 +2656,12 @@ class Store {
     const { agentId, id } = run;
     const chat = this.chat(agentId);
     switch (event.type) {
+      case 'work_summary': {
+        const last = chat.messages[id]?.at(-1);
+        if (!last?.streaming || last.text.trim() || run.delta?.trim() || last.workSummary === event.summary) return;
+        this.patchStreaming(run, msg => ({ ...msg, workSummary: event.summary || undefined }));
+        break;
+      }
       case 'token': {
         run.delta = (run.delta ?? '') + event.delta;
         if (run.frame !== undefined) break;
@@ -2593,6 +2691,7 @@ class Store {
         this.patchStreaming(run, (msg) => ({
           ...msg,
           tools: mergeTool(msg.tools ?? [], event.tool),
+          workSummary: undefined,
           lastToolAt: Date.now(),
           drafts: settleDrafts(msg, event.tool),
         }));
@@ -2662,9 +2761,11 @@ class Store {
         }
         this.runs.delete(runKey(agentId, id));
         const pending = this.chat(agentId).messages[id].some(msg => msg.approval && !msg.approval.resolution);
+        const viewing = this.state.agentId === agentId && this.state.activeId === id && this.state.view === 'chat' && !window.document?.hidden;
         this.updateChat(agentId, {
           sessions: chat.sessions.map(item => item.id === id ? {
             ...item, state: pending ? 'wait' : 'done', preview: pending ? '等你处理审批' : '已完成', time: '刚刚',
+            notice: viewing || pending ? undefined : 'unread',
           } : item),
         });
         if (this.state.live && agentId === this.state.agentId && this.sessionTimer === null) {

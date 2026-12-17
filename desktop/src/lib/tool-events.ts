@@ -1,4 +1,5 @@
 import type { CodeLocation, PlanStep, ToolCall } from './types';
+import { workInput, workResult } from './work-log.ts';
 
 type Fields = Record<string, unknown>;
 const fields = (value: unknown): Fields => value && typeof value === 'object' && !Array.isArray(value) ? value as Fields : {};
@@ -121,6 +122,7 @@ export function decodeTool(data: Fields): ToolCall | null {
   if (data.type === 'tool_call_start') {
     const params = fields(data.params);
     return { id, callId, name, status: 'run', args: name === 'update_plan' ? '' : display(params, 240), summary: '执行中', body: '',
+      work: workInput(name, params, commandTools.has(name)),
       ...(commandTools.has(name) && {checkKind:checkKind(params)}),
       ...(name === 'write_file' && typeof params.content === 'string' && !params.files && {
         createdLines: params.content ? params.content.replace(/\n$/, '').split('\n').length : 0,
@@ -145,6 +147,7 @@ export function decodeTool(data: Fields): ToolCall | null {
     : status === 'rejected' ? '未执行' : '执行失败';
   const plan = name === 'update_plan' && status === 'ok' ? planSteps(result.steps) : undefined;
   return { id, callId, name, status, changes: files, locations, plan, args: '', summary, body: name === 'update_plan' ? '' : display(data.result, 4096),
+    work: workResult(name, result),
     ...(commandTools.has(name) && result.running !== true && !result.timed_out && typeof result.exit_code === 'number' && {exitCode:result.exit_code}),
     ...(name === 'agent' && (status === 'ok' || status === 'unknown') && typeof result.task_id === 'string' && {taskId:result.task_id}),
     duration: typeof elapsed === 'number' && elapsed >= 0 ? (elapsed < 1000 ? `${elapsed} ms` : `${(elapsed / 1000).toFixed(2)} s`) : undefined };
@@ -158,7 +161,8 @@ export function mergeTool(previous: ToolCall[], tool: ToolCall): ToolCall[] {
   const start = tool.status === 'run' ? tool : current;
   const end = tool.status === 'run' ? current : tool;
   const updated = [...previous];
-  updated[index] = { ...end, args: start.args, environment: start.environment, checkKind: start.checkKind };
+  updated[index] = { ...end, args: start.args, environment: start.environment, checkKind: start.checkKind,
+    work: { ...start.work, ...end.work } };
   if (end.changes?.length === 1 && end.changes[0].action === '新增') updated[index].createdLines = start.createdLines;
   return updated;
 }

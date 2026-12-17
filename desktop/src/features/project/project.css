@@ -159,24 +159,6 @@
 .project-editor .cm-activeLineGutter, .project-editor .cm-activeLine { background: var(--panel-2); }
 .project-editor .cm-cursor { border-color: var(--fg); }
 .project-editor .cm-editor.cm-focused { outline: none; }
-.project-editor .syntax-keyword { color: #d3a6ff; font-weight: 550; }
-.project-editor .syntax-string { color: #a4d990; }
-.project-editor .syntax-number { color: #ffb68a; }
-.project-editor .syntax-type { color: #5edbcb; }
-.project-editor .syntax-name { color: #9bd5ff; }
-.project-editor .syntax-function { color: #f5d892; }
-.project-editor .syntax-operator { color: #92aeff; }
-.project-editor .syntax-punctuation { color: #bbbfda; }
-.project-editor .syntax-comment { color: var(--fg-3); font-style: italic; }
-.project-editor .syntax-invalid { color: var(--red); }
-[data-theme="light"] .project-editor .syntax-keyword { color: #8230ac; }
-[data-theme="light"] .project-editor .syntax-string { color: #287133; }
-[data-theme="light"] .project-editor .syntax-number { color: #b8480e; }
-[data-theme="light"] .project-editor .syntax-type { color: #00756c; }
-[data-theme="light"] .project-editor .syntax-name { color: #0c5596; }
-[data-theme="light"] .project-editor .syntax-function { color: #805309; }
-[data-theme="light"] .project-editor .syntax-operator { color: #4545a5; }
-[data-theme="light"] .project-editor .syntax-punctuation { color: #565d74; }
 .project-editor .cm-editor .cm-selectionBackground, .project-editor .cm-editor.cm-focused .cm-selectionBackground { background: color-mix(in srgb, var(--blue) 25%, var(--bg-2)); }
 .project-editor .cm-selectionMatch { background: color-mix(in srgb, var(--blue) 16%, transparent); }
 .project-panel .project-dropdown { background: var(--panel-2); border: 1px solid var(--line-2); padding: 3px 7px; gap: 5px; flex: none; }

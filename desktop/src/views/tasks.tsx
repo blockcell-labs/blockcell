@@ -1,6 +1,5 @@
 import { ActionMenu, PageActions, RefreshAction } from '../components/page-actions';
 import { useEffect, useMemo, useState } from 'react';
-import { Icon } from '../components/icons';
 import { Busy, Empty, LoadError, Modal, Skeleton } from '../components/ui';
 import { store, useApp } from '../lib/store';
 import { copyText } from '../lib/clipboard';
@@ -54,9 +53,6 @@ export function TasksView() {
         <PageActions>
           {load.loading && app.tasks.length > 0 && <Busy label="刷新中" />}
           <RefreshAction loading={load.loading} refresh={() => store.refresh('tasks')} />
-          <button className="btn primary" onClick={() => store.newSession()}>
-            <Icon name="i-plus" style={{ width: 12, height: 12, verticalAlign: -2 }} /> 新建任务
-          </button>
           <ActionMenu label="任务操作">
             <button role="menuitem" disabled={!app.tasks.some(task => task.state === 'run' || task.state === 'wait')}
               onClick={() => void store.stopLoadedTasks(false)}>停止列表中的全部任务</button>
@@ -119,7 +115,7 @@ export function TasksView() {
                       {stopping ? '停止中…' : '停止'}
                     </button>
                   )}
-                  <button className="btn" onClick={() => setDetail(task.id)}>
+                  <button className="btn" onClick={() => { store.markActivityRead(task.id); setDetail(task.id); }}>
                     详情
                   </button>
                   {task.sessionId && (
@@ -149,15 +145,8 @@ export function TasksView() {
           title={app.tasks.length === 0 ? '还没有任务' : '这个筛选下没有任务'}
           hint={
             app.tasks.length === 0
-              ? '在会话里发一条指令就会生成任务记录；长任务可以挂到定时任务上。'
+              ? '智能体执行的后台任务会显示在这里。'
               : '换个筛选条件看看。'
-          }
-          action={
-            app.tasks.length === 0 ? (
-              <button className="btn primary" onClick={() => store.newSession()}>
-                开始一个任务
-              </button>
-            ) : undefined
           }
         />
       )}
@@ -167,7 +156,7 @@ export function TasksView() {
   );
 }
 
-function TaskDetail({ task, onClose }: { task: TaskCard; onClose: () => void }) {
+export function TaskDetail({ task, onClose }: { task: TaskCard; onClose: () => void }) {
   return (
     <Modal
       title={task.title}

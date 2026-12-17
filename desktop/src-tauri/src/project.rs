@@ -1,6 +1,7 @@
 mod git;
 mod files;
 mod recent;
+mod review;
 mod runner;
 mod search;
 use rustix::fs::{openat, renameat, unlinkat, AtFlags, Dir, FileType, Mode, OFlags};
@@ -31,6 +32,8 @@ struct Project {
     handle: File,
     trusted: bool,
     trust_history: Option<PathBuf>,
+    review_dir: Option<PathBuf>,
+    review_undo: Mutex<Vec<review::Undo>>,
     watcher: Option<notify::RecommendedWatcher>,
     revision: Arc<std::sync::atomic::AtomicU64>,
     runners: [Arc<Mutex<runner::Console>>; 4],
@@ -66,6 +69,8 @@ impl Project {
             handle,
             trusted,
             trust_history: None,
+            review_dir: None,
+            review_undo: Default::default(),
             watcher: None,
             revision: Arc::default(),
             runners: Default::default(),
@@ -253,11 +258,13 @@ fn recent_path(window: &tauri::WebviewWindow) -> Result<PathBuf> {
 pub(super) async fn choose_project(
     window: tauri::WebviewWindow,
     recent_id: Option<String>,
+    resume: Option<bool>,
 ) -> Result<Value> {
     if window.label() != "main" {
         return Err("仅主窗口可选择项目".into());
     }
     let history = recent_path(&window)?;
+    let restoring = resume == Some(true) && recent_id.is_some();
     let root = if let Some(id) = recent_id {
         recent::resolve(&history, &id)?
     } else if let Some(selection) = rfd::AsyncFileDialog::new()
@@ -272,7 +279,7 @@ pub(super) async fn choose_project(
     let mut project = Project::open(&root, false)?;
     project.trusted = recent::trusted(&history, &project);
     let mut temporary_trust = false;
-    if !project.trusted {
+    if !project.trusted && !restoring {
         let choice = rfd::AsyncMessageDialog::new().set_title("信任此项目？")
         .set_description(format!("{}\n只读模式限制编辑器和 AI，手动打开的终端仍能以你的系统权限读写文件。信任后，此目录将成为当前对话的工作目录。AI 可读写文件、运行命令，读取的内容可能发送给模型供应商。仍遵循会话审批，Shell 并非仅限此目录，Git 可能执行仓库配置的程序。本机会记住此目录。", project.root.display()))
         .set_buttons(rfd::MessageButtons::YesNoCancelCustom("只读打开".into(), "信任并编辑".into(), "取消".into())).show().await;
@@ -287,6 +294,11 @@ pub(super) async fn choose_project(
     }
     let id = Uuid::new_v4().to_string();
     let recent_id = recent::remember(&history, &project.root).ok();
+    if project.trusted {
+        let meta = project.handle.metadata().map_err(error)?;
+        let identity = format!("{}:{}:{}", project.root.display(), meta.dev(), meta.ino());
+        project.review_dir = Some(history.with_file_name("change-review").join(blockcell_change_review::key(&identity)));
+    }
     if project.trusted && !temporary_trust {
         project.trust_history = Some(history);
     }
@@ -305,6 +317,7 @@ pub(super) async fn project_ticket(
     id: String,
     agent: String,
     chat: String,
+    turn: String,
 ) -> Result<String> {
     use tauri::Manager;
     if window.label() != "main"
@@ -312,6 +325,7 @@ pub(super) async fn project_ticket(
         || chat.is_empty()
         || chat.len() > 1024
         || agent.len() > 256
+        || turn.is_empty() || turn.len() > 128
     {
         return Err("无效项目会话".into());
     }
@@ -330,9 +344,13 @@ pub(super) async fn project_ticket(
         return Err("项目目录已变化，请重新打开".into());
     }
     let token = Uuid::new_v4().to_string();
-    let grant = json!({"token":token,"id":id,"agent":agent,"chat":chat,"root":project.root,"dev":current.dev(),"ino":current.ino()});
     let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let review = blockcell_change_review::Scope {
+            directory: project.review_dir.clone().ok_or("无法定位审阅目录")?,
+            turn,
+        };
+        let grant = json!({"token":token,"id":id,"agent":agent,"chat":chat,"root":project.root,"dev":current.dev(),"ino":current.ino(),"review":review});
         let state = app.state::<crate::DesktopState>();
         let mut gateway = state.gateway.lock().map_err(error)?;
         gateway.grant_project(grant)?;
@@ -383,7 +401,10 @@ pub(super) async fn project_action(
         project.search_request.store(options.request, std::sync::atomic::Ordering::Relaxed);
     }
     tauri::async_runtime::spawn_blocking(move || match action.as_str() {
+        "review_list" | "review_decide" | "review_undo" => project.review(&action, text.as_deref()),
         "location" => Ok(json!(project.location(&path)?)),
+        "open_document" => crate::workspace_files::open_document(&project.location(&path)?)
+            .map(|_| Value::Null),
         "reveal" => crate::workspace_files::show(&project.location(&path)?, !path.is_empty())
             .map(|_| Value::Null),
         "shell" => project.shell(slot.ok_or("缺少终端编号")?).map(|_| Value::Null),

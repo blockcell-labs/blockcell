@@ -4,6 +4,8 @@ import { store } from '../../lib/store';
 import { gitBadge, isConflict, reference, type Entry, type Project } from './model';
 import type { Compare } from './git/controller';
 import { FileIcon, Popup, pathAction, type Point } from './Workbench';
+import { ReviewFiles } from './review/Review';
+import { stats } from './review/model';
 
 type Props = { project: Project; open: (path: string) => void };
 
@@ -200,6 +202,7 @@ export function Files({ project, open, compare, split }: Props & { compare: Comp
         <button disabled={project.busy || project.running || !name.trim()}>确定</button><button type="button" onClick={() => edit(undefined)}>取消</button>
       </form>}
     </div>
+    <ReviewFiles project={project} />
     <Tree project={project} drag={drag} path="" open={open} version={project.treeVersion} menu={(item, point) => { choose(item); edit(undefined); popup(point); }} />
     <Shortcuts project={project} open={open} />
   </>;
@@ -225,6 +228,8 @@ function Tree({ project, path, open, version, menu, drag }: Props & { path: stri
     const file = path ? `${path}/${name}` : name;
     const expanded = project.expanded.has(file);
     const code = project.codes.get(file);
+    const review = project.review.files.get(file);
+    const pending = review || (folder && !expanded && [...project.review.files.keys()].some(path => path.startsWith(`${file}/`)));
     const badge = folder ? project.folderBadges.get(file) : code && gitBadge(code);
     const hint = !badge ? undefined : folder
       ? (badge === '!' ? '目录内存在合并冲突' : '目录内有未提交的变更')
@@ -238,6 +243,7 @@ function Tree({ project, path, open, version, menu, drag }: Props & { path: stri
       }}>
         {folder ? <Icon name={expanded ? 'i-chev-d' : 'i-folder'} /> : <FileIcon path={name} />}
         <span data-status={folder ? undefined : badge} title={hint && `${file} · ${hint}`}>{name}</span>
+        {pending && <i className="review-dot" title={review?.conflict || (review ? `AI 修改 ${review.blocks.length} 处 · ${stats([review])}` : '目录内有 AI 修改待审阅')} />}
         {badge && <em data-status={badge} title={hint} aria-label={hint}>{folder ? '●' : badge}</em>}
       </button>
       <button aria-label={`操作 ${file}`} onClick={event => { const rect = event.currentTarget.getBoundingClientRect(); menu({ path: file, folder }, {x:rect.left,y:rect.bottom}); }}>•••</button></div>

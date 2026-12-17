@@ -44,7 +44,7 @@ export async function recentAction(id: string, action: RecentAction, value?: str
 
 type Destination = { navigate: true; session?: string } | { navigate: false; previous?: Project; tab: 'project' | 'out' };
 
-async function open(recentId: string | undefined, destination: Destination) {
+async function open(recentId: string | undefined, destination: Destination, resuming?: () => boolean) {
   if (opening) return false;
   const origin = store.output;
   const previous = origin.project;
@@ -60,9 +60,10 @@ async function open(recentId: string | undefined, destination: Destination) {
     let project = recentId ? store.openWorkspace(recentId, target) : undefined;
     if (!project) {
       const { invoke } = await import('@tauri-apps/api/core');
-      const info = await invoke<ProjectInfo | null>('choose_project', { recentId });
+      const info = await invoke<ProjectInfo | null>('choose_project', { recentId, resume: !!resuming });
       if (!info) return false;
       created = new Project(info);
+      if (resuming && !resuming()) return false;
       const loaded = info.recentId && store.openWorkspace(info.recentId, target);
       project = loaded && loaded.info.trusted === info.trusted ? loaded : created;
       void refreshProjects();
@@ -71,6 +72,7 @@ async function open(recentId: string | undefined, destination: Destination) {
     if (!location || (project.root && location !== project.root)) throw Error('项目目录已变化，请重新选择');
     project.root = location;
     const current = store.getSnapshot();
+    if (resuming && !resuming()) return false;
     if (origin !== store.output || previous !== origin.project || current.view !== 'chat' || current.agentId !== agentId || current.activeId !== activeId) return false;
     if (destination.navigate) {
       if (!store.enterProject(project, destination.session)) return false;
@@ -86,17 +88,23 @@ async function open(recentId: string | undefined, destination: Destination) {
     else if (recentId) void recentAction(recentId, 'touch').catch(() => refreshProjects());
     if (project.info.temporaryTrust && fresh) store.toast('未能保存目录信任，本次仍可编辑，下次打开将重新询问');
     void project.refresh();
+    void project.review.load();
     if (fresh) void project.restoreLayout().then(missing => {
       if (missing && store.output.project === project) store.toast(`跳过 ${missing} 个不可读取的文件`);
     });
     return true;
   } catch (reason) {
+    if (resuming && !resuming()) return false;
     store.toast(recentId ? `无法返回项目，请重新选择目录或移除记录：${String(reason)}` : String(reason));
     return false;
   } finally {
     created?.close();
     opening = false;
   }
+}
+
+export function resumeProject(recentId: string, current: () => boolean) {
+  return open(recentId, { navigate: false, tab: 'project' }, current);
 }
 
 export function navigateProject(recentId?: string, session?: string) {
