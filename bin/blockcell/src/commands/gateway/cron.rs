@@ -1,4 +1,56 @@
 use super::*;
+use blockcell_core::cron::{inbox, ExecutionPolicy};
+
+#[derive(Deserialize)]
+pub(super) struct InboxQuery {
+    agent: Option<String>,
+    revision: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct ReadReminders {
+    ids: Vec<String>,
+}
+
+pub(super) async fn handle_cron_inbox(
+    State(state): State<GatewayState>,
+    Query(query): Query<InboxQuery>,
+) -> impl IntoResponse {
+    cron_inbox(&state, query, None).await
+}
+
+pub(super) async fn handle_cron_read(
+    State(state): State<GatewayState>,
+    Query(query): Query<InboxQuery>,
+    Json(body): Json<ReadReminders>,
+) -> impl IntoResponse {
+    cron_inbox(&state, query, Some(body.ids)).await
+}
+
+async fn cron_inbox(
+    state: &GatewayState,
+    query: InboxQuery,
+    ids: Option<Vec<String>>,
+) -> Json<serde_json::Value> {
+    let agent = match resolve_requested_agent_id(&state.config, query.agent.as_deref()) {
+        Ok(id) => id,
+        Err(error) => return Json(serde_json::json!({"error":error})),
+    };
+    let paths = state.paths.for_agent(&agent);
+    let result = blockcell_core::blocking::spawn_blocking(move || match ids {
+        Some(ids) => inbox::mark_read(&paths, &ids),
+        None => inbox::read(&paths),
+    })
+    .await;
+    match result {
+        Ok(Ok(data)) if query.revision.as_ref() == Some(&data.revision) => {
+            Json(serde_json::json!({"unchanged":true}))
+        }
+        Ok(Ok(data)) => Json(serde_json::json!(data)),
+        Ok(Err(error)) => Json(serde_json::json!({"error":error.to_string()})),
+        Err(error) => Json(serde_json::json!({"error":error.to_string()})),
+    }
+}
 // ---------------------------------------------------------------------------
 // P1: Cron management endpoints
 // ---------------------------------------------------------------------------
@@ -16,9 +68,41 @@ pub(super) async fn handle_cron_list(
         return Json(serde_json::json!({"error": error.to_string()}));
     }
     let jobs = cron_service.list_jobs().await;
+    let (mut runs, history_error) = match cron_service.history().await {
+        Ok(runs) => (runs, None),
+        Err(error) => (Vec::new(), Some(error.to_string())),
+    };
+    let with_output: std::collections::HashSet<_> = runs
+        .iter_mut()
+        .filter_map(|run| run.output.take().map(|_| run.id.clone()))
+        .collect();
     let jobs_json: Vec<serde_json::Value> = jobs
         .iter()
-        .map(|j| serde_json::to_value(j).unwrap_or_default())
+        .map(|job| {
+            let mut value = serde_json::json!(job);
+            let active = cron_service.active_run(&job.id);
+            value["running"] = active.is_some().into();
+            if let Some((id, started, cancelling)) = active {
+                value["activeRunId"] = id.into();
+                value["startedAtMs"] = started.into();
+                value["cancelling"] = cancelling.into();
+            }
+            value["requiresReview"] = CronService::requires_review(job).into();
+            value["runs"] = serde_json::json!(runs
+                .iter()
+                .filter(|run| run.job_id == job.id)
+                .take(10)
+                .map(|run| {
+                    let mut row = serde_json::json!(run);
+                    row["hasOutput"] = with_output.contains(&run.id).into();
+                    row
+                })
+                .collect::<Vec<_>>());
+            if let Some(error) = &history_error {
+                value["historyError"] = error.clone().into();
+            }
+            value
+        })
         .collect();
 
     let count = jobs_json.len();
@@ -28,8 +112,34 @@ pub(super) async fn handle_cron_list(
     }))
 }
 
+pub(super) async fn handle_cron_output(
+    State(state): State<GatewayState>,
+    AxumPath((job_id, run_id)): AxumPath<(String, String)>,
+    Query(query): Query<AgentScopedQuery>,
+) -> impl IntoResponse {
+    let (_, service) = match cron_service_for_agent(&state, query.agent.as_deref()) {
+        Ok(value) => value,
+        Err(error) => return Json(serde_json::json!({"error":error})),
+    };
+    let runs = match service.history().await {
+        Ok(runs) => runs,
+        Err(error) => return Json(serde_json::json!({"error":error.to_string()})),
+    };
+    match runs
+        .into_iter()
+        .find(|run| run.job_id == job_id && run.id == run_id)
+        .and_then(|run| run.output)
+    {
+        Some(output) => Json(serde_json::json!({"output":output})),
+        None => Json(serde_json::json!({"error":"执行结果不存在或已过期"})),
+    }
+}
+
 #[derive(Deserialize)]
 pub(super) struct CronCreateRequest {
+    #[serde(default)]
+    policy: ExecutionPolicy,
+    kind: Option<String>,
     name: String,
     message: String,
     #[serde(flatten)]
@@ -49,111 +159,36 @@ pub(super) struct CronCreateRequest {
 }
 
 #[derive(Deserialize)]
-pub(super) struct CronUpdateRequest {
-    enabled: bool,
+#[serde(untagged, deny_unknown_fields)]
+pub(super) enum CronUpdateRequest {
+    Cancel {
+        cancel_run_id: String,
+    },
+    Retry {
+        retry_at_ms: i64,
+    },
+    Toggle {
+        enabled: bool,
+    },
+    Edit {
+        expected_updated_at_ms: i64,
+        name: String,
+        message: String,
+        schedule: Option<blockcell_core::cron::ScheduleInput>,
+        policy: Option<ExecutionPolicy>,
+    },
 }
 
-fn resolve_cron_skill_payload_kind(paths: &Paths, skill_name: Option<&str>) -> &'static str {
-    let Some(skill_name) = skill_name else {
-        return "reminder";
-    };
-
-    let user_dir = paths.skills_dir().join(skill_name);
-    let builtin_dir = paths.builtin_skills_dir().join(skill_name);
-
-    let has_rhai = user_dir.join("SKILL.rhai").exists() || builtin_dir.join("SKILL.rhai").exists();
-    let has_py = user_dir.join("SKILL.py").exists() || builtin_dir.join("SKILL.py").exists();
-    let has_md = user_dir.join("SKILL.md").exists() || builtin_dir.join("SKILL.md").exists();
-
-    if has_rhai {
-        "rhai"
-    } else if has_py {
-        "python"
-    } else if has_md {
-        "markdown"
-    } else {
-        "rhai"
+fn payload_kind(
+    kind: Option<&str>,
+    skill: Option<&str>,
+) -> std::result::Result<&'static str, &'static str> {
+    match (kind, skill) {
+        (None | Some("reminder"), None) => Ok("reminder"),
+        (Some("agent"), None) => Ok("agent"),
+        (None | Some("script"), Some(name)) if !name.trim().is_empty() => Ok("script"),
+        _ => Err("任务类型与技能不匹配"),
     }
-}
-
-fn build_manual_cron_inbound(job: &CronJob, agent_id: &str) -> InboundMessage {
-    let (content, mut metadata) = match job.payload.kind.as_str() {
-        "reminder" => (
-            job.payload.message.clone(),
-            serde_json::json!({
-                "job_id": job.id,
-                "job_name": job.name,
-                "manual_trigger": true,
-                "reminder": true,
-                "reminder_message": job.payload.message,
-                "deliver": job.payload.deliver,
-                "deliver_channel": job.payload.channel,
-                "deliver_to": job.payload.to,
-            }),
-        ),
-        "script" => {
-            let skill_name = job.payload.skill_name.as_deref().unwrap_or("unknown");
-            let meta = serde_json::json!({
-                "job_id": job.id,
-                "job_name": job.name,
-                "manual_trigger": true,
-                "skill_name": skill_name,
-                "forced_skill_name": skill_name,
-                "skill_run_mode": "cron",
-                "deliver": job.payload.deliver,
-                "deliver_channel": job.payload.channel,
-                "deliver_to": job.payload.to,
-            });
-            (job.payload.message.clone(), meta)
-        }
-        "agent" => (
-            job.payload.message.clone(),
-            serde_json::json!({
-                "job_id": job.id,
-                "job_name": job.name,
-                "manual_trigger": true,
-                "cron_agent": true,
-                "deliver": job.payload.deliver,
-                "deliver_channel": job.payload.channel,
-                "deliver_to": job.payload.to,
-            }),
-        ),
-        _ => (
-            job.payload.message.clone(),
-            serde_json::json!({
-                "job_id": job.id,
-                "job_name": job.name,
-                "manual_trigger": true,
-                "deliver": job.payload.deliver,
-                "deliver_channel": job.payload.channel,
-                "deliver_to": job.payload.to,
-            }),
-        ),
-    };
-    if let Some(obj) = metadata.as_object_mut() {
-        if let Some(account_id) = &job.payload.account_id {
-            obj.insert(
-                "deliver_account_id".to_string(),
-                serde_json::json!(account_id),
-            );
-        }
-        obj.entry("route_agent_id".to_string())
-            .or_insert_with(|| serde_json::json!(agent_id));
-    }
-
-    with_route_agent_id(
-        InboundMessage {
-            channel: "cron".to_string(),
-            account_id: job.payload.account_id.clone(),
-            sender_id: "cron".to_string(),
-            chat_id: job.id.clone(),
-            content,
-            media: vec![],
-            metadata,
-            timestamp_ms: chrono::Utc::now().timestamp_millis(),
-        },
-        agent_id,
-    )
 }
 
 /// POST /v1/cron — create a cron job
@@ -165,6 +200,9 @@ pub(super) async fn handle_cron_create(
     let now_ms = chrono::Utc::now().timestamp_millis();
 
     let schedule = match req.schedule.build(now_ms, None) {
+        Ok(schedule) if schedule.at_ms.is_some_and(|time| time <= now_ms) => {
+            return Json(serde_json::json!({"error":"请选择未来的执行时间"}));
+        }
         Ok(schedule) => schedule,
         Err(error) => return Json(serde_json::json!({ "error": error.to_string() })),
     };
@@ -177,16 +215,23 @@ pub(super) async fn handle_cron_create(
         Ok(value) => value,
         Err(err) => return Json(serde_json::json!({ "error": err })),
     };
-    let payload_kind = if req.skill_name.is_some() {
-        "script"
-    } else {
-        "reminder"
+    if req.name.trim().is_empty() || req.message.trim().is_empty() {
+        return Json(serde_json::json!({"error":"名称和内容不能为空"}));
+    }
+    let payload_kind = match payload_kind(req.kind.as_deref(), req.skill_name.as_deref()) {
+        Ok(kind) => kind,
+        Err(error) => return Json(serde_json::json!({"error":error})),
     };
-    let script_kind = req.skill_name.as_deref().map(|skill_name| {
-        resolve_cron_skill_payload_kind(&state.paths.for_agent(&agent_id), Some(skill_name))
-    });
+    let script_kind = match req.skill_name.as_deref() {
+        Some(name) => match cron_skill_kind(&state, &agent_id, name).await {
+            Ok(kind) => Some(kind),
+            Err(error) => return Json(serde_json::json!({"error":error.to_string()})),
+        },
+        None => None,
+    };
 
     let job = CronJob {
+        policy: req.policy,
         id: uuid::Uuid::new_v4().to_string(),
         name: req.name.clone(),
         enabled: true,
@@ -208,13 +253,12 @@ pub(super) async fn handle_cron_create(
     };
 
     let job_id = job.id.clone();
-    match cron_service.add_job(job).await {
+    match cron_service.create_job(job).await {
         Ok(_) => Json(serde_json::json!({ "status": "created", "job_id": job_id })),
         Err(e) => Json(serde_json::json!({ "error": format!("{}", e) })),
     }
 }
 
-/// PUT /v1/cron/:id — enable or disable a cron job without recreating it
 pub(super) async fn handle_cron_update(
     State(state): State<GatewayState>,
     AxumPath(job_id): AxumPath<String>,
@@ -225,12 +269,58 @@ pub(super) async fn handle_cron_update(
         Ok(value) => value,
         Err(err) => return Json(serde_json::json!({ "error": err })),
     };
-    match cron_service.update_job_enabled(&job_id, req.enabled).await {
+    let enabled = match req {
+        CronUpdateRequest::Cancel { cancel_run_id } => {
+            return if cron_service.cancel_run(&job_id, &cancel_run_id) {
+                Json(serde_json::json!({"status":"ok", "job_id":job_id}))
+            } else {
+                Json(serde_json::json!({"error":"该次执行已结束或已变化，请刷新任务"}))
+            };
+        }
+        CronUpdateRequest::Retry { retry_at_ms } => {
+            return match cron_service.retry_now(&job_id, retry_at_ms).await {
+                Ok(()) => Json(serde_json::json!({"status":"ok", "job_id":job_id})),
+                Err(error) => Json(serde_json::json!({"error":error.to_string()})),
+            };
+        }
+        CronUpdateRequest::Toggle { enabled } => enabled,
+        CronUpdateRequest::Edit {
+            expected_updated_at_ms,
+            name,
+            message,
+            schedule,
+            policy,
+        } => {
+            let schedule = match schedule
+                .map(|input| input.build(chrono::Utc::now().timestamp_millis(), None))
+                .transpose()
+            {
+                Ok(schedule) => schedule,
+                Err(error) => return Json(serde_json::json!({"error":error.to_string()})),
+            };
+            return match cron_service
+                .edit_with_policy(
+                    &job_id,
+                    expected_updated_at_ms,
+                    name,
+                    message,
+                    schedule,
+                    policy,
+                )
+                .await
+            {
+                Ok(true) => Json(serde_json::json!({"status":"ok", "job_id":job_id})),
+                Ok(false) => Json(serde_json::json!({"status":"not_found", "job_id":job_id})),
+                Err(error) => Json(serde_json::json!({"error":error.to_string()})),
+            };
+        }
+    };
+    match cron_service.update_job_enabled(&job_id, enabled).await {
         Ok(Some(name)) => Json(serde_json::json!({
             "status": "ok",
             "job_id": job_id,
             "name": name,
-            "enabled": req.enabled,
+            "enabled": enabled,
         })),
         Ok(None) => Json(serde_json::json!({ "status": "not_found", "job_id": job_id })),
         Err(e) => Json(serde_json::json!({ "error": format!("{}", e) })),
@@ -260,32 +350,16 @@ pub(super) async fn handle_cron_run(
     AxumPath(job_id): AxumPath<String>,
     Query(agent): Query<AgentScopedQuery>,
 ) -> impl IntoResponse {
-    let agent_id = match resolve_requested_agent_id(&state.config, agent.agent.as_deref()) {
-        Ok(agent_id) => agent_id,
-        Err(err) => return Json(serde_json::json!({ "error": err })),
-    };
-    let (_, cron_service) = match cron_service_for_agent(&state, Some(&agent_id)) {
+    let (_, service) = match cron_service_for_agent(&state, agent.agent.as_deref()) {
         Ok(value) => value,
-        Err(err) => return Json(serde_json::json!({ "error": err })),
+        Err(error) => return Json(serde_json::json!({"error": error})),
     };
-    if let Err(error) = cron_service.load().await {
-        return Json(serde_json::json!({"error": error.to_string()}));
-    }
-    let jobs = cron_service.list_jobs().await;
-    let job = jobs.iter().find(|j| j.id == job_id);
-
-    match job {
-        Some(job) => {
-            let inbound = build_manual_cron_inbound(job, &agent_id);
-            match state.inbound_tx.send(inbound).await {
-                Ok(()) => Json(serde_json::json!({ "status": "triggered", "job_id": job.id })),
-                Err(error) => Json(serde_json::json!({
-                    "error": format!("failed to trigger cron job: {error}"),
-                    "job_id": job.id,
-                })),
-            }
+    match service.trigger(&job_id).await {
+        Ok(Some(run_id)) => {
+            Json(serde_json::json!({"status":"triggered", "job_id":job_id, "run_id":run_id}))
         }
-        None => Json(serde_json::json!({ "status": "not_found", "job_id": job_id })),
+        Ok(None) => Json(serde_json::json!({"status":"not_found", "job_id":job_id})),
+        Err(error) => Json(serde_json::json!({"error":error.to_string(), "job_id":job_id})),
     }
 }
 

@@ -1,5 +1,16 @@
 use super::*;
 
+pub(super) fn allows_memory_extraction(message: &InboundMessage) -> bool {
+    !matches!(
+        message.channel.as_str(),
+        "ghost" | "cron" | "heartbeat" | "system"
+    ) && message
+        .metadata
+        .get("ghost")
+        .and_then(serde_json::Value::as_bool)
+        != Some(true)
+}
+
 impl AgentRuntime {
     pub(crate) async fn audit_provider_attempt(
         &self,
@@ -935,11 +946,11 @@ impl AgentRuntime {
         // of the answer the user actually received.
 
         self.session_store
-            .save_with_metadata(persist_session_key, history, session_metadata)?;
+            .save_turn(persist_session_key, history, session_metadata)?;
         self.end_turn(msg, persist_session_key, final_response.clone(), None)
             .await;
 
-        if history.len() >= 6 {
+        if allows_memory_extraction(msg) && history.len() >= 6 {
             if let Some(ref store) = self.memory_store {
                 let summary = Self::build_extractive_summary(history);
                 if !summary.is_empty() {

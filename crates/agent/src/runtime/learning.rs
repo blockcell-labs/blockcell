@@ -80,12 +80,10 @@ impl super::AgentRuntime {
             .unwrap_or_else(|| self.config.agents.defaults.model.clone());
         let max_review_rounds = self.config.self_improve.review.max_rounds;
         let memory_store = self.memory_store.clone();
-        // Automatic reviews obey Ghost's write policy independently of explicit
-        // user memory commands, which always target canonical storage.
         let memory_file_store = match self.services.review_memory_file_store(
             &self.paths,
             Some(session_key),
-            self.config.agents.ghost.learning.write_enabled(),
+            false,
             Some(Arc::clone(&self.write_guard)),
         ) {
             Ok(store) => Some(store),
@@ -532,7 +530,13 @@ impl super::AgentRuntime {
     /// Reload memory injector cache if needed.
     /// This should be called at the start of each conversation turn.
     pub async fn reload_memory_injector_if_needed(&mut self) -> std::io::Result<()> {
-        if !self.memory_injector_needs_reload() {
+        let extracted = self.memory_injector_needs_reload();
+        if !extracted
+            && !self
+                .context_builder
+                .memory_injector()
+                .is_some_and(|injector| injector.canonical_changed())
+        {
             return Ok(());
         }
         self.memory_injector_init_failed
@@ -540,12 +544,14 @@ impl super::AgentRuntime {
 
         use blockcell_memory::auto_memory::{InjectionConfig, MemoryInjector};
 
-        if let Err(error) = self
-            .services
-            .file_memory_access(&self.paths)
-            .and_then(|access| access.consolidate_legacy_layer5())
-        {
-            warn!(error = %error, "[Layer 5] Failed to consolidate legacy memory during reload");
+        if extracted {
+            if let Err(error) = self
+                .services
+                .file_memory_access(&self.paths)
+                .and_then(|access| access.consolidate_legacy_layer5())
+            {
+                warn!(error = %error, "[Layer 5] Failed to consolidate legacy memory during reload");
+            }
         }
         let mut injector = MemoryInjector::new(InjectionConfig::from(
             self.config.memory.memory_system.layer5.clone(),
@@ -565,8 +571,10 @@ impl super::AgentRuntime {
         );
 
         self.context_builder.set_memory_injector(injector);
-        self.memory_injector_needs_reload
-            .store(false, std::sync::atomic::Ordering::Relaxed);
+        if extracted {
+            self.memory_injector_needs_reload
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+        }
 
         Ok(())
     }

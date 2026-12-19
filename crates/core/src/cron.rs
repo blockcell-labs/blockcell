@@ -2,6 +2,8 @@ use crate::file_store::{atomic_write, ExclusiveFileLock};
 use crate::{Error, Paths, Result};
 use serde::{Deserialize, Serialize};
 
+pub mod inbox;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CronJob {
@@ -10,6 +12,8 @@ pub struct CronJob {
     #[serde(default = "default_true")]
     pub enabled: bool,
     pub schedule: JobSchedule,
+    #[serde(default)]
+    pub policy: ExecutionPolicy,
     pub payload: JobPayload,
     #[serde(default)]
     pub state: JobState,
@@ -17,6 +21,41 @@ pub struct CronJob {
     pub updated_at_ms: i64,
     #[serde(default)]
     pub delete_after_run: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExecutionPolicy {
+    pub timeout_minutes: u8,
+    pub max_retries: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fixed_delay_minutes: Option<u8>,
+}
+
+impl Default for ExecutionPolicy {
+    fn default() -> Self {
+        Self {
+            timeout_minutes: 15,
+            max_retries: 4,
+            fixed_delay_minutes: None,
+        }
+    }
+}
+
+impl ExecutionPolicy {
+    pub fn validate(&self) -> Result<()> {
+        if !matches!(self.timeout_minutes, 1 | 3 | 5 | 10 | 15 | 30 | 60)
+            || self.max_retries > 5
+            || self
+                .fixed_delay_minutes
+                .is_some_and(|delay| !(1..=60).contains(&delay))
+        {
+            return Err(Error::Validation(
+                "请检查超时时间、重试次数和重试间隔".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 fn default_true() -> bool {
@@ -82,6 +121,8 @@ fn default_payload_kind() -> String {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct JobState {
+    #[serde(default)]
+    pub consecutive_failures: u8,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_run_at_ms: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -96,6 +137,9 @@ pub struct JobState {
 #[serde(rename_all = "lowercase")]
 pub enum JobStatus {
     Ok,
+    Cancelled,
+    #[serde(rename = "timedOut")]
+    TimedOut,
     #[serde(rename = "deliveryFailed")]
     DeliveryFailed,
     Error,
@@ -284,6 +328,7 @@ impl CronRepository {
     }
 
     pub fn upsert<Expression: std::str::FromStr>(&mut self, mut job: CronJob) -> Result<()> {
+        job.policy.validate()?;
         if job.id.trim().is_empty() {
             return Err(Error::Validation("Empty cron job ID".into()));
         }

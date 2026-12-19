@@ -207,7 +207,8 @@ impl Tool for McpSearchTool {
         // Filter before ranking/limit: denied tools must neither expose their
         // schemas nor occupy all result slots ahead of authorized tools.
         Ok(self.search_value_filtered(query, limit, |name| {
-            !profile.is_some_and(|profile| profile.denies_tool(name))
+            !blockcell_tool_api::mcp::disabled_for_turn(name)
+                && !profile.is_some_and(|profile| profile.denies_tool(name))
         }))
     }
 }

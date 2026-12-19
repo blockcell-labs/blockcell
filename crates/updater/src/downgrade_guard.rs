@@ -79,7 +79,12 @@ fn check_cron_directory(directory: &Path) -> Result<()> {
         .map_err(|_| unsafe_downgrade(format!("invalid Cron store {}", path.display())))?;
     if store.version != 1
         || store.jobs.iter().any(|job| {
-            job.state.last_status == Some(blockcell_core::cron::JobStatus::DeliveryFailed)
+            use blockcell_core::cron::{ExecutionPolicy, JobStatus};
+            job.policy != ExecutionPolicy::default()
+                || matches!(
+                    job.state.last_status,
+                    Some(JobStatus::DeliveryFailed | JobStatus::Cancelled | JobStatus::TimedOut)
+                )
         })
     {
         return Err(unsafe_downgrade(format!(

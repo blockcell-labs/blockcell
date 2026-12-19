@@ -19,8 +19,16 @@ use blockcell_runtime_api::write_guard::{
     WriteGuard, WriteGuardError, WriteGuardRAII, WriteTarget,
 };
 
-const USER_CHAR_LIMIT: usize = 8_000;
-const MEMORY_CHAR_LIMIT: usize = 16_000;
+pub(crate) const USER_CHAR_LIMIT: usize = 1_000;
+pub(crate) const MEMORY_CHAR_LIMIT: usize = 3_000;
+pub(crate) const RAW_LIMIT_FACTOR: usize = 8;
+
+pub(crate) fn logical_size(text: &str) -> usize {
+    crate::knowledge_index::visible_text(text)
+        .split_inclusive('\n')
+        .map(|line| line.strip_prefix("- ").unwrap_or(line).chars().count())
+        .sum()
+}
 const ENTRY_SEPARATOR: &str = "\n\n";
 
 enum RemovalIndexSync {
@@ -245,8 +253,9 @@ impl MemoryFileStore {
                 matches.len()
             )));
         }
+        let original = entries.join(ENTRY_SEPARATOR);
         entries[matches[0]] = content;
-        ensure_char_budget(target, &entries)?;
+        check_document_budget(target, &original, &entries.join(ENTRY_SEPARATOR))?;
         let snapshot_ref = self.snapshot_before_write(target, path)?;
         atomic_write_entries(path, &entries)?;
         self.sync_knowledge_index(target)?;
@@ -256,6 +265,183 @@ impl MemoryFileStore {
             snapshot_ref,
             message: format!("{} memory updated", target.as_str()),
         })
+    }
+
+    pub fn document_view(&self, target: MemoryFileTarget, text: &str) -> Value {
+        let limit = match target {
+            MemoryFileTarget::User => USER_CHAR_LIMIT,
+            MemoryFileTarget::Memory => MEMORY_CHAR_LIMIT,
+        };
+        json!({"source": text, "content": crate::knowledge_index::visible_text(text), "limit": limit})
+    }
+
+    pub fn prepare_document(
+        &self,
+        target: MemoryFileTarget,
+        original: &str,
+        draft: &str,
+        raw: bool,
+    ) -> Result<String> {
+        let (file, scope) = self.index_location(target);
+        let updated = crate::knowledge_index::edited_document(file, scope, original, draft, raw)?;
+        check_document_budget(target, original, &updated)?;
+        if !updated.trim().is_empty() {
+            scan_learned_memory_content(&updated)?;
+            self.check_entry_tombstones(target, &updated)?;
+        }
+        Ok(updated)
+    }
+
+    pub fn save_document(
+        &self,
+        target: MemoryFileTarget,
+        expected: Option<&str>,
+        draft: &str,
+        raw: bool,
+    ) -> Result<String> {
+        if self.knowledge_index.is_none() {
+            return Err(Error::Validation("Missing knowledge index".into()));
+        }
+        let _write = self.acquire_write_guard(target)?;
+        let _guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| Error::Other("memory file write lock poisoned".into()))?;
+        let _file = OwnerAwareFileLock::acquire(&self.lock_path)?;
+        let path = self.path_for(target);
+        let original = match fs::read_to_string(path) {
+            Ok(text) => Some(text),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        if original.as_deref() != expected {
+            return Err(Error::Validation(
+                "文件已发生变化，请重新加载后再保存".into(),
+            ));
+        }
+        let updated = self.prepare_document(target, expected.unwrap_or_default(), draft, raw)?;
+        if expected == Some(&updated) {
+            return Ok(updated);
+        }
+        self.snapshot_before_write(target, path)?;
+        atomic_write_text(path, &updated)?;
+        if let Err(error) = self.sync_knowledge_index(target) {
+            match original {
+                Some(text) => atomic_write_text(path, &text)?,
+                None => fs::remove_file(path)?,
+            }
+            self.sync_knowledge_index(target)?;
+            return Err(error);
+        }
+        Ok(updated)
+    }
+
+    pub fn review_entry(
+        &self,
+        target: MemoryFileTarget,
+        id: &str,
+        expected: &str,
+        replacement: Option<&str>,
+    ) -> Result<()> {
+        self.apply_review(target, id, expected, replacement, None)
+    }
+
+    pub fn merge_entries(
+        &self,
+        target: MemoryFileTarget,
+        first: (&str, &str),
+        second: (&str, &str),
+        content: &str,
+    ) -> Result<()> {
+        if first.0 == second.0 {
+            return Err(Error::Validation("不能合并同一条记忆".into()));
+        }
+        self.apply_review(target, first.0, first.1, Some(content), Some(second))
+    }
+
+    fn apply_review(
+        &self,
+        target: MemoryFileTarget,
+        id: &str,
+        expected: &str,
+        replacement: Option<&str>,
+        second: Option<(&str, &str)>,
+    ) -> Result<()> {
+        let index = self
+            .knowledge_index
+            .as_ref()
+            .ok_or_else(|| Error::Validation("Missing knowledge index".into()))?;
+        let _write = self.acquire_write_guard(target)?;
+        let _guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| Error::Other("memory file write lock poisoned".into()))?;
+        let _file = OwnerAwareFileLock::acquire(&self.lock_path)?;
+        let path = self.path_for(target);
+        let original = fs::read_to_string(path)?;
+        let mut updated = original.clone();
+        let (file, scope) = self.index_location(target);
+        self.ensure_not_forgotten(expected)?;
+        let flattened;
+        let replacement = if replacement == Some(expected) && expected.contains(['\n', '\r']) {
+            flattened = expected.split_whitespace().collect::<Vec<_>>().join(" ");
+            Some(flattened.as_str())
+        } else {
+            replacement.map(str::trim)
+        };
+        if let Some(content) = replacement {
+            if content.is_empty() || content.contains(['\n', '\r']) {
+                return Err(Error::Validation("请填写一条非空的单行记忆".into()));
+            }
+            scan_learned_memory_content(content)?;
+            self.ensure_not_forgotten(content)?;
+        }
+        crate::knowledge_index::review_confirmed_entry(
+            file,
+            &mut updated,
+            scope,
+            id,
+            expected,
+            replacement,
+        )?;
+        if let Some((other_id, other_text)) = second {
+            self.ensure_not_forgotten(other_text)?;
+            crate::knowledge_index::review_confirmed_entry(
+                file,
+                &mut updated,
+                scope,
+                other_id,
+                other_text,
+                None,
+            )?;
+        }
+        if logical_size(&updated) != logical_size(&original)
+            || updated.chars().count() > original.chars().count()
+        {
+            check_document_budget(target, &original, &updated)?;
+        }
+        self.snapshot_before_write(target, path)?;
+        let kept = replacement.map(crate::knowledge_index::knowledge_dedup_key);
+        let mut retired = Vec::new();
+        let result = (|| {
+            for old in std::iter::once(expected).chain(second.map(|(_, text)| text)) {
+                if Some(crate::knowledge_index::knowledge_dedup_key(old)) != kept {
+                    index.record_forgotten_content(old, "memory center review")?;
+                    retired.push(old);
+                }
+            }
+            atomic_write_text(path, &updated)?;
+            self.sync_knowledge_index(target)
+        })();
+        if let Err(error) = result {
+            atomic_write_text(path, &original)?;
+            for old in retired {
+                index.remove_forgotten_content(old)?;
+            }
+            self.sync_knowledge_index(target)?;
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub fn remove(&self, target: MemoryFileTarget, old_text: &str) -> Result<MemoryFileMutation> {
@@ -370,7 +556,22 @@ impl MemoryFileStore {
     }
 
     fn format_for_system_prompt(&self, target: MemoryFileTarget) -> Result<Option<String>> {
-        let entries = read_entries(self.path_for(target))?;
+        let other = match target {
+            MemoryFileTarget::User => &self.memory_path,
+            MemoryFileTarget::Memory => &self.user_path,
+        };
+        let text = crate::legacy_memory::read_optional_text(self.path_for(target))?;
+        let body = crate::knowledge_index::prompt_text(
+            target,
+            &text,
+            &crate::legacy_memory::read_optional_text(other)?,
+            &self.lock_path.with_file_name("knowledge_index.db"),
+        )?;
+        let entries = body
+            .split(ENTRY_SEPARATOR)
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+            .collect::<Vec<_>>();
         if entries.is_empty() {
             return Ok(None);
         }
@@ -380,7 +581,13 @@ impl MemoryFileStore {
         };
         let body = entries
             .iter()
-            .map(|e| format!("- {}", e))
+            .map(|entry| {
+                if entry.starts_with(['-', '#']) {
+                    entry.to_string()
+                } else {
+                    format!("- {entry}")
+                }
+            })
             .collect::<Vec<_>>()
             .join("\n");
         Ok(Some(format!("{}\n{}", title, body)))
@@ -721,17 +928,24 @@ fn normalize_entry(content: &str) -> Result<String> {
 }
 
 fn ensure_char_budget(target: MemoryFileTarget, entries: &[String]) -> Result<()> {
+    check_document_budget(target, "", &entries.join(ENTRY_SEPARATOR))
+}
+
+fn check_document_budget(target: MemoryFileTarget, original: &str, text: &str) -> Result<()> {
     let limit = match target {
         MemoryFileTarget::User => USER_CHAR_LIMIT,
         MemoryFileTarget::Memory => MEMORY_CHAR_LIMIT,
     };
-    let total = entries.join(ENTRY_SEPARATOR).chars().count();
-    if total > limit {
+    let raw = text.chars().count();
+    if raw > limit * RAW_LIMIT_FACTOR && raw >= original.chars().count() {
+        return Err(Error::Validation(
+            "记忆存储空间不足，请合并或精简条目".into(),
+        ));
+    }
+    let total = logical_size(text);
+    if total > limit && total >= logical_size(original) {
         return Err(Error::Validation(format!(
-            "{} memory exceeds character budget: {}/{}",
-            target.as_str(),
-            total,
-            limit
+            "记忆已超出字符上限：{total}/{limit}，请精简后保存"
         )));
     }
     Ok(())

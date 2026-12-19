@@ -18,6 +18,7 @@ blockcell-agent = { path = "../../crates/agent", default-features = false }
 blockcell-learning = { path = "../../crates/learning" }
 blockcell-memory = { path = "../../crates/memory" }
 blockcell-knowledge = { path = "../../crates/knowledge" }
+blockcell-markdown-library = { path = "../../crates/markdown-library" }
 blockcell-host-services = { path = "../../crates/host-services", default-features = false }
 blockcell-tools = { path = "../../crates/tools" }
 blockcell-tool-api = { path = "../../crates/tool-api" }

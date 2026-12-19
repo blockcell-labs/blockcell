@@ -107,6 +107,7 @@ export function codingActivity(tool?: ToolCall) {
   if (!tool) return;
   if (tool.status === 'fail') return '最近一次操作失败';
   if (tool.status !== 'run') return;
+  if (tool.name.includes('__')) return `正在调用 MCP · ${tool.name.split('__')[0]}`;
   if (['read_file', 'list_dir', 'grep', 'glob', 'code_intelligence', 'lsp', 'project_context'].includes(tool.name)) return '正在检查代码';
   if (['write_file', 'edit_file', 'apply_patch'].includes(tool.name)) return '正在修改文件';
   if (tool.name === 'verify') return '正在运行验证';

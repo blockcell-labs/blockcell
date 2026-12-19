@@ -232,6 +232,16 @@ pub(crate) async fn run_message_task(
                 }
             }
             if let Some(receipt_id) = completion_receipt_id.as_deref() {
+                if error_msg.channel == "cron"
+                    && error_msg.metadata["deliver_channel"].is_null()
+                    && error_msg.metadata["deliver"].as_bool() != Some(true)
+                    && (error_msg.metadata["cron_agent"].as_bool() == Some(true)
+                        || error_msg.metadata["forced_skill_name"].is_string())
+                {
+                    if let Some(claim) = &claim {
+                        claim.set_output(&response);
+                    }
+                }
                 let outcome = match runtime.turn.delivery_error.take() {
                     Some(error) => Err(format!(
                         "{}{error}",

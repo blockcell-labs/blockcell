@@ -1,24 +1,33 @@
-import { memo, useContext, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
+import { memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import { MessageComposer } from '../components/composer';
 import { CopyButton, IconButton } from '../components/CopyButton';
 import { MessageRow } from '../components/message';
-import type { ChatMessage } from '../lib/types';
+import type { ChatMessage, SessionSummary } from '../lib/types';
+import { decodePage, decodeRange, expandReply, readOutline } from '../lib/history';
+import { API } from '../lib/api';
+import { useConversationWindow } from '../features/conversation/window';
+import { useHistoryPages } from '../features/conversation/pages';
 
-const PAGE_SIZE = 60;
-const readingPositions = new WeakMap<ChatMessage, { start: number; top: number }>();
-
-function QuestionNav({messages, root, jump}: {messages: ChatMessage[]; root: RefObject<HTMLDivElement | null>; jump: (index:number) => void}) {
+function QuestionNav({messages, root, jump, marker, session}: {messages: ChatMessage[]; root: RefObject<HTMLDivElement | null>; jump: (index:number) => void; marker?:ChatMessage; session?:SessionSummary}) {
   const [open, show] = useState(false);
-  const [current, select] = useState('');
+  const [current, select] = useState(-1);
   const trigger = useRef<HTMLButtonElement>(null);
   const list = useRef<HTMLDivElement>(null);
-  const questions = messages.flatMap((message,index) => message.role === 'user' && message.text.trim() ? [{message,index}] : []);
+  const questions = useMemo(() => messages.flatMap((message,index) => message.role === 'user' && message.text.trim() ? [{message,index}] : []), [messages]);
+  const older = marker?.history?.count ?? 0;
+  const count = older + questions.length;
+  const [first, setFirst] = useState(() => Math.max(0,count-24));
+  const page = useHistoryPages(marker,{start:first,end:open ? first+40 : 0},older,64,async (start,end,signal)=>{
+    if (!session || !marker) throw new Error('会话不存在');
+    return (await readOutline(session,marker,start,end,signal)).map(item=>item.question);
+  });
   useLayoutEffect(() => {
     if (!open || !root.current) return;
     const pane = root.current.closest('.pane-body')!;
-    const nodes = root.current.querySelectorAll<HTMLElement>('[data-question]');
     const update = () => {
+      const nodes = root.current?.querySelectorAll<HTMLElement>('[data-question]');
+      if (!nodes) return;
       const top = pane.getBoundingClientRect().top + 32;
       let low = 0, high = nodes.length;
       while (low < high) {
@@ -26,25 +35,35 @@ function QuestionNav({messages, root, jump}: {messages: ChatMessage[]; root: Ref
         if (nodes[mid].getBoundingClientRect().top <= top) low = mid + 1;
         else high = mid;
       }
-      select(nodes[Math.max(0,low-1)]?.dataset.question ?? '');
+      const turn = nodes[Math.max(0,low-1)]?.closest<HTMLElement>('[data-turn]');
+      if (turn) select(Number(turn.dataset.turn));
     };
     update();
     pane.addEventListener('scroll', update);
     return () => pane.removeEventListener('scroll', update);
   }, [open, root, messages.length]);
   useLayoutEffect(() => {
-    const active = list.current?.querySelector<HTMLElement>('[aria-current=true]');
-    if (active && list.current) list.current.scrollTop = active.offsetTop - list.current.clientHeight / 2;
-  }, [open,current]);
-  if (questions.length <= 5) return null;
+    if (!open || !list.current) return;
+    const index = current < older ? current : older+questions.findIndex(item=>item.index===current-older);
+    if (index>=0) list.current.scrollTop = index*32-list.current.clientHeight/2;
+  }, [open,current,count,older]);
+  if (count <= 5) return null;
   return <div className="question-rail"><nav aria-label="对话问题" onMouseEnter={() => show(true)}
     onMouseLeave={event => { if (!event.currentTarget.contains(document.activeElement)) show(false); }}
     onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) show(false); }}
     onKeyDown={event => { if (event.key === 'Escape') { trigger.current?.focus(); show(false); event.stopPropagation(); } }}>
     <button ref={trigger} aria-label="问题导航" aria-expanded={open} onFocus={() => show(true)} onClick={() => show(true)}><span /></button>
-    {open && <div ref={list} className="question-list">
-      {questions.map(({message,index}, order) => <button key={message.id} aria-current={current === message.id}
-        onClick={() => { show(false); jump(index); }}><small>{order+1}</small><span>{message.text.slice(0,120)}</span></button>)}
+    {open && <div ref={list} className="question-list" onScroll={event=>setFirst(Math.max(0,Math.floor(event.currentTarget.scrollTop/32)-10))}>
+      {first>0 && <div style={{height:first*32}} />}
+      {Array.from({length:Math.max(0,Math.min(40,count-first))},(_,order)=>{
+        const number = first+order;
+        const local = questions[number-older];
+        const index = local ? older+local.index : number;
+        const button = (text:string) => <button style={{height:32}} aria-current={current===index}
+          onClick={()=>{show(false);jump(index);}}><small>{number+1}</small><span>{text.slice(0,120) || '历史记录'}</span></button>;
+        return <div key={number} style={{height:32,overflow:'hidden'}}>{local ? button(local.message.text) : page(number,button)}</div>;
+      })}
+      {count>first+40 && <div style={{height:(count-first-40)*32}} />}
       <button onClick={() => { show(false); jump(-1); }}>回到最新</button>
     </div>}
   </nav></div>;
@@ -95,89 +114,57 @@ function SelectionActions({ root }: { root: RefObject<HTMLDivElement | null> }) 
   </div>, document.body);
 }
 
-export const ChatView = memo(function ChatView({ messages, compact, projectRoot }: { messages: ChatMessage[]; compact?: boolean; projectRoot?: string }) {
+function ArchivedReply({msg, compact, projectRoot}: {msg:ChatMessage; compact?:boolean; projectRoot?:string}) {
+  const [reply, setReply] = useState<ChatMessage>();
+  const [failed, fail] = useState(false);
+  useEffect(() => {
+    let active = true;
+    void expandReply(msg).then(row=>{ if (active) setReply(row); }).catch(()=>{ if (active) fail(true); });
+    return () => {active=false;};
+  }, [msg]);
+  return reply ? <MessageRow msg={reply} compact={compact} projectRoot={projectRoot} />
+    : <div className="history-placeholder">{failed?'无法读取回复':'正在加载历史…'}</div>;
+}
+
+export const ChatView = memo(function ChatView({ messages, session, compact, projectRoot }: {
+  messages: ChatMessage[]; session?: SessionSummary; compact?: boolean; projectRoot?: string;
+}) {
   const rootRef = useRef<HTMLDivElement>(null);
-  const first = useRef(messages[0]);
-  const [saved] = useState(() => readingPositions.get(first.current));
-  const [start, setStart] = useState(() => saved?.start ?? Math.max(0, messages.length - PAGE_SIZE));
-  const anchor = useRef<{ node: Element; top: number } | null>(null);
-  const following = useRef(!saved);
-  const [paused, setPaused] = useState(Boolean(saved));
-  const visibleStart = useRef(start);
-  const latest = messages.at(-1);
-  const pending = useRef<string | null>(null);
-  function locate() {
-    const root = rootRef.current!;
-    const pane = root.closest('.pane-body')!;
-    const node = root.querySelector(`[data-question="${CSS.escape(pending.current!)}"]`);
-    pending.current = null;
-    if (node) pane.scrollTop += node.getBoundingClientRect().top - pane.getBoundingClientRect().top - 14;
-  }
-  function jump(index:number) {
-    const pane = rootRef.current!.closest('.pane-body')!;
-    following.current = index < 0;
-    if (index < 0) { setPaused(false); pane.scrollTop = pane.scrollHeight; return; }
-    pending.current = messages[index].id;
-    if (index < start) setStart(Math.max(0,index - PAGE_SIZE + 1));
-    else locate();
-  }
-
-  useLayoutEffect(() => {
-    const root = rootRef.current!;
-    const pane = root.closest('.pane-body')!;
-    const onScroll = () => {
-      following.current = pane.scrollHeight - pane.scrollTop - pane.clientHeight < 48;
-      setPaused(!following.current);
-    };
-    const observer = new ResizeObserver(() => {
-      if (following.current) pane.scrollTop = pane.scrollHeight;
-      else onScroll();
-    });
-    pane.scrollTop = saved?.top ?? pane.scrollHeight;
-    onScroll();
-    pane.addEventListener('scroll', onScroll);
-    observer.observe(root);
-    observer.observe(pane);
-    return () => {
-      if (following.current) readingPositions.delete(first.current);
-      else readingPositions.set(first.current, { start: visibleStart.current, top: pane.scrollTop });
-      observer.disconnect();
-      pane.removeEventListener('scroll', onScroll);
-    };
-  }, [saved]);
-
-  useLayoutEffect(() => {
-    visibleStart.current = start;
-    if (pending.current) { locate(); return; }
-    const previous = anchor.current;
-    if (!previous) return;
-    const pane = rootRef.current!.closest('.pane-body')!;
-    pane.scrollTop += previous.node.getBoundingClientRect().top - previous.top;
-    anchor.current = null;
-  }, [start]);
-
+  const marker = messages[0]?.history?.count ? messages[0] : undefined;
+  const older = marker?.history?.count ?? 0;
+  const turns = useMemo(() => {
+    const groups: ChatMessage[][] = [];
+    for (const message of messages) {
+      if (marker && message.history) continue;
+      if (message.role === 'user' || !groups.length) groups.push([]);
+      groups.at(-1)!.push(message);
+    }
+    return groups;
+  }, [messages,marker]);
+  const questions = useMemo(() => turns.map(turn => turn[0]), [turns]);
+  const identity = turns[0]?.[0];
+  const window = useConversationWindow(older+turns.length, identity);
+  const cold = turns.findIndex(turn => !turn[0].history);
+  const page = useHistoryPages(identity, window, older || (cold < 0 ? turns.length : cold), 20, async (start,end,signal) => {
+    if (!session?.serverId) throw new Error('会话不存在');
+    const detail = await API.session(session.serverId, session.agent,{limit:end-start,before:end,signal,generation:marker?.history?.generation});
+    if (marker) return decodeRange(session,detail,marker,start,end,identity);
+    return decodePage(session,detail,questions.slice(start,end));
+  });
+  const rows = (items:ChatMessage[]) => items.map(msg => msg.compressedText
+    ? <ArchivedReply key={msg.id} msg={msg} compact={compact} projectRoot={projectRoot} />
+    : <MessageRow key={msg.id} msg={msg}
+    compact={compact} latest={msg === messages.at(-1)} projectRoot={projectRoot} />);
   return (
     <section className="view" ref={rootRef}>
       <SelectionActions root={rootRef} />
-      <QuestionNav messages={messages} root={rootRef} jump={jump} />
+      <QuestionNav messages={questions} root={rootRef} jump={window.jump} marker={marker} session={session} />
       <div className="stream">
-        {start > 0 && (
-          <button className="btn earlier" onClick={() => {
-            const node = rootRef.current!.querySelector('.msg');
-            if (node) anchor.current = { node, top: node.getBoundingClientRect().top };
-            following.current = false;
-            setStart(Math.max(0, start - PAGE_SIZE));
-          }}>加载更早消息</button>
-        )}
-        {messages.slice(start).map((msg) => (
-          <MessageRow key={msg.id} msg={msg} compact={compact} latest={msg === latest} projectRoot={projectRoot} />
-        ))}
+        {window.render(index => index < older || turns[index-older][0].history ? page(index,rows) : rows(turns[index-older]))}
       </div>
-      {paused && (
-        <div className="jump-latest">
-          <button className="btn primary" onClick={() => jump(-1)}>回到最新消息</button>
-        </div>
-      )}
+      {window.paused && <div className="jump-latest">
+        <button className="btn primary" onClick={() => window.jump(-1)}>回到最新消息</button>
+      </div>}
     </section>
   );
 });

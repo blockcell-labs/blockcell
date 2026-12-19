@@ -1,4 +1,5 @@
 import { category } from '../features/preview/registry';
+import { requiredTools } from './mcp';
 /**
  * 网关原始响应 → 视图行。
  *
@@ -8,12 +9,9 @@ import { category } from '../features/preview/registry';
 import type {
   CronJob,
   EvolutionRecord,
-  EvolutionSummary,
   FileEntry,
   MemoryEntry,
-  SessionEntry,
   SkillEntry,
-  StatsResponse,
   TaskInfo,
 } from './api';
 import type {
@@ -117,6 +115,11 @@ export function toSkillCard(skill: SkillEntry, enabled: boolean): SkillCard {
     ...(skill.meta?.requires?.env ?? []),
     ...(skill.meta?.requires?.bins ?? []),
   ];
+  const choices = skill.meta?.tools?.length ? skill.meta.tools : skill.meta?.capabilities ?? [];
+  const mcpTools = requiredTools(skill.meta?.requires?.tools ?? []);
+  const mcpChoices = requiredTools(choices);
+  const missing = skill.unavailable_reason;
+  const checkRuntime = mcpTools.length || mcpChoices.length;
 
   return {
     id: skill.name,
@@ -126,27 +129,43 @@ export function toSkillCard(skill: SkillEntry, enabled: boolean): SkillCard {
     cat,
     desc: skill.description || '（无描述）',
     tags: skill.meta?.triggers ?? [],
-    status: enabled ? 'on' : requires.length > 0 ? 'config' : 'off',
+    status: enabled ? 'on' : 'off',
+    unavailable: enabled && skill.available === false && (!checkRuntime || missing?.startsWith('Missing '))
+      ? missing || '运行依赖未就绪' : undefined,
     icon: skillIcon(skill.name),
     source: skill.source,
     requires,
+    mcpTools,
+    mcpChoices: choices.every(tool => mcpChoices.includes(tool)) || skill.available === false ? mcpChoices : [],
   };
 }
 
 const SCOPE_GROUPS: Array<{ scope: string; title: string; desc: string }> = [
+  { scope: 'profile', title: '用户画像', desc: '你的偏好、工作习惯和个人背景' },
   { scope: 'project', title: '项目事实', desc: '从代码与文档里抽的稳定事实，改动少但影响大' },
   { scope: 'preference', title: '用户偏好', desc: '交互偏好，优先级高于项目默认值' },
   { scope: 'long_term', title: '长期记忆', desc: '跨会话保留的结论与决策' },
-  { scope: 'short_term', title: '会话记忆', desc: '按会话压缩，保留结论与决策，丢弃过程' },
+  { scope: 'short_term', title: '短期记忆', desc: '近期记录的事实、偏好和待办事项' },
 ];
 
-export function toMemoryGroups(entries: MemoryEntry[]): MemoryGroup[] {
+export function toMemoryGroups(entries: MemoryEntry[], includeDocuments = false): MemoryGroup[] {
   const buckets = new Map<string, MemoryGroup['rows']>();
 
   for (const entry of entries) {
     const item = entry.item;
+    if (item.type === 'session_summary') continue;
     const scope = item.scope || 'short_term';
     const list = buckets.get(scope) ?? [];
+    buckets.set(scope, list);
+    if ('file_id' in item) {
+      const source = item.source === 'user_statement' ? '用户确认' : item.source === 'verified' ? '已验证' : '自动推断';
+      list.push({
+        id: item.id, title: truncate(item.content, 46), body: truncate(item.content, 240), content: item.content,
+        canonical: { id: item.file_id, file: item.file, source: item.source },
+        meta: [source, item.updated_at].filter(Boolean),
+      });
+      continue;
+    }
     list.push({
       id: item.id,
       title: item.title?.trim() || truncate(item.summary || item.content, 34),
@@ -160,13 +179,14 @@ export function toMemoryGroups(entries: MemoryEntry[]): MemoryGroup[] {
       ],
       hit: entry.score?.toFixed(2),
     });
-    buckets.set(scope, list);
   }
 
   const groups: MemoryGroup[] = [];
   for (const spec of SCOPE_GROUPS) {
     const rows = buckets.get(spec.scope);
-    if (rows?.length) groups.push({ id: spec.scope, title: spec.title, desc: spec.desc, rows });
+    if (rows?.length || (includeDocuments && ['profile', 'long_term'].includes(spec.scope))) {
+      groups.push({ id: spec.scope, title: spec.title, desc: spec.desc, rows: rows ?? [] });
+    }
     buckets.delete(spec.scope);
   }
   for (const [scope, rows] of buckets) {
@@ -211,9 +231,10 @@ export function toCronRow(job: CronJob): CronRow {
         hour12: false,
       })
     : '—';
-  const last = job.state?.lastRunAtMs
-    ? `${relativeTime(job.state.lastRunAtMs)} ${job.state.lastStatus ?? ''}`.trim()
-    : '还没跑过';
+  const recent = job.runs?.[0];
+  const last = job.requiresReview ? '执行结果未知' : recent ? `${recent.manual ? '手动' : '自动'} · ${relativeTime(recent.startedAtMs)}`
+    : job.state?.lastStatus === 'error' ? '最近一次执行失败'
+    : job.state?.lastRunAtMs ? relativeTime(job.state.lastRunAtMs) : '还没跑过';
 
   return {
     id: job.id,
@@ -226,10 +247,27 @@ export function toCronRow(job: CronJob): CronRow {
     on: job.enabled,
     kind: schedule.kind,
     payloadKind: job.payload?.kind,
+    skillName: job.payload?.skillName ?? undefined,
     timezone: schedule.tz,
     message: job.payload?.message,
     nextAt: job.state?.nextRunAtMs ?? null,
-    lastStatus: job.state?.lastStatus ?? null,
+    policy: job.policy,
+    activeRunId: job.activeRunId,
+    startedAtMs: job.startedAtMs,
+    cancelling: job.cancelling,
+    waitingRetry: job.enabled && !job.running && !!job.state?.consecutiveFailures && !!job.state?.nextRunAtMs
+      && ['error','timedOut'].includes(job.state.lastStatus ?? ''),
+    running: job.running,
+    requiresReview: job.requiresReview,
+    schedule: job.schedule,
+    updatedAtMs: job.updatedAtMs,
+    failures: job.state?.consecutiveFailures ?? 0,
+    deleteAfterRun: job.deleteAfterRun,
+    runs: job.runs,
+    historyError: job.historyError,
+    lastStatus: job.requiresReview ? 'error' : recent?.status ?? job.state?.lastStatus ?? null,
+    lastError: job.requiresReview ? '上次执行结果未知，请核实是否已执行，再重新启用任务。'
+      : recent ? recent.error ?? undefined : job.state?.lastError,
   };
 }
 
@@ -308,95 +346,4 @@ export function toProposal(record: EvolutionRecord): Proposal {
     diff: record.patch?.diff ?? null,
     reason: record.context?.reason ?? (trigger || null),
   };
-}
-
-export interface DashboardModel {
-  cards: { label: string; value: string; unit: string; delta: string; up: boolean }[];
-  chart: { day: string; v: number }[];
-  recent: {
-    state: 'run' | 'wait' | 'ok' | 'fail';
-    title: string;
-    meta: string;
-    time: string;
-    agent: string;
-  }[];
-}
-
-export function toDashboard(
-  stats: StatsResponse,
-  tasks: TaskInfo[],
-  sessions: SessionEntry[],
-  summary: EvolutionSummary | null,
-): DashboardModel {
-  const total = stats.tasks.queued + stats.tasks.running + stats.tasks.completed + stats.tasks.failed;
-  const done = stats.tasks.completed;
-  const successRate = total === 0 ? 0 : (done / total) * 100;
-
-  const cards = [
-    {
-      label: '任务总数',
-      value: String(total),
-      unit: '个',
-      delta: `${stats.tasks.running} 运行 · ${stats.tasks.queued} 排队`,
-      up: stats.tasks.running > 0,
-    },
-    {
-      label: '成功率',
-      value: total === 0 ? '—' : successRate.toFixed(1),
-      unit: total === 0 ? '' : '%',
-      delta: total === 0 ? '还没有完成记录' : `${done}/${total}`,
-      up: successRate >= 80,
-    },
-    {
-      label: '记忆条目',
-      value: String(stats.memory_items),
-      unit: '条',
-      delta: `工具 ${stats.tools_count} 个`,
-      up: true,
-    },
-    {
-      label: '技能进化',
-      value: String((summary?.skill_evolution.total ?? 0) + (summary?.tool_evolution.total ?? 0)),
-      unit: '条',
-      delta: `${(summary?.skill_evolution.active ?? 0) + (summary?.tool_evolution.active ?? 0)} 条进行中`,
-      up: (summary?.skill_evolution.active ?? 0) > 0,
-    },
-  ];
-
-  // 图表用会话的 updated_at 按天分桶，统计**当天活跃的会话数**。
-  // 不用 message_count 求和：一个会话今天被更新时会把历史消息全算进今天，
-  // 出现"今天 1292 条"这种假高峰。真数据，不编曲线。
-  const days = 7;
-  const buckets = new Map<string, number>();
-  for (let i = days - 1; i >= 0; i -= 1) {
-    const d = new Date();
-    d.setDate(d.getDate() - i);
-    buckets.set(`${d.getMonth() + 1}-${String(d.getDate()).padStart(2, '0')}`, 0);
-  }
-  for (const session of sessions) {
-    const date = new Date(session.updated_at);
-    if (Number.isNaN(date.getTime())) continue;
-    const key = `${date.getMonth() + 1}-${String(date.getDate()).padStart(2, '0')}`;
-    if (buckets.has(key)) buckets.set(key, (buckets.get(key) ?? 0) + 1);
-  }
-  const chart = [...buckets].map(([day, v]) => ({ day, v }));
-
-  const recent = tasks.filter(task => task.status !== 'cancelled').slice(0, 5).map((task) => {
-    const mapped = TASK_STATE[task.status] ?? { state: 'fail' as const, label: task.status };
-    return {
-      state:
-        mapped.state === 'done' ? ('ok' as const) : (mapped.state as 'run' | 'wait' | 'fail'),
-      title: task.label || truncate(task.task_description, 40),
-      meta: `${task.agent_id ?? 'default'} · ${task.agent_type ?? 'general'}`,
-      time:
-        task.status === 'running'
-          ? '进行中'
-          : task.completed_at
-            ? relativeTime(task.completed_at)
-            : relativeTime(task.created_at),
-      agent: task.agent_id ?? 'default',
-    };
-  });
-
-  return { cards, chart, recent };
 }

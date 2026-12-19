@@ -58,8 +58,12 @@ async fn execute_memory_create_via_tool(
     state.tool_registry.execute("memory_upsert", ctx, req).await
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 pub(super) struct MemoryQueryParams {
+    #[serde(default)]
+    center: bool,
+    #[serde(default)]
+    offset: usize,
     q: Option<String>,
     scope: Option<String>,
     #[serde(rename = "type")]
@@ -73,11 +77,27 @@ pub(super) async fn handle_memory_list(
     State(state): State<GatewayState>,
     Query(params): Query<MemoryQueryParams>,
 ) -> impl IntoResponse {
-    let (_, store) = match memory_store_for_agent(&state, params.agent.as_deref()) {
+    let (agent, store) = match memory_store_for_agent(&state, params.agent.as_deref()) {
         Ok(value) => value,
         Err(err) => return Json(serde_json::json!({ "error": err })),
     };
 
+    if params.center {
+        return center_operation(
+            state,
+            agent,
+            &["knowledge_read", "knowledge_search"],
+            move |paths| {
+                store.memory_center_json(
+                    paths,
+                    params.q.as_deref().unwrap_or_default(),
+                    params.offset,
+                    params.limit.unwrap_or(200),
+                )
+            },
+        )
+        .await;
+    }
     let query = serde_json::json!({
         "query": params.q.unwrap_or_default(),
         "scope": params.scope,
@@ -89,6 +109,125 @@ pub(super) async fn handle_memory_list(
         Ok(result) => Json(result),
         Err(e) => Json(serde_json::json!({ "error": format!("{}", e) })),
     }
+}
+
+pub(super) async fn center_operation(
+    state: GatewayState,
+    agent: String,
+    tools: &'static [&'static str],
+    operation: impl FnOnce(&Paths) -> blockcell_core::Result<serde_json::Value> + Send + 'static,
+) -> Json<serde_json::Value> {
+    let result = tokio::task::spawn_blocking(move || {
+        let paths = state.paths.for_agent(&agent);
+        if paths.workspace().is_symlink()
+            || paths.base.is_symlink()
+            || (agent != "default" && state.paths.base.join("agents").is_symlink())
+        {
+            return Err(blockcell_core::Error::Validation(
+                "不允许通过符号链接访问工作区".into(),
+            ));
+        }
+        let config = state.load_config_or_snapshot();
+        let profile = config.tool_profile(Some(&agent));
+        let settings = blockcell_storage::toggle_settings::JsonToggleSettings::for_paths(&paths);
+        for tool in tools {
+            if profile.is_some_and(|profile| profile.denies_tool(tool)) {
+                return Err(blockcell_core::Error::Validation(format!(
+                    "当前智能体不允许使用 {tool}"
+                )));
+            }
+            settings.check_tool_enabled(tool)?;
+        }
+        for path in [
+            paths.memory_dir(),
+            paths.user_md(),
+            paths.memory_md(),
+            paths.knowledge_index_db(),
+            paths.memory_dir().join(".snapshots"),
+        ] {
+            if path.is_symlink() {
+                return Err(blockcell_core::Error::Validation(
+                    "记忆中心不允许符号链接".into(),
+                ));
+            }
+        }
+        operation(&paths)
+    })
+    .await;
+    Json(match result {
+        Ok(Ok(value)) => value,
+        Ok(Err(error)) => serde_json::json!({"error": error.to_string()}),
+        Err(error) => serde_json::json!({"error": error.to_string()}),
+    })
+}
+
+#[derive(Deserialize)]
+pub(super) struct MemoryReview {
+    id: String,
+    file: String,
+    expected: String,
+    action: String,
+    content: Option<String>,
+    other: Option<MergePreview>,
+}
+
+#[derive(Deserialize)]
+struct MergePreview {
+    id: String,
+    expected: String,
+}
+
+pub(super) async fn handle_memory_review(
+    State(state): State<GatewayState>,
+    Query(agent): Query<AgentScopedQuery>,
+    Json(review): Json<MemoryReview>,
+) -> impl IntoResponse {
+    use blockcell_core::Error;
+    use blockcell_storage::memory_file_store::{MemoryFileStore, MemoryFileTarget};
+    let (agent, _) = match memory_store_for_agent(&state, agent.agent.as_deref()) {
+        Ok(value) => value,
+        Err(error) => return Json(serde_json::json!({"error": error})),
+    };
+    let tools: &'static [&str] = if matches!(review.action.as_str(), "forget" | "merge") {
+        &["knowledge_read", "knowledge_forget", "memory_manage"]
+    } else {
+        &["knowledge_read", "memory_manage"]
+    };
+    center_operation(state, agent, tools, move |paths| {
+        let target = match review.file.as_str() {
+            "USER.md" => MemoryFileTarget::User,
+            "memory/MEMORY.md" => MemoryFileTarget::Memory,
+            _ => return Err(Error::Validation("无效的记忆文件".into())),
+        };
+        let replacement = match (review.action.as_str(), review.content.as_deref()) {
+            ("confirm", None) => Some(review.expected.as_str()),
+            ("correct" | "merge", Some(content)) => Some(content),
+            ("forget", None) => None,
+            _ => return Err(Error::Validation("无效的记忆操作".into())),
+        };
+        let mut files = MemoryFileStore::open(paths)?;
+        let index = Arc::new(blockcell_storage::KnowledgeIndex::open(
+            &paths.knowledge_index_db(),
+        )?);
+        files.set_knowledge_index(index, "USER.md", "memory/MEMORY.md");
+        files.set_write_guard(Arc::new(
+            blockcell_runtime_api::write_guard::WriteGuard::new(paths.base.clone()),
+        ));
+        match (review.action.as_str(), review.other, replacement) {
+            ("merge", Some(other), Some(content)) => files.merge_entries(
+                target,
+                (&review.id, &review.expected),
+                (&other.id, &other.expected),
+                content,
+            )?,
+            ("merge", _, _) | (_, Some(_), _) => {
+                return Err(Error::Validation("合并预览无效".into()))
+            }
+            _ => files.review_entry(target, &review.id, &review.expected, replacement)?,
+        }
+        Ok(serde_json::json!({"status": "ok"}))
+    })
+    .await
 }
 
 /// POST /v1/memory — create/update a memory
@@ -128,13 +267,22 @@ pub(super) async fn handle_memory_delete(
 /// GET /v1/memory/stats — memory statistics
 pub(super) async fn handle_memory_stats(
     State(state): State<GatewayState>,
-    Query(agent): Query<AgentScopedQuery>,
+    Query(agent): Query<MemoryQueryParams>,
 ) -> impl IntoResponse {
-    let (_, store) = match memory_store_for_agent(&state, agent.agent.as_deref()) {
+    let (agent_id, store) = match memory_store_for_agent(&state, agent.agent.as_deref()) {
         Ok(value) => value,
         Err(err) => return Json(serde_json::json!({ "error": err })),
     };
 
+    if agent.center {
+        return center_operation(
+            state,
+            agent_id,
+            &["knowledge_read", "knowledge_search"],
+            move |paths| Ok(store.memory_center_json(paths, "", 0, 0)?["stats"].take()),
+        )
+        .await;
+    }
     match store.stats_json() {
         Ok(mut result) => {
             if let Some(stats) = result.as_object_mut() {

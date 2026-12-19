@@ -13,6 +13,25 @@ pub struct GatewayManager {
 }
 
 impl GatewayManager {
+    pub fn reminder_inboxes(&self) -> Vec<PathBuf> {
+        let Some(handle) = &self.handle else {
+            return Vec::new();
+        };
+        let Some(home) = dirs::home_dir() else {
+            return Vec::new();
+        };
+        let base = home.join(".blockcell");
+        let mut inboxes = vec![base.join("cron/inbox.json")];
+        for (agent, workspace) in &handle.workspaces {
+            if agent != "default" && workspace.starts_with(base.join("agents")) {
+                if let Some(root) = workspace.parent() {
+                    inboxes.push(root.join("cron/inbox.json"));
+                }
+            }
+        }
+        inboxes
+    }
+
     #[cfg(target_os = "macos")]
     pub fn grant_project(&mut self, grant: serde_json::Value) -> Result<(), String> {
         let pipe = self
@@ -57,6 +76,11 @@ impl GatewayManager {
         Ok(connection)
     }
 
+    pub fn restart(&mut self) -> Result<(), String> {
+        self.handle.take();
+        self.ensure(|_| ()).map(|_| ())
+    }
+
     pub fn shutdown(&mut self) {
         self.closed = true;
         self.handle.take();
@@ -68,6 +92,7 @@ pub struct GatewayHandle {
     child: Option<Child>,
     port: u16,
     token: Option<String>,
+    mcp_key: String,
 }
 
 impl GatewayHandle {
@@ -90,10 +115,9 @@ impl GatewayHandle {
             ])
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
+        command.arg("--desktop-mcp-stdin").stdin(Stdio::piped());
         #[cfg(target_os = "macos")]
-        command.arg("--desktop-project-stdin").stdin(Stdio::piped());
-        #[cfg(not(target_os = "macos"))]
-        command.stdin(Stdio::null());
+        command.arg("--desktop-project-stdin");
         let mut child = command
             .spawn()
             .map_err(|e| format!("启动 {} 失败: {e}", binary.display()))?;
@@ -104,7 +128,14 @@ impl GatewayHandle {
             child: Some(child),
             port,
             token: None,
+            mcp_key: uuid::Uuid::new_v4().to_string(),
         };
+        let pipe = handle
+            .child
+            .as_mut()
+            .and_then(|child| child.stdin.as_mut())
+            .ok_or("网关输入不可用")?;
+        writeln!(pipe, "{}", handle.mcp_key).map_err(|_| "无法初始化本地 MCP 管理通道")?;
         let (sender, reason) = std::sync::mpsc::channel();
         std::thread::Builder::new()
             .name("gateway-stderr".into())
@@ -180,6 +211,7 @@ impl GatewayHandle {
             "apiBase": self.api_base(),
             "wsUrl": self.ws_url(),
             "token": self.token.clone().unwrap_or_default(),
+            "mcpKey": self.mcp_key,
             "version": env!("CARGO_PKG_VERSION"),
             "platform": std::env::consts::OS,
         })

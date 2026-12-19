@@ -7,6 +7,7 @@ import { category, renderer } from '../features/preview/registry';
 import { copyText } from '../lib/clipboard';
 import { dirOf, formatBytes } from '../lib/format';
 import { fileSource, useBlob, useResource } from '../features/preview/source';
+import { saveToLibrary } from '../lib/knowledge';
 import { folderLabel, workspaceFile } from '../lib/native-files';
 import { useTabScroll } from '../components/use-tab-scroll';
 import { Icon, type IconName } from '../components/icons';
@@ -133,6 +134,21 @@ function ArtifactMenu({ target, agent, file, dismiss }: { target: MenuTarget; ag
     <button role="menuitem" onClick={() => store.closeArtifact(path, 'all')}>关闭全部</button>
     </>}
     {!file.draft && <button role="menuitem" onClick={() => void showFolder(agent, file)}>{folderLabel}</button>}
+    {!file.draft && /\.md$/i.test(path) && <button role="menuitem" onClick={async () => {
+      try {
+        let text: string;
+        if (file.project) {
+          if (!project) throw new Error('项目已关闭');
+          text = await project.call<string>('read', path);
+        } else {
+          const source = fileSource({agent, path}, new AbortController().signal);
+          const bytes = await source.size();
+          if (bytes > 1024 * 1024) throw new Error('文档超过 1 MiB');
+          text = new TextDecoder('utf-8', {fatal:true}).decode(await source.range(0, bytes));
+        }
+        if (store.getSnapshot().agentId === agent) saveToLibrary({agent, name:path.split('/').pop()!, text});
+      } catch (error) { store.toast(String(error)); }
+    }}>保存到知识库</button>}
     {external && <button role="menuitem" onClick={() => {
       if (file.project) void project?.call('open_document', path).catch(reason => store.toast(String(reason)));
       else void workspaceFile(agent, path, 'open_document');

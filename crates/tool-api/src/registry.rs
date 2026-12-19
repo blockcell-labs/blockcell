@@ -76,6 +76,9 @@ pub trait ToolRegistryOps: Send + Sync {
     fn register_host_granted(&mut self, tool: Arc<dyn Tool>);
     fn register_mcp(&mut self, tool: Arc<dyn Tool>, model_hidden: bool);
     fn capability_grants(&self) -> HashMap<String, ToolCapabilityOrigin>;
+    fn live_mcp_grant(&self, _name: &str) -> Option<bool> {
+        None
+    }
     fn register_model_hidden(&mut self, tool: Arc<dyn Tool>);
     fn register_scoped(&self, target: ScopeTarget, tool: Arc<dyn Tool>) -> ToolScopeGuard;
     fn insert_scoped(&self, target: ScopeTarget, tool: Arc<dyn Tool>) -> ScopeId;
@@ -275,6 +278,9 @@ impl ToolRegistryOps for ToolRegistry {
     }
     fn capability_grants(&self) -> HashMap<String, ToolCapabilityOrigin> {
         self.0.capability_grants()
+    }
+    fn live_mcp_grant(&self, name: &str) -> Option<bool> {
+        self.0.live_mcp_grant(name)
     }
     fn register_model_hidden(&mut self, tool: Arc<dyn Tool>) {
         self.0.register_model_hidden(tool)

@@ -253,7 +253,12 @@ pub struct LegacyMemoryEditLocation {
     pub directory: PathBuf,
 }
 
+pub type CanonicalRevision = [Option<(std::time::SystemTime, u64)>; 2];
+
 pub trait FileMemoryAccessOps: Send + Sync {
+    fn canonical_revision(&self) -> Option<CanonicalRevision> {
+        None
+    }
     fn read_canonical(&self, target: MemoryFileTarget) -> std::io::Result<Option<String>>;
     fn read_session(
         &self,

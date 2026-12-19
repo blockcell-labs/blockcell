@@ -9,7 +9,8 @@ pub(super) fn describe(tool: &str, args: &Value, environment: &str) -> Value {
         "edit_file" | "apply_patch" => "edit",
         "file_ops" if args["action"] == "delete" => "delete",
         "web_fetch" | "http_request" => "network",
-        name if name.starts_with("mcp_") => "mcp",
+        name if name.starts_with("mcp_")
+            || blockcell_tool_api::mcp::McpToolTarget::parse(name).is_some() => "mcp",
         _ => "other",
     };
     let mut description = json!({"operation": operation, "environment": environment,

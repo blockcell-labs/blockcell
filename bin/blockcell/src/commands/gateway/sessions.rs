@@ -20,26 +20,6 @@ struct SessionInfo {
     message_count: usize,
 }
 
-fn count_session_messages(path: &std::path::Path) -> usize {
-    use std::io::BufRead;
-    let Ok(file) = std::fs::File::open(path) else {
-        return 0;
-    };
-    let mut reader = std::io::BufReader::new(file);
-    let mut line = String::new();
-    let mut non_empty = 0usize;
-    loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => break,
-            Ok(_) if !line.trim().is_empty() => non_empty += 1,
-            Ok(_) => {}
-            Err(_) => break,
-        }
-    }
-    non_empty.saturating_sub(1)
-}
-
 fn session_file_stems(sessions_dir: &std::path::Path) -> Vec<String> {
     std::fs::read_dir(sessions_dir)
         .ok()
@@ -132,13 +112,18 @@ pub(super) async fn handle_sessions_list(
             sessions.push(SessionInfo {
                 id, channel: channel.to_string(), chat_id: chat_id.to_string(),
                 account_id: account_id.map(str::to_string), agent_id: agent_id.clone(), legacy_id,
-                name, updated_at, message_count: count_session_messages(&path),
+                name, updated_at, message_count: 0,
             });
         }
         sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id)));
         let total = sessions.len();
         let start = params.cursor.unwrap_or(0).min(total);
         let end = start.saturating_add(params.limit.unwrap_or(total)).min(total);
+        for session in &mut sessions[start..end] {
+            let Ok(key)=resolve_session_key_from_id(&session.id,stems.iter().map(String::as_str)) else {continue};
+            let path=sessions_dir.join(format!("{}.jsonl",session_file_stem(&key)));
+            session.message_count = SessionStore::message_count(&path).unwrap_or_default();
+        }
         serde_json::json!({"sessions": sessions[start..end], "next_cursor": if end < total {Some(end)} else {None}, "total": total})
     }).await;
     match result {
@@ -149,11 +134,37 @@ pub(super) async fn handle_sessions_list(
     }
 }
 
-/// GET /v1/sessions/:id — resolve the complete handle before opening history.
+#[derive(Deserialize, Default)]
+pub(super) struct HistoryQuery {
+    agent: Option<String>,
+    limit: Option<usize>,
+    before: Option<usize>,
+    outline: Option<bool>,
+    generation: Option<u64>,
+    preview: Option<bool>,
+}
+
 pub(super) async fn handle_session_get(
     State(state): State<GatewayState>,
     AxumPath(session_id): AxumPath<String>,
-    Query(agent): Query<AgentScopedQuery>,
+    Query(agent): Query<HistoryQuery>,
+) -> axum::response::Response {
+    get_history(state, session_id, agent, false).await
+}
+
+pub(super) async fn handle_session_outline(
+    State(state): State<GatewayState>,
+    AxumPath(session_id): AxumPath<String>,
+    Query(agent): Query<HistoryQuery>,
+) -> axum::response::Response {
+    get_history(state, session_id, agent, true).await
+}
+
+async fn get_history(
+    state: GatewayState,
+    session_id: String,
+    agent: HistoryQuery,
+    outline_only: bool,
 ) -> axum::response::Response {
     let agent_id = match resolve_requested_agent_id(&state.config, agent.agent.as_deref()) {
         Ok(id) => id,
@@ -166,21 +177,100 @@ pub(super) async fn handle_session_get(
         }
     };
     let paths = state.paths.for_agent(&agent_id);
-    let stems = session_file_stems(&paths.sessions_dir());
-    let key = match resolve_session_key_from_id(&session_id, stems.iter().map(String::as_str)) {
-        Ok(key) => key,
-        Err(error) => return session_resolution_error(error),
+    blockcell_core::blocking::spawn_blocking(move || {
+        let stems = session_file_stems(&paths.sessions_dir());
+        let key = match resolve_session_key_from_id(&session_id, stems.iter().map(String::as_str)) {
+            Ok(key) => key,
+            Err(error) => return session_resolution_error(error),
+        };
+        session_history(
+            SessionStore::new(paths),
+            &key,
+            &agent_id,
+            agent,
+            outline_only,
+        )
+    })
+    .await
+    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+fn session_history(
+    store: SessionStore,
+    key: &str,
+    agent_id: &str,
+    agent: HistoryQuery,
+    outline_only: bool,
+) -> axum::response::Response {
+    let preview = if !outline_only
+        && agent.limit.is_some()
+        && agent.preview == Some(true)
+        && agent.before.is_none()
+    {
+        store
+            .history_preview(key, agent.limit.unwrap_or(30))
+            .ok()
+            .flatten()
+    } else {
+        None
     };
-    let store = SessionStore::new(paths);
-    match store.load_snapshot(&key) {
-        Ok((mut messages, mut metadata)) if !messages.is_empty() => {
-            blockcell_runtime_api::session::materialize_pending_reply(&mut messages, &mut metadata);
-            let annotations = metadata.get("message_annotations");
-            let messages: Vec<_> = messages
+    let provisional = preview.is_some();
+    let result = if let Some(page) = preview {
+        Ok(page)
+    } else if outline_only {
+        store.history_outline(key, agent.before, agent.limit.unwrap_or(200))
+    } else if let Some(limit) = agent.limit {
+        store.history_page(
+            key,
+            agent.before,
+            limit,
+            agent.before.is_none() && agent.outline.unwrap_or(true),
+        )
+    } else {
+        store
+            .load_snapshot(key)
+            .map(|(mut messages, mut metadata)| {
+                blockcell_runtime_api::session::materialize_pending_reply(
+                    &mut messages,
+                    &mut metadata,
+                );
+                let turns = messages
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(pos, row)| (pos == 0 || row.role == "user").then_some(pos as u64))
+                    .collect::<Vec<_>>();
+                blockcell_storage::session::SessionPage {
+                    total: turns.len() as u64,
+                    turns,
+                    messages,
+                    metadata,
+                    start: 0,
+                    offset: 0,
+                    index: Vec::new(),
+                    generation: 0,
+                }
+            })
+    };
+    match result {
+        Ok(page)
+            if agent
+                .generation
+                .is_some_and(|generation| generation != page.generation) =>
+        {
+            (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({"error":"会话历史已更新，请重新打开会话"})),
+            )
+                .into_response()
+        }
+        Ok(page) if page.total > 0 => {
+            let annotations = page.metadata.get("message_annotations");
+            let messages: Vec<_> = page.messages
                 .iter()
                 .map(|message| {
                     let annotation = message.id.as_deref().and_then(|id| annotations?.get(id));
                     serde_json::json!({
+                        "id": message.id,
                         "role": message.role, "content": message.content, "tool_calls": message.tool_calls,
                         "tool_call_id": message.tool_call_id, "reasoning_content": message.reasoning_content,
                         "media": annotation.and_then(|entry| entry.get("media")),
@@ -190,11 +280,13 @@ pub(super) async fn handle_session_get(
                 })
                 .collect();
             let (channel, account_id, chat_id) =
-                session_identity(&key).expect("resolver returns a complete session key");
+                session_identity(key).expect("resolver returns a complete session key");
             Json(serde_json::json!({
-                "session_id": session_id_from_file_stem(&session_file_stem(&key)),
+                "session_id": session_id_from_file_stem(&session_file_stem(key)),
                 "channel": channel, "account_id": account_id, "chat_id": chat_id, "agent_id": agent_id,
                 "messages": messages,
+                "start": page.start, "offset":page.offset, "turns":page.turns, "index":page.index,
+                "total":page.total,"generation":page.generation.to_string(),"provisional":provisional,
             })).into_response()
         }
         Ok(_) => (
@@ -203,8 +295,18 @@ pub(super) async fn handle_session_get(
         )
             .into_response(),
         Err(error) => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": format!("Session not found: {error}")})),
+            match &error {
+                blockcell_core::Error::Io(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    StatusCode::NOT_FOUND
+                }
+                blockcell_core::Error::Io(err)
+                    if err.kind() == std::io::ErrorKind::FileTooLarge =>
+                {
+                    StatusCode::PAYLOAD_TOO_LARGE
+                }
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            },
+            Json(serde_json::json!({"error":format!("Cannot read session: {error}")})),
         )
             .into_response(),
     }

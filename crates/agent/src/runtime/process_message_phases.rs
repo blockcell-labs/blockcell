@@ -22,7 +22,7 @@ impl AgentRuntime {
     pub(super) fn checkpoint_partial_batch(
         &self,
         key: &str,
-        history: &[ChatMessage],
+        history: &mut TurnHistory,
         results: &[ChatMessage],
         metadata: &serde_json::Value,
         annotations: &serde_json::Map<String, serde_json::Value>,
@@ -48,13 +48,15 @@ impl AgentRuntime {
                 "Unpaired tool checkpoint".into(),
             ));
         }
-        if results.is_empty() {
-            return self.checkpoint_conversation(key, previous, &mut metadata.clone(), annotations);
+        let previous_len = previous.len();
+        let assistant = history.pop().expect("validated tool checkpoint");
+        if !results.is_empty() {
+            let mut partial = assistant.clone();
+            if let Some(calls) = &mut partial.tool_calls {
+                calls.truncate(results.len());
+            }
+            history.push(partial);
         }
-        let mut snapshot = previous.to_vec();
-        let mut partial = assistant.clone();
-        partial.tool_calls = Some(calls[..results.len()].to_vec());
-        snapshot.push(partial);
         for result in results {
             let mut row = result.clone();
             if let Some(text) = row.content.as_str().filter(|text| text.len() > 8192) {
@@ -64,15 +66,18 @@ impl AgentRuntime {
                 )
                 .into();
             }
-            snapshot.push(row);
+            history.push(row);
         }
-        self.checkpoint_conversation(key, &snapshot, &mut metadata.clone(), annotations)
+        let saved = self.checkpoint_conversation(key, history, &mut metadata.clone(), annotations);
+        history.truncate(previous_len);
+        history.push(assistant);
+        saved
     }
 
     pub(super) fn checkpoint_conversation(
         &self,
         key: &str,
-        history: &[ChatMessage],
+        history: &TurnHistory,
         metadata: &mut serde_json::Value,
         annotations: &serde_json::Map<String, serde_json::Value>,
     ) -> Result<()> {
@@ -92,7 +97,7 @@ impl AgentRuntime {
             metadata["message_annotations"][id] = value.clone();
         }
         self.session_store
-            .save_with_metadata(key, history, metadata)
+            .save_turn(key, history, metadata)
     }
 
     /// Apply turn-start side effects before handling any early-return message.
@@ -220,7 +225,7 @@ impl AgentRuntime {
         &self,
         msg: &InboundMessage,
         persist_session_key: &str,
-        history: &mut Vec<ChatMessage>,
+        history: &mut TurnHistory,
     ) {
         // Layer 2: 时间触发的轻量压缩
         // 检查会话最后更新时间，如果超过阈值则清理旧工具结果
@@ -246,7 +251,7 @@ impl AgentRuntime {
                         gap_threshold_minutes = time_config.gap_threshold_minutes,
                         "[layer2] time-based microcompact applied"
                     );
-                    *history = compacted;
+                    *history = compacted.into();
                 }
             }
         }
@@ -296,7 +301,27 @@ impl AgentRuntime {
             .and_then(|v| v.as_str())
             .unwrap_or("提醒");
         let final_response = format!("⏰ [{}] {}", job_name, reminder_msg);
-        info!(job_name = %job_name, "Cron reminder delivered directly (bypassing LLM)");
+        let target = resolve_cron_deliver_target(msg);
+        let local = msg.metadata["deliver_channel"].is_null()
+            && msg.metadata["deliver"].as_bool() != Some(true);
+        let desktop_chat = target.as_ref().is_some_and(|(channel, _)| channel == "ws");
+        if msg.channel == "cron" && (local || desktop_chat) {
+            let paths = self.paths.clone();
+            let job_id = msg.chat_id.clone();
+            let name = job_name.to_owned();
+            let message = reminder_msg.to_owned();
+            let result = blockcell_core::blocking::spawn_blocking(move || {
+                blockcell_core::cron::inbox::deliver(&paths, job_id, name, message)
+            })
+            .await;
+            if !matches!(result, Ok(Ok(()))) {
+                tracing::error!(?result, "Failed to persist cron reminder");
+                let _ = self
+                    .turn
+                    .delivery_error
+                    .set("定时提醒收件箱写入失败".into());
+            }
+        }
 
         // Don't store reminder message in history to prevent LLM from learning the format
         // Users can view their scheduled tasks via `cron list` tool
@@ -308,7 +333,7 @@ impl AgentRuntime {
             let _ = tx.send(outbound).await;
         }
 
-        if let Some((channel, to)) = resolve_cron_deliver_target(msg) {
+        if let Some((channel, to)) = target {
             self.deliver_cron_response(
                 msg,
                 &channel,

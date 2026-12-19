@@ -177,6 +177,8 @@ impl MemoryStore {
                 sql.push_str(&format!(" AND type = ?{}", idx));
                 bind_values.push(Box::new(t.to_string()));
                 idx += 1;
+            } else {
+                sql.push_str(" AND type != 'session_summary'");
             }
             if let Some(tag_list) = tags {
                 if !tag_list.is_empty() {

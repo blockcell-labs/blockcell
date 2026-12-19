@@ -9,7 +9,7 @@ impl MemoryStore {
             .map_err(|e| blockcell_core::Error::Storage(format!("Lock error: {}", e)))?;
         let mut stmt = conn
             .prepare(
-                "SELECT * FROM memory_items
+                "SELECT * FROM user_memory_items
                  WHERE scope = 'long_term' AND deleted_at IS NULL
                  ORDER BY updated_at ASC, id ASC",
             )
@@ -113,6 +113,8 @@ impl MemoryStore {
             where_clauses.push(format!("m.type = ?{}", bind_idx));
             bind_values.push(Box::new(item_type.clone()));
             bind_idx += 1;
+        } else {
+            where_clauses.push("m.type != 'session_summary'".into());
         }
 
         if let Some(ref tags) = params.tags {
@@ -265,6 +267,8 @@ impl MemoryStore {
             sql.push_str(&format!(" AND m.type = ?{}", bind_idx));
             bind_values.push(Box::new(item_type.clone()));
             bind_idx += 1;
+        } else {
+            sql.push_str(" AND m.type != 'session_summary'");
         }
         if let Some(ref tags) = query_params.tags {
             if !tags.is_empty() {
@@ -398,6 +402,8 @@ impl MemoryStore {
             if item.item_type != *item_type {
                 return false;
             }
+        } else if item.item_type == "session_summary" {
+            return false;
         }
 
         if let Some(ref wanted_tags) = params.tags {

@@ -776,6 +776,10 @@ impl AgentRuntime {
         decision
     }
 
+    pub fn validate_deferred_intent_router(&self) -> Result<()> {
+        crate::intent::IntentToolResolver::new(&self.config).validate(&self.tool_registry)
+    }
+
     pub fn validate_intent_router(&self) -> Result<()> {
         let resolver = crate::intent::IntentToolResolver::new(&self.config);
         let mcp = blockcell_core::mcp_config::McpResolvedConfig::load_merged(&self.paths)?;

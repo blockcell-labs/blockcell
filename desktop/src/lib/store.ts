@@ -2,12 +2,13 @@ import { useSyncExternalStore } from 'react';
 import { teamConfig, teamRequest, type TeamRequest } from './team';
 import { proposalText } from '../features/project/assistant';
 import { association, lastProjectChat } from '../features/project/sessions';
+import { internalChannel, recentTasks } from './activity';
 import { resumeProject } from '../features/project/navigator';
 import type { Project } from '../features/project/model';
 import { MockGateway } from './mock-gateway';
 import { mergeTool } from './tool-events';
 import { approvalsOf, withApprovals } from './approval';
-import { desktopSession, historyMessages, readAgents, sessionKey, taskBelongsTo } from './history';
+import { checkHistory, compressReply, desktopSession, finishPreview, historyMessages, historySource, indexedHistory, readAgents, readOutline, sessionKey, taskBelongsTo } from './history';
 import { settleDrafts, syncOutput, updateDrafts, type Artifact, type OutputState } from './artifacts';
 import { isTauri } from './tauri';
 import { checkAttachments, uploadWorkspaceFile, validPath } from './attachments';
@@ -16,33 +17,30 @@ import type { BootStage, GatewayHealth } from './ws-gateway';
 import { API, ApiError, apiReady, configureApi, resetApi } from './api';
 import type {
   ConfigDocument,
+  CronReminder,
+  CronPolicy,
+  CronScheduleInput,
   EvolutionSummary,
   MemoryStats,
   SessionEntry,
-  StatsResponse,
   TaskInfo,
   ToolEvolutionRecord,
 } from './api';
 import {
   toCronRow,
-  toDashboard,
   toFileRow,
   toMemoryGroups,
   toProposal,
   toSkillCard,
   toTaskCard,
 } from './adapt';
-import type { DashboardModel } from './adapt';
 import { dirOf, parseTime, relativeTime } from './format';
 import { configString, maskProviderKeys } from './config';
 import {
   CRON,
-  DASHBOARD_CHART,
-  DASHBOARD_STATS,
   FILES,
   MEMORY,
   PROPOSALS,
-  RECENT_RUNS,
   SKILLS,
   TASKS,
 } from './fixtures';
@@ -92,7 +90,6 @@ export type LoadKey =
   | 'memory'
   | 'files'
   | 'cron'
-  | 'stats'
   | 'evolution'
   | 'config';
 
@@ -104,7 +101,6 @@ const allIdle = (): Record<LoadKey, LoadState> => ({
   memory: idleLoad(),
   files: idleLoad(),
   cron: idleLoad(),
-  stats: idleLoad(),
   evolution: idleLoad(),
   config: idleLoad(),
 });
@@ -172,8 +168,9 @@ export interface AppState {
   /** 文件页当前目录（工作区相对路径） */
   filePath: string;
   cron: CronRow[];
-  stats: StatsResponse | null;
-  dashboard: DashboardModel;
+  cronInbox: CronReminder[];
+  cronInboxRevision?: string;
+  cronInboxError?: string;
   proposals: Proposal[];
   /** 工具进化记录（改的是工具实现，和技能进化分两套） */
   toolEvolutions: ToolEvolutionRecord[];
@@ -183,6 +180,8 @@ export interface AppState {
   savedRevision?: string;
   /** 当前打开的文本文件预览 */
   filePreview: { path: string; name: string } | null;
+  fileEdit: { path: string; origin: 'settings' | 'memory' | 'files'; scroll: number } | null;
+  memoryInferred: boolean;
   confirm: ConfirmState | null;
   /** 本轮生成开始的时间戳，用来算「已运行 N 秒」 */
   runSince: number | null;
@@ -320,14 +319,6 @@ function seedMessages(): Record<string, ChatMessage[]> {
   };
 }
 
-function seedDashboard(): DashboardModel {
-  return {
-    cards: DASHBOARD_STATS,
-    chart: DASHBOARD_CHART,
-    recent: RECENT_RUNS.map((run) => ({ ...run, agent: 'default' })) as DashboardModel['recent'],
-  };
-}
-
 /* ---------------- 工具 ---------------- */
 
 function messageOf(error: unknown): string {
@@ -359,13 +350,13 @@ function toSessionSummary(entry: SessionEntry): SessionSummary {
 const VIEW_LOAD: Record<ViewId, LoadKey[]> = {
   chat: ['sessions', 'tasks'],
   tasks: ['tasks'],
-  dashboard: ['stats'],
   evolution: ['evolution'],
   skills: ['skills'],
   memory: ['memory'],
+  knowledge: [],
   files: ['files'],
   cron: ['cron'],
-  about: ['stats'],
+  about: [],
   settings: ['config'],
 };
 
@@ -395,10 +386,10 @@ function readDeepLink(): Partial<AppState> {
   const views: ViewId[] = [
     'chat',
     'tasks',
-    'dashboard',
     'evolution',
     'skills',
     'memory',
+    'knowledge',
     'files',
     'cron',
     'about',
@@ -423,7 +414,7 @@ function readDeepLink(): Partial<AppState> {
 }
 
 type AgentChat = Pick<AppState, 'sessions' | 'messages' | 'activeId' | 'approvals'>;
-type Turn = { content: string; refs: ContextRef[]; team?: TeamRequest; modelSelection?: ModelSelection; project?: OutputState['project']; onReply?: (reply: ChatMessage) => void };
+type Turn = { content: string; refs: ContextRef[]; team?: TeamRequest; modelSelection?: ModelSelection; disabledMcpServers?: string[]; project?: OutputState['project']; onReply?: (reply: ChatMessage) => void };
 type Run = {
   agentId: string; id: string; chatId: string; started: number; queue: Turn[];
   delta?: string; frame?: number;
@@ -431,12 +422,14 @@ type Run = {
   project?: OutputState['project'];
 };
 const runKey = (agentId: string, id: string) => JSON.stringify([agentId, id]);
-const scopedLoads: LoadKey[] = ['sessions', 'tasks', 'memory', 'files', 'stats', 'cron'];
+const scopedLoads: LoadKey[] = ['sessions', 'tasks', 'memory', 'files', 'cron'];
 
 class Store {
   readonly drafts = new Map<string, { value: string; chips: ContextRef[]; planOnly: boolean; quotes?: string[] }>();
   private readonly chatModels = new Map<string, ModelSelection | null>();
   private readonly teams = new Map<string, string>();
+  private readonly mcpExclusions = new Map<string, string[]>();
+  mcpTarget?: string;
   private readonly preferredModels = new Map<string, ModelSelection | null>();
   private state: AppState;
   private readonly listeners = new Set<() => void>();
@@ -452,9 +445,12 @@ class Store {
   private readonly requests = new Map<LoadKey, symbol>();
   private readonly taskUpdates = new Map<string, Partial<TaskCard>>();
   private scope = 0;
+  private inboxRequest = 0;
   private restoring = true;
   private resumeTarget?: { agent: string; session: string | null; chat?: string; project?: string | null };
   private readonly historyCache = new WeakSet<ChatMessage[]>();
+  private threadRequest?: AbortController;
+  private toolsRequest?: AbortController;
   private toastTimer: number | null = null;
   private memoryTimer: number | null = null;
 
@@ -482,6 +478,37 @@ class Store {
     return !!output.project && [...this.outputs.values()].some(other => other !== output && other.project === output.project);
   }
 
+  private activateProject(output: OutputState): void {
+    const project = output.project;
+    if (!project) return;
+    project.useChat(output);
+    const { activeId, agentId, sessions } = this.state;
+    if (!project.info.recentId || activeId === 'new') return;
+    const session = sessions.find(item => item.id === activeId);
+    if (!session || session.demo || !desktopSession(session)) return;
+    const chat = session.chatId ?? activeId;
+    association(chat, agentId, project.info.recentId);
+    lastProjectChat(agentId, project.info.recentId, chat);
+  }
+
+  attachProject(project: Project, tab: 'project' | 'out'): void {
+    const output = this.output;
+    if (output.project !== project) this.releaseProject(output);
+    output.project = project;
+    this.activateProject(output);
+    this.setInspTab(tab);
+  }
+
+  detachProject(project: Project): void {
+    const { activeId, agentId, sessions, inspTab, inspector } = this.state;
+    if (this.output.project !== project) return;
+    const session = sessions.find(item => item.id === activeId);
+    if (session && desktopSession(session)) association(session.chatId ?? activeId, agentId, null);
+    this.releaseProject(this.output);
+    if (inspTab === 'project') this.setInspTab('run');
+    else this.setInspector(inspector);
+  }
+
   releaseProject(output: OutputState): void {
     if (!output.project) return;
     if (!this.sharedProject(output)) output.project.close();
@@ -502,7 +529,7 @@ class Store {
     const agent = this.state.agentId;
     if (session.demo || !desktopSession(session) || (session.agent && session.agent !== agent)) return;
     const active = this.outputs.get(runKey(agent, session.id))?.project;
-    return active ? active.info.recentId : association(session.chatId ?? session.id, agent) ?? undefined;
+    return active ? active.info.recentId ?? null : association(session.chatId ?? session.id, agent) ?? undefined;
   }
 
   openWorkspace(recentId: string, target?: string) {
@@ -655,14 +682,14 @@ class Store {
       files: FILES,
       filePath: '.',
       cron: CRON,
-      stats: null,
-      dashboard: seedDashboard(),
+      cronInbox: [],
       proposals: PROPOSALS,
       toolEvolutions: [],
       evolutionSummary: null,
       config: null,
       configDraft: null,
       filePreview: null,
+      fileEdit: null, memoryInferred: false,
       confirm: null,
       runSince: null,
       toast: null,
@@ -744,7 +771,7 @@ class Store {
       if (signal.aborted) throw new Error('连接已取消');
       if (!probe.ok) throw new Error('网关健康检查未通过，请确认服务已就绪。');
       const origin = new URL(target.url).origin.replace(/^ws/, 'http');
-      configureApi(origin, target.token);
+      configureApi(origin, target.token, target.mcpKey);
       this.set({ health: probe.health, apiBase: origin, live: true, bootStage: this.state.bootStage ? 'socket' : null });
       if (this.restoring) this.readResumeTarget();
       return target;
@@ -766,6 +793,8 @@ class Store {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.threadRequest?.abort();
+    this.toolsRequest?.abort();
     this.listeners.clear();
     this.narrow?.removeEventListener?.('change', this.onResize);
     this.connection.abort();
@@ -784,6 +813,8 @@ class Store {
     this.drafts.clear();
     this.chatModels.clear();
     this.teams.clear();
+    this.mcpExclusions.clear();
+    this.mcpTarget = undefined;
     this.preferredModels.clear();
     for (const project of new Set([...this.outputs.values()].map(output => output.project))) project?.close();
     this.outputs.clear();
@@ -812,8 +843,7 @@ class Store {
       files: [],
       filePath: '.',
       cron: [],
-      stats: null,
-      dashboard: { cards: [], chart: [], recent: [] },
+      cronInbox: [], cronInboxRevision: undefined, cronInboxError: undefined,
       proposals: [],
       toolEvolutions: [],
       evolutionSummary: null,
@@ -821,6 +851,7 @@ class Store {
       configDraft: null,
       pageQuery: '',
       filePreview: null,
+      fileEdit: null, memoryInferred: false,
       loads: allIdle(),
       pending: {},
       filters: {},
@@ -847,6 +878,22 @@ class Store {
     if (this.state.view === 'chat' && this.chatModel) return this.chatModel.model;
     if (this.state.conn === 'ready') return this.state.health?.model ?? '—';
     return this.state.conn === 'demo' ? 'claude-sonnet-4.5' : '—';
+  }
+
+  openMcp(name = ''): void {
+    this.mcpTarget = name;
+    this.setView('skills');
+  }
+
+  get disabledMcpServers(): string[] {
+    return this.mcpExclusions.get(runKey(this.state.agentId, this.state.activeId)) ?? [];
+  }
+
+  toggleMcp(name: string): void {
+    const current = this.disabledMcpServers;
+    this.mcpExclusions.set(runKey(this.state.agentId, this.state.activeId),
+      current.includes(name) ? current.filter(item => item !== name) : [...current, name]);
+    this.set({});
   }
 
   get teamChoice(): string {
@@ -1009,6 +1056,21 @@ class Store {
 
   private set(patch: Partial<AppState>): void {
     if (this.disposed) return;
+    if (this.state.fileEdit && patch.view && patch.view !== 'files') {
+      if (this.deferEditorExit(() => this.set(patch))) return;
+      patch.fileEdit = null;
+      patch.filePreview = null;
+    }
+    if ((patch.activeId !== undefined && patch.activeId !== this.state.activeId) ||
+        (patch.agentId !== undefined && patch.agentId !== this.state.agentId)) {
+      this.threadRequest?.abort();
+      this.toolsRequest?.abort();
+      this.threadRequest = this.toolsRequest = undefined;
+      patch.pending = {...(patch.pending ?? this.state.pending)};
+      delete patch.pending[`thread:${this.state.activeId}`];
+      delete patch.pending['older-tools'];
+      patch.threadError = '';
+    }
     if (patch.agentId !== undefined && patch.agentId !== this.state.agentId) {
       patch.backViews = [];
       patch.forwardViews = [];
@@ -1024,7 +1086,7 @@ class Store {
     this.state = { ...this.state, ...patch };
     if (patch.activeId !== undefined || patch.agentId !== undefined) {
       const output = this.outputs.get(runKey(this.state.agentId, this.state.activeId));
-      output?.project?.useChat(output);
+      if (output?.project) this.activateProject(output);
     }
     if (patch.activeId !== undefined || patch.sessions || patch.agentId !== undefined) {
       if (this.state.live && !this.restoring) this.rememberSession();
@@ -1059,27 +1121,58 @@ class Store {
     return total;
   }
 
-  get activitySessions(): SessionSummary[] {
+  sessionSource(session: SessionSummary) {
+    if (!desktopSession(session)) return session.channel === 'cron' ? '定时任务' : session.channel || '外部会话';
+    const project = this.outputs.get(runKey(this.state.agentId, session.id))?.project;
+    if (project) return `项目 · ${project.info.name}`;
+    return this.projectId(session) ? '项目会话' : '普通会话';
+  }
+
+  taskSource(task: TaskCard) {
+    if (task.originChannel === 'cron') return '定时任务';
+    if (internalChannel(task.originChannel)) return '系统后台';
+    const session = this.state.sessions.find(item => taskBelongsTo(task, item));
+    if (session) return this.sessionSource(session);
+    if (task.originChannel && task.originChannel !== 'ws') return task.originChannel;
+    return task.collaboration ? '子智能体' : '后台任务';
+  }
+
+  get activity() {
     const { tasks, sessions, view, activeId, messages, approvals } = this.state;
-    return sessions.filter(session => {
-      if (session.notice) return true;
+    const merged = new Set<TaskCard>();
+    const updates = sessions.filter(session => {
+      if (internalChannel(session.channel)) return false;
+      if (session.notice) {
+        const latest = messages[session.id]?.at(-1);
+        const ids = new Set(latest?.tools?.map(tool => tool.taskId));
+        if (ids.size) for (const task of tasks) {
+          if (task.state === 'done' && ids.has(task.id) && taskBelongsTo(task, session)) merged.add(task);
+        }
+        return true;
+      }
       if (session.state !== 'run' || (view === 'chat' && session.id === activeId)) return false;
       if (approvals && messages[session.id]?.some(msg => approvalsOf(msg).some(item => !item.resolution))) return false;
       return !tasks.some(task => (task.state === 'run' || task.state === 'wait') && taskBelongsTo(task, session));
     });
+    const visible = recentTasks(tasks.filter(task => !merged.has(task)));
+    const runs = visible.filter(task => task.state === 'run' || task.state === 'wait').length + updates.filter(session => !session.notice).length;
+    const urgent = this.totalApprovals + updates.filter(session => session.notice === 'failed').length +
+      visible.filter(task => task.unread && task.state === 'fail').length;
+    const badge = urgent + visible.filter(task => task.unread && task.state === 'done').length +
+      updates.filter(session => session.notice === 'unread').length + this.state.cronInbox.filter(item => item.unread).length;
+    return { sessions: updates, tasks: visible, badge, urgent, running: runs > 0, count: badge + runs };
   }
 
   get activityCount(): number {
-    const { tasks } = this.state;
-    return this.totalApprovals + tasks.filter(task => task.unread || task.state === 'run' || task.state === 'wait').length +
-      this.activitySessions.length;
+    return this.activity.count;
   }
 
   markActivityRead(taskId?: string): void {
     const { tasks, sessions } = this.state;
+    if (!taskId) void this.readCronReminders(this.state.cronInbox.filter(item => item.unread).map(item => item.id));
     this.set({
-      tasks: tasks.map(task => task.unread && (!taskId || task.id === taskId) ? { ...task, unread: false } : task),
-      sessions: taskId ? sessions : sessions.map(session => session.notice ? { ...session, notice: undefined } : session),
+      tasks: tasks.map(task => task.unread && (taskId ? task.id === taskId : task.state !== 'fail') ? { ...task, unread: false } : task),
+      sessions: taskId ? sessions : sessions.map(session => session.notice === 'unread' ? { ...session, notice: undefined } : session),
     });
   }
 
@@ -1207,11 +1300,19 @@ class Store {
       }
       case 'memory': {
         const query = this.state.memoryQuery;
-        const [entries, stats] = await Promise.all([
-          API.memory({ q: query, limit: 60, agent }),
-          API.memoryStats(agent),
-        ]);
-        if (current() && query === this.state.memoryQuery) this.set({ memory: toMemoryGroups(entries), memoryStats: stats });
+        const result = await API.memory({ q: query, agent });
+        if ('error' in result) throw new Error(result.error);
+        const { entries, stats } = Array.isArray(result)
+          ? { entries: result, stats: await API.memoryStats(agent) } : result;
+        let offset = Array.isArray(result) ? null : result.next_offset;
+        while (offset != null && current() && query === this.state.memoryQuery) {
+          const page = await API.memory({ q: query, agent, offset });
+          if ('error' in page) throw new Error(page.error);
+          if (Array.isArray(page) || (page.next_offset != null && page.next_offset <= offset)) throw new Error('记忆分页异常');
+          entries.push(...page.entries);
+          offset = page.next_offset;
+        }
+        if (current() && query === this.state.memoryQuery) this.set({ memory: toMemoryGroups(entries, Boolean(stats.capacity)), memoryStats: stats });
         return;
       }
       case 'files': {
@@ -1223,27 +1324,8 @@ class Store {
       }
       case 'cron': {
         const res = await API.cron(agent);
+        if (res.error || !Array.isArray(res.jobs)) throw new Error(res.error || '任务列表格式异常');
         if (current()) this.set({ cron: res.jobs.map(toCronRow) });
-        return;
-      }
-      case 'stats': {
-        const taskRequest = this.requests.get('tasks');
-        const [global, tasks, sessions, summary, memory] = await Promise.all([
-          API.stats(),
-          API.tasks(agent),
-          API.sessions(100, agent),
-          API.evolutionSummary().catch(() => null),
-          API.memoryStats(agent),
-        ]);
-        if (!current()) return;
-        const { queued, running, completed, failed } = tasks;
-        const stats = { ...global, active_tasks: running, memory_items: memory.total_active,
-          tasks: { queued, running, completed, failed } };
-        this.set({
-          stats,
-          ...(taskRequest === this.requests.get('tasks') && { tasks: this.taskCards(tasks.tasks, agent) }),
-          dashboard: toDashboard(stats, tasks.tasks, sessions.sessions, summary),
-        });
         return;
       }
       case 'evolution': {
@@ -1334,20 +1416,25 @@ class Store {
   }
 
   private navigate(view: ViewId, history?: Pick<AppState, 'backViews' | 'forwardViews'>): void {
+    if (view !== 'files' && this.deferEditorExit(() => this.navigate(view, history))) return;
+    const editor = this.state.fileEdit;
     const isChat = view === 'chat';
     this.set({
       ...history,
-      ...(view === 'settings' && this.state.view !== view ? { filters: { ...this.state.filters, settings: 'model' } } : {}),
+      ...(view === 'settings' && this.state.view !== view ? { filters: { ...this.state.filters, settings: editor?.origin === 'settings' ? 'persona' : 'model' } } : {}),
       view,
       tray: false,
       // 检查器按需出现：会话页保持，其它页收起
       inspector: isChat && (this.state.view === 'chat' ? this.state.inspector : this.showInspector(this.state.activeId)),
     });
     this.ensureLoaded(view);
+    if (editor?.origin === view && view !== 'files' && typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => document.querySelector('.pane-body')?.scrollTo(0, editor.scroll));
+    }
   }
 
   /** 左侧列表点击：写进 filters，页面自己按它筛选 */
-  setFilter(view: ViewId, id: string): void {
+  setFilter(view: ViewId | 'taskRange', id: string): void {
     this.set({ filters: { ...this.state.filters, [view]: id }, filterSeq: this.state.filterSeq + 1 });
   }
 
@@ -1516,9 +1603,11 @@ class Store {
       swap(this.drafts);
       swap(this.chatModels);
       swap(this.teams);
+      swap(this.mcpExclusions);
     } else if (!this.drafts.has(key)) {
       this.chatModels.delete(key);
       this.teams.delete(key);
+      this.mcpExclusions.delete(key);
     }
     if (project) {
       const output = this.sessionOutput('new');
@@ -1572,39 +1661,90 @@ class Store {
       inspector: this.showInspector(id),
       tray: false,
     });
-    if (this.state.live && !this.state.messages[id]) void this.loadThread(id);
+    if (this.state.live && (!this.state.messages[id] || this.state.messages[id][0]?.preview)) void this.loadThread(id);
   }
 
   /** 打开真实会话：从 /v1/sessions/:id 拉历史消息 */
   private async loadThread(id: string): Promise<void> {
     const session = this.state.sessions.find((s) => s.id === id);
     if (!session?.serverId) return;
-    const scope = this.scope;
+    if (this.threadRequest || this.state.activeId !== id) return;
+    const request = this.threadRequest = new AbortController();
+    const {signal} = request;
     const key = `thread:${id}`;
-    if (this.state.pending[key]) return;
+    const agent = this.state.agentId;
+    const obsolete = () => signal.aborted || this.threadRequest !== request ||
+      !this.state.sessions.some(item => item.serverId === session.serverId && item.id === id);
     this.setPending(key, true);
     try {
-      const detail = await API.session(session.serverId, this.state.agentId);
-      if (scope !== this.scope || this.state.messages[id] ||
-          !this.state.sessions.some(item => item.serverId === session.serverId)) return;
-      if (detail.agent_id !== this.state.agentId || detail.chat_id !== session.chatId ||
-          detail.channel !== session.channel || (detail.account_id ?? undefined) !== session.accountId ||
-          detail.session_id !== session.serverId) {
-        throw new Error('返回的会话与当前选择不一致');
+      let preview = this.state.messages[id]?.[0]?.preview;
+      let detail = await API.session(session.serverId, agent, {limit:30,preview:!preview,signal});
+      if (obsolete()) return;
+      checkHistory(detail, session);
+      if (detail.provisional) {
+        if (this.state.messages[id]) return;
+        const initial = indexedHistory(id,detail);
+        preview = initial[0]?.preview;
+        if (preview) {
+          this.cacheThread(id, initial, true);
+        }
+        detail = await API.session(session.serverId,agent,{limit:30,signal});
+        if (obsolete()) return;
+        checkHistory(detail,session);
       }
-      const messages = historyMessages(id, detail.messages);
-      this.rememberTasks(messages, detail.messages.flatMap(row => row.role === 'tool' && row.collaboration_task ? [toTaskCard(row.collaboration_task)] : []));
-      const cache = { ...this.state.messages, [id]: messages };
-      this.historyCache.add(messages);
-      const inactive = Object.keys(cache).filter(key => key !== this.state.activeId && this.historyCache.has(cache[key]));
-      for (const key of inactive.slice(0, -7)) delete cache[key];
-      this.set({ messages: cache });
+      const current = this.state.messages[id];
+      if (current && (!preview || current[0]?.preview !== preview)) return;
+      const live = preview ? current?.slice(preview.length) ?? [] : [];
+      if (preview && live.length) detail = finishPreview(detail,preview);
+      const messages = indexedHistory(id, detail).concat(live);
+      const records = detail.messages.concat(detail.index?.flatMap(turn => turn.tools ?? []) ?? []);
+      this.rememberTasks(messages, records.flatMap(row => row.role === 'tool' && row.collaboration_task ? [toTaskCard(row.collaboration_task)] : []));
+      this.cacheThread(id, messages, !live.length);
     } catch (error) {
-      if (scope === this.scope && id === this.state.activeId) {
-        this.set({ threadError: `读取会话失败：${messageOf(error)}` });
-      }
+      if (!obsolete()) this.set({ threadError: `读取会话失败：${messageOf(error)}` });
     } finally {
-      if (scope === this.scope) this.setPending(key, false);
+      if (this.threadRequest === request) {
+        this.threadRequest = undefined;
+        this.setPending(key, false);
+      }
+    }
+  }
+
+  private cacheThread(id:string, messages:ChatMessage[], evictable:boolean) {
+    const cache = { ...this.state.messages, [id]: messages };
+    if (evictable) this.historyCache.add(messages);
+    const inactive = Object.keys(cache).filter(key => key !== this.state.activeId && this.historyCache.has(cache[key]));
+    for (const key of inactive.slice(0, -3)) delete cache[key];
+    this.set({ messages: cache });
+  }
+
+  async loadOlderTools() {
+    const {activeId:id, sessions} = this.state;
+    const session = sessions.find(item=>item.id===id);
+    const marker = this.activeMessages()[0];
+    const range = marker?.history;
+    const end = range?.remaining;
+    if (!session || !range || !end || this.toolsRequest) return;
+    const request = this.toolsRequest = new AbortController();
+    const start = Math.max(0,end-100);
+    this.setPending('older-tools',true);
+    try {
+      const items = await readOutline(session,marker,start,end,request.signal);
+      const current = this.activeMessages();
+      if (request.signal.aborted || current[0] !== marker) return;
+      const tools = items.flatMap((item,index)=>historyMessages(id,item.tools ?? []).map(row=>({...row,
+        history:{turn:start+index,id:item.id,offset:item.offset,boundary:range.boundary}})));
+      const messages = [{...marker,history:{...range,remaining:start}}, ...tools, ...current.slice(1)];
+      this.rememberTasks(messages,items.flatMap(item=>item.tools?.flatMap(row=>row.role==='tool' && row.collaboration_task ? [toTaskCard(row.collaboration_task)] : []) ?? []));
+      this.cacheThread(id,messages,this.historyCache.has(current));
+      if (!tools.length) this.toast('这部分记录没有工具调用');
+    } catch (error) {
+      if (!request.signal.aborted) this.toast(messageOf(error));
+    } finally {
+      if (this.toolsRequest === request) {
+        this.toolsRequest = undefined;
+        this.setPending('older-tools',false);
+      }
     }
   }
 
@@ -1648,6 +1788,7 @@ class Store {
       this.drafts.delete(runKey(agent, id));
       this.chatModels.delete(runKey(agent, id));
       this.teams.delete(runKey(agent, id));
+      this.mcpExclusions.delete(runKey(agent, id));
       if (output) this.releaseProject(output);
       if (desktopSession(session)) association(chatId, agent, null);
       this.outputs.delete(runKey(agent, id));
@@ -1671,7 +1812,10 @@ class Store {
     this.send('继续');
   }
 
-  send(text: string, refs: ContextRef[] = [], retryRole?: string): boolean {
+  send(text: string, refs: ContextRef[] = [], retryRole?: string, mentioned?: string[]): boolean {
+    if (this.state.pending[`thread:${this.state.activeId}`] && !this.state.messages[this.state.activeId]) {
+      this.toast('正在读取历史，请稍后发送'); return false;
+    }
     if (this.historyOnly) return false;
     if (this.permissionChange?.agent === this.state.agentId && this.permissionChange.chat === this.permissionChat) {
       this.toast('请等待权限更新完成');
@@ -1709,13 +1853,18 @@ class Store {
       return false;
     }
     const turn: Turn = { content, refs, modelSelection: this.chatModel, project };
+    if (this.disabledMcpServers.length) turn.disabledMcpServers = this.disabledMcpServers;
     const team = teamConfig(this.state.config);
     const choice = retryRole ?? this.teamChoice;
     if (!['auto','solo'].includes(choice) && !team.members.some(role => role.enabled && role.id === choice)) {
       this.toast('所选智能体已停用或删除，请重新选择');
       return false;
     }
-    turn.team = teamRequest(team, choice, retryRole ? '' : content);
+    turn.team = teamRequest(team, choice, retryRole ? '' : content, mentioned);
+    if (turn.team.ids.some(id => !team.members.some(role => role.enabled && role.id === id))) {
+      this.toast('提及的智能体已停用或删除，请重新选择');
+      return false;
+    }
     if (local && proposing && suggestion) {
       suggestion.phase = 'waiting';
       local.update();
@@ -1738,11 +1887,12 @@ class Store {
       this.restoring = false;
       id = this.draftChats.get(agentId) ?? newChatId();
       this.outputs.set(runKey(agentId, id), this.output);
-      if (local?.info.recentId) association(id, agentId, local.info.recentId);
       this.outputs.delete(runKey(agentId, 'new'));
       if (turn.modelSelection) this.chatModels.set(runKey(agentId, id), turn.modelSelection);
       this.teams.set(runKey(agentId, id), this.teamChoice);
       this.teams.delete(runKey(agentId, 'new'));
+      if (turn.disabledMcpServers) this.mcpExclusions.set(runKey(agentId, id), turn.disabledMcpServers);
+      this.mcpExclusions.delete(runKey(agentId, 'new'));
       this.chatModels.delete(runKey(agentId, 'new'));
       this.draftChats.delete(agentId);
       const title = content.length > 22 ? `${content.slice(0, 22)}…` : content;
@@ -1766,13 +1916,23 @@ class Store {
     const { sessions, messages } = this.chat(agentId);
     run.started = Date.now();
     this.runs.set(runKey(agentId, id), run);
-    const user: ChatMessage = { id: uid('m'), role: 'user', text: turn.content, refs: turn.refs, time: clock() };
+    const user: ChatMessage = { id: uid('m'), role: 'user', text: turn.content, refs: turn.refs, teamIds: turn.team?.ids, time: clock() };
     const reply: ChatMessage = {
       id: uid('m'), role: 'assistant', text: '', time: clock(), meta: '正在规划…',
       streaming: true, startedAt: run.started, plan: [], tools: [],
       ...(turn.project && { projectTurn: turn.project.root ?? 'unresolved', reviewTurn: crypto.randomUUID() }),
     };
     const previous = [...(messages[id] ?? [])];
+    const cold = previous.at(-59);
+    if (cold) void compressReply(cold).then(compressed => {
+      if (!compressed || this.disposed) return;
+      const current = this.chat(agentId).messages;
+      const index = current[id]?.indexOf(cold) ?? -1;
+      if (index < 0) return;
+      const next = current[id].slice();
+      next[index] = compressed;
+      this.updateChat(agentId,{messages:{...current,[id]:next}});
+    }).catch(() => {});
     const last = previous.at(-1);
     if (last?.incomplete && last.stopped) previous[previous.length - 1] = { ...last, stopped: false };
     this.updateChat(agentId, {
@@ -1868,23 +2028,27 @@ class Store {
       this.toast('找不到这一轮的用户指令，直接在输入框里再发一次');
       return false;
     }
-    return this.send(lastUser.text, lastUser.refs);
+    return this.send(lastUser.text, lastUser.refs, undefined, lastUser.teamIds);
   }
 
-  async regenerate(messageId: string) {
+  async regenerate(reply: ChatMessage) {
     if (this.state.running) return this.toast('请等待当前回复完成');
     const { agentId, activeId } = this.state;
     const project = this.output.project;
     const messages = this.activeMessages();
-    const index = messages.findIndex(message => message.id === messageId);
+    const source = historySource(reply);
+    const index = source ? messages.indexOf(source.stub) : messages.findIndex(message => message.id === reply.id);
     if (index < 0) return;
-    const question = messages.slice(0, index).reverse().find(message => message.role === 'user');
+    const question = source?.question ?? messages.slice(0, index).reverse().find(message => message.role === 'user');
     if (!question?.text.trim()) return this.toast('找不到对应的原始问题');
     const confirmed = await this.confirmDialog({ title: '重新发送这一轮问题？',
       body: `将使用当前会话的模型和权限重新发送，保留原回复。文件修改、命令等操作可能重复执行。\n\n${question.text.slice(0, 300)}`,
       confirmLabel: '重新发送', danger: true });
     if (confirmed && this.state.view === 'chat' && this.state.agentId === agentId && this.state.activeId === activeId &&
-      this.output.project === project && this.activeMessages() === messages) this.retryMessage(messageId, true);
+      this.output.project === project && this.activeMessages() === messages) {
+      if (source) this.send(question.text, question.refs);
+      else this.retryMessage(reply.id, true);
+    }
   }
 
   /**
@@ -1927,9 +2091,9 @@ class Store {
     }
   }
 
-  async stopLoadedTasks(includeSession = true): Promise<void> {
+  async stopLoadedTasks(includeSession = true, tasks = this.state.tasks): Promise<void> {
     const scope = this.scope;
-    const { agentId, activeId, tasks } = this.state;
+    const { agentId, activeId } = this.state;
     const run = includeSession ? this.runs.get(runKey(agentId, activeId)) : undefined;
     const targets = new Set(tasks.filter(task => task.state === 'run' || task.state === 'wait').map(task => task.id));
     if (!run && !targets.size) return this.toast('没有正在跑的任务');
@@ -2055,6 +2219,15 @@ class Store {
 
   /* ------- 记忆 ------- */
 
+  filterInferred(value: boolean): void { this.set({ memoryInferred: value }); }
+
+  showProfile(): void {
+    this.filterInferred(false);
+    this.setMemoryQuery('');
+    this.setFilter('memory', 'profile');
+    this.setView('memory');
+  }
+
   /** 检索是打网络的，敲一个字就发一次会被网关限流，所以防抖 */
   setMemoryQuery(query: string): void {
     this.set({ memoryQuery: query });
@@ -2065,10 +2238,37 @@ class Store {
     }, 260);
   }
 
+  async reviewMemory(id: string, action: 'confirm' | 'correct' | 'forget' | 'merge', content?: string, other?: { id: string; expected: string }): Promise<boolean> {
+    const scope = this.scope;
+    const row = this.state.memory.flatMap(group => group.rows).find(entry => entry.id === id);
+    const key = `memory:review:${id}`;
+    if (!row?.canonical || !row.content || this.state.pending[key]) return false;
+    if (action === 'forget' && !await this.confirmDialog({
+      title: '遗忘这条记忆？', body: `将从 ${row.canonical.file} 移除「${row.title}」，并阻止相同内容再次写入。此操作不经过回收站。`,
+      confirmLabel: '遗忘', danger: true,
+    })) return false;
+    if (scope !== this.scope || this.state.pending[key]) return false;
+    this.setPending(key, true);
+    try {
+      const result = await API.reviewMemory({ id: row.canonical.id, file: row.canonical.file,
+        expected: row.content, action, content, other }, this.state.agentId);
+      if (scope !== this.scope) return false;
+      if (result.error || result.status !== 'ok') throw new Error(result.error || '网关未确认操作');
+      this.toast({ confirm: '已确认记忆', correct: '已修正记忆', forget: '已遗忘记忆', merge: '已合并记忆' }[action]);
+      await this.load('memory');
+      return scope === this.scope;
+    } catch (error) {
+      if (scope === this.scope) this.toast(`记忆更新失败：${messageOf(error)}`);
+      return false;
+    } finally {
+      if (scope === this.scope) this.setPending(key, false);
+    }
+  }
+
   async deleteMemory(id: string): Promise<void> {
     const scope = this.scope;
     const entry = this.state.memory.flatMap(group => group.rows).find(row => row.id === id);
-    if (!entry) return;
+    if (!entry || entry.canonical) return;
     const ok = await this.confirmDialog({
       title: '删除记忆', body: `「${entry.title}」会进回收站，30 天内可以恢复。`,
       confirmLabel: '删除', danger: true,
@@ -2091,9 +2291,49 @@ class Store {
 
   /* ------- 文件 ------- */
 
+  private editorStatus: 'dirty' | 'busy' | null = null;
+
+  markdownStatus(status: 'dirty' | 'busy' | null): void { this.editorStatus = status; }
+
+  private deferEditorExit(resume: () => void): boolean {
+    const editor = this.state.fileEdit;
+    if (!editor || !this.editorStatus) return false;
+    if (this.editorStatus === 'busy') {
+      this.toast('正在处理文件，请稍候');
+      return true;
+    }
+    if (!this.state.confirm) void this.confirmDialog({ title: '放弃未保存的改动？', body: `${editor.path} 的更改尚未保存。`, danger: true, confirmLabel: '放弃更改' }).then(ok => {
+      if (!ok || this.state.fileEdit !== editor) return;
+      this.editorStatus = null;
+      resume();
+    });
+    return true;
+  }
+
+  editMarkdown(path: string): void {
+    if (this.state.fileEdit?.path === path) return;
+    if (!validPath(path) || !/\.md$/i.test(path)) return this.toast('无效的 Markdown 路径');
+    if (this.deferEditorExit(() => this.editMarkdown(path))) return;
+    const { view, filters } = this.state;
+    const origin = view === 'settings' || view === 'memory' ? view : 'files';
+    const scroll = typeof document === 'undefined' ? 0 : document.querySelector('.pane-body')?.scrollTop ?? 0;
+    this.set({ view: 'files', inspector: false, tray: false, pageQuery: '', filters: { ...filters, files: 'all' },
+      fileEdit: { path, origin, scroll }, filePreview: { path, name: path.split('/').pop()! }, filePath: dirOf(path) || '.', files: [] });
+    void this.load('files');
+  }
+
+  closeMarkdown(): void {
+    const editor = this.state.fileEdit;
+    if (!editor || this.deferEditorExit(() => this.closeMarkdown())) return;
+    if (editor.origin === 'files') this.set({ fileEdit: null, filePreview: null });
+    else if (this.state.backViews.at(-1) === editor.origin) this.movePage('back');
+    else this.setView(editor.origin);
+  }
+
   async openDir(path: string): Promise<void> {
+    if (this.deferEditorExit(() => void this.openDir(path))) return;
     if (path && path !== '.' && !validPath(path)) return this.toast('工作区路径不合法');
-    this.set({ files: [], filePath: path || '.', filePreview: null });
+    this.set({ files: [], filePath: path || '.', filePreview: null, fileEdit: null });
     await this.load('files');
   }
 
@@ -2110,8 +2350,9 @@ class Store {
   }
 
   openFile(path: string): void {
+    if (this.deferEditorExit(() => this.openFile(path))) return;
     if (!validPath(path)) return this.toast('工作区路径不合法');
-    this.set({ filePreview: { path, name: path.split('/').pop()! } });
+    this.set({ fileEdit: null, filePreview: { path, name: path.split('/').pop()! } });
   }
 
   previewAttachment(path: string): void {
@@ -2186,6 +2427,46 @@ class Store {
 
   /* ------- 定时任务 ------- */
 
+  async refreshCronInbox(): Promise<void> {
+    if (!apiReady() || this.state.pending['cron:read']) return;
+    const request = ++this.inboxRequest;
+    const scope = this.scope;
+    const {agentId, cronInboxRevision, cronInbox} = this.state;
+    try {
+      const result = await API.cronInbox(agentId, cronInboxRevision);
+      if (request !== this.inboxRequest || scope !== this.scope) return;
+      if (result.unchanged) {
+        if (this.state.cronInboxError) this.set({cronInboxError:undefined});
+        return;
+      }
+      if (result.error || !Array.isArray(result.items)) throw new Error(result.error || '请更新本地网关');
+      this.set({cronInbox:result.items, cronInboxRevision:result.revision, cronInboxError:undefined});
+      const latest = result.items[0];
+      if (latest?.unread && cronInboxRevision !== undefined && latest.id !== cronInbox[0]?.id) {
+        this.toast(`定时提醒 · ${latest.name}：${latest.message.slice(0, 60)}`, undefined, 6000);
+      }
+    } catch (error) {
+      if (request === this.inboxRequest && scope === this.scope) this.set({cronInboxError:messageOf(error)});
+    }
+  }
+
+  async readCronReminders(ids: string[]): Promise<void> {
+    if (!ids.length || this.state.pending['cron:read']) return;
+    const scope = this.scope;
+    this.inboxRequest++;
+    this.setPending('cron:read', true);
+    try {
+      const result = await API.readCronReminders(this.state.agentId, ids);
+      if (scope !== this.scope) return;
+      if (result.error || !Array.isArray(result.items)) throw new Error(result.error || '网关未确认已读');
+      this.set({cronInbox:result.items, cronInboxRevision:result.revision, cronInboxError:undefined});
+    } catch (error) {
+      if (scope === this.scope) this.toast(`标记提醒已读失败：${messageOf(error)}`);
+    } finally {
+      if (scope === this.scope) this.setPending('cron:read', false);
+    }
+  }
+
   private async changeCron(key: string, request: (agent: string) => ReturnType<typeof API.createCron>,
     expected: string, success: string, id?: string, enabled?: boolean): Promise<boolean> {
     if (this.state.pending[key]) return false;
@@ -2209,9 +2490,30 @@ class Store {
     }
   }
 
-  toggleCron(id: string, enabled: boolean) {
+  async toggleCron(id: string, enabled: boolean) {
+    const job = this.state.cron.find(item => item.id === id);
+    if (enabled && job?.requiresReview) {
+      const scope = this.scope;
+      const confirmed = await this.confirmDialog({title:'已核实上次执行结果？', danger:true, confirmLabel:'已核实，恢复运行',
+        body:`「${job.name}」可能已发送消息或写入数据，取消不能撤销这些操作。恢复后过期任务可能立即执行。请先核实，避免重复操作。`});
+      if (!confirmed || scope !== this.scope) return false;
+    }
     return this.changeCron(`cron:toggle:${id}`, agent => API.setCronEnabled(id, enabled, agent),
       'ok', enabled ? '已启用定时任务' : '已暂停定时任务', id, enabled);
+  }
+
+  cancelCron(job: CronRow) {
+    const run = job.activeRunId;
+    if (!run || job.cancelling) return Promise.resolve(false);
+    return this.changeCron(`cron:cancel:${job.id}`, agent => API.controlCron(job.id, {cancel_run_id:run}, agent),
+      'ok', '已请求取消，正在等待停止确认', job.id);
+  }
+
+  retryCron(job: CronRow) {
+    const due = job.nextAt;
+    if (!due || job.running || job.requiresReview) return Promise.resolve(false);
+    return this.changeCron(`cron:retry:${job.id}`, agent => API.controlCron(job.id, {retry_at_ms:due}, agent),
+      'ok', '已提前重试，等待调度器执行', job.id);
   }
 
   runCron(id: string) {
@@ -2229,10 +2531,24 @@ class Store {
     return this.changeCron(`cron:delete:${id}`, agent => API.deleteCron(id, agent), 'deleted', '定时任务已删除', id);
   }
 
-  createCron(input: { name: string; message: string; cronExpr?: string; everySeconds?: number }) {
+  editCron(job: CronRow, input: {name: string; message: string; schedule?: CronScheduleInput; policy?: CronPolicy}) {
+    const version = job.updatedAtMs;
+    if (version === undefined) {
+      this.toast('缺少任务版本，请刷新列表后重新编辑');
+      return Promise.resolve(false);
+    }
+    return this.changeCron(`cron:edit:${job.id}`, agent => API.editCron(job.id,
+      {...input, expected_updated_at_ms:version}, agent), 'ok', '定时任务已更新', job.id);
+  }
+
+  createCron(input: { name: string; message: string; cronExpr?: string; everySeconds?: number; atMs?: number;
+    kind?: 'agent' | 'script' | 'reminder'; skillName?: string; policy?: CronPolicy }) {
     return this.changeCron('cron:create', agent => API.createCron({
-      name: input.name, message: input.message, cron_expr: input.cronExpr, every_seconds: input.everySeconds,
-    }, agent), 'created', '定时提醒已创建');
+      kind: input.kind === 'reminder' ? undefined : input.kind,
+      policy: input.policy,
+      skill_name: input.kind === 'script' ? input.skillName : undefined,
+      name: input.name, message: input.message, cron_expr: input.cronExpr, every_seconds: input.everySeconds, at_ms: input.atMs,
+    }, agent), 'created', input.kind && input.kind !== 'reminder' ? '定时任务已创建' : '定时提醒已创建');
   }
 
   /* ------- 进化 ------- */
@@ -2411,24 +2727,6 @@ class Store {
     }
   }
 
-  /** 人格文件（AGENTS.md / SOUL.md / USER.md）落盘 */
-  async savePersona(name: string, content: string): Promise<boolean> {
-    const key = `persona:save:${name}`;
-    if (this.state.pending[key]) return false;
-    this.setPending(key, true);
-    try {
-      const res = await API.savePersona(name, content);
-      if (res.status === 'error') throw new Error(res.message ?? '保存失败');
-      this.toast(`${name} 已保存`);
-      return true;
-    } catch (error) {
-      this.toast(`保存失败：${messageOf(error)}`);
-      return false;
-    } finally {
-      this.setPending(key, false);
-    }
-  }
-
   /** 手动记一条短期记忆。成功后重拉列表，让新条目立刻出现在对应分组里。 */
   async createMemory(input: {
     content: string;
@@ -2486,6 +2784,7 @@ class Store {
 
   private switchAgent(id: string): Promise<void> | undefined {
     if (id === this.state.agentId) return;
+    if (this.deferEditorExit(() => this.switchAgent(id))) return;
     this.cancelSessionRefresh();
     this.taskUpdates.clear();
     const { agentId, sessions, messages, activeId, approvals, loads } = this.state;
@@ -2503,19 +2802,21 @@ class Store {
       !/^(thread|task|memory|file|cron):/.test(key)));
     this.set({ ...next, agentId: id, inspector: this.state.view === 'chat' && this.showInspector(next.activeId),
       threadError: '', loads: reset, pending, tasks: [], memory: [], memoryStats: null,
-      memoryQuery: '', files: [], filePath: '.', filePreview: null, stats: null, cron: [],
-      dashboard: { cards: [], chart: [], recent: [] }, filters: {}, tray: false, palette: false,
+      memoryQuery: '', files: [], filePath: '.', filePreview: null, cron: [],
+      cronInbox: [], cronInboxRevision: undefined, cronInboxError: undefined,
+      fileEdit: null, memoryInferred: false,
+      filters: {}, tray: false, palette: false,
     });
     this.toast(`已切到智能体 ${id}`);
     const sessionsReady = this.load('sessions');
-    if (next.activeId !== 'new' && !next.messages[next.activeId]) void this.loadThread(next.activeId);
+    if (next.activeId !== 'new' && (!next.messages[next.activeId] || next.messages[next.activeId][0]?.preview)) void this.loadThread(next.activeId);
     this.ensureLoaded(this.state.view);
     return sessionsReady;
   }
 
   /* ------- Toast ------- */
 
-  toast(msg: string, action?: ToastState['action']): void {
+  toast(msg: string, action?: ToastState['action'], durationMs = action ? 5200 : 2400): void {
     if (this.disposed) return;
     if (this.toastTimer !== null) window.clearTimeout(this.toastTimer);
     const id = Date.now();
@@ -2525,7 +2826,7 @@ class Store {
         this.toastTimer = null;
         this.set({ toast: null });
       },
-      action ? 5200 : 2400,
+      durationMs,
     );
   }
 
@@ -2605,7 +2906,7 @@ class Store {
     const list = [...messages[run.id]];
     for (const turn of run.queue) {
       turn.onReply?.({ id: '', role: 'assistant', text: '', time: clock(), failed: true });
-      list.push({ id: uid('m'), role: 'user', text: turn.content, refs: turn.refs, time: clock() },
+      list.push({ id: uid('m'), role: 'user', text: turn.content, refs: turn.refs, teamIds: turn.team?.ids, time: clock() },
         { id: uid('m'), role: 'assistant', text: '排队消息未发送，请重试', time: clock(), failed: true });
     }
     this.updateChat(run.agentId, { messages: { ...messages, [run.id]: list } });
@@ -2626,6 +2927,10 @@ class Store {
   }
 
   private handleEvent(event: GatewayEvent): void {
+    if (event.type === 'cron_inbox_changed') {
+      if (event.agentId === this.state.agentId) void this.refreshCronInbox();
+      return;
+    }
     if (event.type === 'agent_progress' || (event.type === 'agent_stage' && event.taskId)) {
       if (event.agentId !== this.state.agentId || !event.taskId) return;
       const task = this.state.tasks.find(item => item.id === event.taskId);
@@ -2656,6 +2961,19 @@ class Store {
     const { agentId, id } = run;
     const chat = this.chat(agentId);
     switch (event.type) {
+      case 'knowledge_draft': {
+        this.patchStreaming(run, msg => ({...msg, knowledgeDrafts: [
+          ...(msg.knowledgeDrafts ?? []).filter(item => item.path !== event.draft.path), event.draft,
+        ]}));
+        break;
+      }
+      case 'knowledge_sources': {
+        this.patchStreaming(run, msg => {
+          const sources = [...(msg.knowledgeSources ?? []), ...event.sources];
+          return { ...msg, knowledgeSources: [...new Map(sources.map(source => [`${source.path}:${source.line}`, source])).values()].slice(0, 32) };
+        });
+        break;
+      }
       case 'work_summary': {
         const last = chat.messages[id]?.at(-1);
         if (!last?.streaming || last.text.trim() || run.delta?.trim() || last.workSummary === event.summary) return;

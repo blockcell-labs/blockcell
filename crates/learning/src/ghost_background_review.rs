@@ -435,12 +435,8 @@ pub async fn run_restricted_review_tool_loop(
     let mut stop_reason = "max_rounds".to_string();
 
     // Create stores once before the loop — avoids re-opening per tool call
-    let learning = &config.agents.ghost.learning;
-    let memory_file_store = services.review_memory_file_store(
-        paths,
-        snapshot.session_key.as_deref(),
-        learning.write_enabled(),
-    )?;
+    let memory_file_store =
+        services.review_memory_file_store(paths, snapshot.session_key.as_deref(), false)?;
     let skill_file_store =
         services.skill_file_store(paths, services.skill_catalog(paths, config)?)?;
     let tool_results = services.tool_results(paths)?;
@@ -597,9 +593,8 @@ fn summarize_learning_feedback(actions: &[GhostReviewToolAction]) -> Vec<String>
 fn summarize_learning_action(action: &GhostReviewToolAction) -> Option<String> {
     match action.tool.as_str() {
         "memory_manage" => match action.result.get("target").and_then(|value| value.as_str()) {
-            Some("user") => Some("User profile updated".to_string()),
-            Some("memory") => Some("Memory updated".to_string()),
-            _ => Some("Memory updated".to_string()),
+            Some("user") => Some("User profile suggestion saved".to_string()),
+            _ => Some("Memory suggestion saved".to_string()),
         },
         "skill_manage" => {
             // skill_manage is no longer allowed in ghost review;
@@ -630,8 +625,8 @@ fn build_restricted_review_messages(
 ) -> Vec<ChatMessage> {
     let (system, task) = if allowed_tools.contains(&"memory_manage") {
         (
-            "You are a quiet Ghost learning reviewer. Learn only durable user preferences, stable project facts, and reusable non-procedural memory. Every memory_manage call must choose scope explicitly: user preferences/profile use scope=user with target=user; stable project or workspace facts use scope=workspace with target=memory; facts useful only in the current task/session use scope=session. Use only the provided tools to update final memory files directly. Do not create, edit, or request skills. If no durable memory is useful, make no tool calls.",
-            "Review this learning episode and directly update durable memory when useful. Do not create or modify skills.",
+            "You are a quiet Ghost learning reviewer. Propose only durable user preferences, stable project facts, and reusable non-procedural memory. Every memory_manage call must choose scope explicitly: user preferences/profile use scope=user with target=user; stable project or workspace facts use scope=workspace with target=memory; facts useful only in the current task/session use scope=session. Writes are shadow suggestions, not confirmed knowledge. Do not create, edit, or request skills. If no durable memory is useful, make no tool calls.",
+            "Review this learning episode and propose durable memory only when useful. Do not create or modify skills.",
         )
     } else {
         (

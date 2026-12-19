@@ -11,6 +11,7 @@ export type IconName =
   | 'i-dash'
   | 'i-dna'
   | 'i-mem'
+  | 'i-book'
   | 'i-skill'
   | 'i-files'
   | 'i-clock'
@@ -37,6 +38,10 @@ export type IconName =
   | 'i-cmd'
   | 'i-file'
   | 'i-folder'
+  | 'i-folder-plus'
+  | 'i-import'
+  | 'i-trash'
+  | 'i-undo'
   | 'i-folder-open'
   | 'i-refresh'
   | 'i-zap'
@@ -69,6 +74,7 @@ const PATHS: Record<string, string> = {
   'i-dash':
     '<rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/>',
   'i-dna': '<path d="M5 3c0 6 14 6 14 12s-14 6-14 6"/><path d="M19 3c0 6-14 6-14 12s14 6 14 6"/><path d="M7 7h10M7 17h10M9 12h6"/>',
+  'i-book': '<path d="M12 6Q7 3 2 5v14q5-2 10 1 5-3 10-1V5q-5-2-10 1v14"/>',
   'i-mem':
     '<ellipse cx="12" cy="5.5" rx="8" ry="3"/><path d="M4 5.5v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6"/><path d="M4 11.5v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6"/>',
   'i-skill':
@@ -83,6 +89,10 @@ const PATHS: Record<string, string> = {
     '<path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/>',
   'i-search': '<circle cx="11" cy="11" r="7"/><path d="M16.5 16.5L21 21"/>',
   'i-plus': '<path d="M12 5v14M5 12h14"/>',
+  'i-folder-plus': '<path d="M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM12 10.5v6M9 13.5h6"/>',
+  'i-import': '<path d="M12 16V3M7 8l5-5 5 5M4 15v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4"/>',
+  'i-trash': '<path d="M3 6h18M9 6V3h6v3M5 6l1 14a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1l1-14M10 10v7m4-7v7"/>',
+  'i-undo': '<path d="M9 4 4 9l5 5M4 9h10a6 6 0 0 1 0 12h-2"/>',
   'i-chev-d': '<path d="M6 9l6 6 6-6"/>',
   'i-chev-r': '<path d="M9 6l6 6-6 6"/>',
   'i-send': '<path d="M21 3L10.5 13.5"/><path d="M21 3l-6.5 18-4-7.5L3 9.5z"/>',

@@ -11,6 +11,7 @@ import { teamConfig, teamError } from '../lib/team';
 import { store, useApp } from '../lib/store';
 import { ChannelPanel, PersonaPanel, RawConfigModal } from './settings-panels';
 import { DesktopPanel } from './desktop-panel';
+import { UsagePanel } from './usage';
 
 /** 网关里是枚举值，界面上说人话 */
 const MISSING_FILE_POLICY: Record<string, string> = {
@@ -420,6 +421,7 @@ export function SettingsView() {
             </div>
           </div>}
 
+          {section === 'usage' && <UsagePanel key={app.agentId}/>}
           {section === 'desktop' && <DesktopPanel />}
           <RetainedPanel active={section === 'channel'}><ChannelPanel /></RetainedPanel>
           <RetainedPanel active={section === 'persona'}><PersonaPanel /></RetainedPanel>

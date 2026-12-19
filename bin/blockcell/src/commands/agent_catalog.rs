@@ -26,7 +26,7 @@ pub(super) enum ToolExecution<'plan> {
 }
 
 impl ToolExecution<'_> {
-    fn allows_mcp(self) -> bool {
+    pub(super) fn allows_mcp(self) -> bool {
         self.selected(PluginId::Agent(blockcell_core::config::plugins::TOOLS_MCP))
     }
 

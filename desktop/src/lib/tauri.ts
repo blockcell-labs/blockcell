@@ -14,11 +14,12 @@ export function isTauri(): boolean {
 
 export type WakeKey = 'off' | 'optionSpace' | 'optionShiftSpace';
 export type DesktopChange = { key: 'shortcut'; value: WakeKey } |
-  { key: 'autostart' | 'background' | 'notifications'; value: boolean };
+  { key: 'autostart' | 'background' | 'notifications' | 'cronNotifications'; value: boolean };
 export interface DesktopSettings {
   shortcut: WakeKey;
   shortcutActive: boolean;
   notifications: boolean;
+  cronNotifications?: boolean;
   autostart: boolean | null;
   background: boolean;
   tray: boolean;

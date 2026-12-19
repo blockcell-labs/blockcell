@@ -1,5 +1,5 @@
 import { Dropdown } from '../components/Dropdown';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { ActionMenu, PageActions, RefreshAction } from '../components/page-actions';
 import { finder, folderLabel, workspaceFile } from '../lib/native-files';
 import { isTauri } from '../lib/tauri';
@@ -10,6 +10,13 @@ import { Viewer } from '../features/preview/Viewer';
 import { fileSource, useBlob, useResource } from '../features/preview/source';
 import { formatBytes } from '../lib/format';
 import type { FileRow } from '../lib/fixtures';
+
+const MarkdownEditor = lazy(() => import('../features/preview/MarkdownEditor'));
+
+function editable(path: string) {
+  return /\.md$/i.test(path) && !path.split('/').some(part => part.startsWith('.')) &&
+    (!/^memory\//i.test(path) || path === 'memory/MEMORY.md');
+}
 
 const TYPE_ICON: Record<string, IconName> = {
   doc: 'i-doc',
@@ -91,7 +98,9 @@ export default function FilesView() {
   const crumbs = crumbsOf(app.filePath);
   const preview = app.filePreview;
   const current = preview && list.find(item => item.path === preview.path);
+  const editing = app.fileEdit;
   useEffect(() => {
+    if (editing) return;
     if (!current) { expand(false); return; }
     function onKey(event: KeyboardEvent) {
       if (event.defaultPrevented || event.isComposing || event.ctrlKey || event.metaKey || event.altKey || document.querySelector('[aria-modal=true],.tray,[role=menu]') ||
@@ -109,7 +118,7 @@ export default function FilesView() {
     }
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [current, list, expanded, preview]);
+  }, [current, list, expanded, preview, editing]);
   const totalSize = list.reduce((total, file) => total + (file.bytes ?? sizeOf(file)), 0);
   const directory = app.filePath === '.' ? '工作区' : `工作区/${app.filePath}`;
 
@@ -124,6 +133,10 @@ export default function FilesView() {
 
   return (
     <section className="view files-view">
+      {editing && <div className="view-head split">
+        <button className="btn ghost" onClick={() => store.closeMarkdown()}>← {editing.origin === 'memory' ? '返回记忆' : editing.origin === 'settings' ? '返回人格设定' : '返回文件列表'}</button>
+        <span className="hint">工作区 / {editing.path}</span>
+      </div>}
       <div className="view-head split">
         <div className="seg">
           {FILTERS.map((f) => (
@@ -198,7 +211,7 @@ export default function FilesView() {
         />
       )}
 
-      <div className={`file-split ${current ? 'selected' : ''} ${expanded ? 'expanded' : ''}`} ref={split}>
+      <div className={`file-split ${current || editing ? 'selected' : ''} ${expanded ? 'expanded' : ''}`} ref={split}>
       <div className={`file-list ${grid ? 'file-grid' : ''}`}>
       {firstLoad ? (
         <div className="panel">
@@ -242,6 +255,7 @@ export default function FilesView() {
                     <span className="f-act">
                       <ActionMenu label={`文件操作：${file.name}`}>
                         <button role="menuitem" onClick={() => void open(file)}>{file.isDir ? '进入目录' : '预览'}</button>
+                        {app.live && !file.isDir && file.path && editable(file.path) && <button role="menuitem" onClick={() => store.editMarkdown(file.path!)}>编辑</button>}
                         {!file.isDir && <button role="menuitem" onClick={() => store.attachFile(file)}>添加到对话</button>}
                         {isTauri() && file.path && <button role="menuitem" onClick={() => void workspaceFile(app.agentId,
                           file.path!, file.isDir ? 'open_directory' : 'reveal_file')}>{file.isDir ? folderLabel : `在 ${finder} 中显示`}</button>}
@@ -304,7 +318,7 @@ export default function FilesView() {
       </div>
 
       </div>
-      {current && preview && <>
+      {(current || editing) && preview && <>
         <div className="file-divider" role="separator" aria-label="预览宽度" aria-orientation="vertical"
           onPointerDown={event => event.currentTarget.setPointerCapture(event.pointerId)}
           onPointerMove={event => {
@@ -312,14 +326,16 @@ export default function FilesView() {
             const rect = split.current!.getBoundingClientRect();
             resize(Math.max(35, Math.min(75, 100 * (rect.right - event.clientX) / rect.width)));
           }} onPointerUp={() => localStorage.setItem('files.preview.width', String(width))} />
-        <aside className="file-viewer" aria-label="文件预览" style={{ width: `${width}%` }}>
+        <aside className="file-viewer" aria-label={editing ? '文件编辑' : '文件预览'} style={{ width: `${width}%` }}>
           <div className="pv-tools"><b title={preview.path}>{preview.name}</b>
-            <button onClick={() => store.attachFile(current)}>添加到对话</button>
+            {!editing && app.live && editable(preview.path) && <button onClick={() => store.editMarkdown(preview.path)}>编辑</button>}
+            {!editing && current && <button onClick={() => store.attachFile(current)}>添加到对话</button>}
             <button className="icon-btn" aria-label={expanded ? '还原' : '放大'} onClick={() => expand(!expanded)}><Icon name={expanded ? 'i-restore' : 'i-expand'} /></button>
-            <button className="icon-btn" aria-label="关闭预览" onClick={() => store.closePreview()}><Icon name="i-x" /></button>
+            <button className="icon-btn" aria-label={editing ? '关闭编辑' : '关闭预览'} onClick={() => editing ? store.closeMarkdown() : store.closePreview()}><Icon name="i-x" /></button>
           </div>
-          <Viewer key={preview.path} file={{ ...preview, revision: `${current.time}:${current.bytes}` }} agent={app.agentId}
-            files={visible.flatMap(item => item.path && !item.isDir ? [{ path: item.path, revision: `${item.time}:${item.bytes}` }] : [])} />
+          {editing ? <Suspense fallback={<Busy label="正在打开编辑器" />}><MarkdownEditor key={`${app.agentId}:${editing.path}`} agent={app.agentId} path={editing.path} /></Suspense>
+            : current && <Viewer key={preview.path} file={{ ...preview, revision: `${current.time}:${current.bytes}` }} agent={app.agentId}
+            files={visible.flatMap(item => item.path && !item.isDir ? [{ path: item.path, revision: `${item.time}:${item.bytes}` }] : [])} />}
         </aside>
       </>}
       </div>

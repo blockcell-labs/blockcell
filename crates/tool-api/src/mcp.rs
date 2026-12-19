@@ -1,3 +1,21 @@
+use std::{collections::HashSet, future::Future};
+
+tokio::task_local! {
+    static DISABLED: HashSet<String>;
+}
+
+pub fn scope_disabled<F: Future>(servers: Vec<String>, future: F) -> impl Future<Output = F::Output> {
+    let mut disabled = DISABLED.try_with(Clone::clone).unwrap_or_default();
+    disabled.extend(servers);
+    DISABLED.scope(disabled, future)
+}
+
+pub fn disabled_for_turn(name: &str) -> bool {
+    name.split_once("__").is_some_and(|(server, _)| {
+        DISABLED.try_with(|servers| servers.contains(server)).unwrap_or(false)
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpToolTarget {
     pub server_name: String,

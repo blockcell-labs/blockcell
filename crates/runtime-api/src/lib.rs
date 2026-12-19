@@ -205,6 +205,17 @@ pub trait MemoryStoreOps: Send + Sync {
     fn upsert_json(&self, params_json: Value) -> Result<Value>;
     /// Query memory items. Returns results as JSON array.
     fn query_json(&self, params_json: Value) -> Result<Value>;
+    fn memory_center_json(
+        &self,
+        _paths: &blockcell_core::Paths,
+        _query: &str,
+        _offset: usize,
+        _limit: usize,
+    ) -> Result<Value> {
+        Err(blockcell_core::Error::Other(
+            "Memory center unavailable for this backend".into(),
+        ))
+    }
     /// Soft-delete a memory item by ID. Returns success boolean.
     fn soft_delete(&self, id: &str) -> Result<bool>;
     /// Soft-delete a memory item owned by the caller session.

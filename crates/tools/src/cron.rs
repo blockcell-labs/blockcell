@@ -31,13 +31,26 @@ fn resolve_skill_payload_kind(paths: &Paths, skill_name: Option<&str>) -> &'stat
     }
 }
 
+fn skill_name_arg(params: &Value) -> Option<&str> {
+    params
+        .get("skill_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+}
+
 fn parse_schedule(
     params: &Value,
     now_ms: i64,
     default_timezone: Option<&str>,
 ) -> Result<JobSchedule> {
-    let input = serde_json::from_value::<ScheduleInput>(params.clone())
+    let mut input = serde_json::from_value::<ScheduleInput>(params.clone())
         .map_err(|error| Error::Validation(format!("Invalid schedule: {error}")))?;
+    input.at_ms = input.at_ms.filter(|value| *value != 0);
+    input.delay_seconds = input.delay_seconds.filter(|value| *value != 0);
+    input.every_seconds = input.every_seconds.filter(|value| *value != 0);
+    input.cron_expr = input.cron_expr.filter(|expr| !expr.trim().is_empty());
+    input.tz = input.tz.filter(|zone| !zone.trim().is_empty());
     let schedule = input.build(now_ms, default_timezone)?;
     schedule.validate::<cron::Schedule>(now_ms)?;
     Ok(schedule)
@@ -74,7 +87,7 @@ fn execute_cron_action_with_paths(
             let job_id = Uuid::new_v4().to_string();
 
             let mode = params.get("mode").and_then(|v| v.as_str());
-            let skill_name = params.get("skill_name").and_then(|v| v.as_str());
+            let skill_name = skill_name_arg(params);
             let payload_kind = match mode {
                 Some("agent") => "agent",
                 Some("script") => "script",
@@ -98,6 +111,7 @@ fn execute_cron_action_with_paths(
                 id: job_id.clone(),
                 name: name.into(),
                 enabled: true,
+                policy: Default::default(),
                 schedule,
                 payload: JobPayload {
                     kind: payload_kind.into(),
@@ -120,7 +134,11 @@ fn execute_cron_action_with_paths(
 
             let schedule_desc = match kind {
                 ScheduleKind::At => {
-                    if let Some(delay) = params.get("delay_seconds").and_then(|v| v.as_i64()) {
+                    if let Some(delay) = params
+                        .get("delay_seconds")
+                        .and_then(Value::as_i64)
+                        .filter(|delay| *delay > 0)
+                    {
                         format!("{}秒后执行", delay)
                     } else {
                         "指定时间执行".to_string()
@@ -202,7 +220,7 @@ impl Tool for CronTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "cron".to_string(),
-            description: "Manage scheduled tasks (cron jobs). You MUST provide `action`. action='add': requires `name` + `message` and exactly one schedule field from `delay_seconds`, `at_ms`, `every_seconds`, or `cron_expr`; optional `delete_after_run`, `mode`, and `skill_name`. action='list': no extra params. action='remove': requires `job_id`.".to_string(),
+            description: "Manage scheduled tasks (cron jobs). You MUST provide `action`. action='add': requires `name` + `message` and exactly one schedule field from `delay_seconds`, `at_ms`, `every_seconds`, or `cron_expr`. Omit unused fields instead of sending zero or empty strings. Optional `delete_after_run`, `mode`, and `skill_name`. action='list': no extra params. action='remove': requires `job_id`.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -307,9 +325,7 @@ impl Tool for CronTool {
                         )));
                     }
                 }
-                if matches!(mode, Some("script"))
-                    && params.get("skill_name").and_then(|v| v.as_str()).is_none()
-                {
+                if matches!(mode, Some("script")) && skill_name_arg(params).is_none() {
                     return Err(Error::Validation(
                         "mode='script' requires skill_name".to_string(),
                     ));

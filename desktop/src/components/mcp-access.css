@@ -1,0 +1,10 @@
+.mcp-access { display: grid; gap: 12px; min-width: 0; border: 0; padding: 0; margin: 0; font-size: 13px; overflow-wrap: anywhere; }
+.mcp-access .access-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-bottom: 12px; border-bottom: 1px solid var(--line); }
+.mcp-access .access-row > div:first-child { min-width: 0; }
+.mcp-access small, .mcp-access p { display: block; color: var(--fg-3); font-size: 12px; line-height: 1.6; margin: 3px 0 0; }
+.mcp-access [role=alert] { color: var(--red); }
+.mcp-access label { display: flex; align-items: center; gap: 9px; cursor: pointer; }
+.mcp-access input { accent-color: var(--rust); flex: none; }
+.mcp-access input[type=search] { width: 100%; padding: 9px; background: var(--panel-2); color: inherit; border: 1px solid var(--line); border-radius: 8px; }
+.mcp-access .access-methods { display: grid; gap: 10px; max-height: min(230px, 30vh); overflow: auto; padding: 12px; background: var(--panel-2); border-radius: 8px; }
+.mcp-access summary { cursor: pointer; margin-bottom: 8px; }

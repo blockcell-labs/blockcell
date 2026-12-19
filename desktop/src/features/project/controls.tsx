@@ -1,17 +1,11 @@
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import { useMenuFocus } from '../../components/focus';
 import { Icon } from '../../components/icons';
-import { store, useApp } from '../../lib/store';
+import { store } from '../../lib/store';
 import type { Project } from './model';
-import { association, lastProjectChat } from './sessions';
 import { choose, navigateProject } from './navigator';
 import { Popup, pathAction, type Point } from './Workbench';
 import './project.css';
-
-function useChatKey() {
-  const { activeId, agentId, sessions } = useApp();
-  return { agentId, chat: sessions.find(session => session.id === activeId)?.chatId || activeId };
-}
 
 export function ProjectMenu({ context, attach, live, disabled }: {
   context: () => void; attach: () => void; live: boolean; disabled: boolean;
@@ -31,7 +25,6 @@ export function ProjectMenu({ context, attach, live, disabled }: {
 export function ProjectBar({ project }: { project: Project }) {
   useSyncExternalStore(project.subscribe, project.snapshot);
   const { status, info } = project;
-  const { agentId, chat } = useChatKey();
   useEffect(() => {
     if (!project.running) return;
     const timer = setInterval(() => {
@@ -39,11 +32,6 @@ export function ProjectBar({ project }: { project: Project }) {
     }, 1800);
     return () => clearInterval(timer);
   }, [project, project.running]);
-  useEffect(() => {
-    if (!info.recentId) return;
-    association(chat, agentId, info.recentId);
-    lastProjectChat(agentId, info.recentId, chat);
-  }, [chat, agentId, info]);
   useEffect(() => {
     let active = true, pending = false;
     const timer = setInterval(async () => {
@@ -72,15 +60,13 @@ export function ProjectBar({ project }: { project: Project }) {
     return () => { active = false; clearInterval(timer); };
   }, [project]);
   async function detach() {
+    const origin = store.output;
     if (project.running || project.busy) return store.toast('请等待项目任务结束');
     if (project.dirty) return store.toast('请先保存或关闭项目中的修改');
     if (project.snippets.length && !await store.confirmDialog({ title: '移除代码引用？', body: '解除关联将清空尚未发送的项目代码引用。', confirmLabel: '解除关联', danger: true })) return;
     if (project.consoleRunning && !store.sharedProject(store.output) && !await store.confirmDialog({ title: '停止项目命令？', body: '解除关联将停止终端中的前台命令和开发服务。', confirmLabel: '停止并解除', danger: true })) return;
-    if (store.output.project !== project || project.running || project.busy || project.dirty) return;
-    association(chat, agentId, null);
-    store.releaseProject(store.output);
-    if (store.getSnapshot().inspTab === 'project') store.setInspTab('run');
-    else store.setInspector(store.getSnapshot().inspector);
+    if (store.output !== origin || project.running || project.busy || project.dirty) return;
+    store.detachProject(project);
   }
   const [point, popup] = useState<Point>();
   async function forget() {

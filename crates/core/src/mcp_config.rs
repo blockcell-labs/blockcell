@@ -80,9 +80,104 @@ impl Default for McpDefaultsConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum McpTransport {
+    Stdio,
+    #[serde(alias = "http")]
+    StreamableHttp,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct McpEndpoint {
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<McpTransport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub headers: HashMap<String, String>,
+}
+
+impl std::fmt::Debug for McpEndpoint {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("McpEndpoint")
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
+
+impl McpEndpoint {
+    pub fn validate(&self, command: &str, process_options: bool) -> Result<()> {
+        let Some(address) = &self.url else {
+            if self.kind == Some(McpTransport::StreamableHttp)
+                || !self.headers.is_empty()
+                || command.trim().is_empty()
+                || command.contains(['\0', '\n', '\r'])
+            {
+                return Err(Error::Config(
+                    "请填写 stdio 启动命令或 HTTP 服务地址".into(),
+                ));
+            }
+            return Ok(());
+        };
+        if self.kind == Some(McpTransport::Stdio) || !command.is_empty() || process_options {
+            return Err(Error::Config("HTTP 服务不能同时配置本地启动参数".into()));
+        }
+        let url =
+            url::Url::parse(address).map_err(|_| Error::Config("HTTP 服务地址无效".into()))?;
+        let local = match url.host() {
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            Some(url::Host::Domain("localhost")) => true,
+            _ => false,
+        };
+        if !(url.scheme() == "https" || (local && url.scheme() == "http"))
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.fragment().is_some()
+            || url.query().is_some()
+            || address.chars().any(char::is_whitespace)
+        {
+            return Err(Error::Config("仅本机允许 HTTP，其他地址须用 HTTPS。请用请求头传递凭据，不要包含账号、查询参数或片段".into()));
+        }
+        let mut keys = HashSet::new();
+        for (key, value) in &self.headers {
+            let key = http::HeaderName::from_bytes(key.as_bytes())
+                .map_err(|_| Error::Config("请求头名称无效".into()))?;
+            if matches!(
+                key.as_str(),
+                "host"
+                    | "content-length"
+                    | "connection"
+                    | "transfer-encoding"
+                    | "accept"
+                    | "content-type"
+                    | "upgrade"
+                    | "te"
+                    | "trailer"
+                    | "origin"
+                    | "proxy-authorization"
+                    | "proxy-connection"
+            ) || key.as_str().starts_with("mcp-")
+                || !keys.insert(key)
+                || value.trim().is_empty()
+                || !value.is_ascii()
+                || http::HeaderValue::from_str(value).is_err()
+            {
+                return Err(Error::Config("请求头重复、使用了保留字段或值无效".into()));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct McpServerConfig {
+    #[serde(flatten)]
+    pub endpoint: McpEndpoint,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub command: String,
     #[serde(default)]
     pub args: Vec<String>,
@@ -104,6 +199,9 @@ fn default_enabled() -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct McpServerDefinition {
+    #[serde(flatten)]
+    pub endpoint: McpEndpoint,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub command: String,
     #[serde(default)]
     pub args: Vec<String>,
@@ -122,8 +220,9 @@ pub struct McpServerDefinition {
 }
 
 impl McpServerDefinition {
-    fn resolve(self, defaults: &McpDefaultsConfig) -> McpServerConfig {
+    pub fn resolve(self, defaults: &McpDefaultsConfig) -> McpServerConfig {
         McpServerConfig {
+            endpoint: self.endpoint,
             command: self.command,
             args: self.args,
             env: self.env,
@@ -180,6 +279,9 @@ impl McpRootConfig {
 #[serde(rename_all = "camelCase")]
 pub struct McpFileServerConfig {
     pub name: String,
+    #[serde(flatten)]
+    pub endpoint: McpEndpoint,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub command: String,
     #[serde(default)]
     pub args: Vec<String>,
@@ -203,15 +305,14 @@ impl McpFileServerConfig {
         if !valid_mcp_server_name(&name) {
             return Err(Error::Config("Invalid or ambiguous MCP server name".into()));
         }
-        if self.command.trim().is_empty() {
-            return Err(Error::Config(format!(
-                "MCP server '{}' command cannot be empty",
-                name
-            )));
-        }
+        self.endpoint.validate(
+            &self.command,
+            !self.args.is_empty() || !self.env.is_empty() || self.cwd.is_some(),
+        )?;
         Ok((
             name,
             McpServerDefinition {
+                endpoint: self.endpoint,
                 command: self.command,
                 args: self.args,
                 env: self.env,
@@ -246,11 +347,12 @@ impl McpResolvedConfig {
             if !valid_mcp_server_name(name) {
                 return Err(Error::Config("Invalid or ambiguous MCP server name".into()));
             }
-            if definition.command.trim().is_empty() {
-                return Err(Error::Config(format!(
-                    "MCP server '{name}' requires a non-empty name and command"
-                )));
-            }
+            definition.endpoint.validate(
+                &definition.command,
+                !definition.args.is_empty()
+                    || !definition.env.is_empty()
+                    || definition.cwd.is_some(),
+            )?;
         }
         let defaults = root.defaults.clone();
         let mut servers: HashMap<String, McpServerConfig> = root
@@ -281,7 +383,7 @@ impl McpResolvedConfig {
                 let file_cfg: McpFileServerConfig =
                     serde_json::from_str(&content).map_err(|e| {
                         Error::Config(format!(
-                            "Parse error in MCP server file {}:{}:{}; expected a name and command",
+                            "Parse error in MCP server file {}:{}:{}; expected a name and command or URL",
                             path.display(),
                             e.line(),
                             e.column()

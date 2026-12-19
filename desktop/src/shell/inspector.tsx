@@ -81,6 +81,8 @@ export function Inspector({ files }: { files: Artifact[] }) {
   const activeTeam = teamTasks.filter(task => !task.terminal).length;
   const previous = messages.slice(0, position).filter(message => message.tools?.length || message.approval || message.plan?.length);
   const runTarget = store.output.runTarget;
+  const [expanded, expand] = useState(false);
+  const targetingHistory = !!runTarget && previous.some(message=>message.id===runTarget);
   useEffect(() => {
     if (!runTarget || app.inspTab !== 'run') return;
     const target = Array.from(document.querySelectorAll<HTMLElement>('.insp-run [data-run-id]')).find(item => item.dataset.runId === runTarget);
@@ -166,6 +168,10 @@ export function Inspector({ files }: { files: Artifact[] }) {
         </button>
       </div>
 
+      {!!messages[0]?.history?.remaining && (app.inspTab==='out' || app.inspTab==='run') &&
+        <button className="btn" disabled={app.pending['older-tools']} onClick={()=>void store.loadOlderTools()}>
+          {app.pending['older-tools'] ? '正在读取…' : `加载更早的运行与产出（${Math.min(100,messages[0].history.remaining)} 轮）`}
+        </button>}
       {project && <Suspense fallback={coding && <div className="insp-empty">打开项目…</div>}>
         <ProjectPanel key={project.info.id} project={project} active={coding} />
       </Suspense>}
@@ -197,12 +203,12 @@ export function Inspector({ files }: { files: Artifact[] }) {
             </div>
 
             <div className="insp-sec">
-              {previous.length > 0 && <details className="run-history">
+              {previous.length > 0 && <details className="run-history" onToggle={event=>expand(event.currentTarget.open)}>
                 <summary>历史执行 · {previous.length} 轮</summary>
-                {previous.map(message => <section key={message.id} data-run-id={message.id} tabIndex={-1}>
+                {(expanded || targetingHistory) && previous.map(message => <section key={message.id} data-run-id={message.id} tabIndex={-1}>
                   <h4>{message.text.slice(0, 42) || message.time || '历史执行'}</h4>
                   {message.plan?.map(step => <div key={step.n} className="tl-desc">{step.title} · {step.desc}</div>)}
-                  {message.tools?.map(tool => <ToolCard key={tool.id} tool={tool} onLocate={locateCode} />)}
+                  {message.tools?.map(tool => <ToolCard key={tool.id} tool={tool} onLocate={locateCode} stub={message} session={session} />)}
                   {approvalsOf(message).map(entry => <div key={entry.requestId} className="tl-desc">{entry.title ?? entry.tool} · {decision(entry)}</div>)}
                 </section>)}
               </details>}

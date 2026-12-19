@@ -12,9 +12,7 @@ import { viewSubtitle } from '../lib/view-meta';
 import { ChatView } from '../views/chat';
 import { EmptyView } from '../views/empty';
 import { TasksView } from '../views/tasks';
-import { DashboardView } from '../views/dashboard';
 import { EvolutionView } from '../views/evolution';
-import { SkillsView } from '../views/skills';
 import { MemoryView } from '../views/memory';
 import { CronView } from '../views/cron';
 import { AboutView } from '../views/about';
@@ -81,16 +79,17 @@ function Body({ onTemplate }: { onTemplate: (text: string) => void }) {
         ) : <div className="p-empty"><Busy label="正在读取会话历史…" /></div>;
       }
       if (!messages.length) return <Empty icon="i-cell" title="这条会话还没有消息" hint="在下方输入内容开始对话" />;
-      return <ChatView key={app.activeId} messages={messages} projectRoot={store.output.project?.root} compact={!!store.output.project && app.inspector && app.inspTab === 'project'} />;
+      return <>
+        {messages[0].preview && (app.threadError
+          ? <button className="btn" onClick={()=>store.selectSession(app.activeId)}>较早记录加载失败，点击重试</button>
+          : <Busy label="正在建立历史索引，可继续发送…" />)}
+        <ChatView key={JSON.stringify([app.agentId,app.activeId,!!messages[0]?.preview])} messages={messages} session={app.sessions.find(item=>item.id===app.activeId)} projectRoot={store.output.project?.root} compact={!!store.output.project && app.inspector && app.inspTab === 'project'} />
+      </>;
     }
     case 'tasks':
       return <TasksView />;
-    case 'dashboard':
-      return <DashboardView />;
     case 'evolution':
       return <EvolutionView />;
-    case 'skills':
-      return <SkillsView />;
     case 'memory':
       return <MemoryView key={app.agentId} />;
     case 'files':

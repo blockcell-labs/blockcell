@@ -93,7 +93,7 @@ impl InProcessSubagentProvider {
         let owner = self.agent_id.clone();
         let id = task_id.clone();
         let (ready, started) = tokio::sync::oneshot::channel();
-        let handle = tokio::spawn(async move {
+        let handle = spawn_with_mcp_scope(async move {
             let _permit = permit;
             manager
                 .create_and_start_task_with_token(

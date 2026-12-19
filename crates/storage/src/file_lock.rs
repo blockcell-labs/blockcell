@@ -33,6 +33,18 @@ pub(crate) fn lock_path_for(path: &Path) -> PathBuf {
 }
 
 pub(crate) fn lock_exclusive(path: &Path) -> io::Result<ExclusiveFileLock> {
+    let file = open_lock(path)?;
+    file.lock_exclusive()?;
+    Ok(ExclusiveFileLock { file })
+}
+
+pub(crate) fn lock_shared(path: &Path) -> io::Result<File> {
+    let file = open_lock(path)?;
+    FileExt::lock_shared(&file)?;
+    Ok(file)
+}
+
+fn open_lock(path: &Path) -> io::Result<File> {
     let lock_path = lock_path_for(path);
     if let Some(parent) = lock_path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -43,8 +55,7 @@ pub(crate) fn lock_exclusive(path: &Path) -> io::Result<ExclusiveFileLock> {
         .write(true)
         .truncate(false)
         .open(lock_path)?;
-    file.lock_exclusive()?;
-    Ok(ExclusiveFileLock { file })
+    Ok(file)
 }
 
 pub(crate) fn lock_exclusive_with_timeout(

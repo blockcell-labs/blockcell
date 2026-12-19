@@ -8,6 +8,7 @@ use tracing::{debug, info, warn};
 
 // --- submodules extracted from the original monolithic memory.rs ---
 mod brief;
+mod center;
 mod crud;
 mod import_migrate;
 mod maintenance;

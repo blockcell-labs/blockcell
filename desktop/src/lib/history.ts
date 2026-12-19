@@ -1,4 +1,4 @@
-import type { SessionMessage } from './api';
+import { API, type SessionDetail, type SessionMessage } from './api';
 import type { ChatMessage, SessionSummary, ToolCall } from './types';
 import type { TaskCard } from './fixtures';
 import { validPath } from './attachments';
@@ -61,7 +61,99 @@ function contentText(content: unknown): string {
     part?.type === 'text' && typeof part.text === 'string' ? [part.text] : []).join('\n') : '';
 }
 
-export function historyMessages(id: string, messages: SessionMessage[]): ChatMessage[] {
+export function checkHistory(detail: SessionDetail, session: SessionSummary) {
+  if (detail.agent_id !== session.agent || detail.chat_id !== session.chatId || detail.channel !== session.channel ||
+      (detail.account_id ?? undefined) !== session.accountId || detail.session_id !== session.serverId) {
+    throw new Error('返回的会话与当前选择不一致');
+  }
+}
+
+const sources = new WeakMap<ChatMessage, {stub:ChatMessage; question:ChatMessage}>();
+
+export function historySource(reply: ChatMessage) { return sources.get(reply); }
+
+export function decodePage(session: SessionSummary, detail: SessionDetail, stubs: ChatMessage[]) {
+  checkHistory(detail,session);
+  const offsets = detail.turns;
+  const base = detail.offset;
+  if (!offsets || base === undefined || offsets.length !== stubs.length || detail.start !== stubs[0]?.history?.turn) {
+    throw new Error('会话历史已变化');
+  }
+  return offsets.map((offset,index) => {
+    const stub = stubs[index];
+    const expected = stub.history!;
+    if (offset !== expected.offset || (expected.id && detail.messages[offset-base]?.id !== expected.id)) throw new Error('历史记录已变化');
+    const next = offsets[index+1] ?? base+detail.messages.length;
+    const rows = historyMessages(session.id,detail.messages.slice(offset-base,next-base),offset);
+    const question = rows.find(row=>row.role==='user');
+    if (question) for (const row of rows) sources.set(row,{stub,question});
+    return rows;
+  });
+}
+
+export function decodeRange(session: SessionSummary, detail: SessionDetail, marker: ChatMessage, start: number, end: number, source?: ChatMessage) {
+  checkHistory(detail, session);
+  const range = marker.history!;
+  const base = detail.offset;
+  const offsets = detail.turns;
+  if (detail.generation !== range.generation || detail.start !== start || base === undefined || !offsets ||
+      offsets.length !== end-start || offsets[0] !== base || (start === 0 && base !== 0) ||
+      (end === range.count && base + detail.messages.length !== range.boundary)) throw new Error('会话历史已变化');
+  return offsets.map((offset, index) => {
+    const next = offsets[index+1] ?? base + detail.messages.length;
+    if (offset >= next || next > base+detail.messages.length) throw new Error('无效的历史偏移');
+    const rows = historyMessages(session.id, detail.messages.slice(offset-base,next-base), offset);
+    const question = rows.find(row=>row.role==='user');
+    if (question && source) for (const row of rows) sources.set(row,{stub:source,question});
+    return rows;
+  });
+}
+
+export async function readOutline(session: SessionSummary, marker: ChatMessage, start: number, end: number, signal: AbortSignal) {
+  const generation = marker.history?.generation;
+  if (!session.serverId) throw new Error('会话不存在');
+  const page = await API.session(session.serverId, session.agent,{limit:end-start,before:end,outline:true,generation,signal});
+  checkHistory(page,session);
+  if (page.generation !== generation || page.start !== start || page.index?.length !== end-start) throw new Error('会话历史已变化');
+  return page.index;
+}
+
+export function finishPreview(detail: SessionDetail, preview: NonNullable<ChatMessage['preview']>) {
+  const base = detail.offset ?? 0;
+  const offsets = detail.turns ?? [];
+  let index = offsets.length-1;
+  for (; index >= 0; index--) {
+    const row = detail.messages[offsets[index]-base];
+    if (row?.role === 'user' && (preview.anchor ? row.id === preview.anchor : contentText(row.content) === preview.question)) break;
+  }
+  if (index < 0) throw new Error('历史已变化，请重新加载');
+  const next = offsets[index+1];
+  return next === undefined ? detail : {...detail, turns:offsets.slice(0,index+1), messages:detail.messages.slice(0,next-base)};
+}
+
+export function indexedHistory(id: string, detail: SessionDetail): ChatMessage[] {
+  const rows: ChatMessage[] = [];
+  if (!detail.provisional && detail.start && !detail.index?.length) {
+    rows.push({id:`${id}-older`,role:'user',text:'',time:'',history:{turn:0,offset:0,boundary:detail.offset!,
+      count:detail.start,remaining:detail.start,generation:detail.generation}});
+  }
+  for (const [turn, item] of (detail.index ?? []).entries()) {
+    rows.push({id:`${id}-m${item.offset}`,role:'user',text:item.question,time:'',
+      history:{turn,offset:item.offset,id:item.id,boundary:detail.offset!}});
+    if (item.tools?.length) {
+      const history = rows.at(-1)!.history;
+      rows.push(...historyMessages(id, item.tools).map(row => ({...row,history})));
+    }
+  }
+  const messages = rows.concat(historyMessages(id, detail.messages, detail.offset));
+  if (detail.provisional && messages.length) {
+    const user = [...detail.messages].reverse().find(row=>row.role==='user');
+    messages[0].preview = {length:messages.length,anchor:user?.id,question:contentText(user?.content)};
+  }
+  return messages;
+}
+
+export function historyMessages(id: string, messages: SessionMessage[], offset = 0): ChatMessage[] {
   const rows: ChatMessage[] = [];
   const pending = new Map<string, ToolCall>();
   let group: ChatMessage | undefined;
@@ -78,7 +170,8 @@ export function historyMessages(id: string, messages: SessionMessage[]): ChatMes
     }
     pending.clear();
     const text = contentText(message.content);
-    const base = { id: `${id}-m${index}`, time: '', text };
+    const position = message.position ?? offset + index;
+    const base = { id: `${id}-m${position}`, time: '', text };
     if (message.role === 'user') {
       group = undefined;
       const paths = Array.isArray(message.media) ? message.media.filter((path): path is string =>
@@ -91,7 +184,7 @@ export function historyMessages(id: string, messages: SessionMessage[]): ChatMes
     if (message.role !== 'assistant') continue;
     const tools: ToolCall[] = [];
     for (const entry of Array.isArray(message.tool_calls) ? message.tool_calls : []) {
-      const start = decodeTool({ type: 'tool_call_start', step: index, call_id: entry?.id,
+      const start = decodeTool({ type: 'tool_call_start', step: position, call_id: entry?.id,
         tool: entry?.function?.name, params: parse(entry?.function?.arguments) });
       if (!start || pending.has(entry.id)) continue;
       start.status = 'unknown';
@@ -119,6 +212,23 @@ export function historyMessages(id: string, messages: SessionMessage[]): ChatMes
 }
 
 const searchable = new WeakMap<ChatMessage, string>();
+
+export async function compressReply(message: ChatMessage) {
+  if (typeof CompressionStream === 'undefined' || typeof DecompressionStream === 'undefined' ||
+      message.role !== 'assistant' || message.text.length < 2048 || message.history || message.compressedText ||
+      message.streaming || message.failed || message.stopped || message.incomplete || message.knowledgeDrafts?.length ||
+      message.approval || message.drafts?.length) return;
+  const blob = new Blob([JSON.stringify(message.text)]);
+  const compressedText = await new Response(blob.stream().pipeThrough(new CompressionStream('gzip'))).blob();
+  if (compressedText.size >= message.text.length) return;
+  return {...message, text:message.text.slice(0,120), compressedText};
+}
+
+export async function expandReply(message: ChatMessage): Promise<ChatMessage> {
+  if (!message.compressedText) return message;
+  const stream = message.compressedText.stream().pipeThrough(new DecompressionStream('gzip'));
+  return {...message, text:await new Response(stream).json(), compressedText:undefined};
+}
 
 export function matchesHistory(messages: ChatMessage[] | undefined, query: string): boolean {
   return !!messages?.some(message => {

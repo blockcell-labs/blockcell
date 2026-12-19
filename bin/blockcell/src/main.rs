@@ -123,6 +123,8 @@ enum Commands {
         no_webui: bool,
         #[arg(long, hide = true)]
         desktop_project_stdin: bool,
+        #[arg(long, hide = true)]
+        desktop_mcp_stdin: bool,
     },
 
     /// Run environment diagnostics
@@ -1001,7 +1003,15 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             host,
             no_webui,
             desktop_project_stdin,
+            desktop_mcp_stdin,
         } => {
+            if desktop_mcp_stdin {
+                anyhow::ensure!(
+                    host.as_deref() == Some("127.0.0.1") && no_webui,
+                    "Desktop MCP requires a local gateway"
+                );
+                commands::gateway::mcp::init()?;
+            }
             if desktop_project_stdin {
                 blockcell_agent::desktop_project::listen_to_desktop();
             }

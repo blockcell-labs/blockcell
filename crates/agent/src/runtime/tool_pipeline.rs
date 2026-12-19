@@ -830,6 +830,18 @@ impl AgentRuntime {
     }
 
     async fn guard_tool_policy(&mut self, inv: &mut ToolInvocation<'_>) -> GuardResult {
+        if inv.msg.channel == "ghost" || inv.msg.metadata["ghost"] == true {
+            let name = inv.call.name.as_str();
+            if MEMORY_WRITE_TOOLS.contains(&name)
+                || matches!(name, "knowledge_forget" | "auto_memory")
+            {
+                return Err("Ghost 只能提出记忆整理建议，不能直接修改正式记忆".into());
+            }
+            if name == "memory_maintenance" {
+                let args = inv.args.as_object_mut().ok_or("无效的记忆维护参数")?;
+                args.insert("dry_run".into(), json!(true));
+            }
+        }
         // Recheck after the hook: legacy shell actions can be rewritten.
         if inv.call.name == "shell" {
             self.guard_disabled_toggles(inv)?;

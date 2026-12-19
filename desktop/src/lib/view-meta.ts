@@ -8,6 +8,7 @@
 import type { IconName } from '../components/icons';
 import type { AppState } from './store';
 import type { ViewId } from './types';
+import { taskWindow } from './activity';
 
 export interface ContextRow {
   id: string;
@@ -29,13 +30,15 @@ export interface ListModel {
 const plural = (n: number, unit: string) => `${n} ${unit}`;
 
 export function listModel(view: ViewId, app: AppState): ListModel | null {
+  if (view === 'knowledge') return null;
   const selected = app.filters[view];
 
   switch (view) {
     case 'tasks': {
       const counts = new Map<string, number>();
-      for (const task of app.tasks) counts.set(task.state, (counts.get(task.state) ?? 0) + 1);
-      const all = app.tasks.length;
+      const tasks = taskWindow(app.tasks, app.filters.taskRange);
+      for (const task of tasks) counts.set(task.state, (counts.get(task.state) ?? 0) + 1);
+      const all = tasks.length;
       return {
         label: '任务状态',
         active: selected ?? 'all',
@@ -73,30 +76,6 @@ export function listModel(view: ViewId, app: AppState): ListModel | null {
           { id: 'cancelled', icon: 'i-stop', name: '已取消', meta: plural(counts.get('cancelled') ?? 0, '个'), count: counts.get('cancelled') ?? 0 },
         ],
       };
-    }
-
-    case 'dashboard': {
-      const agents = new Map<string, number>();
-      for (const task of app.tasks) agents.set(task.agent, (agents.get(task.agent) ?? 0) + 1);
-      const rows: ContextRow[] = [
-        {
-          id: 'all',
-          icon: 'i-dash',
-          name: '全部智能体',
-          meta: plural(app.tasks.length, '个任务'),
-          count: app.tasks.length,
-        },
-      ];
-      for (const [agent, count] of agents) {
-        rows.push({
-          id: agent,
-          icon: 'i-cell',
-          name: agent,
-          meta: plural(count, '个任务'),
-          count,
-        });
-      }
-      return { label: '智能体', rows, active: selected ?? 'all', filters: true };
     }
 
     case 'evolution': {
@@ -239,13 +218,14 @@ export function listModel(view: ViewId, app: AppState): ListModel | null {
         filters: true,
         rows: [
           { id: 'model', icon: 'i-cpu', name: '模型', meta: app.config ? '已读取 config' : '未连接' },
+          { id: 'usage', icon: 'i-dash', name: '使用统计', meta: '任务用量 / 费用估算' },
           { id: 'team', icon: 'i-spark', name: '智能体', meta: '协作角色 / 模型 / 并发' },
           { id: 'perm', icon: 'i-shield', name: '权限与沙箱', meta: '路径访问 / 代理' },
           { id: 'memory', icon: 'i-mem', name: '进化与记忆', meta: '自动改进开关' },
           { id: 'appearance', icon: 'i-sun', name: '外观', meta: '主题 / 密度 / 字号 / 回车发送' },
           { id: 'desktop', icon: 'i-tray', name: '系统集成', meta: '托盘 / 快捷键 / 登录项' },
           { id: 'channel', icon: 'i-bell', name: '通道', meta: '启停 / 凭据' },
-          { id: 'persona', icon: 'i-dna', name: '人格文件', meta: 'AGENTS / SOUL / USER' },
+          { id: 'persona', icon: 'i-dna', name: '人格设定', meta: '行为规范与表达风格' },
           { id: 'advanced', icon: 'i-settings', name: '高级', meta: '网关 / 日志 / 原始配置' },
         ],
       };
@@ -257,16 +237,18 @@ export function listModel(view: ViewId, app: AppState): ListModel | null {
 
 /** 顶部副标题：全部来自真实计数，没有就写没有 */
 export function viewSubtitle(view: ViewId, app: AppState): string {
+  if (view === 'knowledge') return 'Markdown 文档';
   switch (view) {
     case 'chat':
       return '';
     case 'tasks': {
-      const running = app.tasks.filter((t) => t.state === 'run').length;
-      const waiting = app.tasks.filter((t) => t.state === 'wait').length;
-      const failed = app.tasks.filter((t) => t.state === 'fail').length;
+      const tasks = taskWindow(app.tasks, app.filters.taskRange);
+      const running = tasks.filter((t) => t.state === 'run').length;
+      const waiting = tasks.filter((t) => t.state === 'wait').length;
+      const failed = tasks.filter((t) => t.state === 'fail').length;
       if (app.tasks.length === 0) return app.live ? '还没有任务记录' : '演示数据';
       return [
-        plural(app.tasks.length, '个任务'),
+        plural(tasks.length, '个任务'),
         running ? `${running} 个运行中` : '',
         waiting ? `${waiting} 个排队` : '',
         failed ? `${failed} 个失败` : '',
@@ -274,10 +256,6 @@ export function viewSubtitle(view: ViewId, app: AppState): string {
         .filter(Boolean)
         .join(' · ');
     }
-    case 'dashboard':
-      return app.stats
-        ? `最近 7 天 · ${app.stats.tasks.completed} 次完成 · ${app.stats.tasks.failed} 次失败`
-        : '最近 7 天 · 全部智能体';
     case 'evolution': {
       const active = app.proposals.filter((p) => p.active).length;
       const tools = app.toolEvolutions.length;

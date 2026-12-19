@@ -615,9 +615,9 @@ pub(super) async fn handle_ghost_activity(
                 .unwrap_or("")
                 .to_string();
 
-            if let Ok(content) = std::fs::read_to_string(&path) {
-                let lines: Vec<&str> = content.lines().collect();
-                let message_count = lines.len();
+            if let Ok(file) = std::fs::File::open(&path) {
+                use std::io::{BufRead, BufReader};
+                let mut message_count = 0usize;
                 let raw_ts = session_id
                     .strip_prefix("ghost_")
                     .unwrap_or(&session_id)
@@ -628,9 +628,15 @@ pub(super) async fn handle_ghost_activity(
                 let mut routine_prompt = String::new();
                 let mut summary = String::new();
                 let mut tool_calls: Vec<String> = Vec::new();
-                for line in &lines {
-                    if let Ok(msg) = serde_json::from_str::<serde_json::Value>(line) {
-                        let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("");
+                for line in BufReader::new(file)
+                    .lines()
+                    .map_while(std::result::Result::ok)
+                {
+                    if let Ok(msg) = serde_json::from_str::<serde_json::Value>(&line) {
+                        let Some(role) = msg.get("role").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        message_count += 1;
                         match role {
                             "user" if routine_prompt.is_empty() => {
                                 routine_prompt = msg

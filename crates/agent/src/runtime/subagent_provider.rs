@@ -14,6 +14,14 @@ use blockcell_runtime_api::workspace_isolation::{
 };
 use independent::IndependentRuntime;
 
+fn spawn_with_mcp_scope<F>(future: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    tokio::spawn(blockcell_tool_api::mcp::scope_disabled(Vec::new(), future))
+}
+
 /// Upper bound for waiting on a typed subagent result. A task that stays
 /// `Running` forever (stuck provider, lost lease) must not block the calling
 /// tool indefinitely.
@@ -226,7 +234,7 @@ impl InProcessSubagentProvider {
         let prompt = request.prompt;
         let token_for_task = child_abort_token.clone();
         let project = self.project_grant();
-        let join = tokio::spawn(scope_abort_token(
+        let join = spawn_with_mcp_scope(scope_abort_token(
             token_for_task.clone(),
             scope_agent_context(identity.clone(), async move {
                 let _permit = permit;
@@ -499,7 +507,7 @@ impl InProcessSubagentProvider {
         let task_id_for_task = task_id.clone();
         let parent_agent_id = lineage.parent_agent_id.clone();
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-        let join_handle = tokio::spawn(async move {
+        let join_handle = spawn_with_mcp_scope(async move {
             use futures::FutureExt;
             let task_id = task_id_for_task;
             task_manager

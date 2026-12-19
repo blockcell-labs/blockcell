@@ -1,18 +1,9 @@
-/**
- * 设置页里三块「要读接口才知道内容」的面板，单独放一个文件免得 settings.tsx 过长：
- *  - ChannelPanel：通道启停 + 凭据字段编辑（PUT /v1/channels/:id）
- *  - PersonaPanel：AGENTS.md / SOUL.md / USER.md 的读写（/v1/persona/*）
- *  - RawConfigModal：原始 config.json5 文本编辑（/v1/config/raw）
- *
- * 三块都遵守同一条约定：网关的写接口失败也返回 HTTP 200，所以只认 `status`，
- * 失败时把 message 原样显示出来，并且**不关掉编辑器**（用户改的文本不能丢）。
- */
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Icon } from '../components/icons';
 import { SettingRow, Switch } from '../components/fields';
 import { Busy, Modal } from '../components/ui';
 import { API } from '../lib/api';
-import type { ChannelInfo, PersonaFile, RawConfigResponse } from '../lib/api';
+import type { ChannelInfo, RawConfigResponse } from '../lib/api';
 import { store, useApp } from '../lib/store';
 
 /* ------------------------------------------------------------------ */
@@ -179,150 +170,20 @@ export function ChannelPanel() {
 /* 人格文件                                                            */
 /* ------------------------------------------------------------------ */
 
-const PERSONA_HINT: Record<string, string> = {
-  'AGENTS.md': '项目约定：写清这个工作区的规矩，每轮都会进系统提示词',
-  'SOUL.md': '智能体的性格与边界',
-  'USER.md': '关于你：称呼、习惯、正在做的事',
-};
-
-/**
- * 人格文件面板。
- * 网关只允许这三个名字（`PERSONA_FILES`），写的是**工作区根目录**下的文件，
- * 不是 ~/.blockcell —— 换工作区就是另一套人格。
- */
 export function PersonaPanel() {
   const app = useApp();
-  const [files, setFiles] = useState<PersonaFile[] | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [active, setActive] = useState<string | null>(null);
-  const [text, setText] = useState('');
-
-  const load = useCallback(async () => {
-    try {
-      const res = await API.personaFiles();
-      setFiles(res.files ?? []);
-      setError(null);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    }
-  }, []);
-
-  useEffect(() => {
-    if (!app.live) return;
-    void load();
-  }, [app.live, load]);
-
-  const current = files?.find((f) => f.name === active) ?? null;
-  const dirty = Boolean(current && text !== current.content);
-  const pending = current ? app.pending[`persona:save:${current.name}`] : false;
-
-  function pick(file: PersonaFile): void {
-    if (dirty) {
-      void store
-        .confirmDialog({
-          title: '切换文件',
-          body: `${current?.name ?? '当前文件'}的改动还没保存，切走会丢掉。继续？`,
-          confirmLabel: '切走',
-          danger: true,
-        })
-        .then((ok) => {
-          if (!ok) return;
-          setActive(file.name);
-          setText(file.content);
-        });
-      return;
-    }
-    setActive(file.name);
-    setText(file.content);
-  }
-
-  async function save(): Promise<void> {
-    if (!current) return;
-    const ok = await store.savePersona(current.name, text);
-    if (ok) {
-      await load();
-      setFiles((prev) =>
-        prev ? prev.map((f) => (f.name === current.name ? { ...f, content: text, size: text.length } : f)) : prev,
-      );
-    }
-  }
-
-  return (
-    <div className="panel" id="set-persona">
-      <div className="panel-head">
-        <b>人格文件</b>
-        <span>{files ? `工作区根目录 · ${files.filter((f) => f.exists).length}/${files.length} 个已存在` : '读取中…'}</span>
-      </div>
-      <div className="panel-body" style={{ paddingTop: 2 }}>
-        {error && <div className="tl-empty">人格文件读取失败：{error}</div>}
-        {!files && !error && <div className="tl-empty">正在读取 /v1/persona/files…</div>}
-
-        {files?.map((file) => (
-          <SettingRow
-            key={file.name}
-            title={file.name}
-            desc={
-              file.exists
-                ? `${PERSONA_HINT[file.name] ?? ''} · ${formatSize(file.size)}`
-                : '文件还不存在，写一次就会创建'
-            }
-            right={
-              <button
-                className={`btn${active === file.name ? '' : ' ghost'}`}
-                onClick={() => (active === file.name ? setActive(null) : pick(file))}
-              >
-                {active === file.name ? '收起' : file.exists ? '编辑' : '新建'}
-              </button>
-            }
-          />
-        ))}
-
-        {current && (
-          <div className="persona-editor">
-            <div className="pe-head">
-              <span className="mono">{current.name}</span>
-              {dirty && (
-                <span className="pill wait" style={{ height: 17, fontSize: 9 }}>
-                  未保存
-                </span>
-              )}
-              <span className="spacer" />
-              <span className="hint">{text.length} 字符</span>
-            </div>
-            <textarea
-              className="pe-area"
-              value={text}
-              spellCheck={false}
-              placeholder={`# ${current.name}\n\n…`}
-              onChange={(e) => setText(e.target.value)}
-            />
-            <div className="pe-acts">
-              <span className="hint">保存后下一轮对话即生效，不用重启网关。</span>
-              <span className="spacer" />
-              <button
-                className="btn"
-                disabled={!dirty || pending}
-                onClick={() => {
-                  setText(current.content);
-                }}
-              >
-                还原
-              </button>
-              <button className="btn primary" disabled={!dirty || pending || !app.live} onClick={() => void save()}>
-                {pending ? '保存中…' : '保存'}
-              </button>
-            </div>
-          </div>
-        )}
-      </div>
+  return <div className="panel" id="set-persona">
+    <div className="panel-head"><b>人格设定</b><span>在文件管理中编辑当前智能体的设定</span></div>
+    <div className="panel-body">
+      {[
+        ['行为规范', 'AGENTS.md', '工作原则、执行方式和行为边界'],
+        ['性格与表达', 'SOUL.md', '个性、语气和交流风格'],
+      ].map(([label, path, hint]) => <SettingRow key={path} title={label} desc={`${hint} · ${path}`}
+        right={<button className="btn" disabled={!app.live} title={path} onClick={() => store.editMarkdown(path)}>编辑 ↗</button>} />)}
+      <SettingRow title="用户画像" desc="称呼、偏好和个人背景在记忆中管理。" right={
+        <button className="btn ghost" onClick={() => store.showProfile()}>管理用户画像 →</button>} />
     </div>
-  );
-}
-
-function formatSize(size: number): string {
-  if (!size) return '0 B';
-  if (size < 1024) return `${size} B`;
-  return `${(size / 1024).toFixed(1)} KB`;
+  </div>;
 }
 
 /* ------------------------------------------------------------------ */

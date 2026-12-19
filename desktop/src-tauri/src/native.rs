@@ -2,6 +2,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::fs;
 use std::sync::Mutex;
 use tauri::{menu::MenuItem, AppHandle, Manager, WebviewWindow, Wry};
+use tauri::{LogicalSize, PhysicalPosition, PhysicalRect, PhysicalSize};
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut};
 use tauri_plugin_notification::{NotificationExt, PermissionState};
@@ -34,6 +35,8 @@ impl WakeKey {
 struct Preferences {
     shortcut: WakeKey,
     notifications: bool,
+    #[serde(rename = "cronNotifications")]
+    cron_notifications: bool,
     background: bool,
 }
 
@@ -42,6 +45,7 @@ impl Default for Preferences {
         Self {
             shortcut: WakeKey::default(),
             notifications: false,
+            cron_notifications: false,
             background: true,
         }
     }
@@ -52,6 +56,7 @@ impl Default for Preferences {
 pub enum Change {
     Shortcut(WakeKey),
     Notifications(bool),
+    CronNotifications(bool),
     Background(bool),
     Autostart(bool),
 }
@@ -161,6 +166,7 @@ pub fn desktop_settings(window: WebviewWindow, change: Option<Change>) -> Result
         match change {
             Change::Shortcut(key) => next.shortcut = key,
             Change::Notifications(enabled) => next.notifications = enabled,
+            Change::CronNotifications(enabled) => next.cron_notifications = enabled,
             Change::Background(true) if !tray => return Err("托盘不可用，无法隐藏到后台".into()),
             Change::Background(enabled) => next.background = enabled,
             Change::Autostart(_) => unreachable!(),
@@ -259,74 +265,201 @@ pub fn sync_activity(window: WebviewWindow, activity: Activity) -> Result<(), St
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-struct Bounds {
-    x: i32,
-    y: i32,
-    width: u32,
-    height: u32,
+#[derive(Default)]
+struct ReminderCursor {
+    initialized: bool,
+    newest: Option<String>,
+    modified: Option<std::time::SystemTime>,
 }
 
-impl Bounds {
-    fn fit(self, area: Self, scale: f64) -> Option<Self> {
-        let right = area.x.saturating_add_unsigned(area.width);
-        let bottom = area.y.saturating_add_unsigned(area.height);
-        if self.width == 0
-            || self.height == 0
-            || self.x < area.x
-            || self.x >= right
-            || self.y < area.y
-            || self.y >= bottom
-        {
-            return None;
+impl ReminderCursor {
+    fn advance(&mut self, head: Option<(&str, bool)>) -> bool {
+        let notify = self.initialized
+            && head.is_some_and(|(id, unread)| unread && self.newest.as_deref() != Some(id));
+        self.initialized = true;
+        self.newest = head.map(|(id, _)| id.to_owned());
+        notify
+    }
+
+    fn poll(&mut self, path: &std::path::Path) -> bool {
+        #[derive(Deserialize)]
+        struct Header {
+            id: String,
+            unread: bool,
         }
-        let width = self.width.max((1024.0 * scale) as u32).min(area.width);
-        let height = self.height.max((680.0 * scale) as u32).min(area.height);
-        Some(Self {
-            x: self.x.min(right.saturating_sub_unsigned(width)),
-            y: self.y.min(bottom.saturating_sub_unsigned(height)),
-            width,
-            height,
-        })
-    }
-}
-
-pub fn remember(window: &tauri::Window) {
-    if window.is_maximized().unwrap_or(true)
-        || window.is_fullscreen().unwrap_or(true)
-        || window.is_minimized().unwrap_or(true)
-    {
-        return;
-    }
-    if let (Ok(position), Ok(size)) = (window.outer_position(), window.inner_size()) {
-        let bounds = Bounds {
-            x: position.x,
-            y: position.y,
-            width: size.width,
-            height: size.height,
+        #[derive(Deserialize)]
+        struct Inbox {
+            items: Vec<Header>,
+        }
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_file() => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.modified = None;
+                return self.advance(None);
+            }
+            _ => return false,
         };
-        if let Err(error) = save(window.app_handle(), "window.json", &bounds) {
-            eprintln!("[blockcell] {error}");
+        let modified = metadata.modified().ok();
+        if modified.is_some() && self.modified == modified {
+            return false;
         }
+        let Some(inbox) = fs::File::open(path).ok().and_then(|file| {
+            serde_json::from_reader::<_, Inbox>(std::io::BufReader::new(file)).ok()
+        }) else {
+            return false;
+        };
+        self.modified = modified;
+        self.advance(
+            inbox
+                .items
+                .first()
+                .map(|item| (item.id.as_str(), item.unread)),
+        )
     }
 }
 
-pub fn restore(window: &WebviewWindow) {
-    let Some(saved) = read::<Bounds>(window.app_handle(), "window.json") else {
-        return;
+pub fn watch_reminders(app: AppHandle) {
+    std::thread::spawn(move || {
+        let mut cursors = std::collections::HashMap::new();
+        while let Some(window) = app.get_webview_window("main") {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            let enabled = || {
+                app.state::<Mutex<Preferences>>()
+                    .lock()
+                    .is_ok_and(|prefs| prefs.cron_notifications)
+            };
+            if !enabled() {
+                cursors.clear();
+                continue;
+            }
+            let state = app.state::<crate::DesktopState>();
+            let Ok(gateway) = state.gateway.try_lock() else {
+                continue;
+            };
+            let paths = gateway.reminder_inboxes();
+            drop(gateway);
+            cursors.retain(|path, _| paths.contains(path));
+            let mut arrived = false;
+            for path in paths {
+                arrived |= cursors
+                    .entry(path.clone())
+                    .or_insert_with(ReminderCursor::default)
+                    .poll(&path);
+            }
+            if arrived && !window.is_focused().unwrap_or(true) && enabled() {
+                let notification = app.notification();
+                if matches!(
+                    notification.permission_state(),
+                    Ok(PermissionState::Granted)
+                ) {
+                    if notification
+                        .builder()
+                        .title("BlockCell · 定时提醒")
+                        .body("有新的定时提醒，请打开桌面端的提醒收件箱查看。")
+                        .show()
+                        .is_err()
+                    {
+                        eprintln!("[blockcell] 定时提醒系统通知发送失败");
+                    }
+                }
+            }
+        }
+    });
+}
+
+pub const DEFAULT_SIZE: LogicalSize<f64> = LogicalSize::new(1440., 900.);
+const MIN_SIZE: LogicalSize<f64> = LogicalSize::new(1024., 680.);
+const EDGE_MARGIN: f64 = 24.;
+
+struct StartupLayout {
+    position: PhysicalPosition<i32>,
+    size: LogicalSize<f64>,
+    minimum: LogicalSize<f64>,
+    maximized: bool,
+}
+
+fn startup_layout(
+    area: &PhysicalRect<i32, u32>,
+    scale: f64,
+    frame: LogicalSize<f64>,
+) -> Option<StartupLayout> {
+    if !scale.is_finite() || scale <= 0. || area.size.width == 0 || area.size.height == 0 {
+        return None;
+    }
+    let work = area.size.to_logical::<f64>(scale);
+    let fit = |available: f64, decoration: f64, preferred: f64| {
+        (available - decoration - 2. * EDGE_MARGIN)
+            .floor()
+            .clamp(1., preferred)
     };
-    for monitor in window.available_monitors().unwrap_or_default() {
-        let work = monitor.work_area();
-        let area = Bounds {
-            x: work.position.x,
-            y: work.position.y,
-            width: work.size.width,
-            height: work.size.height,
-        };
-        if let Some(bounds) = saved.fit(area, monitor.scale_factor()) {
-            let _ = window.set_position(tauri::PhysicalPosition::new(bounds.x, bounds.y));
-            let _ = window.set_size(tauri::PhysicalSize::new(bounds.width, bounds.height));
-            break;
-        }
+    let size = LogicalSize::new(
+        fit(work.width, frame.width, DEFAULT_SIZE.width),
+        fit(work.height, frame.height, DEFAULT_SIZE.height),
+    );
+    let minimum = LogicalSize::new(
+        size.width.min(MIN_SIZE.width),
+        size.height.min(MIN_SIZE.height),
+    );
+    let outer = LogicalSize::new(size.width + frame.width, size.height + frame.height)
+        .to_physical::<u32>(scale);
+    let position = PhysicalPosition::new(
+        area.position
+            .x
+            .saturating_add_unsigned(area.size.width.saturating_sub(outer.width) / 2),
+        area.position
+            .y
+            .saturating_add_unsigned(area.size.height.saturating_sub(outer.height) / 2),
+    );
+    Some(StartupLayout {
+        position,
+        size,
+        minimum,
+        maximized: minimum != MIN_SIZE,
+    })
+}
+
+fn startup_monitor(window: &WebviewWindow) -> Option<tauri::Monitor> {
+    let primary = window.primary_monitor().ok().flatten();
+    window
+        .cursor_position()
+        .ok()
+        .and_then(|cursor| {
+            #[cfg(target_os = "macos")]
+            let cursor = cursor.to_logical::<f64>(primary.as_ref()?.scale_factor());
+            window.monitor_from_point(cursor.x, cursor.y).ok().flatten()
+        })
+        .or_else(|| window.current_monitor().ok().flatten())
+        .or(primary)
+}
+
+pub fn fit_startup(window: &WebviewWindow) -> tauri::Result<()> {
+    let Some(monitor) = startup_monitor(window) else {
+        return window.center();
+    };
+    let scale = monitor.scale_factor();
+    let frame = match (
+        window.outer_size(),
+        window.inner_size(),
+        window.scale_factor(),
+    ) {
+        (Ok(outer), Ok(inner), Ok(current_scale)) => PhysicalSize::new(
+            outer.width.saturating_sub(inner.width),
+            outer.height.saturating_sub(inner.height),
+        )
+        .to_logical(current_scale),
+        _ => LogicalSize::new(16., 40.),
+    };
+    let Some(layout) = startup_layout(monitor.work_area(), scale, frame) else {
+        return window.center();
+    };
+    window.set_size(layout.size)?;
+    #[cfg(target_os = "macos")]
+    window.set_position(layout.position.to_logical::<f64>(scale))?;
+    #[cfg(not(target_os = "macos"))]
+    window.set_position(layout.position)?;
+    window.set_min_size(Some(layout.minimum))?;
+    if layout.maximized {
+        window.maximize()?;
     }
+    Ok(())
 }

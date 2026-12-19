@@ -15,7 +15,7 @@ use crate::ToolRegistry;
 use crate::mcp::search::MCP_SEARCH_TOOL_NAME;
 use blockcell_core::mcp_config::McpServerConfig;
 pub use blockcell_tool_api::mcp::{mcp_access_allows, McpToolTarget};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 #[derive(Default)]
 struct ConnectionState {
@@ -50,16 +50,7 @@ impl ServerHandle {
         state.current = None;
         info!(server = %self.name, "Starting MCP server");
         let config = &self.config;
-        let result = McpClient::start(
-            &self.name,
-            &config.command,
-            &config.args,
-            &config.env,
-            config.cwd.as_deref(),
-            Duration::from_secs(config.startup_timeout_secs),
-            Duration::from_secs(config.call_timeout_secs),
-        )
-        .await;
+        let result = McpClient::connect(&self.name, config).await;
         match result {
             Ok(client) => {
                 let client = Arc::new(client);
@@ -80,12 +71,21 @@ impl ServerHandle {
 }
 
 pub struct McpManager {
+    pub live: Option<super::live::LiveMcp>,
     resolved: McpResolvedConfig,
     assembled: bool,
     clients: Mutex<HashMap<String, Arc<ServerHandle>>>,
 }
 
 impl McpManager {
+    pub fn desktop() -> Self {
+        Self {
+            live: Some(Default::default()),
+            resolved: Default::default(),
+            assembled: false,
+            clients: Mutex::default(),
+        }
+    }
     pub const PROGRESSIVE_DISCOVERY_THRESHOLD: usize = 20;
 
     pub async fn load(paths: &Paths) -> Result<Self> {
@@ -104,6 +104,7 @@ impl McpManager {
 
     pub fn load_for_agent(paths: &Paths, assembled: bool) -> Result<Self> {
         Ok(Self {
+            live: None,
             resolved: McpResolvedConfig::load_merged(paths)?,
             assembled,
             clients: Mutex::new(HashMap::new()),
@@ -112,6 +113,42 @@ impl McpManager {
 
     pub fn resolved_config(&self) -> &McpResolvedConfig {
         &self.resolved
+    }
+
+    pub async fn connection_status(&self, name: &str) -> (&'static str, Vec<String>) {
+        if !self.assembled {
+            return ("blocked", Vec::new());
+        }
+        let handle = self.clients.lock().await.get(name).cloned();
+        let Some(handle) = handle else {
+            return ("idle", Vec::new());
+        };
+        let Ok(state) = handle.state.try_lock() else {
+            return ("connecting", Vec::new());
+        };
+        let Some(client) = state.current.clone() else {
+            return (
+                if state.failure.is_some() {
+                    "error"
+                } else {
+                    "idle"
+                },
+                Vec::new(),
+            );
+        };
+        drop(state);
+        if !client.is_connected() {
+            return ("error", Vec::new());
+        }
+        (
+            "connected",
+            client
+                .list_tools()
+                .await
+                .into_iter()
+                .map(|tool| tool.name)
+                .collect(),
+        )
     }
 
     pub fn enabled_server_names(&self) -> Vec<String> {

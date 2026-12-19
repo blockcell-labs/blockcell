@@ -1,5 +1,6 @@
 import { PageActions } from '../components/page-actions';
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
+import { API } from '../lib/api';
 import { copyText } from '../lib/clipboard';
 import { formatDuration } from '../lib/format';
 import { store, useApp } from '../lib/store';
@@ -11,6 +12,14 @@ const connections = { ready: '已连接', error: '连接失败', connecting: '�
 export function AboutView() {
   const app = useApp();
   const section = app.filters.about;
+  const [uptime, setUptime] = useState<number>();
+  useEffect(() => {
+    setUptime(undefined);
+    if (app.conn !== 'ready') return;
+    let active = true;
+    void API.health().then(health => { if (active) setUptime(health.uptime_secs); }).catch(() => undefined);
+    return () => { active = false; };
+  }, [app.conn, app.apiBase]);
   useEffect(() => {
     if (section) document.getElementById(`about-${section}`)?.scrollIntoView({ block: 'start' });
   }, [section, app.filterSeq]);
@@ -22,7 +31,7 @@ export function AboutView() {
     ['服务版本', /^v?\d+\.\d+\.\d+(?:-\d+)?$/.test(version) ? version : '未知'],
   ];
   const runtime = [...diagnostic, ['当前模型', store.modelLabel], ['智能体', app.agentId],
-    ['连接时服务已运行', typeof app.health?.uptime_secs === 'number' ? formatDuration(app.health.uptime_secs * 1000) : '—']];
+    ['网关运行时间（打开页面时）', typeof uptime === 'number' ? formatDuration(uptime * 1000) : '—']];
 
   return <section className="view help-view">
     <div className="panel" id="about-runtime">

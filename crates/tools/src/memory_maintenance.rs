@@ -295,14 +295,14 @@ impl Tool for MemoryMaintenanceTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "memory_maintenance".to_string(),
-            description: "Memory maintenance operations for Ghost Agent. Actions: garden (clean short-term memory and promote durable facts to canonical files), cleanup (remove expired/trivial entries), stats (memory health report), compact (inspect legacy long-term duplicates).".to_string(),
+            description: "Inspect memory health, duplicate candidates and expiry. Ghost runs are always dry-run; only an interactive caller can request cleanup.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
                         "enum": ["garden", "cleanup", "stats", "compact"],
-                        "description": "garden: scan recent short-term memories, clean junk, and maintain durable facts with memory_manage/memory_forget. cleanup: remove expired entries and purge recycle bin. stats: get memory health report. compact: inspect legacy duplicates before canonical migration."
+                        "description": "garden: scan recent short-term memories and suggest changes for human review. cleanup: remove expired entries and purge recycle bin. stats: get memory health report. compact: inspect legacy duplicates before canonical migration."
                     },
                     "days": {
                         "type": "integer",
@@ -331,10 +331,11 @@ impl Tool for MemoryMaintenanceTool {
 
     async fn execute(&self, ctx: ToolContext, params: Value) -> Result<Value> {
         let action = params.get("action").and_then(|v| v.as_str()).unwrap_or("");
-        let dry_run = params
-            .get("dry_run")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+        let dry_run = ctx.channel == "ghost"
+            || params
+                .get("dry_run")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
 
         let store = ctx
             .memory_store
@@ -388,7 +389,7 @@ impl Tool for MemoryMaintenanceTool {
                             "recent_short_term_count": items,
                             "existing_long_term_count": lt_count,
                             "stats": stats,
-                            "note": "Would scan recent short-term memory, maintain long-term memory, and remove trivial entries."
+                            "note": "Inspection only. Suggest changes for human review; do not write or delete memory."
                         }));
                     }
 
@@ -412,7 +413,7 @@ impl Tool for MemoryMaintenanceTool {
                         "recycle_purged": purged,
                         "recent_memories": recent,
                         "long_term_memories": long_term,
-                        "instruction": "Review recent_memories and long_term_memories. Promote only stable user preferences, project facts, recurring patterns, and durable lessons by calling memory_manage with scope='user' or scope='workspace' so they are written to canonical files. Delete trivial, expired, or duplicate short-term entries with memory_forget. Do not create skills here; skills are handled by Ghost Learning."
+                        "instruction": "Review recent_memories and long_term_memories. Suggest stable facts, possible contradictions and duplicates for human review only. Never write canonical files or delete memories during automatic review."
                     }))
                 })
                 .await

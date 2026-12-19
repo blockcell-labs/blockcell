@@ -1,6 +1,8 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
+import { API } from '../lib/api';
+import { decodePage } from '../lib/history';
 import { Icon, type IconName } from './icons';
-import type { CodeLocation, ToolCall } from '../lib/types';
+import type { ChatMessage, CodeLocation, SessionSummary, ToolCall } from '../lib/types';
 
 const TOOL_ICON: Record<string, IconName> = {
   web_search: 'i-search',
@@ -22,8 +24,22 @@ const STATUS_PILL: Record<ToolCall['status'], { cls: string; label: string }> = 
   unknown: { cls: 'wait', label: '结果未确认' },
 };
 
-export function ToolCard({ tool, onLocate }: { tool: ToolCall; onLocate?: (target: CodeLocation) => void }) {
+export function ToolCard({ tool: summary, onLocate, stub, session }: { tool: ToolCall; onLocate?: (target: CodeLocation) => void; stub?: ChatMessage; session?: SessionSummary }) {
   const [open, setOpen] = useState(false);
+  const [detail, show] = useState<ToolCall | null>();
+  const history = stub?.history;
+  useEffect(() => {
+    show(undefined);
+    if (!open || !history || !stub || !session?.serverId) return;
+    const request = new AbortController();
+    void API.session(session.serverId,session.agent,{limit:1,before:history.turn+1,signal:request.signal}).then(page => {
+      if (request.signal.aborted) return;
+      const tools = decodePage(session,page,[stub])[0].flatMap(row=>row.tools ?? []);
+      show(tools.find(item=>item.id===summary.id) ?? null);
+    }).catch(()=>{ if (!request.signal.aborted) show(null); });
+    return () => request.abort();
+  }, [open,history,stub,session?.serverId,session?.agent,summary.id]);
+  const tool = detail ?? summary;
   const icon = TOOL_ICON[tool.name] ?? 'i-zap';
   const pill = STATUS_PILL[tool.status];
   return (
@@ -50,7 +66,7 @@ export function ToolCard({ tool, onLocate }: { tool: ToolCall; onLocate?: (targe
         })}
         {!open && tool.locations.length > 2 && <button onClick={() => setOpen(true)}>另有 {tool.locations.length - 2} 处位置</button>}
       </div>}
-      {open && <div className="card-body">
+      {open && history && !detail ? <div className="card-body">{detail===null?'读取失败，请重新展开':'正在读取执行详情…'}</div> : open && <div className="card-body">
         {tool.body && <pre className="code">{tool.body}</pre>}
         <div className="kv">
           <div className="kv-row">

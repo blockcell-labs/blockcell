@@ -1,6 +1,6 @@
-import { Dropdown } from '../components/Dropdown';
 import { PageActions, RefreshAction } from '../components/page-actions';
-import { useMemo, useState } from 'react';
+import { useState } from 'react';
+import { skillIssue, skillState, type Directory } from '../lib/mcp';
 import { Icon, type IconName } from '../components/icons';
 import { Busy, Empty, LoadError, Modal, Skeleton } from '../components/ui';
 import { API } from '../lib/api';
@@ -14,19 +14,12 @@ const STATUS: Record<string, { label: string; cls: string }> = {
   off: { label: '已停用', cls: 'idle' },
 };
 
-const CATS = [
-  { id: 'all', label: '全部' },
-  { id: 'office', label: '办公' },
-  { id: 'dev', label: '开发' },
-  { id: 'finance', label: '金融' },
-  { id: 'custom', label: '自定义' },
-] as const;
-
-export function SkillsView() {
+export function SkillsView({ query, clear, status, directory, resolve }: {
+  query: string; clear: () => void; status: string; directory?: Directory;
+  resolve: (name: string, action: string) => void;
+}) {
   const app = useApp();
   const cat = app.filters.skills ?? 'all';
-  const [query, setQuery] = useState('');
-  const [status, setStatus] = useState('all');
   const [detail, setDetail] = useState<SkillCard | null>(null);
   const [hub, setHub] = useState(false);
   const [ext, setExt] = useState(false);
@@ -35,15 +28,9 @@ export function SkillsView() {
   const firstLoad = app.live && load.loading && app.skills.length === 0;
   const q = query.trim().toLowerCase();
 
-  const counts = useMemo(() => {
-    const base: Record<string, number> = { all: app.skills.length };
-    for (const skill of app.skills) base[skill.cat] = (base[skill.cat] ?? 0) + 1;
-    return base;
-  }, [app.skills]);
-
   const list = app.skills.filter((s) => {
     if (cat !== 'all' && s.cat !== cat) return false;
-    if (status !== 'all' && (status === 'on') !== (s.status === 'on')) return false;
+    if (status !== 'all' && status !== skillState(s, directory, app.agentId)) return false;
     if (!q) return true;
     return (
       s.name.toLowerCase().includes(q) ||
@@ -55,27 +42,6 @@ export function SkillsView() {
 
   return (
     <section className="view">
-      <div className="view-head split skill-toolbar">
-        <div className="seg">
-          {CATS.map((c) => (
-            <button
-              key={c.id}
-              className={cat === c.id ? 'on' : ''}
-              onClick={() => store.setFilter('skills', c.id)}
-            >
-              {c.label} {counts[c.id] ?? 0}
-            </button>
-          ))}
-        </div>
-        <div className="skill-actions">
-          <Dropdown variant="standard" label="技能状态" value={status} choose={setStatus} items={[
-            { value: 'all', label: '全部状态' }, { value: 'on', label: '已启用' }, { value: 'off', label: '已停用' },
-          ]} />
-          <label className="search" style={{ height: 27, width: 190 }}>
-            <Icon name="i-search" />
-            <input data-page-search value={query} placeholder="搜技能名或触发词" onChange={(e) => setQuery(e.target.value)} />
-          </label>
-        </div>
         <PageActions>
           {load.loading && app.skills.length > 0 && <Busy label="刷新中" />}
           <RefreshAction loading={load.loading} refresh={() => store.refresh('skills')} />
@@ -86,7 +52,6 @@ export function SkillsView() {
             <Icon name="i-plus" style={{ width: 12, height: 12, verticalAlign: -2 }} /> 安装技能
           </button>
         </PageActions>
-      </div>
 
       {app.live && load.error && (
         <LoadError
@@ -107,9 +72,11 @@ export function SkillsView() {
           {list.map((skill) => {
             const status = STATUS[skill.status] ?? STATUS.off;
             const on = skill.status === 'on';
+            const issue = skillIssue(skill, directory, app.agentId);
+            const tools = [...(skill.mcpTools ?? []), ...(skill.mcpChoices ?? [])];
             const toggling = app.pending[`skill:toggle:${skill.rawName}`];
             return (
-              <article className={`skill${on ? '' : ' dim'}`} key={skill.id}>
+              <article className={`skill${on || issue ? '' : ' dim'}`} key={skill.id}>
                 <div className="skill-top">
                   <span className="s-ico">
                     <Icon name={skill.icon as IconName} />
@@ -118,8 +85,8 @@ export function SkillsView() {
                     <b>{skill.name}</b>
                     <span>{skill.ver}</span>
                   </span>
-                  <span className={`pill ${status.cls}`} style={{ height: 17, fontSize: 9 }}>
-                    {status.label}
+                  <span className={`pill ${issue || skill.unavailable ? 'wait' : status.cls}`} style={{ height: 17, fontSize: 9 }}>
+                    {issue || skill.unavailable ? '待配置' : status.label}
                   </span>
                 </div>
                 <p>{skill.desc}</p>
@@ -136,11 +103,14 @@ export function SkillsView() {
                     className={`switch${on ? ' on' : ''}`}
                     aria-label={on ? '停用' : '启用'}
                     aria-pressed={on}
-                    disabled={toggling}
+                    disabled={toggling || (!on && Boolean(issue))}
                     onClick={() => skill.rawName && void store.toggleSkill(skill.rawName, !on)}
                   />
                   <span className="spacer" />
-                  {skill.status === 'config' && (
+                  {issue && <button className="btn mcp-dependency" onClick={() => resolve(issue.name, issue.action)}>{issue.label} →</button>}
+                  {!issue && tools.length ? <button className="btn ghost" title={tools.join('、')}
+                    onClick={() => resolve(tools[0].split('__')[0], 'inspect')}>MCP 服务 →</button> : null}
+                  {!issue && (skill.status === 'config' || skill.unavailable) && (
                     <button className="btn primary" onClick={() => setDetail(skill)}>
                       查看依赖
                     </button>
@@ -165,7 +135,7 @@ export function SkillsView() {
               : '换个关键词，或点「全部」看所有技能。'
           }
           action={
-            app.skills.length ? <button className="btn" onClick={() => { setQuery(''); setStatus('all'); store.setFilter('skills', 'all'); }}>重置筛选</button> :
+            app.skills.length ? <button className="btn" onClick={clear}>重置筛选</button> :
             <button className="btn" onClick={() => setHub(true)}>
               从社区中心安装
             </button>
@@ -182,7 +152,7 @@ export function SkillsView() {
         </div>
       )}
 
-      {detail && <SkillDetail skill={detail} onClose={() => setDetail(null)} />}
+      {detail && <SkillDetail skill={detail} issue={skillIssue(detail, directory, app.agentId)?.label} onClose={() => setDetail(null)} />}
       {hub && <HubModal onClose={() => setHub(false)} />}
       {ext && <ExternalInstallModal onClose={() => setExt(false)} />}
     </section>
@@ -265,7 +235,7 @@ function ExternalInstallModal({ onClose }: { onClose: () => void }) {
   );
 }
 
-function SkillDetail({ skill, onClose }: { skill: SkillCard; onClose: () => void }) {
+function SkillDetail({ skill, issue, onClose }: { skill: SkillCard; issue?: string; onClose: () => void }) {
   const on = skill.status === 'on';
   const removable = skill.source !== 'builtin';
   return (
@@ -290,7 +260,8 @@ function SkillDetail({ skill, onClose }: { skill: SkillCard; onClose: () => void
           )}
           <button
             className="btn"
-            onClick={() => skill.rawName && void store.toggleSkill(skill.rawName, !on)}
+            disabled={!on && !!issue}
+            onClick={() => { if (skill.rawName) void store.toggleSkill(skill.rawName, !on); onClose(); }}
           >
             {on ? '停用' : '启用'}
           </button>
@@ -314,7 +285,7 @@ function SkillDetail({ skill, onClose }: { skill: SkillCard; onClose: () => void
         <div className="field">
           <label>状态</label>
           <span className="set-val" style={{ alignSelf: 'flex-start' }}>
-            {STATUS[skill.status]?.label ?? skill.status}
+            {issue || skill.unavailable ? `待配置 · ${issue || skill.unavailable}` : STATUS[skill.status]?.label ?? skill.status}
           </span>
         </div>
       </div>

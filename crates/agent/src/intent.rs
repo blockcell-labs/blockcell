@@ -524,7 +524,10 @@ impl<'a> IntentToolResolver<'a> {
             }
 
             let validate_tool = |tool: &str| {
-                if registry.is_excluded_builtin(tool) {
+                if registry.is_excluded_builtin(tool)
+                    || (blockcell_tool_api::mcp::McpToolTarget::parse(tool).is_some()
+                        && registry.live_mcp_grant(tool).is_some())
+                {
                     return Ok(());
                 }
                 ensure_known_tool(self.config, mcp, profile_name, tool, &registered)

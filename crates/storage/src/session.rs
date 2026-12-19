@@ -1,12 +1,18 @@
-use crate::file_lock::{lock_exclusive, write_atomically};
+use crate::file_lock::{lock_exclusive, lock_shared, write_atomically};
 use blockcell_core::types::ChatMessage;
 use blockcell_core::{session_file_stem, Paths, Result};
+use blockcell_runtime_api::session::TurnHistory;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::debug;
+
+mod checkpoint;
+mod pages;
+use checkpoint::Checkpoint;
+pub use pages::SessionPage;
 
 static SESSION_WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -58,6 +64,13 @@ fn replace_session_file(
 }
 
 fn write_session_bytes_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_stream(path, |writer| writer.write_all(bytes))
+}
+
+fn write_stream(
+    path: &std::path::Path,
+    write: impl FnOnce(&mut BufWriter<File>) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     let temp_path = session_temp_path(path);
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
@@ -70,7 +83,7 @@ fn write_session_bytes_atomically(path: &std::path::Path, bytes: &[u8]) -> std::
         }
 
         let mut writer = BufWriter::new(file);
-        writer.write_all(bytes)?;
+        write(&mut writer)?;
         writer.flush()?;
         writer.get_ref().sync_all()?;
         drop(writer);
@@ -96,6 +109,8 @@ fn write_session_bytes_atomically(path: &std::path::Path, bytes: &[u8]) -> std::
 enum SessionLine {
     #[serde(rename = "metadata")]
     Metadata {
+        #[serde(default)]
+        checkpoints: bool,
         created_at: String,
         updated_at: String,
         #[serde(default)]
@@ -103,6 +118,69 @@ enum SessionLine {
     },
     #[serde(untagged)]
     Message(ChatMessage),
+}
+
+#[derive(Serialize, Deserialize)]
+struct AppendState {
+    #[serde(default)]
+    checkpoint: Option<Checkpoint>,
+    stamp: blockcell_jsonl::index::Stamp,
+    count: Option<usize>,
+    created_at: String,
+    updated_at: String,
+}
+
+fn save_stats(
+    path: &std::path::Path,
+    created_at: &str,
+    updated_at: &str,
+    count: Option<usize>,
+    checkpoint: Option<Checkpoint>,
+) -> Result<()> {
+    let stamp = blockcell_jsonl::index::Stamp::read(&mut File::open(path)?)?;
+    let state = AppendState {
+        checkpoint,
+        stamp,
+        count,
+        created_at: created_at.into(),
+        updated_at: updated_at.into(),
+    };
+    write_session_bytes_atomically(&path.with_extension("meta"), &serde_json::to_vec(&state)?)?;
+    Ok(())
+}
+
+fn stats(path: &std::path::Path, file: &mut File) -> Option<AppendState> {
+    let state: AppendState =
+        serde_json::from_reader(File::open(path.with_extension("meta")).ok()?).ok()?;
+    (state.stamp == blockcell_jsonl::index::Stamp::read(file).ok()?).then_some(state)
+}
+
+fn apply_draft(path: &std::path::Path, metadata: &mut Value) -> Result<()> {
+    let Some(pending) = metadata
+        .get_mut("pending_reply")
+        .filter(|row| row.is_object())
+    else {
+        return Ok(());
+    };
+    let bytes = match std::fs::read(path.with_extension("draft")) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let draft: Value = match serde_json::from_slice(&bytes) {
+        Ok(draft) => draft,
+        Err(error) => {
+            tracing::warn!(%error, "Ignoring malformed reply draft; using saved session");
+            return Ok(());
+        }
+    };
+    if draft["turn_id"] == pending["turn_id"]
+        && draft["after_id"] == pending["after_id"]
+        && draft["text"].is_string()
+    {
+        pending["text"] = draft["text"].clone();
+    }
+    Ok(())
 }
 
 pub struct SessionStore {
@@ -151,11 +229,15 @@ impl SessionStore {
             return Ok((Vec::new(), serde_json::json!({})));
         }
 
-        self.read_snapshot(&path)
+        let _lock = lock_shared(&path)?;
+        self.read_snapshot(&path, File::open(&path)?)
     }
 
-    fn read_snapshot(&self, path: &std::path::Path) -> Result<(Vec<ChatMessage>, Value)> {
-        let file = File::open(path)?;
+    fn read_snapshot(
+        &self,
+        path: &std::path::Path,
+        file: File,
+    ) -> Result<(Vec<ChatMessage>, Value)> {
         let reader = BufReader::new(file);
         let mut messages = Vec::new();
         let mut metadata = serde_json::json!({});
@@ -179,6 +261,7 @@ impl SessionStore {
             }
         }
 
+        apply_draft(path, &mut metadata)?;
         Ok((messages, metadata))
     }
 
@@ -194,18 +277,12 @@ impl SessionStore {
             return Ok((None, None));
         }
 
-        // Read the header line once: opening the file twice allowed an atomic
-        // replacement between the reads, so created_at and updated_at could
-        // come from different file versions.
-        let Ok(file) = File::open(&path) else {
-            return Ok((None, None));
-        };
-        let mut reader = BufReader::new(file);
-        let mut first_line = String::new();
-        if reader.read_line(&mut first_line).is_err() {
-            return Ok((None, None));
+        let mut file = File::open(&path)?;
+        let state = stats(&path, &mut file);
+        if let Some(state) = state.filter(|state| !state.created_at.is_empty()) {
+            return Ok((Some(state.created_at), Some(state.updated_at)));
         }
-        match serde_json::from_str::<SessionLine>(first_line.trim()) {
+        match checkpoint::recover_metadata(&mut file) {
             Ok(SessionLine::Metadata {
                 created_at,
                 updated_at,
@@ -222,10 +299,12 @@ impl SessionStore {
             return Ok(Value::Object(serde_json::Map::new()));
         }
 
-        Ok(self
+        let mut metadata = self
             .read_metadata_line(&path)
             .map(|(_, metadata)| metadata)
-            .unwrap_or_else(|| Value::Object(serde_json::Map::new())))
+            .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+        apply_draft(&path, &mut metadata)?;
+        Ok(metadata)
     }
 
     pub fn save(&self, session_key: &str, messages: &[ChatMessage]) -> Result<()> {
@@ -240,13 +319,14 @@ impl SessionStore {
         let now = chrono::Utc::now().to_rfc3339();
 
         // 保留原始 created_at：若文件已存在则从第一行读取，否则使用当前时间
-        let (created_at, metadata) = if path.exists() {
+        let (created_at, mut metadata) = if path.exists() {
             self.read_metadata_line(&path)
                 .unwrap_or_else(|| (now.clone(), Value::Object(serde_json::Map::new())))
         } else {
             (now.clone(), Value::Object(serde_json::Map::new()))
         };
 
+        apply_draft(&path, &mut metadata)?;
         self.write_session_file(&path, &created_at, &now, messages, &metadata)
     }
 
@@ -255,6 +335,16 @@ impl SessionStore {
         session_key: &str,
         messages: &[ChatMessage],
         metadata: &Value,
+    ) -> Result<()> {
+        self.save_history(session_key, messages, metadata, None)
+    }
+
+    fn save_history(
+        &self,
+        session_key: &str,
+        messages: &[ChatMessage],
+        metadata: &Value,
+        snapshot: Option<&checkpoint::Prefix>,
     ) -> Result<()> {
         let path = self.paths.session_file(session_key);
 
@@ -268,33 +358,36 @@ impl SessionStore {
         // 磁盘的条目"（锚点），仅合并锚点**之后**、且未出现在新历史中的磁盘
         // 条目——锚点之前被压缩/删除的前缀不复活；无公共锚点（整体重写）时
         // 不合并，避免整段历史复活。与 append 共用同一把文件锁，读-改-写原子完成。
-        let mut merged = messages.to_vec();
-        if path.exists() {
-            if let Ok((on_disk, _)) = self.read_snapshot(&path) {
-                let disk_pos: std::collections::HashMap<&str, usize> = on_disk
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, m)| m.id.as_deref().map(|id| (id, i)))
-                    .collect();
-                let anchor = messages
-                    .iter()
-                    .rposition(|m| m.id.as_deref().is_some_and(|id| disk_pos.contains_key(id)));
-                if let Some(anchor) = anchor {
-                    let cutoff = messages[anchor]
-                        .id
-                        .as_deref()
-                        .and_then(|id| disk_pos.get(id))
-                        .copied()
-                        .unwrap_or(0);
-                    let incoming: std::collections::HashSet<&str> =
-                        messages.iter().filter_map(|m| m.id.as_deref()).collect();
-                    for msg in on_disk.into_iter().skip(cutoff + 1) {
-                        if msg.id.as_deref().is_some_and(|id| !incoming.contains(id)) {
-                            merged.push(msg);
-                        }
+        if path.exists() && checkpoint::try_append(&path, messages, metadata, snapshot)? {
+            return Ok(());
+        }
+        let mut suffix = Vec::new();
+        if path.exists() && !messages.is_empty() {
+            let incoming: std::collections::HashMap<&str, usize> = messages
+                .iter()
+                .enumerate()
+                .filter_map(|(index, row)| Some((row.id.as_deref()?, index)))
+                .collect();
+            let mut file = File::open(&path)?;
+            let size = file.metadata()?.len();
+            let mut anchor = None;
+            blockcell_jsonl::scan(&mut file, 0..size, |_, line| {
+                let Ok(row) = serde_json::from_slice::<ChatMessage>(line) else {
+                    return Ok(());
+                };
+                let Some(id) = row.id.as_deref() else {
+                    return Ok(());
+                };
+                if let Some(&position) = incoming.get(id) {
+                    if anchor.is_none_or(|last| last <= position) {
+                        anchor = Some(position);
+                        suffix.clear();
                     }
+                } else if anchor.is_some() {
+                    suffix.push(row);
                 }
-            }
+                Ok(())
+            })?;
         }
 
         let now = chrono::Utc::now().to_rfc3339();
@@ -304,7 +397,13 @@ impl SessionStore {
             now.clone()
         };
 
-        self.write_session_file(&path, &created_at, &now, &merged, metadata)
+        self.write_session_rows(
+            &path,
+            &created_at,
+            &now,
+            messages.iter().chain(&suffix),
+            metadata,
+        )
     }
 
     /// 从 session 文件第一行读取 created_at 字段。
@@ -314,11 +413,7 @@ impl SessionStore {
     }
 
     fn read_metadata_line(&self, path: &std::path::Path) -> Option<(String, Value)> {
-        let file = File::open(path).ok()?;
-        let mut reader = BufReader::new(file);
-        let mut first_line = String::new();
-        reader.read_line(&mut first_line).ok()?;
-        let line: SessionLine = serde_json::from_str(first_line.trim()).ok()?;
+        let line = checkpoint::latest(path).ok()?;
         match line {
             SessionLine::Metadata {
                 created_at,
@@ -348,45 +443,68 @@ impl SessionStore {
         }
         let _lock = lock_exclusive(&path)?;
 
-        let content = match std::fs::read_to_string(&path) {
-            Ok(content) => content,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(error) => return Err(error.into()),
-        };
         let now = chrono::Utc::now().to_rfc3339();
-        let mut bytes = Vec::with_capacity(content.len() + 256);
-        let mut offset = 0;
-        for line in content.split_inclusive('\n') {
-            if let Ok(mut value) = serde_json::from_str::<Value>(line) {
-                if value.get("_type").and_then(Value::as_str) == Some("metadata") {
-                    value["updated_at"] = Value::String(now.clone());
-                    bytes.extend_from_slice(&content.as_bytes()[..offset]);
-                    serde_json::to_writer(&mut bytes, &value)?;
-                    bytes.push(b'\n');
-                    bytes.extend_from_slice(&content.as_bytes()[offset + line.len()..]);
-                    break;
-                }
-            }
-            offset += line.len();
+        if !path.exists() || path.metadata()?.len() == 0 {
+            return self.write_session_file(
+                &path,
+                &now,
+                &now,
+                std::slice::from_ref(message),
+                &serde_json::json!({}),
+            );
         }
-        if bytes.is_empty() {
-            serde_json::to_writer(
-                &mut bytes,
-                &SessionLine::Metadata {
-                    created_at: now.clone(),
-                    updated_at: now,
-                    metadata: serde_json::json!({}),
-                },
-            )?;
-            bytes.push(b'\n');
-            bytes.extend_from_slice(content.as_bytes());
-        }
-        if !bytes.ends_with(b"\n") {
-            bytes.push(b'\n');
-        }
-        serde_json::to_writer(&mut bytes, message)?;
+        let mut file = OpenOptions::new().read(true).append(true).open(&path)?;
+        let mut reader = BufReader::new(&file);
+        let mut header = String::new();
+        reader.read_line(&mut header)?;
+        let header = serde_json::from_str::<Value>(&header).unwrap_or_default();
+        let created_at = header["created_at"].as_str().unwrap_or_default().to_owned();
+        let mut bytes = serde_json::to_vec(message)?;
         bytes.push(b'\n');
-        write_session_bytes_atomically(&path, &bytes)?;
+        if bytes.len() > blockcell_jsonl::MAX_LINE {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::FileTooLarge,
+                "session record too large",
+            )
+            .into());
+        }
+        let previous = pages::existing(&path, &mut file).ok();
+        let state = stats(&path, &mut file);
+        let count = previous
+            .as_ref()
+            .map(|index| index.header.extra[0] as usize)
+            .or_else(|| state.as_ref()?.count);
+        let mut checkpoint = state.and_then(|state| state.checkpoint);
+        if let Some(checkpoint) = &mut checkpoint {
+            checkpoint.push(message)?;
+        }
+        let current_metadata = if previous.is_some() && header["checkpoints"] == true {
+            self.read_metadata_line(&path).map(|(_, metadata)| metadata)
+        } else {
+            None
+        };
+        blockcell_jsonl::append_bytes(&mut file, &bytes)?;
+        if let Err(error) = save_stats(
+            &path,
+            &created_at,
+            &now,
+            count.and_then(|number| number.checked_add(1)),
+            checkpoint,
+        ) {
+            tracing::warn!(%error,"Message committed, timestamp update failed");
+        }
+        if let Some(index) = previous {
+            if let Err(error) = pages::extend(
+                &path,
+                &mut file,
+                index,
+                message,
+                bytes.len() as u64,
+                current_metadata.as_ref().unwrap_or(&header["metadata"]),
+            ) {
+                debug!(%error,"Session index will be rebuilt on demand");
+            }
+        }
         Ok(())
     }
 
@@ -398,19 +516,56 @@ impl SessionStore {
         messages: &[ChatMessage],
         metadata: &Value,
     ) -> Result<()> {
+        self.write_session_rows(path, created_at, updated_at, messages.iter(), metadata)
+    }
+
+    fn write_session_rows<'row>(
+        &self,
+        path: &std::path::Path,
+        created_at: &str,
+        updated_at: &str,
+        messages: impl Iterator<Item = &'row ChatMessage>,
+        metadata: &Value,
+    ) -> Result<()> {
+        let mut count = 0;
+        let mut checkpoint = Checkpoint::default();
         let metadata_line = SessionLine::Metadata {
+            checkpoints: true,
             created_at: created_at.to_string(),
             updated_at: updated_at.to_string(),
             metadata: metadata.clone(),
         };
-        let mut content = Vec::new();
-        writeln!(content, "{}", serde_json::to_string(&metadata_line)?)?;
-
-        for msg in messages {
-            writeln!(content, "{}", serde_json::to_string(msg)?)?;
+        write_stream(path, |writer| {
+            let mut line = Vec::new();
+            let mut write_line = |line: &mut Vec<u8>| -> std::io::Result<()> {
+                line.push(b'\n');
+                if line.len() > blockcell_jsonl::MAX_LINE {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::FileTooLarge,
+                        "session record too large",
+                    ));
+                }
+                writer.write_all(line)?;
+                line.clear();
+                Ok(())
+            };
+            serde_json::to_writer(&mut line, &metadata_line)?;
+            write_line(&mut line)?;
+            for msg in messages {
+                count += 1;
+                checkpoint.push(msg)?;
+                serde_json::to_writer(&mut line, msg)?;
+                write_line(&mut line)?;
+            }
+            Ok(())
+        })?;
+        for extension in ["draft", "turns.idx", "outline"] {
+            let _ = std::fs::remove_file(path.with_extension(extension));
         }
-
-        write_session_bytes_atomically(path, &content)?;
+        if let Err(error) = save_stats(path, created_at, updated_at, Some(count), Some(checkpoint))
+        {
+            debug!(%error,"Cannot cache session statistics");
+        }
         Ok(())
     }
 
@@ -433,7 +588,12 @@ impl SessionStore {
         };
         remove(&events_path)?;
         remove(&path.with_extension("dream_counted"))?;
-        Ok(remove(&path)?)
+        for extension in ["meta", "turns.idx", "outline", "idx"] {
+            remove(&path.with_extension(extension))?;
+        }
+        let removed = remove(&path)?;
+        remove(&path.with_extension("draft"))?;
+        Ok(removed)
     }
 
     /// 原子标记会话已被 Dream 计数，使用独立 marker 文件 + create_new 实现并发安全。
@@ -578,6 +738,33 @@ impl blockcell_runtime_api::session::SessionStoreOps for SessionStore {
         SessionStore::load_snapshot(self, session_key)
     }
 
+    fn load_turn(&self, session_key: &str) -> Result<(TurnHistory, Value)> {
+        let path = self.read_path(session_key);
+        if !path.exists() {
+            return Ok((Vec::new().into(), serde_json::json!({})));
+        }
+        let _lock = lock_shared(&path)?;
+        let mut file = File::open(&path)?;
+        let state = stats(&path, &mut file);
+        std::io::Seek::rewind(&mut file)?;
+        let (rows, metadata) = self.read_snapshot(&path, file)?;
+        let history = match state {
+            Some(AppendState {
+                count: Some(count),
+                checkpoint: Some(saved),
+                ..
+            }) if count == rows.len() => {
+                TurnHistory::from_snapshot(rows, checkpoint::Prefix::new(path, count, saved))
+            }
+            _ => rows.into(),
+        };
+        Ok((history, metadata))
+    }
+
+    fn save_turn(&self, session_key: &str, history: &TurnHistory, metadata: &Value) -> Result<()> {
+        self.save_history(session_key, history, metadata, history.snapshot_token())
+    }
+
     fn load_timestamps(&self, session_key: &str) -> Result<(Option<String>, Option<String>)> {
         SessionStore::load_timestamps(self, session_key)
     }
@@ -606,25 +793,19 @@ impl blockcell_runtime_api::session::SessionStoreOps for SessionStore {
     fn update_reply_draft(&self, session_key: &str, turn_id: &str, text: &str) -> Result<()> {
         let path = self.paths.session_file(session_key);
         let _lock = lock_exclusive(&path)?;
-        let bytes = match std::fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error.into()),
-        };
-        let Some(end) = bytes.iter().position(|byte| *byte == b'\n') else {
+        let Some((_, metadata)) = self.read_metadata_line(&path) else {
             return Ok(());
         };
-        let mut header: Value = serde_json::from_slice(&bytes[..end])?;
-        let Some(pending) = header.pointer_mut("/metadata/pending_reply") else {
-            return Ok(());
-        };
-        if pending["turn_id"].as_str() != Some(turn_id) || pending["text"].as_str() == Some(text) {
+        let pending = &metadata["pending_reply"];
+        if pending["turn_id"].as_str() != Some(turn_id) {
             return Ok(());
         }
-        pending["text"] = Value::String(text.to_owned());
-        let mut updated = serde_json::to_vec(&header)?;
-        updated.extend_from_slice(&bytes[end..]);
-        write_session_bytes_atomically(&path, &updated)?;
+        let draft =
+            serde_json::json!({"turn_id":turn_id,"after_id":pending["after_id"],"text":text});
+        write_session_bytes_atomically(
+            &path.with_extension("draft"),
+            &serde_json::to_vec(&draft)?,
+        )?;
         Ok(())
     }
 

@@ -1,5 +1,7 @@
 import { ActionMenu, PageActions, RefreshAction } from '../components/page-actions';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useState } from 'react';
+import { Dropdown } from '../components/Dropdown';
+import { taskRanges, taskSummary, taskWindow } from '../lib/activity';
 import { Busy, Empty, LoadError, Modal, Skeleton } from '../components/ui';
 import { store, useApp } from '../lib/store';
 import { copyText } from '../lib/clipboard';
@@ -27,14 +29,18 @@ export function TasksView() {
   const load = app.loads.tasks;
   const firstLoad = app.live && load.loading && app.tasks.length === 0;
 
-  const counts = useMemo(() => {
-    const base: Record<string, number> = { all: app.tasks.length };
-    for (const task of app.tasks) base[task.state] = (base[task.state] ?? 0) + 1;
-    return base;
-  }, [app.tasks]);
-
-  const list = app.tasks.filter(task => (filter === 'all' || task.state === filter) &&
-    store.matchesPageQuery(task.title, task.desc, task.id, task.agent, task.stateLabel, task.result ?? '', task.error ?? '', ...task.tags));
+  const range = app.filters.taskRange ?? 'all';
+  const tasks = taskWindow(app.tasks, range);
+  const summary = taskSummary(tasks);
+  const counts: Record<string, number> = { all: tasks.length };
+  for (const task of tasks) counts[task.state] = (counts[task.state] ?? 0) + 1;
+  const list = tasks.filter(task => (filter === 'all' || task.state === filter) &&
+    store.matchesPageQuery(task.title, task.desc, task.id, task.agent, task.stateLabel, task.result ?? '', task.error ?? '', store.taskSource(task), ...task.tags));
+  const failures = new Map<string, number>();
+  if (filter === 'fail') for (const task of list) {
+    const reason = task.error?.split('\n')[0].trim() || '未记录原因';
+    failures.set(reason, (failures.get(reason) ?? 0) + 1);
+  }
 
   return (
     <section className="view">
@@ -51,14 +57,20 @@ export function TasksView() {
           ))}
         </div>
         <PageActions>
+          <Dropdown label="任务创建时间" items={taskRanges} value={range} choose={value => store.setFilter('taskRange', value)}/>
           {load.loading && app.tasks.length > 0 && <Busy label="刷新中" />}
           <RefreshAction loading={load.loading} refresh={() => store.refresh('tasks')} />
           <ActionMenu label="任务操作">
-            <button role="menuitem" disabled={!app.tasks.some(task => task.state === 'run' || task.state === 'wait')}
-              onClick={() => void store.stopLoadedTasks(false)}>停止列表中的全部任务</button>
+            <button role="menuitem" disabled={!list.some(task => task.state === 'run' || task.state === 'wait')}
+              onClick={() => void store.stopLoadedTasks(false, list)}>停止列表中的全部任务</button>
           </ActionMenu>
         </PageActions>
       </div>
+
+      {!firstLoad && tasks.length > 0 && <p className="hint">已加载任务 · 成功率 {summary.success}（{summary.done} 项成功，{summary.ended - summary.done} 项失败） · 按创建时间统计</p>}
+      {failures.size > 0 && <details className="panel task-failures"><summary className="panel-head">失败原因分布 · {failures.size} 类</summary>
+        <div className="panel-body">{[...failures].sort((left,right) => right[1] - left[1]).map(([reason, count]) =>
+          <p key={reason} style={{overflowWrap:'anywhere'}}>{count} 次 · {reason}</p>)}</div></details>}
 
       {app.live && load.error && (
         <LoadError
@@ -91,8 +103,9 @@ export function TasksView() {
                   </span>
                 </div>
                 <div className="task-meta">
+                  <span className="tag">{store.taskSource(task)}</span>
                   <span className="tag">{task.agent}</span>
-                  {task.tags.map((tag) => (
+                  {task.tags.filter(tag => tag !== task.originChannel && tag !== 'general').map((tag) => (
                     <span className="tag" key={tag}>
                       {tag}
                     </span>

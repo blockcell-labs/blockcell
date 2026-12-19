@@ -1,14 +1,16 @@
 import { useEffect, useState } from 'react';
-import { taskBelongsTo } from '../lib/history';
+import { isTauri } from '../lib/tauri';
+import { decodeRange, decodePage, expandReply, taskBelongsTo } from '../lib/history';
+import { API } from '../lib/api';
 import { useMenuFocus } from '../components/focus';
 import { Icon } from '../components/icons';
 import { folderLabel, workspaceFile } from '../lib/native-files';
 import { store, useApp } from '../lib/store';
-import type { ChatMessage } from '../lib/types';
+import type { ChatMessage, SessionSummary } from '../lib/types';
 
 /** 会话导出成 Markdown：只写用户能看懂的部分，工具入参与结果不搬 */
-function toMarkdown(title: string, messages: ChatMessage[]): string {
-  const lines = [`# ${title}`, '', `> 导出时间：${new Date().toLocaleString()}`, ''];
+function toMarkdown(messages: ChatMessage[]): string {
+  const lines: string[] = [];
   for (const msg of messages) {
     const who = msg.role === 'user' ? '我' : msg.role === 'assistant' ? '助手' : msg.role;
     lines.push(`## ${who}${msg.time ? ` · ${msg.time}` : ''}`, '');
@@ -18,11 +20,69 @@ function toMarkdown(title: string, messages: ChatMessage[]): string {
     }
     if (msg.artifact) lines.push(`_产出：${msg.artifact.name}（${msg.artifact.meta}）_`, '');
   }
-  return lines.join('\n');
+  return lines.join('\n')+'\n';
 }
 
-function download(name: string, text: string): void {
-  const url = URL.createObjectURL(new Blob([text], { type: 'text/markdown;charset=utf-8' }));
+async function* markdownChunks(session:SessionSummary | undefined,messages:ChatMessage[]) {
+  yield `# ${session?.title ?? '会话'}\n\n> 导出时间：${new Date().toLocaleString()}\n\n`;
+  const marker = messages[0]?.history?.count ? messages[0] : undefined;
+  const count = marker?.history?.count ?? 0;
+  let offset = 0;
+  for (let start=0; marker && start<count; start+=30) {
+    if (!session?.serverId) throw new Error('会话不存在');
+    const end = Math.min(start+30,count);
+    const page = await API.session(session.serverId,session.agent,{limit:end-start,before:end,generation:marker.history?.generation});
+    if (page.offset !== offset) throw new Error('会话历史已变化');
+    offset += page.messages.length;
+    yield toMarkdown(decodeRange(session,page,marker,start,end).flat());
+  }
+  const stubs=marker ? [] : messages.filter(row=>row.history && row.role==='user');
+  let generation:string|undefined;
+  for (let start=0; start<stubs.length; start+=30) {
+    if (!session?.serverId) throw new Error('会话不存在');
+    const batch=stubs.slice(start,start+30);
+    const page=await API.session(session.serverId,session.agent,{limit:batch.length,before:start+batch.length,generation});
+    generation ??= page.generation;
+    const boundary=stubs[start+batch.length]?.history?.offset ?? stubs[0].history!.boundary;
+    if (page.generation!==generation || page.offset===undefined || page.offset+page.messages.length!==boundary) throw new Error('会话历史已变化');
+    yield toMarkdown(decodePage(session,page,batch).flat());
+  }
+  const recent=messages.filter(row=>!row.history);
+  for (let index=0;index<recent.length;index+=30) {
+    yield toMarkdown(await Promise.all(recent.slice(index,index+30).map(expandReply)));
+  }
+}
+
+async function exportHistory(name:string, chunks:AsyncIterable<string>) {
+  if (!isTauri() || !navigator.platform.includes('Mac')) {
+    const parts: BlobPart[] = [];
+    for await (const chunk of chunks) parts.push(new Blob([chunk]));
+    download(name,new Blob(parts,{type:'text/markdown;charset=utf-8'}));
+    return true;
+  }
+  const { invoke } = await import('@tauri-apps/api/core');
+  const ticket = await invoke<string|null>('history_export',{operation:'begin',name});
+  if (!ticket) return false;
+  try {
+    for await (const chunk of chunks) {
+      for (let start=0; start<chunk.length;) {
+        let end = Math.min(start+256*1024,chunk.length);
+        const last = chunk.charCodeAt(end-1);
+        if (end < chunk.length && last >= 0xd800 && last <= 0xdbff) end--;
+        await invoke('history_export',{operation:'write',ticket,text:chunk.slice(start,end)});
+        start = end;
+      }
+    }
+    await invoke('history_export',{operation:'commit',ticket});
+    return true;
+  } catch (error) {
+    await invoke('history_export',{operation:'abort',ticket}).catch(()=>{});
+    throw error;
+  }
+}
+
+function download(name: string, file: Blob): void {
+  const url = URL.createObjectURL(file);
   const a = document.createElement('a');
   a.href = url;
   a.download = name;
@@ -36,6 +96,7 @@ export function ChatActions() {
   const app = useApp();
   const session = app.sessions.find(item => item.id === app.activeId);
   const [menu, setMenu] = useState(false);
+  const [exporting,setExporting] = useState(false);
   const menuRef = useMenuFocus(menu, () => setMenu(false));
 
   const messages = app.messages[app.activeId] ?? [];
@@ -99,17 +160,21 @@ export function ChatActions() {
           </button>}
           <button
             role="menuitem"
-            disabled={emptyThread}
-            onClick={() => {
+            disabled={emptyThread || exporting || !!messages[0]?.preview}
+            onClick={async () => {
               setMenu(false);
               const raw = (session?.title ?? '会话').replace(/[/\\:*?"<>|]/g, '-');
               // 会话名常以「。」结尾，直接拼 .md 会变成「…。.md」
               const name = `${raw.replace(/[。．.、\s]+$/, '') || '会话'}.md`;
-              download(name, toMarkdown(session?.title ?? '会话', messages));
+              try {
+                setExporting(true);
+                if (!await exportHistory(name,markdownChunks(session,messages))) return;
+              } catch { store.toast('无法导出完整会话，请重试'); return; }
+              finally { setExporting(false); }
               store.toast('已导出当前会话');
             }}
           >
-            <Icon name="i-doc" /> 导出为 Markdown
+            <Icon name="i-doc" /> {exporting ? '正在导出…' : '导出为 Markdown'}
           </button>
           <button
             role="menuitem"

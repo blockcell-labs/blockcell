@@ -57,6 +57,7 @@ pub struct InjectedMemory {
 /// 记忆注入器
 #[derive(Clone)]
 pub struct MemoryInjector {
+    revision: Option<blockcell_runtime_api::file_memory::CanonicalRevision>,
     file_memory_access: Option<blockcell_runtime_api::file_memory::FileMemoryAccessHandle>,
     config: InjectionConfig,
     cache: HashMap<MemoryType, String>,
@@ -67,6 +68,7 @@ impl MemoryInjector {
     pub fn new(config: InjectionConfig) -> Self {
         Self {
             config,
+            revision: None,
             file_memory_access: None,
             cache: HashMap::new(),
         }
@@ -105,9 +107,17 @@ impl MemoryInjector {
         Self::new(InjectionConfig::default())
     }
 
+    pub fn canonical_changed(&self) -> bool {
+        self.file_memory_access
+            .as_ref()
+            .and_then(|access| access.canonical_revision())
+            != self.revision
+    }
+
     /// Load durable memory exclusively from USER.md and memory/MEMORY.md.
     pub async fn load_canonical(&mut self, paths: &Paths) -> std::io::Result<()> {
         let access = self.access(paths)?;
+        let revision = access.canonical_revision();
         use blockcell_runtime_api::file_memory::MemoryFileTarget;
         self.cache.clear();
         let user = read_canonical(&access, MemoryFileTarget::User).await?;
@@ -123,6 +133,7 @@ impl MemoryInjector {
                 }
             }
         }
+        self.revision = revision;
         Ok(())
     }
 

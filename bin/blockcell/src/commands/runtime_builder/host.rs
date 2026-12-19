@@ -41,9 +41,20 @@ impl RuntimeBuilder {
         mcp: &Arc<McpManager>,
     ) -> anyhow::Result<PreparedAgent> {
         let gateway = matches!(self, Self::Gateway);
-        let registry = build_agent_tool_registry(plan, config, Some(mcp)).await?;
+        let mut registry = build_agent_tool_registry(plan, config, Some(mcp)).await?;
+        if let Some(live) = &mcp.live {
+            let selected = crate::commands::agent_catalog::ToolExecution::Agent(plan).allows_mcp();
+            let defaults = &config.agents.defaults;
+            live.bind(
+                &mut registry,
+                id,
+                selected,
+                defaults.allowed_mcp_servers.clone(),
+                defaults.allowed_mcp_tools.clone(),
+            );
+        }
         let evaluation = (gateway && id == "default").then(|| registry.clone());
-        let mut runtime = self.build_prepared(config, paths, pool, registry)?;
+        let mut runtime = self.build_prepared(config, paths, pool, registry, mcp.live.is_some())?;
         runtime.set_agent_id(Some(id.to_owned()));
         let workflows = AgentWorkflows::open(plan, config, paths, pool, id).await?;
         let memory = open_runtime_memory_store(paths, config, |error| {

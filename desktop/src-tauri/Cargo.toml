@@ -27,6 +27,7 @@ serde_json = "1"
 json5 = "0.4"
 dirs = "6"
 sha2 = "0.10"
+uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 blockcell-change-review = { path = "../../crates/change-review" }
@@ -36,7 +37,6 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["NSF
 rfd = { version = "=0.16.0", default-features = false }
 rustix = { version = "1", features = ["fs", "process", "termios"] }
 libc = "0.2"
-uuid = { version = "1", features = ["v4"] }
 similar = "2.7"
 regex = "1"
 globset = "0.4"

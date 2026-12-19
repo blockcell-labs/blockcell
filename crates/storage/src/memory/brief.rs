@@ -1,25 +1,23 @@
 use super::*;
 
 impl MemoryStore {
-    /// Upsert a session summary for prompt injection.
-    /// Uses dedup_key = "session_summary:{session_key}" so each session has exactly one summary.
     pub fn upsert_session_summary(&self, session_key: &str, summary: &str) -> Result<()> {
-        let dedup_key = format!("session_summary:{}", session_key);
-        let params = UpsertParams {
-            scope: "short_term".to_string(),
-            item_type: "session_summary".to_string(),
-            title: Some(format!("Session: {}", session_key)),
-            content: summary.to_string(),
-            summary: None,
-            tags: vec!["session_summary".to_string()],
-            source: "ghost".to_string(),
-            channel: None,
-            session_key: Some(session_key.to_string()),
-            importance: 0.8,
-            dedup_key: Some(dedup_key),
-            expires_at: None,
-        };
-        self.upsert(params)?;
+        if summary.chars().count() > MAX_MEMORY_CONTENT_CHARS {
+            return Err(blockcell_core::Error::Validation(format!(
+                "session summary exceeds the {MAX_MEMORY_CONTENT_CHARS} character limit"
+            )));
+        }
+        let conn = self
+            .inner
+            .lock()
+            .map_err(|error| blockcell_core::Error::Storage(format!("Lock error: {error}")))?;
+        conn.execute(
+            "INSERT INTO session_summaries (session_key, content, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(session_key) DO UPDATE SET content = excluded.content,
+                 updated_at = excluded.updated_at",
+            params![session_key, summary, Utc::now().to_rfc3339()],
+        )
+        .map_err(|error| blockcell_core::Error::Storage(format!("Save summary: {error}")))?;
         Ok(())
     }
 
@@ -33,8 +31,12 @@ impl MemoryStore {
         let dedup_key = format!("session_summary:{}", session_key);
         let result: Option<String> = conn
             .query_row(
-                "SELECT content FROM memory_items WHERE dedup_key = ?1 AND deleted_at IS NULL",
-                params![dedup_key],
+                "SELECT content FROM session_summaries WHERE session_key = ?1
+                 UNION ALL SELECT content FROM memory_items
+                 WHERE session_key = ?1 AND dedup_key = ?2 AND type = 'session_summary'
+                   AND deleted_at IS NULL AND (expires_at IS NULL OR expires_at > ?3)
+                 LIMIT 1",
+                params![session_key, dedup_key, Utc::now().to_rfc3339()],
                 |row| row.get(0),
             )
             .optional()
@@ -171,25 +173,25 @@ impl MemoryStore {
 
             let total: i64 = conn
                 .query_row(
-                    "SELECT COUNT(*) FROM memory_items WHERE deleted_at IS NULL",
+                    "SELECT COUNT(*) FROM user_memory_items WHERE deleted_at IS NULL",
                     [],
                     |row| row.get(0),
                 )
                 .unwrap_or(0);
 
             let long_term: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM memory_items WHERE scope = 'long_term' AND deleted_at IS NULL",
+                "SELECT COUNT(*) FROM user_memory_items WHERE scope = 'long_term' AND deleted_at IS NULL",
                 [], |row| row.get(0),
             ).unwrap_or(0);
 
             let short_term: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM memory_items WHERE scope = 'short_term' AND deleted_at IS NULL",
+                "SELECT COUNT(*) FROM user_memory_items WHERE scope = 'short_term' AND deleted_at IS NULL",
                 [], |row| row.get(0),
             ).unwrap_or(0);
 
             let deleted: i64 = conn
                 .query_row(
-                    "SELECT COUNT(*) FROM memory_items WHERE deleted_at IS NOT NULL",
+                    "SELECT COUNT(*) FROM user_memory_items WHERE deleted_at IS NOT NULL",
                     [],
                     |row| row.get(0),
                 )
@@ -240,7 +242,7 @@ impl MemoryStore {
         let count = |predicate: &str| -> i64 {
             conn.query_row(
                 &format!(
-                    "SELECT COUNT(*) FROM memory_items
+                    "SELECT COUNT(*) FROM user_memory_items
                      WHERE (session_key = ?1 OR session_key IS NULL) AND {}",
                     predicate
                 ),
@@ -300,7 +302,7 @@ fn collect_brief_items(
     limit: usize,
 ) -> Result<Vec<String>> {
     let sql = format!(
-        "SELECT title, summary, content, type FROM memory_items
+        "SELECT title, summary, content, type FROM user_memory_items
          WHERE scope = ?4 AND deleted_at IS NULL
            AND (expires_at IS NULL OR expires_at > ?1)
            AND (?2 IS NULL OR session_key = ?2 OR session_key IS NULL)

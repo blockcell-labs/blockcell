@@ -1,5 +1,26 @@
 use super::*;
 
+pub(super) fn cron_validation_hint(
+    name: &str,
+    args: &serde_json::Value,
+    outcome: ToolOutcome,
+    result: &str,
+    attempted: bool,
+) -> Option<&'static str> {
+    if name != "cron"
+        || args["action"] != "add"
+        || outcome != ToolOutcome::Rejected
+        || !result.starts_with("Error: Validation error:")
+    {
+        return None;
+    }
+    Some(if attempted {
+        "系统提示：参数仍未通过校验，本次未创建任务。停止重试，说明具体原因，不要把系统限制归因于用户。"
+    } else {
+        "系统提示：本次调用在写入前被参数校验拒绝。仅在用户意图明确且允许时修正参数一次，只保留一种时间规则，省略未使用字段。不要重复原调用或已成功的任务；信息不足请询问用户。"
+    })
+}
+
 pub(super) const CODING_VERIFICATION_HINT: &str = "Files may have changed without current verification evidence. Before selecting a check, compare the patch against the original reported operation and every requested behavior, including alternate branches and related validation paths. Reproduce the original operation with its stated inputs; do not assume headers or setup absent from the report. A successful example tailored to the patch does not establish the original issue is fixed. Respect the user's constraints: never run prohibited or deferred checks. Only recognized runners or configured trusted commands with exit code 0 establish evidence, not PASS text or declared kinds. Built-in checks may pipe output to numeric tail/head filters with executor-confirmed pipefail; other pipes, redirections and status wrappers are rejected. Use relevant checks covering the issue, not unrelated checks. Return a single complete final answer preserving the task findings and deliverables, with an honest verification scope; correct findings if checks reveal errors.";
 
 pub(super) fn merge_verification_answer(
@@ -321,7 +342,7 @@ impl AgentRuntime {
         // 使用 persist_session_key 加载历史：cron 转发场景下 persist_session_key 是目标会话，
         // session_key 是来源会话。历史应从目标会话加载，避免源会话历史覆盖目标会话。
         let (mut history, mut session_metadata) =
-            self.session_store.load_snapshot(&persist_session_key)?;
+            self.session_store.load_turn(&persist_session_key)?;
         let project_root = crate::desktop_project::workspace(&self.paths);
         let changed = coding_workflow::project_changed(&session_metadata, &project_root);
         let mut task_context = if changed {
@@ -335,10 +356,12 @@ impl AgentRuntime {
         } else {
             recovery::Journal::default()
         };
-        blockcell_runtime_api::session::materialize_pending_reply(
-            &mut history,
-            &mut session_metadata,
-        );
+        if session_metadata.get("pending_reply").is_some() {
+            blockcell_runtime_api::session::materialize_pending_reply(
+                &mut history,
+                &mut session_metadata,
+            );
+        }
         let mut journal = recovered.clone();
         if msg.channel == "ws" {
             journal.save(&mut session_metadata, &project_root);
@@ -677,6 +700,32 @@ impl AgentRuntime {
             );
         }
 
+        let library = markdown_library::scope(&msg)?;
+        let library_schemas = self.library_schemas(
+            &disabled_tools,
+            library.is_some(),
+            msg.metadata["markdown_save"] == true && !review,
+        );
+        if let Some(scope) = &library {
+            if !library_schemas
+                .iter()
+                .any(|schema| schema["function"]["name"] == "knowledge_search")
+            {
+                return Err(blockcell_core::Error::Validation(
+                    "当前智能体不允许检索知识库".into(),
+                ));
+            }
+            let reference = self
+                .library_reference(
+                    &msg,
+                    scope,
+                    "knowledge_search",
+                    serde_json::json!({"query":msg.content}),
+                )
+                .await?;
+            messages = append_ephemeral_context_to_latest_user_message(&messages, Some(&reference))
+                .into_owned();
+        }
         if let Some(hint) = lexical_routing_hint(&self.config, &decision.chat_intents) {
             messages = append_ephemeral_context_to_latest_user_message(&messages, Some(&hint))
                 .into_owned();
@@ -961,6 +1010,13 @@ impl AgentRuntime {
         if review {
             restrict_review(&mut tools);
         }
+        if !review {
+            for schema in &library_schemas {
+                let name = schema["function"]["name"].as_str().unwrap();
+                tool_names.push(name.into());
+                tools.push(schema.clone());
+            }
+        }
         let exposure =
             budget_initial_tool_schemas(&mut tools, schema_budget, &routing_catalog_names);
         tracing::info!(target: "blockcell.routing", session_key = %persist_session_key,
@@ -1074,6 +1130,7 @@ impl AgentRuntime {
         let mut llm_failed_after_retries = false;
         let mut message_tool_sent_media = false;
         let mut tool_fail_counts: HashMap<String, u32> = HashMap::new();
+        let mut cron_correction_offered = false;
         let mut turn_guidance = super::task_progress::TurnGuidance::default();
         let mut resource_missing_hints_sent: HashSet<String> = HashSet::new();
         // finish_reason=stop 却给出空内容且没有工具调用：模型"说完就停"（实测发生在
@@ -1633,6 +1690,28 @@ impl AgentRuntime {
                         || tool_names.iter().any(|allowed| allowed == &tool_call.name)
                     {
                         match loop_guard.admit(&tool_call.name) {
+                            Ok(())
+                                if library_schemas
+                                    .iter()
+                                    .any(|schema| schema["function"]["name"] == tool_call.name) =>
+                            {
+                                let result = if tool_call.name == "knowledge_save" {
+                                    self.library_draft(&msg, &tool_call.arguments).map(|_| "Draft ready for user confirmation. Not saved yet. Do not retry or use filesystem tools.")
+                                } else if let Some(scope) = &library {
+                                    self.library_reference(&msg, scope, &tool_call.name, tool_call.arguments.clone()).await.map(|reference| {
+                                        tool_round_hints.push(ChatMessage::user(&reference));
+                                        "Markdown results provided in this round's private reference context."
+                                    })
+                                } else {
+                                    Err(blockcell_core::Error::Validation("未授权读取知识库".into()))
+                                };
+                                match result {
+                                    Ok(text) => {
+                                        ToolCallOutput { text:text.into(), outcome:ToolOutcome::Succeeded, evidence:Default::default() }
+                                    }
+                                    Err(error) => ToolCallOutput::rejected(error.to_string()),
+                                }
+                            }
                             Ok(()) => {
                                 let action = (msg.channel == "ws"
                                     && requested.name != "git_inspect")
@@ -1662,7 +1741,7 @@ impl AgentRuntime {
                                         )?;
                                         self.checkpoint_partial_batch(
                                             &persist_session_key,
-                                            &history,
+                                            &mut history,
                                             &tool_results,
                                             &session_metadata,
                                             &annotations,
@@ -1893,7 +1972,15 @@ impl AgentRuntime {
 
                     // Dynamic tool supplement: if tool was not found or validation failed
                     // (e.g. lightweight schema had no params), inject full schema and retry.
-                    let needs_supplement = should_supplement_tool_schema(&result);
+                    let cron_hint = cron_validation_hint(
+                        &tool_call.name,
+                        &tool_call.arguments,
+                        routing_outcome,
+                        &result,
+                        cron_correction_offered,
+                    );
+                    let needs_supplement =
+                        cron_hint.is_none() && should_supplement_tool_schema(&result);
                     if needs_supplement {
                         if let Some(schema_val) =
                             self.tool_registry.full_model_schema(&tool_call.name)
@@ -1998,7 +2085,12 @@ impl AgentRuntime {
                             tool_round_hints.push(ChatMessage::user(hint));
                         }
                     }
-                    if is_error {
+                    let mut result = result;
+                    if let Some(hint) = cron_hint {
+                        cron_correction_offered = true;
+                        result.push('\n');
+                        result.push_str(hint);
+                    } else if is_error {
                         if is_policy_rejection(&result) {
                             policy_rejection_streak = policy_rejection_streak.saturating_add(1);
                             if policy_rejection_streak >= POLICY_REJECTION_WRAP_UP_THRESHOLD
@@ -2099,7 +2191,7 @@ impl AgentRuntime {
                         )?;
                         self.checkpoint_partial_batch(
                             &persist_session_key,
-                            &history,
+                            &mut history,
                             &tool_results,
                             &session_metadata,
                             &annotations,
@@ -2703,7 +2795,7 @@ impl AgentRuntime {
             .persist_and_deliver_final_response(FinalResponseContext {
                 msg: &msg,
                 persist_session_key: &persist_session_key,
-                history: &mut history,
+                history: &history,
                 session_metadata: &session_metadata,
                 final_response: &final_response,
                 collected_media,

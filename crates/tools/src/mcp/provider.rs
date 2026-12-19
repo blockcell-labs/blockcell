@@ -8,6 +8,7 @@ use crate::{Tool, ToolContext, ToolSchema};
 use blockcell_core::{Error, Result};
 
 enum Connection {
+    Live(std::sync::Weak<McpClient>, std::sync::Weak<()>),
     Direct(Arc<McpClient>),
     Managed(Arc<ServerHandle>),
 }
@@ -26,6 +27,18 @@ pub struct McpToolWrapper {
 }
 
 impl McpToolWrapper {
+    pub(super) fn live(
+        server: &str,
+        tool: McpTool,
+        client: &Arc<McpClient>,
+        permit: &Arc<()>,
+    ) -> Self {
+        Self::with_connection(
+            server,
+            tool,
+            Connection::Live(Arc::downgrade(client), Arc::downgrade(permit)),
+        )
+    }
     pub fn new(server_name: &str, tool: McpTool, client: Arc<McpClient>) -> Self {
         Self::with_connection(server_name, tool, Connection::Direct(client))
     }
@@ -101,8 +114,19 @@ impl Tool for McpToolWrapper {
 
 impl McpToolWrapper {
     pub(super) async fn invoke(&self, params: Value) -> Result<Value> {
+        if blockcell_tool_api::mcp::disabled_for_turn(&self.schema_name) {
+            return Err(Error::Tool("MCP service disabled for this turn".into()));
+        }
         self.validate(&params)?;
         let client = match &self.client {
+            Connection::Live(client, permit) => {
+                if permit.upgrade().is_none() {
+                    return Err(Error::Tool("MCP authorization expired".into()));
+                }
+                client
+                    .upgrade()
+                    .ok_or_else(|| Error::Tool("MCP service stopped".into()))?
+            }
             Connection::Direct(client) => client.clone(),
             Connection::Managed(handle) => handle.connect().await?,
         };

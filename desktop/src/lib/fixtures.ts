@@ -102,6 +102,9 @@ export interface SkillCard {
   source?: string;
   /** 缺依赖时的提示（requires.env / bins） */
   requires?: string[];
+  mcpTools?: string[];
+  mcpChoices?: string[];
+  unavailable?: string;
 }
 
 export const SKILLS: SkillCard[] = [
@@ -201,7 +204,8 @@ export interface MemoryGroup {
   id: string;
   title: string;
   desc: string;
-  rows: { id: string; title: string; body: string; content?: string; meta: string[]; hit?: string }[];
+  rows: { id: string; title: string; body: string; content?: string; meta: string[]; hit?: string;
+    canonical?: { id: string; file: string; source: string } }[];
 }
 
 export const MEMORY: MemoryGroup[] = [
@@ -298,6 +302,19 @@ export const FILES: FileRow[] = [
 ];
 
 export interface CronRow {
+  policy?: import('./api').CronPolicy;
+  activeRunId?: string;
+  startedAtMs?: number;
+  cancelling?: boolean;
+  waitingRetry?: boolean;
+  schedule?: import('./api').CronJob['schedule'];
+  updatedAtMs?: number;
+  failures?: number;
+  deleteAfterRun?: boolean;
+  requiresReview?: boolean;
+  running?: boolean;
+  runs?: import('./api').CronRun[];
+  historyError?: string;
   id: string;
   name: string;
   desc: string;
@@ -309,12 +326,14 @@ export interface CronRow {
   /* --- 真实数据补充 --- */
   kind?: 'cron' | 'every' | 'at';
   payloadKind?: string;
+  skillName?: string;
   timezone?: string;
   message?: string;
   /** 下次触发的绝对时间戳（毫秒），「接下来 24 小时」按它排序 */
   nextAt?: number | null;
   /** 上次触发状态，如 success / failed */
   lastStatus?: string | null;
+  lastError?: string;
 }
 
 export const CRON: CronRow[] = [
@@ -366,31 +385,6 @@ export const UPCOMING = [
   { t: '16:05', n: '盘后邮件推送（已暂停）', tag: '已跳过' },
   { t: '08:45', n: '工作日盘前摘要', tag: '明天' },
   { t: '17:30', n: '周报汇总', tag: '周五' },
-];
-
-export const DASHBOARD_STATS = [
-  { label: '本周运行', value: '2,250', unit: '次', delta: '+12.4%', up: true },
-  { label: '成功率', value: '96.2', unit: '%', delta: '+1.8pt', up: true },
-  { label: '平均时长', value: '8.4', unit: 's', delta: '-0.6s', up: true },
-  { label: '等待审批', value: '1', unit: '个', delta: '已停留 2 分钟', up: false },
-];
-
-export const DASHBOARD_CHART = [
-  { day: '周四', v: 46 },
-  { day: '周五', v: 62 },
-  { day: '周六', v: 18 },
-  { day: '周日', v: 12 },
-  { day: '周一', v: 74 },
-  { day: '周二', v: 88 },
-  { day: '今天', v: 57 },
-];
-
-export const RECENT_RUNS = [
-  { state: 'run', title: '监控 TSLA 跌破 200 并推送提醒', meta: 'default · 2 个工具', time: '进行中' },
-  { state: 'wait', title: '合并三份订单 CSV，去重后出 Q4 汇总', meta: 'default · 等待 shell_run 授权', time: '2 分钟前' },
-  { state: 'ok', title: '审查 flaky 测试并给出最小补丁', meta: 'research · 3 个工具', time: '09:12' },
-  { state: 'fail', title: '发送盘前摘要到团队邮件组', meta: 'default · SMTP 535', time: '08:58' },
-  { state: 'ok', title: '整理 Q4 财务报表，生成对比 PDF', meta: 'ops · 4 个工具', time: '08:40' },
 ];
 
 export interface Proposal {

@@ -6,6 +6,7 @@ import { copyText } from '../lib/clipboard';
 import { store, useApp } from '../lib/store';
 import type { SessionSummary } from '../lib/types';
 import { SessionLayout } from './project-layout';
+import { projectMatches } from '../features/project/sessions';
 
 export function useCollapsed(group: string) {
   const key = `sidebar.collapsed.${group}`;
@@ -16,10 +17,6 @@ export function useCollapsed(group: string) {
     set(!collapsed);
     try { localStorage.setItem(key, String(!collapsed)); } catch { return; }
   }] as const;
-}
-
-export function projectMatches(item: RecentProject, query: string) {
-  return [item.name, item.alias].some(value => value?.toLowerCase().includes(query));
 }
 
 const expansionKey = 'sidebar.expandedProjects';
@@ -50,9 +47,10 @@ function toggleId(previous: Set<string>, id: string) {
   return next;
 }
 
-export function RecentProjects({ items, groups, error, sessionRow }: {
+export function RecentProjects({ items, groups, unlisted, error, sessionRow }: {
   items: RecentProject[]; groups: Map<string, SessionSummary[]>; error?: string;
-  sessionRow: (session: SessionSummary, project: string) => ReactNode;
+  unlisted: SessionSummary[];
+  sessionRow: (session: SessionSummary, project?: string) => ReactNode;
 }) {
   const app = useApp();
   const layout = useContext(SessionLayout);
@@ -122,7 +120,7 @@ export function RecentProjects({ items, groups, error, sessionRow }: {
     </div>
     {open && <div className="recent-project-list" ref={list}>
       {error && <button className="history-more" title={error} onClick={() => void refreshProjects()}>项目读取失败，重试</button>}
-      {!matching.length && !error && (query ? <small>没有匹配的项目</small> :
+      {!matching.length && !error && !(query && unlisted.length) && (query ? <small>没有匹配的项目</small> :
         <button className="history-more" onClick={() => void go()}>＋ 打开项目文件夹…</button>)}
       {visible.map(item => {
         const name = item.alias || item.name;
@@ -170,6 +168,10 @@ export function RecentProjects({ items, groups, error, sessionRow }: {
         </div>;
       })}
       {!query && items.length > 5 && <button className="history-more" onClick={() => showMore(!more)}>{more ? '收起项目' : `查看更多项目 (${items.length}) ›`}</button>}
+      {(query || error) && unlisted.length > 0 && <div className="project-threads">
+        <small title="重新打开原文件夹可恢复项目入口">其他项目会话</small>
+        {unlisted.map(session => sessionRow(session))}
+      </div>}
     </div>}
     {menu && <Popup point={menu.point} close={() => popup(undefined)} items={[
       ['打开项目', () => void go(menu.item.id)],

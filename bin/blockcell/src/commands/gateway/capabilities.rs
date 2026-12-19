@@ -43,7 +43,10 @@ struct GatewaySkills {
 
 impl GatewaySkills {
     async fn load(state: &GatewayState) -> anyhow::Result<Self> {
-        let paths = state.paths.clone();
+        Self::load_for(state, state.paths.clone()).await
+    }
+
+    async fn load_for(state: &GatewayState, paths: Paths) -> anyhow::Result<Self> {
         let evaluation = state.evaluation.clone();
         blockcell_core::blocking::spawn_blocking(move || {
             let settings =
@@ -131,13 +134,40 @@ impl GatewaySkills {
     }
 }
 
-pub(super) async fn handle_skills(State(state): State<GatewayState>) -> impl IntoResponse {
-    match GatewaySkills::load(&state).await {
+pub(super) async fn handle_skills(
+    State(state): State<GatewayState>,
+    Query(query): Query<AgentScopedQuery>,
+) -> impl IntoResponse {
+    let paths = match resolve_requested_agent_id(&state.config, query.agent.as_deref()) {
+        Ok(agent) => state.paths.for_agent(&agent),
+        Err(error) => return Json(serde_json::json!({"error":error})),
+    };
+    match GatewaySkills::load_for(&state, paths.clone()).await {
         Ok(catalog) => {
-            let skills = catalog.entries(&state.paths, None);
+            let skills = catalog.entries(&paths, None);
             Json(serde_json::json!({"skills": skills, "count": skills.len()}))
         }
         Err(error) => Json(serde_json::json!({"error": error.to_string()})),
+    }
+}
+
+pub(super) async fn cron_skill_kind(
+    state: &GatewayState,
+    agent: &str,
+    name: &str,
+) -> anyhow::Result<&'static str> {
+    let catalog = GatewaySkills::load_for(state, state.paths.for_agent(agent)).await?;
+    let skill = catalog
+        .manager
+        .get(name)
+        .filter(|skill| skill.available && !catalog.disabled.contains(&skill.name))
+        .ok_or_else(|| anyhow::anyhow!("技能未安装、已停用或依赖未就绪，请重新选择"))?;
+    if skill.path.join("SKILL.rhai").is_file() {
+        Ok("rhai")
+    } else if skill.path.join("SKILL.py").is_file() {
+        Ok("python")
+    } else {
+        Ok("markdown")
     }
 }
 
@@ -371,7 +401,7 @@ pub(super) async fn handle_pool_status(
 }
 
 /// Persona files that can be edited via the WebUI
-const PERSONA_FILES: &[&str] = &["AGENTS.md", "SOUL.md", "USER.md"];
+pub(super) const PERSONA_FILES: &[&str] = &["AGENTS.md", "SOUL.md"];
 
 /// GET /v1/persona/files — list persona files with their content
 pub(super) async fn handle_persona_list(State(state): State<GatewayState>) -> impl IntoResponse {
@@ -380,7 +410,7 @@ pub(super) async fn handle_persona_list(State(state): State<GatewayState>) -> im
 
     for name in PERSONA_FILES {
         let path = workspace.join(name);
-        let exists = tokio::fs::try_exists(&path).await.unwrap_or(false);
+        let exists = !path.is_symlink() && tokio::fs::try_exists(&path).await.unwrap_or(false);
         let content = if exists {
             tokio::fs::read_to_string(&path).await.unwrap_or_default()
         } else {
@@ -418,7 +448,7 @@ pub(super) async fn handle_persona_read(
         return Json(serde_json::json!({ "error": "Invalid file name" }));
     }
     let path = state.paths.workspace().join(&params.name);
-    let exists = tokio::fs::try_exists(&path).await.unwrap_or(false);
+    let exists = !path.is_symlink() && tokio::fs::try_exists(&path).await.unwrap_or(false);
     let content = if exists {
         tokio::fs::read_to_string(&path).await.unwrap_or_default()
     } else {
@@ -441,7 +471,18 @@ pub(super) async fn handle_persona_write(
         return Json(serde_json::json!({ "status": "error", "message": "Invalid file name" }));
     }
     let path = state.paths.workspace().join(&req.name);
-    match tokio::fs::write(&path, &req.content).await {
+    let lock_path = state.paths.base.join(".workspace-markdown.lockdir");
+    let content = req.content.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let _lock = blockcell_storage::learning_file_lock::OwnerAwareFileLock::acquire(&lock_path)?;
+        if path.is_symlink() || path.parent().is_some_and(|parent| parent.is_symlink()) {
+            return Err(std::io::Error::other("不允许编辑符号链接"));
+        }
+        blockcell_core::file_store::atomic_write(&path, content.as_bytes())
+    })
+    .await
+    .unwrap_or_else(|error| Err(std::io::Error::other(error)));
+    match result {
         Ok(_) => {
             Json(serde_json::json!({ "status": "ok", "name": req.name, "size": req.content.len() }))
         }

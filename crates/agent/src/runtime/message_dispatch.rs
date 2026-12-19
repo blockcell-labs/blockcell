@@ -18,7 +18,9 @@ struct StreamDraft {
 impl StreamDraft {
     fn push(&mut self, delta: &str) {
         self.text.push_str(delta);
-        if self.last_write.elapsed() >= std::time::Duration::from_secs(3) {
+        if self.last_write.elapsed() >= std::time::Duration::from_secs(2)
+            || self.text.len().saturating_sub(self.saved) >= 32768
+        {
             self.flush();
         }
     }
@@ -757,9 +759,18 @@ impl AgentRuntime {
         let agent_loop = Arc::clone(&self.agent_loop);
         scope_agent_context(identity, async move {
             let turn_msg = msg.clone();
+            let disabled = msg.metadata["disabled_mcp_servers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|name| name.as_str().map(str::to_owned))
+                .collect();
             let result = scope_abort_token(
                 abort_token,
-                agent_loop.run(agent_loop::TurnContext::new(self, msg)),
+                blockcell_tool_api::mcp::scope_disabled(
+                    disabled,
+                    agent_loop.run(agent_loop::TurnContext::new(self, msg)),
+                ),
             )
             .await;
             if self.turn.team.is_some() {
@@ -796,7 +807,7 @@ impl AgentRuntime {
     pub(crate) fn drain_steering_messages(
         &mut self,
         current_messages: &mut Vec<ChatMessage>,
-        history: &mut Vec<ChatMessage>,
+        history: &mut impl Extend<ChatMessage>,
         active_msg: &InboundMessage,
     ) -> usize {
         let mut injected = 0;
@@ -811,7 +822,7 @@ impl AgentRuntime {
             );
             let chat_message = ChatMessage::user(&steer_msg.content);
             current_messages.push(chat_message.clone());
-            history.push(chat_message);
+            history.extend([chat_message]);
             injected += 1;
 
             if let Some(event_tx) = &self.event_tx {

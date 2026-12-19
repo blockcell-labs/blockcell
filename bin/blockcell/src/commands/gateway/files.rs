@@ -6,6 +6,147 @@ use super::*;
 pub(super) const MAX_FILE_CONTENT_BYTES: u64 = 10 * 1024 * 1024;
 
 #[derive(Deserialize)]
+pub(super) struct MarkdownDocument {
+    path: String,
+    action: String,
+    expected: Option<String>,
+    content: Option<String>,
+    #[serde(default)]
+    raw: bool,
+}
+
+fn managed_markdown(path: &std::path::Path) -> bool {
+    let name = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    matches!(name.as_str(), "user.md" | "agents.md" | "soul.md") || name.starts_with("memory/")
+}
+
+pub(super) async fn handle_markdown_document(
+    State(state): State<GatewayState>,
+    Query(scope): Query<AgentScopedQuery>,
+    Json(request): Json<MarkdownDocument>,
+) -> Json<serde_json::Value> {
+    use blockcell_core::Error;
+    use blockcell_storage::memory_file_store::{MemoryFileStore, MemoryFileTarget};
+    use serde_json::json;
+    let agent = match resolve_requested_agent_id(&state.config, scope.agent.as_deref()) {
+        Ok(agent) => agent,
+        Err(error) => return Json(json!({"error":error})),
+    };
+    let memory = match request.path.as_str() {
+        "USER.md" => Some(MemoryFileTarget::User),
+        "memory/MEMORY.md" => Some(MemoryFileTarget::Memory),
+        _ => None,
+    };
+    let tools: &'static [&str] = match (memory, request.action.as_str()) {
+        (Some(_), "read") => &["knowledge_read"],
+        (Some(_), "save" | "convert") => &["knowledge_read", "memory_manage"],
+        (None, "read") => &["read_file"],
+        (None, "save") => &["read_file", "write_file"],
+        _ => return Json(json!({"error":"无效的编辑操作"})),
+    };
+    center_operation(state, agent, tools, move |paths| {
+        let relative =
+            validate_workspace_relative_path(&request.path).map_err(Error::Validation)?;
+        let persona = PERSONA_FILES.contains(&request.path.as_str());
+        let workspace = paths.workspace();
+        let mut path = workspace.clone();
+        for component in relative.iter() {
+            path.push(component);
+            if component.to_string_lossy().starts_with('.') || path.is_symlink() {
+                return Err(Error::Validation("不允许编辑隐藏文件或符号链接".into()));
+            }
+        }
+        if !request.path.to_ascii_lowercase().ends_with(".md")
+            || request.path.contains('\\')
+            || (memory.is_none() && !persona && (managed_markdown(&relative) || !path.is_file()))
+        {
+            return Err(Error::Validation("请选择工作区中的 Markdown 文件".into()));
+        }
+        let _lock = if memory.is_none() && request.action == "save" {
+            Some(
+                blockcell_storage::learning_file_lock::OwnerAwareFileLock::acquire(
+                    &paths.base.join(".workspace-markdown.lockdir"),
+                )?,
+            )
+        } else {
+            None
+        };
+        let max_bytes = 512 * 1024;
+        if path.metadata().is_ok_and(|info| info.len() > max_bytes)
+            || request
+                .content
+                .as_ref()
+                .is_some_and(|text| text.len() as u64 > max_bytes)
+        {
+            return Err(Error::Validation(
+                "仅支持编辑 512 KiB 以内的 Markdown 文件".into(),
+            ));
+        }
+        let original = match std::fs::read_to_string(&path) {
+            Ok(text) => Some(text),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        let saving = request.action == "save";
+        let draft = if request.action == "read" {
+            None
+        } else {
+            if original != request.expected {
+                return Err(Error::Validation(
+                    "文件已发生变化，请重新加载后再保存".into(),
+                ));
+            }
+            Some(
+                request
+                    .content
+                    .ok_or_else(|| Error::Validation("缺少文件正文".into()))?,
+            )
+        };
+        let mut result = if let Some(target) = memory {
+            let mut store = MemoryFileStore::open(paths)?;
+            let source = if let Some(text) = draft {
+                store.set_knowledge_index(
+                    Arc::new(blockcell_storage::KnowledgeIndex::open(
+                        &paths.knowledge_index_db(),
+                    )?),
+                    "USER.md",
+                    "memory/MEMORY.md",
+                );
+                store.set_write_guard(Arc::new(
+                    blockcell_runtime_api::write_guard::WriteGuard::new(paths.base.clone()),
+                ));
+                if saving {
+                    store.save_document(target, original.as_deref(), &text, request.raw)?
+                } else {
+                    store.prepare_document(
+                        target,
+                        original.as_deref().unwrap_or_default(),
+                        &text,
+                        request.raw,
+                    )?
+                }
+            } else {
+                original.clone().unwrap_or_default()
+            };
+            store.document_view(target, &source)
+        } else {
+            if let Some(text) = &draft {
+                blockcell_core::file_store::atomic_write(&path, text.as_bytes())?;
+            }
+            let text = draft.or_else(|| original.clone()).unwrap_or_default();
+            json!({"source":text, "content":text})
+        };
+        result["exists"] = json!(saving || original.is_some());
+        result["status"] = json!("ok");
+        Ok(result)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
 pub(super) struct PreviewScope {
     agent: Option<String>,
 }
@@ -662,6 +803,14 @@ pub(super) async fn handle_files_upload(
                 .into_response()
         }
     };
+    let root = blockcell_core::path_policy::resolve_for_policy(&workspace);
+    if managed_markdown(&rel) || target.strip_prefix(root).is_ok_and(managed_markdown) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error":"请通过文件管理中的专用编辑器修改记忆或人格文件"})),
+        )
+            .into_response();
+    }
     let path_echo = rel.to_string_lossy().to_string();
     let create_only = req
         .get("create_only")

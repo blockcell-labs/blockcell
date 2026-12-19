@@ -17,6 +17,10 @@ import { useShortcuts } from './shell/use-shortcuts';
 import { store, useApp } from './lib/store';
 import { onTauriEvent } from './lib/tauri';
 import { visibleInterval } from './lib/visibility';
+import { SaveHost } from './shell/knowledge-dialog';
+
+const Knowledge = lazy(() => import('./shell/knowledge'));
+const SkillsTools = lazy(() => import('./views/skills-tools'));
 
 const Inspector = lazy(() => import('./shell/inspector').then(module => ({ default: module.Inspector })));
 
@@ -44,6 +48,13 @@ export function App() {
     document.addEventListener('visibilitychange', markRead);
     return () => document.removeEventListener('visibilitychange', markRead);
   }, [app.agentId, app.activeId, app.view]);
+
+  useEffect(() => {
+    if (!app.live || app.conn !== 'ready') return;
+    const refresh = () => void store.refreshCronInbox();
+    if (!document.hidden) refresh();
+    return visibleInterval(refresh, 10000);
+  }, [app.live, app.conn, app.agentId]);
 
   const watchTasks = app.live && app.conn === 'ready' &&
     (app.tray || app.view === 'tasks' || app.tasks.some(task => task.state === 'run' || task.state === 'wait'));
@@ -85,11 +96,14 @@ export function App() {
         <SessionLayout.Provider value={layout}>
           <div className={bodyClass}>
             <Rail />
+            {app.view === 'skills' ? <Suspense fallback={<div>正在打开技能与工具…</div>}><SkillsTools /></Suspense> :
+            app.view === 'knowledge' ? <Suspense fallback={<div>正在打开知识库…</div>}><Knowledge key={app.agentId} /></Suspense> : <>
             <ContextList key={app.agentId} />
             <MessageComposer.Provider value={store.historyOnly ? null : composer}>
               <Workspace composer={composer} />
               {showInspector && <Suspense fallback={<aside className="insp" aria-busy="true" />}><Inspector key={scope} files={files} /></Suspense>}
             </MessageComposer.Provider>
+            </>}
           </div>
         </SessionLayout.Provider>
         <StatusBar />
@@ -98,6 +112,7 @@ export function App() {
       <Tray />
       <Toast />
       <ConfirmHost />
+      <SaveHost key={app.agentId} />
     </>
   );
 }

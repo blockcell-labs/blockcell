@@ -59,6 +59,7 @@ pub fn complete_message_receipt(receipt_id: &str, result: ReceiptResult) -> bool
 
 #[derive(Default)]
 struct ClaimState {
+    output: Mutex<Option<String>>,
     active: AtomicBool,
     ever_claimed: AtomicBool,
     cancelled: AtomicBool,
@@ -69,6 +70,10 @@ struct ClaimState {
 /// after registry cleanup and does not claim, complete, or cancel the work.
 pub struct ReceiptObservation(Arc<ClaimState>);
 impl ReceiptObservation {
+    pub fn take_output(&self) -> Option<String> {
+        self.0.output.lock().ok()?.take()
+    }
+
     pub fn was_claimed(&self) -> bool {
         self.0.ever_claimed.load(Ordering::SeqCst)
     }
@@ -85,6 +90,21 @@ pub struct ReceiptClaim {
     state: Arc<ClaimState>,
 }
 impl ReceiptClaim {
+    pub fn set_output(&self, text: &str) {
+        if text.trim().is_empty() || self.state.cancelled.load(Ordering::SeqCst) {
+            return;
+        }
+        let mut chars = text.chars();
+        let mut output: String = chars.by_ref().take(8192).collect();
+        if chars.next().is_some() {
+            output.pop();
+            output.push('…');
+        }
+        if let Ok(mut slot) = self.state.output.lock() {
+            *slot = Some(output);
+        }
+    }
+
     pub async fn cancelled(&self) {
         loop {
             let notified = self.state.notify.notified();

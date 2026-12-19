@@ -1,4 +1,4 @@
-use crate::job::{CronJob, JobStatus, ScheduleKind};
+use crate::job::{CronJob, JobSchedule, JobStatus, ScheduleKind};
 use blockcell_core::cron::CronRepository;
 pub use blockcell_core::cron::JobStore;
 use blockcell_core::file_store::{atomic_write, ExclusiveFileLock};
@@ -15,9 +15,37 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::{mpsc, Mutex, RwLock};
 use tracing::{debug, error, info};
-type Flights =
-    Arc<StdMutex<std::collections::HashMap<String, (String, tokio::sync::watch::Sender<bool>)>>>;
+mod history;
+pub use history::RunRecord;
+
+fn execution_timeout(job: &CronJob) -> std::time::Duration {
+    if job.policy.timeout_minutes == 15 {
+        CRON_EXECUTION_TIMEOUT
+    } else {
+        std::time::Duration::from_secs(u64::from(job.policy.timeout_minutes) * 60)
+    }
+}
+
+fn execution_lock(paths: &Paths, id: &str) -> std::io::Result<ExclusiveFileLock> {
+    use std::hash::{Hash, Hasher};
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    id.hash(&mut hash);
+    let path = paths
+        .cron_dir()
+        .join(format!("flight-{:04x}.lock", hash.finish() % 4096));
+    ExclusiveFileLock::try_acquire(&path)
+}
+
+struct Flight {
+    started_at_ms: i64,
+    generation: String,
+    cancel: tokio::sync::watch::Sender<bool>,
+    manual: bool,
+}
+
+type Flights = Arc<StdMutex<std::collections::HashMap<String, Flight>>>;
 struct FlightLease {
+    interruption: Option<JobStatus>,
     flights: Flights,
     id: String,
     generation: String,
@@ -76,7 +104,10 @@ impl Drop for FlightLease {
         let release = move || {
             drop(execution_lock);
             let mut flights = flights.lock().unwrap();
-            if flights.get(&id).is_some_and(|(g, _)| g == &generation) {
+            if flights
+                .get(&id)
+                .is_some_and(|flight| flight.generation == generation)
+            {
                 flights.remove(&id);
             }
             settled.notify_waiters();
@@ -151,6 +182,7 @@ pub struct CronService {
     /// Serializes each in-process read/modify/write transaction.
     operation_lock: Arc<Mutex<()>>,
     in_flight: Flights,
+    stopping: Arc<std::sync::atomic::AtomicBool>,
     flight_settled: Arc<tokio::sync::Notify>,
     pending_cleanup: Arc<AtomicUsize>,
     /// Independent of process IDs so a reconstructed service cannot silently
@@ -235,6 +267,7 @@ impl CronService {
             event_emitter: Arc::new(StdMutex::new(None)),
             operation_lock: Arc::new(Mutex::new(())),
             in_flight: Arc::new(StdMutex::new(std::collections::HashMap::new())),
+            stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             flight_settled: Arc::new(tokio::sync::Notify::new()),
             pending_cleanup: Arc::new(AtomicUsize::new(0)),
             execution_owner: uuid::Uuid::new_v4().to_string(),
@@ -292,6 +325,26 @@ impl CronService {
         .await
     }
 
+    pub async fn create_job(&self, mut job: CronJob) -> Result<()> {
+        let now = chrono::Utc::now().timestamp_millis();
+        job.schedule.validate::<cron::Schedule>(now)?;
+        let zone = job
+            .schedule
+            .tz
+            .as_deref()
+            .and_then(parse_timezone)
+            .or(self.default_timezone);
+        if self.calculate_next_run(&mut job, now, zone.as_ref()) {
+            job.state.next_run_at_ms = Some(now);
+        }
+        if job.state.next_run_at_ms.is_none() {
+            return Err(blockcell_core::Error::Validation(
+                "规则没有未来的触发时间".into(),
+            ));
+        }
+        self.add_job(job).await
+    }
+
     pub async fn remove_job(&self, id: &str) -> Result<bool> {
         let id = id.to_owned();
         self.mutate(move |repository| {
@@ -308,6 +361,101 @@ impl CronService {
         self.jobs.read().await.clone()
     }
 
+    pub async fn edit_job(
+        &self,
+        id: &str,
+        expected_updated_at_ms: i64,
+        name: String,
+        message: String,
+        schedule: Option<JobSchedule>,
+    ) -> Result<bool> {
+        self.edit_with_policy(id, expected_updated_at_ms, name, message, schedule, None)
+            .await
+    }
+
+    pub async fn edit_with_policy(
+        &self,
+        id: &str,
+        expected_updated_at_ms: i64,
+        name: String,
+        message: String,
+        schedule: Option<JobSchedule>,
+        policy: Option<blockcell_core::cron::ExecutionPolicy>,
+    ) -> Result<bool> {
+        let id = id.to_owned();
+        let service = self.clone();
+        self.mutate(move |repository| {
+            let Some(job) = repository.store.jobs.iter_mut().find(|job| job.id == id) else {
+                return Ok((false, None));
+            };
+            let _lock = execution_lock(&service.paths, &id).map_err(|error| {
+                if error.kind() == std::io::ErrorKind::WouldBlock {
+                    blockcell_core::Error::Validation("任务正在运行，完成后再编辑".into())
+                } else {
+                    error.into()
+                }
+            })?;
+            if job.updated_at_ms != expected_updated_at_ms {
+                return Err(blockcell_core::Error::Validation(
+                    "任务已被修改，请刷新后重新编辑".into(),
+                ));
+            }
+            if Self::requires_review(job) {
+                return Err(blockcell_core::Error::Validation(
+                    "请先核实上次执行结果并重新启用".into(),
+                ));
+            }
+            if name.trim().is_empty() || message.trim().is_empty() {
+                return Err(blockcell_core::Error::Validation(
+                    "名称和内容不能为空".into(),
+                ));
+            }
+            let now = chrono::Utc::now().timestamp_millis();
+            if let Some(mut schedule) = schedule {
+                if schedule.kind == ScheduleKind::Cron && schedule.tz.is_none() {
+                    schedule.tz = job.schedule.tz.clone();
+                }
+                schedule.validate::<cron::Schedule>(now)?;
+                if schedule.at_ms.is_some_and(|time| time <= now) {
+                    return Err(blockcell_core::Error::Validation(
+                        "请选择未来的执行时间".into(),
+                    ));
+                }
+                if schedule != job.schedule {
+                    job.schedule = schedule;
+                    job.state = Default::default();
+                    let timezone = job
+                        .schedule
+                        .tz
+                        .as_deref()
+                        .and_then(parse_timezone)
+                        .or(service.default_timezone);
+                    if service.calculate_next_run(job, now, timezone.as_ref()) {
+                        job.state.next_run_at_ms = Some(now);
+                    }
+                    if job.state.next_run_at_ms.is_none() {
+                        return Err(blockcell_core::Error::Validation(
+                            "规则没有未来的触发时间".into(),
+                        ));
+                    }
+                }
+            }
+            if let Some(policy) = policy {
+                policy.validate()?;
+                if job.enabled && job.state.consecutive_failures > policy.max_retries {
+                    job.enabled = false;
+                    job.state.next_run_at_ms = None;
+                }
+                job.policy = policy;
+            }
+            job.name = name.trim().into();
+            job.payload.message = message;
+            job.updated_at_ms = now.max(job.updated_at_ms.saturating_add(1));
+            Ok((true, Some(id)))
+        })
+        .await
+    }
+
     pub async fn update_job_enabled(
         &self,
         id_prefix: &str,
@@ -321,7 +469,15 @@ impl CronService {
             let job = &mut repository.store.jobs[index];
             let now = chrono::Utc::now().timestamp_millis();
             if enabled {
+                job.policy.validate()?;
                 job.schedule.validate::<cron::Schedule>(now)?;
+                if !job.enabled {
+                    job.state.consecutive_failures = 0;
+                    if Self::requires_review(job) {
+                        job.state.last_error = None;
+                        job.state.last_status = None;
+                    }
+                }
             }
             job.enabled = enabled;
             job.updated_at_ms = now.max(job.updated_at_ms.saturating_add(1));
@@ -331,17 +487,125 @@ impl CronService {
     }
 
     fn cancel_in_flight(&self, id: &str) {
-        if let Some((_, cancel)) = self.in_flight.lock().unwrap().get(id) {
-            let _ = cancel.send(true);
+        if let Some(flight) = self.in_flight.lock().unwrap().get(id) {
+            let _ = flight.cancel.send(true);
         }
     }
 
-    fn prepare_tick(&self, now_ms: i64) -> Result<(Vec<CronJob>, Vec<PendingJob>)> {
+    pub fn active_run(&self, id: &str) -> Option<(String, i64, bool)> {
+        let flights = self.in_flight.lock().unwrap();
+        let flight = flights.get(id)?;
+        let cancelling = *flight.cancel.borrow();
+        Some((flight.generation.clone(), flight.started_at_ms, cancelling))
+    }
+
+    pub fn cancel_run(&self, id: &str, run_id: &str) -> bool {
+        let flights = self.in_flight.lock().unwrap();
+        flights
+            .get(id)
+            .is_some_and(|flight| flight.generation == run_id && flight.cancel.send(true).is_ok())
+    }
+
+    pub async fn retry_now(&self, id: &str, expected_next: i64) -> Result<()> {
+        let id = id.to_owned();
+        let paths = self.paths.clone();
+        self.mutate(move |repository| {
+            let _lock = execution_lock(&paths, &id)?;
+            let now = chrono::Utc::now().timestamp_millis();
+            let job = repository
+                .store
+                .jobs
+                .iter_mut()
+                .find(|job| {
+                    job.id == id
+                        && job.enabled
+                        && job.state.consecutive_failures > 0
+                        && matches!(
+                            job.state.last_status,
+                            Some(JobStatus::Error | JobStatus::TimedOut)
+                        )
+                        && job.state.next_run_at_ms == Some(expected_next)
+                        && expected_next > now
+                })
+                .ok_or_else(|| {
+                    blockcell_core::Error::Validation("重试计划已变化，请刷新任务".into())
+                })?;
+            job.state.next_run_at_ms = Some(now);
+            job.updated_at_ms = now.max(job.updated_at_ms.saturating_add(1));
+            Ok(((), Some(id)))
+        })
+        .await
+    }
+
+    pub fn is_running(&self, id: &str) -> bool {
+        self.in_flight.lock().unwrap().contains_key(id)
+    }
+
+    pub fn requires_review(job: &CronJob) -> bool {
+        !job.enabled
+            && job.state.last_error.as_deref().is_some_and(|error| {
+                error.starts_with("Previous cron execution has an unknown outcome")
+                    || error.starts_with("Cron execution has an unknown outcome")
+            })
+    }
+
+    fn schedule_due(&self, job: &mut CronJob, now_ms: i64, state_changed: &mut bool) -> bool {
+        if !job.enabled {
+            return false;
+        }
+
+        // Guard: skip one-time (At) jobs that have already fired
+        if job.schedule.kind == ScheduleKind::At && job.state.last_run_at_ms.is_some() {
+            job.enabled = false;
+            *state_changed = true;
+            return false;
+        }
+
+        if let Err(error) = job
+            .policy
+            .validate()
+            .and_then(|_| job.schedule.validate::<cron::Schedule>(now_ms))
+        {
+            job.enabled = false;
+            job.state.last_status = Some(JobStatus::Error);
+            job.state.last_error = Some(error.to_string());
+            *state_changed = true;
+            return false;
+        }
+        let tz = job
+            .schedule
+            .tz
+            .as_deref()
+            .and_then(parse_timezone)
+            .or(self.default_timezone);
+        let previous_next_run = job.state.next_run_at_ms;
+        let should_run = match &job.state.next_run_at_ms {
+            Some(next) => *next <= now_ms,
+            None => self.calculate_next_run(job, now_ms, tz.as_ref()),
+        };
+        if job.state.next_run_at_ms != previous_next_run {
+            *state_changed = true;
+        }
+
+        if !should_run {
+            return false;
+        }
+        if previous_next_run.is_none() && job.schedule.kind == ScheduleKind::Every {
+            job.state.next_run_at_ms = Some(now_ms);
+        }
+        true
+    }
+
+    fn prepare_tick(
+        &self,
+        now_ms: i64,
+        manual_id: Option<&str>,
+    ) -> Result<(Vec<CronJob>, Vec<PendingJob>)> {
         let snapshot = CronRepository::read(&self.paths)?;
-        if snapshot
-            .jobs
-            .iter()
-            .all(|job| !job.enabled || job.state.next_run_at_ms.is_some_and(|next| next > now_ms))
+        if manual_id.is_none()
+            && snapshot.jobs.iter().all(|job| {
+                !job.enabled || job.state.next_run_at_ms.is_some_and(|next| next > now_ms)
+            })
         {
             return Ok((snapshot.jobs, Vec::new()));
         }
@@ -353,59 +617,34 @@ impl CronService {
 
         jobs.sort_by_key(|job| job.state.next_run_at_ms.unwrap_or(i64::MAX));
         for job in jobs.iter_mut() {
-            if !job.enabled {
+            if self.is_running(&job.id) {
+                if manual_id == Some(&job.id) {
+                    return Err(blockcell_core::Error::Other(
+                        "任务正在运行，请勿重复提交".into(),
+                    ));
+                }
                 continue;
             }
-
-            // Guard: skip one-time (At) jobs that have already fired
-            if job.schedule.kind == ScheduleKind::At && job.state.last_run_at_ms.is_some() {
-                job.enabled = false;
-                state_changed = true;
+            if let Some(id) = manual_id {
+                if job.id != id {
+                    continue;
+                }
+                job.policy.validate()?;
+                if Self::requires_review(job) {
+                    return Err(blockcell_core::Error::Other(
+                        "上次执行结果未知，请核实后重新启用任务".into(),
+                    ));
+                }
+            } else if !self.schedule_due(job, now_ms, &mut state_changed) {
                 continue;
-            }
-
-            if let Err(error) = job.schedule.validate::<cron::Schedule>(now_ms) {
-                job.enabled = false;
-                job.state.last_status = Some(JobStatus::Error);
-                job.state.last_error = Some(error.to_string());
-                state_changed = true;
-                continue;
-            }
-            let tz = job
-                .schedule
-                .tz
-                .as_deref()
-                .and_then(parse_timezone)
-                .or(self.default_timezone);
-            let previous_next_run = job.state.next_run_at_ms;
-            let should_run = match &job.state.next_run_at_ms {
-                Some(next) => *next <= now_ms,
-                None => self.calculate_next_run(job, now_ms, tz.as_ref()),
-            };
-            if job.state.next_run_at_ms != previous_next_run {
-                state_changed = true;
-            }
-
-            if !should_run {
-                continue;
-            }
-            if previous_next_run.is_none() && job.schedule.kind == ScheduleKind::Every {
-                job.state.next_run_at_ms = Some(now_ms);
             }
             {
                 let flights = self.in_flight.lock().unwrap();
-                if flights.len() >= 8 || flights.contains_key(&job.id) {
+                if flights.len() >= 8 {
                     continue;
                 }
             }
-            use std::hash::{Hash, Hasher};
-            let mut hash = std::collections::hash_map::DefaultHasher::new();
-            job.id.hash(&mut hash);
-            let lock_path = self
-                .paths
-                .cron_dir()
-                .join(format!("flight-{:04x}.lock", hash.finish() % 4096));
-            let execution_lock = match ExclusiveFileLock::try_acquire(&lock_path) {
+            let execution_lock = match execution_lock(&self.paths, &job.id) {
                 Ok(lock) => lock,
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
                 Err(error) => return Err(error.into()),
@@ -413,6 +652,7 @@ impl CronService {
             let generation = uuid::Uuid::new_v4().to_string();
             let (cancel, receiver) = tokio::sync::watch::channel(false);
             let lease = FlightLease {
+                interruption: None,
                 flights: self.in_flight.clone(),
                 id: job.id.clone(),
                 generation: generation.clone(),
@@ -426,10 +666,15 @@ impl CronService {
                 execution_lock: Some(execution_lock),
                 pending_cleanup: self.pending_cleanup.clone(),
             };
-            self.in_flight
-                .lock()
-                .unwrap()
-                .insert(job.id.clone(), (generation, cancel));
+            self.in_flight.lock().unwrap().insert(
+                job.id.clone(),
+                Flight {
+                    started_at_ms: now_ms,
+                    generation,
+                    cancel,
+                    manual: manual_id.is_some(),
+                },
+            );
             jobs_to_run.push((job.clone(), lease, receiver));
         }
         if state_changed {
@@ -469,13 +714,16 @@ impl CronService {
         Ok((repository.store.jobs, jobs_to_run))
     }
 
-    pub async fn run_tick(&self) -> Result<()> {
+    async fn prepare(&self, now_ms: i64, manual_id: Option<String>) -> Result<Vec<PendingJob>> {
         let operation_guard = self.operation_lock.clone().lock_owned().await;
-        let now_ms = chrono::Utc::now().timestamp_millis();
+        if self.stopping.load(Ordering::SeqCst) {
+            return Err(blockcell_core::Error::Other("调度器正在关闭".into()));
+        }
         let service = self.clone();
         let (sender, receiver) = tokio::sync::oneshot::channel();
+        let requested = manual_id.clone();
         crate::blocking::run_blocking(move || {
-            let prepared = service.prepare_tick(now_ms)?;
+            let prepared = service.prepare_tick(now_ms, requested.as_deref())?;
             let _ = sender.send((prepared, operation_guard));
             Ok(())
         })
@@ -483,14 +731,55 @@ impl CronService {
         let ((jobs, jobs_to_run), operation_guard) = receiver
             .await
             .map_err(|_| blockcell_core::Error::Other("Cron preparation dropped".into()))?;
-        for (id, (_, cancel)) in self.in_flight.lock().unwrap().iter() {
-            if !jobs.iter().any(|job| job.enabled && job.id == *id) {
-                let _ = cancel.send(true);
+        for (id, flight) in self.in_flight.lock().unwrap().iter() {
+            if !jobs
+                .iter()
+                .any(|job| (job.enabled || flight.manual) && job.id == *id)
+            {
+                let _ = flight.cancel.send(true);
             }
         }
+        let rejected = manual_id
+            .is_some_and(|id| jobs_to_run.is_empty() && jobs.iter().any(|job| job.id == id));
         *self.jobs.write().await = jobs;
+        if rejected {
+            return Err(blockcell_core::Error::Other(
+                "调度器繁忙或上次结果未知，请刷新查看".into(),
+            ));
+        }
         // Release the operation lock first: delivery can block for minutes.
         drop(operation_guard);
+        Ok(jobs_to_run)
+    }
+
+    pub async fn trigger(&self, id: &str) -> Result<Option<String>> {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let jobs = self.prepare(now_ms, Some(id.to_owned())).await?;
+        let Some((_, lease, _)) = jobs.first() else {
+            return Ok(None);
+        };
+        let run_id = lease.generation.clone();
+        let service = self.clone();
+        tokio::spawn(async move {
+            if let Err(error) = service.execute_pending(jobs, now_ms, true).await {
+                error!(%error, "Manual cron settlement failed");
+            }
+        });
+        Ok(Some(run_id))
+    }
+
+    pub async fn run_tick(&self) -> Result<()> {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let jobs = self.prepare(now_ms, None).await?;
+        self.execute_pending(jobs, now_ms, false).await
+    }
+
+    async fn execute_pending(
+        &self,
+        jobs_to_run: Vec<PendingJob>,
+        now_ms: i64,
+        manual: bool,
+    ) -> Result<()> {
         let inbound_tx = self.inbound_tx.clone();
         let event_emitter = self.event_emitter.clone();
         let agent_id = self.agent_id.clone();
@@ -500,6 +789,8 @@ impl CronService {
             let emitter = event_emitter.clone();
             let agent = agent_id.clone();
             pending.push(async move {
+                let started_at_ms = chrono::Utc::now().timestamp_millis();
+                let started = std::time::Instant::now();
                 let result = Self::execute_job_cancellable(
                     &job,
                     tx,
@@ -507,14 +798,23 @@ impl CronService {
                     agent,
                     Some(cancel),
                     Some(&mut lease),
+                    manual,
                 )
                 .await;
-                (job, result, lease)
+                (
+                    job,
+                    result,
+                    lease,
+                    started_at_ms,
+                    started.elapsed().as_millis() as u64,
+                )
             });
         }
         // Commit each acknowledged job immediately; a slow sibling must not
         // retain completed leases or delay its persisted completion.
-        while let Some((original, delivery, mut lease)) = pending.next().await {
+        while let Some((original, delivery, mut lease, started_at_ms, duration_ms)) =
+            pending.next().await
+        {
             let outcome_unknown = !lease.acknowledged
                 && lease
                     .observation
@@ -534,14 +834,72 @@ impl CronService {
                 }
                 Err(error) => Err(error),
             };
+            let cancelled = lease.interruption == Some(JobStatus::Cancelled);
+            let mut record = RunRecord {
+                retry_number: if manual {
+                    0
+                } else {
+                    original.state.consecutive_failures
+                },
+                next_retry_at_ms: None,
+                id: lease.generation.clone(),
+                job_id: original.id.clone(),
+                manual,
+                scheduled_at_ms: if manual {
+                    None
+                } else {
+                    original.state.next_run_at_ms
+                },
+                output: if lease.acknowledged
+                    && execution.is_ok()
+                    && !original.payload.deliver
+                    && original.payload.channel.is_none()
+                    && matches!(original.payload.kind.as_str(), "agent" | "script")
+                {
+                    lease
+                        .observation
+                        .as_ref()
+                        .and_then(|state| state.take_output())
+                } else {
+                    None
+                },
+                started_at_ms,
+                duration_ms,
+                status: match &execution {
+                    Ok(None) => JobStatus::Ok,
+                    Ok(Some(_)) => JobStatus::DeliveryFailed,
+                    Err(_) => lease.interruption.clone().unwrap_or(JobStatus::Error),
+                },
+                error: match &execution {
+                    Ok(None) => None,
+                    _ if outcome_unknown => {
+                        Some("执行结果未知，已暂停自动执行，请核实后再启用".into())
+                    }
+                    _ if cancelled => None,
+                    _ if lease.interruption == Some(JobStatus::TimedOut) => {
+                        Some("等待执行完成超时".into())
+                    }
+                    Ok(Some(error)) | Err(error) => Some(
+                        error
+                            .trim_start_matches(blockcell_core::message_receipt::DELIVERY_FAILED)
+                            .chars()
+                            .take(512)
+                            .collect(),
+                    ),
+                },
+            };
+            let execution = if cancelled && !outcome_unknown {
+                Ok(None)
+            } else {
+                execution
+            };
             match execution {
+                _ if manual && !outcome_unknown => {}
                 Ok(delivery_error) => {
-                    job.state.last_run_at_ms = Some(now_ms);
-                    job.state.last_status = Some(if delivery_error.is_some() {
-                        JobStatus::DeliveryFailed
-                    } else {
-                        JobStatus::Ok
-                    });
+                    if !cancelled {
+                        job.state.last_run_at_ms = Some(now_ms);
+                    }
+                    job.state.last_status = Some(record.status.clone());
                     job.state.last_error = delivery_error;
                     match job.schedule.kind {
                         ScheduleKind::At => {
@@ -550,7 +908,11 @@ impl CronService {
                         }
                         ScheduleKind::Every => {
                             if let Some(every_ms) = job.schedule.every_ms {
-                                job.state.next_run_at_ms = now_ms.checked_add(every_ms);
+                                let finished = chrono::Utc::now().timestamp_millis().max(now_ms);
+                                let due = original.state.next_run_at_ms.unwrap_or(now_ms);
+                                let elapsed = finished.saturating_sub(due);
+                                job.state.next_run_at_ms =
+                                    finished.checked_add(every_ms - elapsed.rem_euclid(every_ms));
                             }
                         }
                         ScheduleKind::Cron => {
@@ -566,14 +928,14 @@ impl CronService {
                             }
                         }
                     }
-                    if job.delete_after_run {
+                    if job.delete_after_run && !cancelled {
                         delete = job.state.last_error.is_none();
                         job.enabled = false;
                         job.state.next_run_at_ms = None;
                     }
                 }
                 Err(error) => {
-                    job.state.last_status = Some(JobStatus::Error);
+                    job.state.last_status = Some(record.status.clone());
                     job.state.last_error = Some(if outcome_unknown {
                         format!("Cron execution has an unknown outcome: {error}; explicitly modify or re-enable before retrying")
                     } else {
@@ -581,8 +943,8 @@ impl CronService {
                     });
                     if outcome_unknown {
                         job.enabled = false;
-                    }
-                    if job.schedule.kind != ScheduleKind::At {
+                        job.state.next_run_at_ms = None;
+                    } else if !manual && job.schedule.kind != ScheduleKind::At {
                         match job.schedule.kind {
                             ScheduleKind::Every => {
                                 job.state.next_run_at_ms = job
@@ -607,6 +969,12 @@ impl CronService {
                     }
                 }
             }
+            if !manual && !outcome_unknown && !cancelled {
+                self.apply_failure_policy(job, chrono::Utc::now().timestamp_millis());
+                if job.enabled && job.state.consecutive_failures > 0 {
+                    record.next_retry_at_ms = job.state.next_run_at_ms;
+                }
+            }
             let paths = self.paths.clone();
             let jobs = crate::blocking::run_blocking(move || {
                 let mut repository = CronRepository::begin(&paths)?;
@@ -618,12 +986,26 @@ impl CronService {
                 {
                     if delete {
                         repository.store.jobs.remove(index);
-                    } else {
+                        repository.persist()?;
+                    } else if updated != original {
                         repository.store.jobs[index] = updated;
+                        repository.persist()?;
                     }
-                    repository.persist()?;
+                } else if outcome_unknown {
+                    if let Some(current) = repository.store.jobs.iter_mut().find(|job| {
+                        job.id == original.id && job.created_at_ms == original.created_at_ms
+                    }) {
+                        current.enabled = false;
+                        current.state = updated.state;
+                        repository.persist()?;
+                    }
                 }
-                Ok(repository.store.jobs)
+                let jobs = std::mem::take(&mut repository.store.jobs);
+                drop(repository);
+                if let Err(error) = history::append(&paths, record) {
+                    error!(%error, "Failed to store cron history");
+                }
+                Ok(jobs)
             })
             .await?;
             *self.jobs.write().await = jobs;
@@ -636,6 +1018,58 @@ impl CronService {
         Ok(())
     }
 
+    fn apply_failure_policy(&self, job: &mut CronJob, finished: i64) {
+        if matches!(
+            job.state.last_status,
+            Some(JobStatus::Ok | JobStatus::DeliveryFailed)
+        ) {
+            job.state.consecutive_failures = 0;
+            return;
+        }
+        if !job.enabled {
+            return;
+        }
+        let count = job.state.consecutive_failures.saturating_add(1);
+        job.state.consecutive_failures = count;
+        if count > job.policy.max_retries {
+            job.enabled = false;
+            job.state.next_run_at_ms = None;
+            return;
+        }
+        let minutes = job
+            .policy
+            .fixed_delay_minutes
+            .map(i64::from)
+            .unwrap_or_else(|| 1_i64 << (count - 1));
+        let earliest = finished.saturating_add(60_000 * minutes);
+        job.state.next_run_at_ms = match job.schedule.kind {
+            ScheduleKind::At => Some(earliest),
+            ScheduleKind::Every => job.schedule.every_ms.and_then(|interval| {
+                let next = job.state.next_run_at_ms?;
+                let delta = earliest.saturating_sub(next).max(0);
+                let steps = delta / interval + i64::from(delta % interval != 0);
+                next.checked_add(steps.checked_mul(interval)?)
+            }),
+            ScheduleKind::Cron => {
+                let timezone = job
+                    .schedule
+                    .tz
+                    .as_deref()
+                    .and_then(parse_timezone)
+                    .or(self.default_timezone);
+                job.schedule.expr.as_deref().and_then(|expr| {
+                    let schedule = expr.parse::<cron::Schedule>().ok()?;
+                    let after = chrono::DateTime::from_timestamp_millis(earliest - 1)?;
+                    let zone = timezone.unwrap_or(chrono_tz::UTC);
+                    schedule
+                        .after(&after.with_timezone(&zone))
+                        .next()
+                        .map(|time| time.timestamp_millis())
+                })
+            }
+        };
+    }
+
     /// Internal execute function that can be called from spawned tasks
     async fn execute_job_internal(
         job: &CronJob,
@@ -643,7 +1077,8 @@ impl CronService {
         event_emitter: Arc<StdMutex<Option<EventEmitterHandle>>>,
         agent_id: Option<String>,
     ) -> std::result::Result<(), String> {
-        Self::execute_job_cancellable(job, inbound_tx, event_emitter, agent_id, None, None).await
+        Self::execute_job_cancellable(job, inbound_tx, event_emitter, agent_id, None, None, false)
+            .await
     }
 
     async fn execute_job_cancellable(
@@ -653,6 +1088,7 @@ impl CronService {
         agent_id: Option<String>,
         mut cancel: Option<tokio::sync::watch::Receiver<bool>>,
         mut lease: Option<&mut FlightLease>,
+        manual: bool,
     ) -> std::result::Result<(), String> {
         debug!(job_id = %job.id, job_name = %job.name, kind = %job.payload.kind, "Executing cron job");
 
@@ -727,6 +1163,9 @@ impl CronService {
         let (msg_channel, msg_chat_id) = ("cron".to_string(), job.id.clone());
 
         let mut metadata = metadata;
+        if manual {
+            metadata["manual_trigger"] = true.into();
+        }
         if let Some(account_id) = &job.payload.account_id {
             metadata["deliver_account_id"] = serde_json::json!(account_id);
         }
@@ -757,7 +1196,8 @@ impl CronService {
             timestamp_ms: chrono::Utc::now().timestamp_millis(),
         };
 
-        let deadline = tokio::time::Instant::now() + CRON_EXECUTION_TIMEOUT;
+        let timeout = execution_timeout(job);
+        let deadline = tokio::time::Instant::now() + timeout;
         let cancelled = async {
             if let Some(cancel) = &mut cancel {
                 if !*cancel.borrow() {
@@ -791,12 +1231,24 @@ impl CronService {
         };
         let queued = tokio::select! {
             biased;
-            _ = &mut cancelled => Err("cron execution cancelled before enqueue".to_string()),
-            _ = tokio::time::sleep_until(deadline) => Err("cron enqueue timed out".to_string()),
+            _ = &mut cancelled => {
+                if let Some(lease) = lease.as_deref_mut() { lease.interruption = Some(JobStatus::Cancelled); }
+                Err("cron execution cancelled before enqueue".to_string())
+            },
+            _ = tokio::time::sleep_until(deadline) => {
+                if let Some(lease) = lease.as_deref_mut() { lease.interruption = Some(JobStatus::TimedOut); }
+                Err("cron enqueue timed out".to_string())
+            },
             result = enqueue => result.map(|(permit, msg)| permit.send(msg)),
         };
         if let Err(e) = queued {
             cancel_message_receipt(&receipt_id);
+            if lease
+                .as_ref()
+                .is_some_and(|flight| flight.interruption == Some(JobStatus::Cancelled))
+            {
+                return Err(e);
+            }
             error!(error = %e, "Failed to send cron job message");
 
             // Emit failure event
@@ -820,6 +1272,7 @@ impl CronService {
         }
 
         let completion = tokio::select! {
+            biased;
             completion = tokio::time::timeout_at(deadline, receipt_rx) => match completion {
                 Ok(Ok(result)) => {
                     // This is an explicit runtime result, including a known
@@ -829,13 +1282,15 @@ impl CronService {
                 },
                 Ok(Err(_)) => Err("agent runtime dropped the cron completion receipt".into()),
                 Err(_) => {
+                    if let Some(lease) = lease.as_deref_mut() { lease.interruption = Some(JobStatus::TimedOut); }
                     blockcell_core::message_receipt::cancel_message_receipt_and_wait(&receipt_id).await;
-                    Err(format!("agent runtime did not complete cron job within {} seconds", CRON_EXECUTION_TIMEOUT.as_secs_f64()))
+                    Err(format!("agent runtime did not complete cron job within {} seconds", timeout.as_secs_f64()))
                 }
             },
             _ = &mut cancelled => {
+                if let Some(lease) = lease.as_deref_mut() { lease.interruption = Some(JobStatus::Cancelled); }
                 blockcell_core::message_receipt::cancel_message_receipt_and_wait(&receipt_id).await;
-                Err("cron execution cancelled".into())
+                return Err("cron execution cancelled".into());
             }
         };
 
@@ -995,9 +1450,13 @@ impl CronService {
                 }
                 _ = shutdown.recv() => {
                     info!("CronService shutting down");
+                    self.stopping.store(true, Ordering::SeqCst);
                     ticks.abort_all();
                     while ticks.join_next().await.is_some() {}
                     drop(self.operation_lock.lock().await);
+                    for flight in self.in_flight.lock().unwrap().values() {
+                        let _ = flight.cancel.send(true);
+                    }
                     // Aborted ticks may have handed active receipts to lease
                     // cleanup tasks. Shutdown acknowledges their exit as well.
                     loop {

@@ -77,15 +77,49 @@ export function teamError(team: Team): string {
   return '';
 }
 
-export function teamRequest(team: Team, choice: string, content: string): TeamRequest {
-  if (choice === 'solo') return {mode: 'solo', ids: []};
-  const ids = new Set<string>();
-  const text = content.replace(/```[\s\S]*?(?:```|$)|`[^`\n]*`/g, ' ');
-  for (const match of text.matchAll(/(?:^|\s)@([^\s@，。！？、,;:：；]+)/gu)) {
-    const alias = match[1].toLowerCase();
-    const role = team.members.find(item => item.enabled && [item.id, item.name.toLowerCase()].includes(alias));
-    if (role) ids.add(role.id);
+function prose(text: string) {
+  return text.replace(/^[ \t]*>[^\n]*|(`{3,}|~{3,})[\s\S]*?(?:\1|(?![\s\S]))|(`+)[^\n]*?(?:\2|(?=\n|$))/gm,
+    match => match.replace(/[^\n]/g, ' '));
+}
+
+export function teamMentions(text: string, roles: Member[]) {
+  const hits: {from:number; to:number; role:Member}[] = [];
+  if (!text.includes('@')) return hits;
+  const aliases = roles.filter(role => role.enabled).flatMap(role => [role.name, role.id]
+    .filter(Boolean).map(alias => ({role, alias:alias.toLowerCase()}))).sort((left,right) => right.alias.length - left.alias.length);
+  const source = prose(text);
+  for (const match of source.matchAll(/@/g)) {
+    const from = match.index;
+    if (hits.at(-1)?.to !== from && /[a-z0-9._%+-]/i.test(source[from-1] ?? '')) continue;
+    for (const {alias,role} of aliases) {
+      const to = from + 1 + alias.length;
+      if (source.slice(from + 1,to).toLowerCase() !== alias || /^(?:[a-z0-9_-]|\.[a-z])/i.test(source.slice(to,to+2))) continue;
+      hits.push({from,to,role});
+      break;
+    }
   }
+  return hits;
+}
+
+export function composerToken(before: string, roles: Member[]) {
+  const match = /@([^\s@，。！？、,;:：；（）()]*$)|(?:^|\s)\/([^\s@]*)$/.exec(before);
+  if (!match) return null;
+  const query = match[1] ?? match[2];
+  const tokenStart = before.length - query.length - 1;
+  const kind = before[tokenStart] as '@' | '/';
+  if (prose(before)[tokenStart] !== kind) return null;
+  if (kind === '@' && /[a-z0-9._%+-]/i.test(before[tokenStart-1] ?? '') &&
+    teamMentions(before.slice(0, tokenStart), roles).at(-1)?.to !== tokenStart) return null;
+  return {kind, query, tokenStart};
+}
+
+export function memberHint(role: Member) {
+  return [role.description, role.model ? `${role.provider} / ${role.model}` : '跟随会话模型', role.writable ? '可编辑' : '只读'].filter(Boolean).join(' · ');
+}
+
+export function teamRequest(team: Team, choice: string, content: string, explicitIds?: string[]): TeamRequest {
+  if (choice === 'solo') return {mode: 'solo', ids: []};
+  const ids = new Set(explicitIds ?? teamMentions(content, team.members).map(hit => hit.role.id));
   if (choice !== 'auto') ids.add(choice);
   return {mode: ids.size ? 'selected' : 'auto', ids: [...ids]};
 }

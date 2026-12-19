@@ -14,6 +14,8 @@ use tokio::sync::oneshot;
 use tokio::time::timeout;
 use tracing::{debug, warn};
 
+mod http;
+
 const MAX_FRAME: usize = 8 * 1024 * 1024;
 const MAX_PAGES: usize = 128;
 const MAX_CATALOG_BYTES: usize = 32 * 1024 * 1024;
@@ -141,24 +143,73 @@ impl Drop for WriteGuard<'_> {
     fn drop(&mut self) {
         if !self.completed {
             self.client.closed.store(true, Ordering::Release);
-            reap_child(&self.client.child, &self.client.server_name);
+            if let Transport::Stdio { child, .. } = &self.client.transport {
+                reap_child(child, &self.client.server_name);
+            }
         }
     }
 }
 
+enum Transport {
+    Stdio {
+        stdin: Arc<tokio::sync::Mutex<ChildStdin>>,
+        child: Arc<Mutex<Child>>,
+        reader: Option<ReaderOwner>,
+    },
+    Http(Box<http::HttpTransport>),
+}
+
 pub struct McpClient {
     server_name: String,
-    stdin: Arc<tokio::sync::Mutex<ChildStdin>>,
+    transport: Transport,
     closed: Arc<AtomicBool>,
     next_id: AtomicU64,
     pending: PendingMap,
     tools: Arc<Mutex<Vec<McpTool>>>,
-    child: Arc<Mutex<Child>>,
-    reader: Option<ReaderOwner>,
     call_timeout: Duration,
 }
 
 impl McpClient {
+    pub async fn connect(
+        server_name: &str,
+        config: &blockcell_core::mcp_config::McpServerConfig,
+    ) -> blockcell_core::Result<Self> {
+        config.endpoint.validate(
+            &config.command,
+            !config.args.is_empty() || !config.env.is_empty() || config.cwd.is_some(),
+        )?;
+        let startup = Duration::from_secs(config.startup_timeout_secs.clamp(1, 86400));
+        let call_timeout = Duration::from_secs(config.call_timeout_secs.clamp(1, 86400));
+        let Some(address) = &config.endpoint.url else {
+            return Self::start(
+                server_name,
+                &config.command,
+                &config.args,
+                &config.env,
+                config.cwd.as_deref(),
+                startup,
+                call_timeout,
+            )
+            .await;
+        };
+        if !blockcell_core::mcp_config::valid_mcp_server_name(server_name) {
+            return Err(Error::Config("Invalid MCP server name".into()));
+        }
+        let client = Self {
+            server_name: server_name.into(),
+            transport: Transport::Http(Box::new(http::HttpTransport::new(
+                address,
+                &config.endpoint.headers,
+            )?)),
+            closed: Default::default(),
+            next_id: AtomicU64::new(1),
+            pending: Default::default(),
+            tools: Default::default(),
+            call_timeout,
+        };
+        client.handshake(startup).await
+    }
+
     /// Launch an MCP server child process and perform the MCP initialization handshake.
     pub async fn start(
         server_name: &str,
@@ -235,45 +286,52 @@ impl McpClient {
 
         let client = Self {
             server_name: server_name.to_string(),
-            stdin: Arc::new(tokio::sync::Mutex::new(stdin)),
+            transport: Transport::Stdio {
+                stdin: Arc::new(tokio::sync::Mutex::new(stdin)),
+                child: startup_child.child.clone(),
+                reader: Some(ReaderOwner {
+                    handle: reader,
+                    exited: Mutex::new(exit_rx),
+                }),
+            },
             closed,
             next_id: AtomicU64::new(1),
             pending,
             tools: Arc::new(Mutex::new(Vec::new())),
-            child: startup_child.child.clone(),
-            reader: Some(ReaderOwner {
-                handle: reader,
-                exited: Mutex::new(exit_rx),
-            }),
             call_timeout,
         };
         startup_child.armed = false;
+        client.handshake(startup_timeout).await
+    }
 
+    async fn handshake(self, startup_timeout: Duration) -> blockcell_core::Result<Self> {
         timeout(startup_timeout, async {
-            client.initialize().await?;
-            client.refresh_tools().await?;
+            self.initialize().await?;
+            self.refresh_tools().await?;
             Ok::<(), blockcell_core::Error>(())
         })
         .await
         .map_err(|_| {
             blockcell_core::Error::Tool(format!(
                 "MCP[{}]: startup timed out after {}s",
-                server_name,
+                self.server_name,
                 startup_timeout.as_secs()
             ))
         })??;
 
-        Ok(client)
+        Ok(self)
     }
 
     pub(super) fn is_connected(&self) -> bool {
         !self.closed.load(Ordering::Acquire)
-            && self
-                .child
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .try_wait()
-                .is_ok_and(|status| status.is_none())
+            && match &self.transport {
+                Transport::Http(http) => http.is_connected(),
+                Transport::Stdio { child, .. } => child
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .try_wait()
+                    .is_ok_and(|status| status.is_none()),
+            }
     }
 
     pub(super) fn has_schema(&self, name: &str, schema: &Value) -> bool {
@@ -285,7 +343,10 @@ impl McpClient {
     }
 
     async fn write_line(&self, mut line: String) -> blockcell_core::Result<()> {
-        let mut stdin = self.stdin.clone().lock_owned().await;
+        let Transport::Stdio { stdin, .. } = &self.transport else {
+            return Err(Error::Tool("Expected stdio transport".into()));
+        };
+        let mut stdin = stdin.clone().lock_owned().await;
         if self.closed.load(Ordering::Acquire) {
             return Err(Error::Tool(format!(
                 "MCP[{}]: server closed",
@@ -323,6 +384,14 @@ impl McpClient {
         })?;
         if line.len() >= MAX_FRAME {
             return Err(Error::Validation("MCP request exceeds frame limit".into()));
+        }
+        if let Transport::Http(http) = &self.transport {
+            return timeout(
+                self.call_timeout,
+                http.post(line, Some(id), method == "initialize"),
+            )
+            .await
+            .map_err(|_| Error::Tool(format!("MCP call '{method}' timed out")))?;
         }
         let (sender, receiver) = oneshot::channel();
         {
@@ -362,7 +431,7 @@ impl McpClient {
     /// MCP initialize + initialized notification
     async fn initialize(&self) -> blockcell_core::Result<()> {
         let params = serde_json::json!({
-            "protocolVersion": "2024-11-05",
+            "protocolVersion": if matches!(self.transport, Transport::Http(_)) { "2025-11-25" } else { "2024-11-05" },
             "capabilities": {},
             "clientInfo": {
                 "name": "blockcell",
@@ -374,7 +443,10 @@ impl McpClient {
             "jsonrpc": "2.0",
             "method": "notifications/initialized"
         });
-        self.write_line(notif.to_string()).await
+        match &self.transport {
+            Transport::Stdio { .. } => self.write_line(notif.to_string()).await,
+            Transport::Http(http) => http.post(notif.to_string(), None, false).await.map(|_| ()),
+        }
     }
 
     pub async fn refresh_tools(&self) -> blockcell_core::Result<()> {
@@ -539,9 +611,11 @@ impl McpClient {
 
 impl Drop for McpClient {
     fn drop(&mut self) {
-        reap_child(&self.child, &self.server_name);
-        if let Some(reader) = self.reader.take() {
-            reader.finish(&self.server_name);
+        if let Transport::Stdio { child, reader, .. } = &mut self.transport {
+            reap_child(child, &self.server_name);
+            if let Some(reader) = reader.take() {
+                reader.finish(&self.server_name);
+            }
         }
     }
 }

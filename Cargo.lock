@@ -461,6 +461,7 @@ dependencies = [
  "blockcell-host-services",
  "blockcell-knowledge",
  "blockcell-learning",
+ "blockcell-markdown-library",
  "blockcell-memory",
  "blockcell-providers",
  "blockcell-runtime-api",
@@ -512,6 +513,7 @@ dependencies = [
  "blockcell-kernel",
  "blockcell-knowledge",
  "blockcell-learning",
+ "blockcell-markdown-library",
  "blockcell-memory",
  "blockcell-model-api",
  "blockcell-providers",
@@ -604,6 +606,7 @@ dependencies = [
  "dirs",
  "fs2",
  "glob",
+ "http",
  "iana-time-zone",
  "json5",
  "regex",
@@ -616,6 +619,7 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+ "url",
  "uuid",
  "windows-sys 0.61.2",
 ]
@@ -679,6 +683,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "blockcell-jsonl"
+version = "0.1.8"
+dependencies = [
+ "crc32fast",
+ "fs2",
+ "memchr",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "blockcell-kernel"
 version = "0.1.8"
 dependencies = [
@@ -716,6 +732,21 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "blockcell-markdown-library"
+version = "0.1.8"
+dependencies = [
+ "anyhow",
+ "blockcell-core",
+ "blockcell-knowledge",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
  "uuid",
 ]
 
@@ -853,15 +884,18 @@ version = "0.1.8"
 dependencies = [
  "async-trait",
  "blockcell-core",
+ "blockcell-jsonl",
  "blockcell-runtime-api",
  "blockcell-security",
  "blockcell-skills",
  "chrono",
+ "crc32fast",
  "fs2",
  "futures",
  "once_cell",
  "rabitq-rs",
  "regex",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",

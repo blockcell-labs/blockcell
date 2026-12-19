@@ -38,6 +38,16 @@ impl MemoryStoreAdapter {
 }
 
 impl MemoryStoreOps for MemoryStoreAdapter {
+    fn memory_center_json(
+        &self,
+        paths: &blockcell_core::Paths,
+        query: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Value> {
+        self.store.memory_center(paths, query, offset, limit)
+    }
+
     fn upsert_json(&self, params_json: Value) -> Result<Value> {
         let request = MemoryUpsertRequest {
             scope: Self::get_string_or(&params_json, "scope", "short_term"),

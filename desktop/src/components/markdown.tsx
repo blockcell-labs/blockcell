@@ -1,4 +1,4 @@
-import { createContext, useContext, useState, type ReactNode } from 'react';
+import { createContext, useContext, useMemo, useState, type ReactNode } from 'react';
 import { projectLocation } from '../lib/chat-output';
 import { artifactPath } from '../lib/artifacts';
 import { store } from '../lib/store';
@@ -7,6 +7,7 @@ import { Diagram } from './diagram';
 import { usePreviewSelection } from './preview-selection';
 
 export const ArtifactLinks = createContext<string[]>([]);
+export const CitationLinks = createContext<ReadonlyMap<number,()=>void> | undefined>(undefined);
 const Passive = createContext(false);
 const ProjectRoot = createContext<string | undefined>(undefined);
 
@@ -25,6 +26,11 @@ function FileReference({text, children}: {text:string; children:ReactNode}) {
 
 function Prose({text}: {text:string}) {
   const root = useContext(ProjectRoot);
+  const citations = useContext(CitationLinks);
+  if (citations && text.includes('[')) return text.split(/(\[\d+\])/g).map((part,index) => {
+    const jump = index % 2 ? citations.get(Number(part.slice(1,-1))) : undefined;
+    return jump ? <button className="kb-citation" key={index} onClick={jump} title="查看原文">{part}</button> : part;
+  });
   if (!root || !text.includes('.')) return text;
   const parts = text.split(/((?:^|(?<=[\s（(，：、]))(?:\.\/)?[\w@+.-]+(?:\/[\w@+.-]+)*\.[a-zA-Z0-9]{1,16}(?::\d+(?::\d+)?)?(?=$|[\s,，：。)）;；、！]|\.$))/g);
   return parts.map((part,index) => index % 2 && (part.includes('/') || part.includes(':') || /\.(?:tsx?|jsx?|rs|py|go|md|html|css|json|toml|vue|yaml|yml|java|cpp|swift)$/i.test(part))
@@ -56,7 +62,7 @@ function LocalLink({ href, label }: { href: string; label?: string }) {
 
 const FENCE = /^ {0,3}(`{3,})[ \t]*([^`]*)$/;
 const FENCE_END = /^ {0,3}(`{3,})[ \t]*$/;
-const HEADING = /^(#{1,4})\s+(.*)$/;
+const HEADING = /^(#{1,6})\s+(.*)$/;
 const UL = /^\s*[-*+]\s+(.*)$/;
 const OL = /^\s*(\d+)[.)]\s+(.*)$/;
 const QUOTE = /^>\s?(.*)$/;
@@ -106,7 +112,7 @@ type Block =
   | { kind: 'quote'; text: string }
   | { kind: 'hr' };
 
-function parseBlocks(src: string): Block[] {
+function parseBlocks(src: string, starts?:number[]): Block[] {
   const lines = src.replace(/\r\n/g, '\n').split('\n');
   const blocks: Block[] = [];
   let i = 0;
@@ -119,6 +125,7 @@ function parseBlocks(src: string): Block[] {
       continue;
     }
 
+    starts?.push(i+1);
     const fence = FENCE.exec(line);
     if (fence) {
       const width = fence[1].length;
@@ -218,7 +225,7 @@ function isBlockStart(line: string): boolean {
   );
 }
 
-const INLINE = /(\*\*[^*]+\*\*|__[^_]+__|`[^`]+`|\*[^*\n]+\*|(?<!\w)_[^_\n]+_(?!\w)|\[[^\]]+\]\([^)\s]+\))/g;
+const INLINE = /(\*\*[^*]+\*\*|__[^_]+__|`[^`]+`|~~[^~\n]+~~|\*[^*\n]+\*|(?<!\w)_[^_\n]+_(?!\w)|\[[^\]]+\]\([^)\s]+\))/g;
 
 function renderInline(text: string, keyBase: string): ReactNode[] {
   const out: ReactNode[] = [];
@@ -232,6 +239,8 @@ function renderInline(text: string, keyBase: string): ReactNode[] {
 
     if (token.startsWith('**') || token.startsWith('__')) {
       out.push(<strong key={key}><Prose text={token.slice(2, -2)} /></strong>);
+    } else if (token.startsWith('~~')) {
+      out.push(<del key={key}>{token.slice(2,-2)}</del>);
     } else if (token.startsWith('`')) {
       out.push(
         <FileReference key={key} text={token.slice(1,-1)}><code className="md-code">
@@ -259,12 +268,14 @@ function renderInline(text: string, keyBase: string): ReactNode[] {
 }
 
 /** 段内换行 → <br>，其余走行内规则 */
-function renderText(text: string, keyBase: string): ReactNode[] {
+function renderText(text: string, keyBase: string, start?:number): ReactNode[] {
   const lines = text.split('\n');
   const out: ReactNode[] = [];
   lines.forEach((line, idx) => {
     if (idx > 0) out.push(<br key={`${keyBase}-br${idx}`} />);
-    out.push(...renderInline(line, `${keyBase}-l${idx}`));
+    const content = renderInline(line, `${keyBase}-l${idx}`);
+    if (start) out.push(<span key={idx} data-source-line={start+idx}>{content}</span>);
+    else out.push(...content);
   });
   return out;
 }
@@ -294,7 +305,10 @@ export function plainText(text: string) {
 export function Markdown({ text, foldCode = false, passive = false, compact, projectRoot, preview }: { text: string; foldCode?: boolean; passive?: boolean; compact?:boolean; projectRoot?:string; preview?:boolean }) {
   const [collapsed, collapse] = useState(false);
   const selection = usePreviewSelection();
-  const blocks = parseBlocks(text);
+  const {starts,blocks} = useMemo(() => {
+    const starts = preview ? [] as number[] : undefined;
+    return {starts,blocks:parseBlocks(text,starts)};
+  }, [text,preview]);
   const long = foldCode && (blocks.length > 18 || text.length > 4000);
   return (
     <ProjectRoot.Provider value={passive ? undefined : projectRoot}><Passive.Provider value={passive}>
@@ -303,16 +317,17 @@ export function Markdown({ text, foldCode = false, passive = false, compact, pro
     <div className="md" hidden={long && collapsed} onContextMenu={preview && !passive ? selection.onContextMenu : undefined}>
       {blocks.map((block, idx) => {
         const key = `b${idx}`;
+        const start = starts?.[idx];
         switch (block.kind) {
           case 'table':
-            return <div key={key} className="table-wrap">
+            return <div key={key} className="table-wrap" data-source-line={start}>
               {!passive && <CopyButton label="复制表格" text={tableText(block)} />}
               <div className="md-table">
               <table>
                 <thead><tr>{block.headers.map((cell, column) => (
                   <th key={column} scope="col" style={{ textAlign: block.align[column] }}>{renderInline(cell, `${key}-h${column}`)}</th>
                 ))}</tr></thead>
-                <tbody>{block.rows.map((row, index) => <tr key={index}>{row.map((cell, column) => (
+                <tbody>{block.rows.map((row, index) => <tr key={index} data-source-line={start && start+index+2}>{row.map((cell, column) => (
                   <td key={column} style={{ textAlign: block.align[column] }}>{renderInline(cell, `${key}-${index}-${column}`)}</td>
                 ))}</tr>)}</tbody>
               </table>
@@ -320,10 +335,11 @@ export function Markdown({ text, foldCode = false, passive = false, compact, pro
           case 'code': {
             const flow = /^flowchart(?:\.js)?(?:\s+(TD|LR|BT|RL|TB))?$/i.exec(block.lang);
             if (block.closed && (flow || block.lang.toLowerCase() === 'mermaid')) {
-              return <Diagram key={key} language={flow ? 'flowchart' : 'mermaid'} direction={flow?.[1]?.toUpperCase()} text={block.text} passive={passive} />;
+              const diagram = <Diagram key={key} language={flow ? 'flowchart' : 'mermaid'} direction={flow?.[1]?.toUpperCase()} text={block.text} passive={passive} />;
+              return start ? <div key={key} data-source-line={start}>{diagram}</div> : diagram;
             }
             const code = (
-              <div className="md-code-block" key={key}>
+              <div className="md-code-block" key={key} data-source-line={start}>
                 <div className="md-code-tools"><span>{block.lang || '代码'}</span>{!passive && <CopyButton text={block.text} label="复制代码" />}</div>
                 <pre className="code md-pre"><code>{block.text}</code></pre>
               </div>
@@ -334,9 +350,9 @@ export function Markdown({ text, foldCode = false, passive = false, compact, pro
             </details> : code;
           }
           case 'h': {
-            const Tag = (`h${Math.min(block.level + 2, 6)}`) as 'h3';
+            const Tag = (`h${preview ? block.level : Math.min(block.level + 2, 6)}`) as 'h3';
             return (
-              <Tag className="md-h" key={key}>
+              <Tag className="md-h" key={key} data-source-line={start}>
                 {renderInline(block.text, key)}
               </Tag>
             );
@@ -344,29 +360,32 @@ export function Markdown({ text, foldCode = false, passive = false, compact, pro
           case 'ul':
             return (
               <ul className="md-list" key={key}>
-                {block.items.map((item, i) => (
-                  <li key={`${key}-${i}`}>{renderInline(item, `${key}-${i}`)}</li>
-                ))}
+                {block.items.map((item, i) => {
+                  const task = /^\[([ xX])\]\s+/.exec(item);
+                  return <li key={`${key}-${i}`} data-source-line={start && start+i} style={task ? {listStyle:'none'} : undefined}>
+                    {task && <input type="checkbox" disabled checked={task[1] !== ' '} />}
+                    {renderInline(task ? item.slice(task[0].length) : item, `${key}-${i}`)}</li>;
+                })}
               </ul>
             );
           case 'ol':
             return (
               <ol className="md-list" key={key}>
                 {block.items.map((item, i) => (
-                  <li key={`${key}-${i}`}>{renderInline(item, `${key}-${i}`)}</li>
+                  <li key={`${key}-${i}`} data-source-line={start && start+i}>{renderInline(item, `${key}-${i}`)}</li>
                 ))}
               </ol>
             );
           case 'quote':
             return (
               <blockquote className="md-quote" key={key}>
-                {renderText(block.text, key)}
+                {renderText(block.text, key, start)}
               </blockquote>
             );
           case 'hr':
-            return <hr className="md-hr" key={key} />;
+            return <hr className="md-hr" key={key} data-source-line={start} />;
           default:
-            return <p key={key}>{renderText(block.text, key)}</p>;
+            return <p key={key}>{renderText(block.text, key, start)}</p>;
         }
       })}
     </div></Passive.Provider></ProjectRoot.Provider>

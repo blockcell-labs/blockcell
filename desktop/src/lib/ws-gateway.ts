@@ -9,7 +9,7 @@ export function hasGatewayTarget(): boolean {
   return isTauri() || window.__BLOCKCELL__ !== undefined || new URLSearchParams(location.search).has('gw');
 }
 
-type Target = { url: string; token: string };
+type Target = { url: string; token: string; mcpKey?: string };
 
 export type BootStage = 'init' | 'check' | 'spawn' | 'health' | 'socket' | 'prepare';
 
@@ -25,7 +25,7 @@ export async function resolveGatewayTarget(progress?: (stage: 'spawn' | 'health'
   if (native || config !== undefined) {
     if (config?.error) throw new Error(config.error);
     if (!config?.wsUrl || !/^wss?:\/\//i.test(config.wsUrl)) throw new Error('网关地址不合法');
-    return { url: new URL(config.wsUrl).href, token: config.token ?? '' };
+    return { url: new URL(config.wsUrl).href, token: config.token ?? '', ...(native && config.mcpKey ? { mcpKey: config.mcpKey } : {}) };
   }
   const params = new URLSearchParams(location.search);
   const port = params.get('gw') ?? '';
@@ -217,6 +217,7 @@ export class WsGateway implements Gateway {
   }
 
   chat(req: ChatRequest): void {
+    const knowledge = req.refs?.flatMap(ref => ref.kind === 'knowledge' ? [{kind: ref.scope, path: ref.path}] : []);
     const media = req.refs?.flatMap(ref => ref.kind === 'file' && ref.path ? [ref.path] : []);
     this.send({
       type: 'chat',
@@ -225,8 +226,11 @@ export class WsGateway implements Gateway {
       content: composeContent(req),
       ...(req.projectTicket ? { project_ticket: req.projectTicket } : {}),
       ...(req.modelSelection ? { model_selection: req.modelSelection } : {}),
+      ...(req.disabledMcpServers?.length ? { disabled_mcp_servers: req.disabledMcpServers } : {}),
       ...(req.team ? { team: req.team } : {}),
       ...(media?.length ? { media } : {}),
+      ...(knowledge?.length ? { knowledge } : {}),
+      ...(knowledge?.length || /知识库|knowledge base/i.test(req.content) ? { knowledge_save: true } : {}),
     });
   }
 
@@ -272,7 +276,7 @@ export class WsGateway implements Gateway {
 /** 把上下文引用拼进消息正文：网关侧只看到文本，引用不产生额外协议。 */
 function composeContent(req: ChatRequest): string {
   if (!req.refs?.length) return req.content;
-  const refs = req.refs.filter(ref => ref.kind !== 'file').map(ref => `@${ref.kind}:${ref.name}`).join(' ');
+  const refs = req.refs.filter(ref => ref.kind !== 'file' && ref.kind !== 'knowledge').map(ref => `@${ref.kind}:${ref.name}`).join(' ');
   return refs ? `${req.content}\n\n[引用] ${refs}` : req.content;
 }
 
@@ -301,10 +305,26 @@ function decodeEvent(data: Record<string, unknown>): GatewayEvent | null {
         approved: Array.isArray(data.approved) ? data.approved.filter(item => typeof item === 'string') : [] };
     case 'token':
       return { type: 'token', chatId, delta: str(data.delta) ?? str(data.content) ?? str(data.text) ?? '' };
+    case 'knowledge_draft': {
+      const draft = data.draft as Record<string, unknown> | null;
+      if (!str(data.agent_id)?.trim() || typeof draft?.path !== 'string' || typeof draft.text !== 'string' ||
+          !/\.md$/i.test(draft.path) || !draft.text.trim() || draft.revision !== undefined) return null;
+      return {type, chatId, draft:{path:draft.path, text:draft.text}};
+    }
+    case 'knowledge_sources':
+      if (!str(data.agent_id)?.trim() || !Array.isArray(data.sources)) return null;
+      return { type, chatId, sources: data.sources.slice(0, 8).flatMap(item => {
+        const path = str(item?.path);
+        if (!path || !/\.md$/i.test(path) || path.split('/').some(part => !part || part.startsWith('.'))) return [];
+        return [{path, line: Number.isSafeInteger(item.line) && item.line > 0 ? item.line : 1, title: str(item.title)}];
+      }) };
     case 'work_summary':
       if (!str(data.agent_id)?.trim() || typeof data.summary !== 'string' || data.summary.length > 4096) return null;
       return { type, chatId, summary: redact(data.summary.replace(/[\x00-\x09\x0b-\x1f\u202a-\u202e\u2066-\u2069]/g, '')).trim() };
     case 'message_done':
+      if (data.background_delivery === true && data.delivery_kind === 'cron' && data.cron_kind === 'reminder') {
+        return { type: 'cron_inbox_changed' };
+      }
       if (data.background_delivery === true) return null;
       return { type: 'message_done', chatId, meta: str(data.meta), content: str(data.content) };
     case 'error':

@@ -4,7 +4,12 @@ import { ArtifactLinks, Markdown, plainText } from './markdown';
 import { IconButton, useCopy } from './CopyButton';
 import { ActionMenu } from './page-actions';
 import { MessageComposer } from './composer';
-import { store } from '../lib/store';
+import { store, useApp } from '../lib/store';
+import { isTauri } from '../lib/tauri';
+import { workRow } from '../lib/work-log';
+import { colors, memberHint, teamConfig, teamMentions } from '../lib/team';
+import { saveToLibrary } from '../lib/knowledge';
+import { KnowledgeDraftCard } from './knowledge-draft';
 import { collectArtifacts } from '../lib/artifacts';
 import type { ChatMessage, ToolCall } from '../lib/types';
 import { WorkActivity } from './work-activity';
@@ -12,6 +17,21 @@ import { ApprovalCard } from './approval-card';
 import { TeamActivity } from './team-activity';
 import { Delivery, TeamDelivery } from './delivery';
 import { ReviewFiles } from '../features/project/review/Review';
+
+function MentionText({msg}: {msg: ChatMessage}) {
+  const {config} = useApp();
+  const hits = teamMentions(msg.text, teamConfig(config).members);
+  const parts = [];
+  let position = 0;
+  for (const {from,to,role} of hits) {
+    if (msg.teamIds && !msg.teamIds.includes(role.id)) continue;
+    parts.push(msg.text.slice(position,from), <span key={from} className="team-chip" title={memberHint(role)} style={{color:colors[role.color]}}>
+      <Icon name={role.icon} />{msg.text.slice(from,to)}</span>);
+    position = to;
+  }
+  return <>{parts}{msg.text.slice(position)}</>;
+}
+
 function Recover({ messageId, tools }: { messageId: string; tools: ToolCall[] }) {
   const failed = tools.find((t) => t.status === 'fail');
   if (!failed) return (
@@ -60,11 +80,12 @@ function MessageActions({ msg, latest }: { msg: ChatMessage; latest?: boolean })
     {user && composer && <IconButton icon="i-edit" label="编辑并重新发送" onClick={() => composer.current?.append(msg.text)} />}
     {!user && composer && <IconButton icon="i-quote" label="引用回复" onClick={() => composer.current?.quote(msg.text)} />}
     {!user && latest && composer && !store.historyOnly && !msg.failed && !msg.stopped && !msg.incomplete && <IconButton icon="i-play" label="继续执行" onClick={() => store.continueReply(msg.id)} />}
-    {!user && composer && !msg.failed && !msg.stopped && !msg.incomplete && <IconButton icon="i-refresh" label="重新生成" onClick={() => void store.regenerate(msg.id)} />}
+    {!user && composer && !msg.failed && !msg.stopped && !msg.incomplete && <IconButton icon="i-refresh" label="重新生成" onClick={() => void store.regenerate(msg)} />}
     {!user && <ActionMenu label="更多消息操作">
       <button role="menuitem" onClick={() => void copy(plainText(msg.text))}>复制为纯文本</button>
       <button role="menuitem" onClick={() => void copy(msg.text)}>复制 Markdown</button>
       <button role="menuitem" onClick={() => exportReply(msg)}>导出 Markdown 文件</button>
+      <button role="menuitem" onClick={() => saveToLibrary({agent:store.getSnapshot().agentId, name:'对话摘录.md', text:msg.text})}>保存到知识库</button>
       {hasRun && <button role="menuitem" onClick={() => {
         store.output.runTarget = msg.id; store.setInspTab('run');
       }}>查看本轮运行详情</button>}
@@ -78,7 +99,8 @@ export const MessageRow = memo(function MessageRow({ msg, compact, latest, proje
     return (
       <div className="msg user" data-question={msg.id}>
         <div className="msg-body">
-          <p>{msg.text}</p>
+          <p>{msg.text.includes('@') ? <MentionText msg={msg} /> : msg.text}</p>
+          {msg.refs?.filter(ref => ref.kind === 'knowledge').map(ref => <span className="ctx-chip" key={ref.id}><Icon name="i-book" />{ref.name}</span>)}
           {msg.refs?.filter(ref => ref.kind === 'file' && ref.path).map(ref => (
             <button className="ctx-chip" key={ref.id} title={ref.path} onClick={() => store.previewAttachment(ref.path!)}><Icon name="i-clip" /><span>{ref.name}</span></button>
           ))}
@@ -93,7 +115,8 @@ export const MessageRow = memo(function MessageRow({ msg, compact, latest, proje
   const root = projectRoot && (msg.projectTurn === projectRoot || files.some(file => file.project)) ? projectRoot : undefined;
   const waiting = msg.approval && !msg.approval.resolution;
   const delegated = msg.tools?.some(tool => tool.taskId);
-  if (!msg.reviewTurn && !msg.text.trim() && !msg.streaming && !msg.failed && !msg.stopped && !msg.incomplete && !waiting && !files.length && !delegated && !changed) return null;
+  const mcpCalls = !msg.streaming ? msg.tools?.filter(tool => tool.name.includes('__')) : undefined;
+  if (!mcpCalls?.length && !msg.reviewTurn && !msg.text.trim() && !msg.streaming && !msg.failed && !msg.stopped && !msg.incomplete && !waiting && !files.length && !delegated && !changed && !msg.knowledgeDrafts?.length) return null;
   const active = msg.tools?.find(tool => tool.status === 'run');
   const working = msg.streaming && !waiting;
   const typing = working && !!msg.text.trim() && !active && !msg.activities?.length && !msg.drafts?.length;
@@ -117,6 +140,18 @@ export const MessageRow = memo(function MessageRow({ msg, compact, latest, proje
         {msg.text.trim() ? <ArtifactLinks.Provider value={files.map(file => file.path)}>
           <Markdown text={msg.text} projectRoot={root} foldCode={!msg.streaming} compact={compact} />
         </ArtifactLinks.Provider> : null}
+        {msg.knowledgeDrafts?.map(draft => <KnowledgeDraftCard key={draft.path} draft={draft} />)}
+        {!!mcpCalls?.length && <details className="mcp-activity" open={mcpCalls.some(tool => ['fail','rejected'].includes(tool.status))}>
+          <summary>MCP 调用 · {mcpCalls.length} 次</summary>
+          {mcpCalls.map(tool => <div key={tool.id}>{tool.name.replace('__', ' · ')} · {tool.status === 'ok' ? '完成' : workRow(tool).detail} {tool.duration}
+            {isTauri() && ['fail','rejected'].includes(tool.status) && <button onClick={() => store.openMcp(tool.name.split('__')[0])}>检查连接与授权 →</button>}
+          </div>)}
+        </details>}
+        {!!msg.knowledgeSources?.length && <div className="kb-sources">{msg.streaming ? '已检索' : '参考资料'}
+          {msg.knowledgeSources.map(source => <button key={`${source.path}:${source.line}`} onClick={() => {
+            store.setFilter('knowledge', JSON.stringify(source)); store.setView('knowledge');
+          }}><Icon name="i-book" />{source.path}{source.title && ` · ${source.title}`}</button>)}
+        </div>}
         {msg.approval && (waiting || msg.streaming) && <ApprovalCard key={msg.approval.requestId} approval={msg.approval} />}
         {!msg.streaming && !waiting && !msg.failed && !msg.stopped && !msg.incomplete && (!msg.projectTurn || root) &&
           (delegated ? <TeamDelivery msg={msg} files={files} root={root ?? (!msg.projectTurn ? projectRoot : undefined)} /> :

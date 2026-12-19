@@ -27,6 +27,7 @@ fn github_template(name: String, disabled: bool, no_auto_start: bool) -> McpFile
         "${env:GITHUB_PERSONAL_ACCESS_TOKEN}".to_string(),
     );
     McpFileServerConfig {
+        endpoint: Default::default(),
         name,
         command: "npx".to_string(),
         args: vec![
@@ -50,6 +51,7 @@ fn sqlite_template(
 ) -> McpFileServerConfig {
     let db_path = db_path.unwrap_or_else(|| "/tmp/blockcell.db".to_string());
     McpFileServerConfig {
+        endpoint: Default::default(),
         name,
         command: "uvx".to_string(),
         args: vec![
@@ -83,6 +85,7 @@ fn filesystem_template(
     ];
     args.extend(roots);
     McpFileServerConfig {
+        endpoint: Default::default(),
         name,
         command: "npx".to_string(),
         args,
@@ -103,6 +106,7 @@ fn postgres_template(
 ) -> McpFileServerConfig {
     let dsn = dsn.unwrap_or_else(|| "postgresql://user:password@localhost:5432/app".to_string());
     McpFileServerConfig {
+        endpoint: Default::default(),
         name,
         command: "npx".to_string(),
         args: vec![
@@ -121,6 +125,7 @@ fn postgres_template(
 
 fn puppeteer_template(name: String, disabled: bool, no_auto_start: bool) -> McpFileServerConfig {
     McpFileServerConfig {
+        endpoint: Default::default(),
         name,
         command: "npx".to_string(),
         args: vec![
@@ -181,11 +186,7 @@ fn load_root_or_default(paths: &Paths) -> anyhow::Result<McpRootConfig> {
 }
 
 fn save_server_file(path: &Path, cfg: &McpFileServerConfig) -> anyhow::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let content = serde_json::to_string_pretty(cfg)?;
-    std::fs::write(path, content)?;
+    blockcell_core::file_store::atomic_write(path, &serde_json::to_vec_pretty(cfg)?)?;
     Ok(())
 }
 
@@ -229,7 +230,7 @@ pub async fn list() -> anyhow::Result<()> {
                 "disabled"
             },
             server.auto_start,
-            server.command,
+            server.endpoint.url.as_deref().unwrap_or(&server.command),
             source
         );
     }
@@ -253,7 +254,12 @@ pub async fn show(name: &str) -> anyhow::Result<()> {
     }
     println!();
     let mut redacted = server.clone();
-    for value in redacted.env.values_mut().chain(redacted.args.iter_mut()) {
+    for value in redacted
+        .env
+        .values_mut()
+        .chain(redacted.args.iter_mut())
+        .chain(redacted.endpoint.headers.values_mut())
+    {
         *value = "[redacted]".into();
     }
     println!("{}", serde_json::to_string_pretty(&redacted)?);
@@ -285,6 +291,7 @@ pub async fn add(
         let name = name.ok_or_else(|| anyhow!("--name is required with --raw"))?;
         let command = command.ok_or_else(|| anyhow!("--command is required with --raw"))?;
         McpFileServerConfig {
+            endpoint: Default::default(),
             name,
             command,
             args,

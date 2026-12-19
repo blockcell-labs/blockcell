@@ -1,4 +1,5 @@
 //! Legacy Layer 5 persistence and idempotent consolidation.
+use crate::memory_file_store::{MEMORY_CHAR_LIMIT, USER_CHAR_LIMIT};
 use blockcell_core::{Paths, Result};
 pub use blockcell_runtime_api::file_memory::{
     get_memory_file_path, Layer5ConsolidationResult, MemoryType,
@@ -32,14 +33,17 @@ pub fn consolidate_legacy_layer5_with_index(
 ) -> Result<Layer5ConsolidationResult> {
     index.rebuild_from_files(paths)?;
     let mut store = crate::memory_file_store::MemoryFileStore::open(paths)?;
-    store.set_knowledge_index(index, "USER.md", "memory/MEMORY.md");
+    store.set_knowledge_index(index.clone(), "USER.md", "memory/MEMORY.md");
 
-    let mut canonical_text = format!(
-        "{}\n{}",
-        read_optional_text(&paths.user_md())?,
-        read_optional_text(&paths.memory_md())?
-    );
     let mut seen = HashSet::new();
+    for (file, path, scope) in [
+        ("USER.md", paths.user_md(), "user"),
+        ("memory/MEMORY.md", paths.memory_md(), "workspace"),
+    ] {
+        for entry in index.parse_entries(file, &read_optional_text(&path)?, scope) {
+            seen.insert(entry.content_hash);
+        }
+    }
     let mut result = Layer5ConsolidationResult::default();
 
     for memory_type in MemoryType::all() {
@@ -61,12 +65,29 @@ pub fn consolidate_legacy_layer5_with_index(
         );
 
         let mut section_entries = Vec::new();
+        let is_user = memory_type == MemoryType::User;
+        let (target, limit) = if is_user {
+            (paths.user_md(), USER_CHAR_LIMIT)
+        } else {
+            (paths.memory_md(), MEMORY_CHAR_LIMIT)
+        };
+        let existing = read_optional_text(&target)?;
+        let automatic_limit = limit * 9 / 10;
+        let mut available =
+            automatic_limit.saturating_sub(crate::memory_file_store::logical_size(&existing));
+        let mut raw_available = (automatic_limit * crate::memory_file_store::RAW_LIMIT_FACTOR)
+            .saturating_sub(existing.chars().count());
+        let mut deferred = 0;
+        let mut forgotten = 0;
+        let before = result.migrated;
         for chunk in chunks {
             let normalized = normalize_content(&chunk);
-            if normalized.is_empty()
-                || !seen.insert(normalized.clone())
-                || normalize_content(&canonical_text).contains(&normalized)
-            {
+            let key = crate::knowledge_index::knowledge_dedup_key(&normalized);
+            if normalized.is_empty() || seen.contains(&key) {
+                continue;
+            }
+            if index.is_forgotten_content(&normalized)? {
+                forgotten += 1;
                 continue;
             }
             let hash = blockcell_core::stable_hash_session_key(&normalized);
@@ -80,9 +101,24 @@ pub fn consolidate_legacy_layer5_with_index(
                 "- [id:layer5-{hash}] [scope:{scope}] [source:inferred] [updated:{updated}] {chunk} <!-- migrated-from:memory/{} -->",
                 memory_type.filename()
             );
-            if memory_type == MemoryType::User {
+            let overhead = if is_user {
+                2
+            } else if section_entries.is_empty() {
+                7 + category_heading(memory_type).chars().count()
+            } else {
+                1
+            };
+            let required = crate::memory_file_store::logical_size(&entry) + overhead;
+            let raw_required = entry.chars().count() + overhead;
+            if required > available || raw_required > raw_available {
+                deferred += 1;
+                continue;
+            }
+            available -= required;
+            raw_available -= raw_required;
+            seen.insert(key);
+            if is_user {
                 store.add(crate::memory_file_store::MemoryFileTarget::User, &entry)?;
-                canonical_text.push_str(&format!("\n{entry}\n"));
             } else {
                 section_entries.push(entry);
             }
@@ -95,15 +131,32 @@ pub fn consolidate_legacy_layer5_with_index(
                 section_entries.join("\n")
             );
             store.add(crate::memory_file_store::MemoryFileTarget::Memory, &block)?;
-            canonical_text.push_str(&format!("\n{block}\n"));
         }
-        blockcell_core::file_store::atomic_write(&legacy_path, memory_type.template().as_bytes())?;
+        if deferred > 0 {
+            tracing::warn!(
+                deferred,
+                category = memory_type.name(),
+                "Canonical memory full; retaining extraction file for retry"
+            );
+            continue;
+        }
+        if forgotten > 0 && result.migrated == before {
+            return Err(blockcell_core::Error::Validation(
+                "Extracted memory was explicitly forgotten".into(),
+            ));
+        }
+        if std::fs::read_to_string(&legacy_path)? == content {
+            blockcell_core::file_store::atomic_write(
+                &legacy_path,
+                memory_type.template().as_bytes(),
+            )?;
+        }
     }
 
     Ok(result)
 }
 
-fn read_optional_text(path: &Path) -> Result<String> {
+pub(crate) fn read_optional_text(path: &Path) -> Result<String> {
     match std::fs::read_to_string(path) {
         Ok(content) => Ok(content),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
@@ -147,7 +200,15 @@ fn legacy_content_chunks(memory_type: MemoryType, content: &str) -> Vec<String> 
                 .trim()
                 .to_string()
         })
-        .filter(|line| !line.is_empty())
+        .filter(|line| {
+            !line.is_empty()
+                && !line.starts_with("Ghost routine.")
+                && !line.starts_with("memory_maintenance(")
+                && !line.starts_with("[id:")
+                && !line.starts_with("[source:")
+                && !line.starts_with("[scope:")
+                && !(line.starts_with('{') && line.contains("\"gardened\""))
+        })
         .collect()
 }
 

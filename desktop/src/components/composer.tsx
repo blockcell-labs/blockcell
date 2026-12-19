@@ -1,5 +1,7 @@
 import { Dropdown } from './Dropdown';
-import { colors, teamConfig } from '../lib/team';
+import { ChatTools, useChatTools } from './chat-tools';
+import { ComposerEditor, type ComposerInput } from './composer-editor';
+import { colors, composerToken, memberHint, teamConfig, teamMentions, type Member } from '../lib/team';
 import { Fragment } from 'react';
 import { createContext, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type Ref, type RefObject } from 'react';
 import { Icon, type IconName } from './icons';
@@ -7,12 +9,15 @@ import { store, useApp } from '../lib/store';
 import { MENTIONS, SLASH_COMMANDS, type MentionItem } from '../lib/fixtures';
 import type { ContextRef, ModelSelection } from '../lib/types';
 import { API } from '../lib/api';
+import { library, reference, type Entry } from '../lib/knowledge';
 import { isTauri } from '../lib/tauri';
 import { ProjectMenu, ProjectBar } from '../features/project/controls';
 import { useProjectSearch } from '../features/project/search';
 import { checkAttachments, uploadWorkspaceFile } from '../lib/attachments';
 
+const NO_ROLES: Member[] = [];
 const KIND_ICON: Record<ContextRef['kind'], IconName> = {
+  knowledge: 'i-book',
   file: 'i-file',
   folder: 'i-folder',
   skill: 'i-skill',
@@ -90,6 +95,8 @@ export function Composer({ ref }: { ref: Ref<ComposerHandle> }) {
   const choice = store.teamChoice;
   const saved = store.drafts.get(draftKey);
   const [value, setValue] = useState(saved?.value ?? '');
+  const mentioned = useMemo(() => [...new Set(teamMentions(value, roles).map(hit => hit.role.id))], [value,roles]);
+  const selected = new Set(choice === 'solo' ? [] : choice === 'auto' ? mentioned : [...mentioned,choice]);
   const [quotes, setQuotes] = useState<string[]>(saved?.quotes ?? []);
   const [chips, setChips] = useState<ContextRef[]>(saved?.chips ?? []);
   const [planOnly, setPlanOnly] = useState(saved?.planOnly ?? false);
@@ -98,10 +105,11 @@ export function Composer({ ref }: { ref: Ref<ComposerHandle> }) {
     else store.drafts.delete(draftKey);
   }, [draftKey, value, chips, planOnly, quotes]);
   const [drag, setDrag] = useState(false);
-  const [menu, setMenu] = useState<{ kind: '/' | '@'; query: string; index: number; tokenStart: number } | null>(
+  const [menu, setMenu] = useState<{ kind: '/' | '@'; query: string; index: number; tokenStart: number; replaceTo?: number } | null>(
     null,
   );
-  const areaRef = useRef<HTMLTextAreaElement>(null);
+  const areaRef = useRef<ComposerInput>(null);
+  const chatTools = useChatTools(menu?.kind === '@' && menu.replaceTo === undefined);
   const fileInput = useRef<HTMLInputElement>(null);
   const transfer = useRef<AbortController | null>(null);
   const [uploading, setUploading] = useState(false);
@@ -131,10 +139,30 @@ export function Composer({ ref }: { ref: Ref<ComposerHandle> }) {
   }
   useLayoutEffect(() => () => transfer.current?.abort(), []);
   const dragDepth = useRef(0);
+  const [documents, setDocuments] = useState<Entry[]>([]);
+  const browsing = app.live && menu?.kind === '@' && /^知识库(?:\/|$)/.test(menu.query);
+  useEffect(() => {
+    if (!browsing) return;
+    const request = new AbortController();
+    setDocuments([]);
+    library<{entries: Entry[]}>(app.agentId, 'list', {}, request.signal).then(result => {
+      if (!request.signal.aborted) setDocuments(result.entries);
+    }).catch(error => { if (!request.signal.aborted) store.toast(String(error)); });
+    return () => request.abort();
+  }, [browsing, app.agentId]);
 
   const items: MenuItem[] = useMemo(() => {
     if (!menu) return [];
     const q = menu.query.toLowerCase();
+    if (browsing) {
+      const filter = q.replace(/^知识库\/?/, '');
+      const results = documents.filter(entry => entry.path.toLowerCase().includes(filter)).slice(0, 60).map<MenuItem>(entry => ({
+        id: `knowledge:${entry.path}`, group: '知识库', icon: entry.folder ? 'i-folder' : 'i-doc', name: entry.path,
+        desc: entry.folder ? '包含子目录' : 'Markdown 文档', ref: reference(entry),
+      }));
+      if (!filter && documents.length) results.push({id:'kb-all', group:'知识库', icon:'i-book', name:'整个知识库', desc:'仅本轮检索全部文档', ref:reference()});
+      return results;
+    }
     if (menu.kind === '/') {
       return SLASH_COMMANDS.filter((c) => !q || c.name.includes(q) || c.desc.includes(q)).map((c) => ({
         id: c.cmd,
@@ -178,10 +206,17 @@ export function Composer({ ref }: { ref: Ref<ComposerHandle> }) {
       desc: `项目${hit.folder ? '目录' : '文件'} · 仅引用路径`,
       insert: `项目${hit.folder ? '目录' : '文件'} ${JSON.stringify(hit.path)} `,
     }));
-    const members = choice === 'solo' ? [] : roles.filter(role => !q || `${role.name} ${role.id}`.toLowerCase().includes(q))
-      .map<MenuItem>(role => ({id:`team-${role.id}`, group:'协作智能体', icon:role.icon, color:colors[role.color], name:role.name, desc:`智能体 · ${role.description}`,
+    const members = roles.filter(role => !q || `${role.name} ${role.id}`.toLowerCase().includes(q))
+      .sort((left,right) => Number([right.name.toLowerCase(),right.id].includes(q)) - Number([left.name.toLowerCase(),left.id].includes(q)))
+      .map<MenuItem>(role => ({id:`team-${role.id}`, group:'协作智能体', icon:role.icon, color:colors[role.color], name:role.name, desc:memberHint(role),
         ref:{kind:'agent', id:`team-${role.id}`, name:role.name, icon:role.icon}}));
-    return [...members, ...local, ...mentions
+    if (menu.replaceTo !== undefined) return members;
+    const picker: MenuItem[] = app.live && '知识库'.startsWith(q) ? [{id:'kb-picker', group:'知识库', icon:'i-book', name:'知识库', desc:'选择文档、文件夹或整个知识库 ›', insert:'@知识库/'}] : [];
+    const services = chatTools.services.filter(service => service.enabled &&
+      [service.name, 'mcp', ...service.tools].some(name => name.toLowerCase().includes(q)))
+      .map<MenuItem>(({name, tools}) => ({id:`mcp:${name}`, group:'MCP 服务', icon:'i-zap', name,
+        desc:`优先使用 · ${tools.length} 个工具`, insert:`请优先使用 MCP 服务「${name}」： `}));
+    return [...members, ...local, ...picker, ...services, ...mentions
       .filter((m) => !q || m.name.toLowerCase().includes(q))
       .map((m) => ({
         id: m.id,
@@ -191,7 +226,7 @@ export function Composer({ ref }: { ref: Ref<ComposerHandle> }) {
         desc: m.desc,
         ref: { id: m.id, name: m.name, kind: m.kind, icon: m.icon, path: m.path, bytes: m.bytes },
       }))];
-  }, [menu, app.live, app.files, app.skills, matches, roles, choice]);
+  }, [menu, app.live, app.files, app.skills, matches, roles, browsing, documents, chatTools.services]);
 
   // 真实模式下 @ 菜单需要工作区文件清单，进过一次文件页就有了；没有就顺手拉一次
   useEffect(() => {
@@ -199,30 +234,6 @@ export function Composer({ ref }: { ref: Ref<ComposerHandle> }) {
     if (app.loads.files.at === null) store.refresh('files');
     if (app.loads.skills.at === null) store.refresh('skills');
   }, [menu?.kind, app.live, app.loads.files.at, app.loads.skills.at]);
-
-  // textarea 随内容长高，最多 140px
-  useLayoutEffect(() => {
-    const el = areaRef.current;
-    if (!el) return;
-    el.style.height = 'auto';
-    el.style.height = `${Math.min(140, el.scrollHeight)}px`;
-  }, [value, app.chatSize, app.inspector]);
-
-  const detectMenu = useCallback((text: string, caret: number) => {
-    const before = text.slice(0, caret);
-    const match = /(^|\s)([/@])([^\s]*)$/.exec(before);
-    if (!match) {
-      setMenu(null);
-      return;
-    }
-    const kind = match[2] as '/' | '@';
-    setMenu({
-      kind,
-      query: match[3],
-      index: 0,
-      tokenStart: before.length - match[3].length - 1,
-    });
-  }, []);
 
   // 深链：?menu=/ 或 ?menu=@ 直接展开内联菜单，便于演示与截图验收
   useEffect(() => {
@@ -234,10 +245,9 @@ export function Composer({ ref }: { ref: Ref<ComposerHandle> }) {
 
   function applyItem(item: MenuItem) {
     if (!menu) return;
-    const caret = areaRef.current?.selectionStart ?? value.length;
-    const before = value.slice(0, menu.tokenStart);
-    const after = value.slice(caret);
-    const insert = item.insert ?? '';
+    const caret = menu.replaceTo ?? areaRef.current?.selectionStart ?? value.length;
+    const member = item.ref?.kind === 'agent' && roles.find(role => `team-${role.id}` === item.id);
+    let insert = item.insert ?? '';
     if (item.action === 'clear') {
       store.drafts.delete(draftKey);
       // 真的开一个新会话，而不是往正文里插一段文字
@@ -249,18 +259,23 @@ export function Composer({ ref }: { ref: Ref<ComposerHandle> }) {
       store.toast('已开新会话，上一轮留在左侧列表里');
       return;
     }
-    if (menu.kind === '@' && item.ref) {
-      setChips((prev) => (prev.some((c) => c.id === item.ref!.id) ? prev : [...prev, item.ref!]));
-      setValue(`${before}${after}`);
-    } else {
-      setValue(`${before}${insert}${after}`);
+    if (member) {
+      if (choice === 'solo') {
+        store.setTeamChoice('auto');
+        store.toast('已切换到智能协作');
+      }
+      const separate = menu.tokenStart === caret && /[a-z0-9._%+-]$/i.test(value.slice(0,caret));
+      insert = `${separate ? ' ' : ''}@${member.name}${menu.replaceTo !== undefined || /^\s/.test(value.slice(caret)) ? '' : ' '}`;
+    } else if (menu.kind === '@' && item.ref) {
+      const ref = item.ref;
+      const kept = chips.filter(chip => ref.kind !== 'knowledge' || chip.kind !== 'knowledge' || (ref.scope !== 'all' && chip.scope !== 'all'));
+      if (!kept.some(chip => chip.id === ref.id)) {
+        if (ref.kind === 'knowledge' && kept.filter(chip => chip.kind === 'knowledge').length >= 8) return store.toast('每轮最多引用 8 项知识库资料');
+        setChips([...kept, ref]);
+      }
     }
-    setMenu(null);
-    requestAnimationFrame(() => {
-      const position = before.length + insert.length;
-      areaRef.current?.focus();
-      areaRef.current?.setSelectionRange(position, position);
-    });
+    areaRef.current?.replace(menu.tokenStart, caret, insert);
+    setMenu(item.id === 'kb-picker' ? {...menu, query:'知识库/', index:0} : null);
   }
 
   async function submit() {
@@ -268,13 +283,8 @@ export function Composer({ ref }: { ref: Ref<ComposerHandle> }) {
     const snippets = project?.snippets.slice() ?? [];
     const prompt = [value.trim(), ...snippets.map(item => item.content)].filter(Boolean).join('\n\n') || (chips.some(chip => chip.kind === 'file') ? '请查看附件。' : '');
     if (!prompt) return;
-    const members = chips.filter(chip => chip.kind === 'agent' && chip.id.startsWith('team-'));
-    if (members.length && choice === 'solo') return store.toast('单智能体模式不分工，请切换协作模式或移除角色');
-    if (members.some(chip => !roles.some(role => `team-${role.id}` === chip.id && role.name === chip.name))) {
-      return store.toast('协作角色已更名或停用，请移除后重新选择');
-    }
-    const text = [...quotes.map(quote => quote.replace(/^/gm, '> ')), [...members.map(chip => `@${chip.name}`), prompt].join(' ')].join('\n\n');
-    const refs = chips.filter(chip => !members.includes(chip));
+    const text = [...quotes.map(quote => quote.replace(/^/gm, '> ')), prompt].join('\n\n');
+    const refs = [...chips];
     if (project?.info.trusted && refs.some(chip => chip.kind === 'file')) return store.toast('项目执行不使用默认工作区附件，请从项目编辑器引用代码');
     if (refs.some(chip => chip.localFile)) {
       if (app.conn !== 'ready') return store.toast('请在网关连接后发送附件');
@@ -303,7 +313,7 @@ export function Composer({ ref }: { ref: Ref<ComposerHandle> }) {
         if (!controller.signal.aborted) setUploading(false);
       }
     }
-    if (!store.send(planOnly ? `先给计划，不要执行：${text}` : text, refs)) return;
+    if (!store.send(planOnly ? `先给计划，不要执行：${text}` : text, refs, undefined, mentioned)) return;
     if (project && snippets.length) { project.snippets = project.snippets.filter(item => !snippets.includes(item)); project.update(); }
     store.drafts.delete(draftKey);
     setValue('');
@@ -312,8 +322,8 @@ export function Composer({ ref }: { ref: Ref<ComposerHandle> }) {
     setMenu(null);
   }
 
-  function onKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
-    if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
+  function onKeyDown(e: KeyboardEvent) {
+    if (e.isComposing || e.keyCode === 229) return;
     if (menu && e.key === 'Escape') {
       e.preventDefault();
       setMenu(null);
@@ -326,11 +336,15 @@ export function Composer({ ref }: { ref: Ref<ComposerHandle> }) {
         setMenu({ ...menu, index: next });
         return;
       }
-      if ((e.key === 'Enter' && !e.shiftKey) || e.key === 'Tab') {
+      if ((e.key === 'Enter' && !e.shiftKey && !e.metaKey && !e.ctrlKey) || e.key === 'Tab') {
         e.preventDefault();
         applyItem(items[menu.index] ?? items[0]);
         return;
       }
+    }
+    if (browsing && !items.length && e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      return;
     }
     if (e.key === 'Enter' && !e.shiftKey && !e.altKey && (e.metaKey || e.ctrlKey || app.enterSends)) {
       e.preventDefault();
@@ -384,10 +398,10 @@ export function Composer({ ref }: { ref: Ref<ComposerHandle> }) {
         松开添加附件，发送时上传到当前智能体工作区
       </div>
 
-      {menu && (
-        <div className="cmenu show">
+      {menu && (items.length > 0 || !menu.query || browsing || menu.kind === '/') && (
+        <div className="cmenu show" onMouseDown={event => event.preventDefault()}>
           <div className="cmenu-head">
-            {menu.kind === '/' ? '指令模板 · ↑↓ 选择 · ⏎ 插入' : '引用上下文 · 文件 / 技能 / 智能体'}
+            {menu.replaceTo !== undefined ? '替换智能体' : menu.kind === '/' ? '指令模板 · ↑↓ 选择 · ⏎ 插入' : '引用上下文 · 文件 / 知识库 / 技能 / 智能体'}
           </div>
           <div className="cmenu-list">
             {items.length === 0 && <div className="p-empty">没有匹配项</div>}
@@ -397,12 +411,13 @@ export function Composer({ ref }: { ref: Ref<ComposerHandle> }) {
               <button
                 ref={node => { if (node && menu.index === i) node.scrollIntoView({block:'nearest'}); }}
                 className={`cm-item${i === menu.index ? ' sel' : ''}`}
-                onMouseEnter={() => setMenu({ ...menu, index: i })}
+                onMouseEnter={() => i !== menu.index && setMenu({ ...menu, index: i })}
                 onClick={() => applyItem(item)}
               >
                 <Icon name={item.icon} style={{color:item.color}} />
                 <span className="cm-name">{item.name}</span>
-                <span className="cm-desc">{item.desc}</span>
+                {item.ref?.kind === 'agent' && selected.has(item.id.slice(5)) && <span aria-label="已选择">✓</span>}
+                <span className="cm-desc" title={item.desc}>{item.desc}</span>
               </button>
               </Fragment>
             ))}
@@ -424,12 +439,11 @@ export function Composer({ ref }: { ref: Ref<ComposerHandle> }) {
           <button type="button" className="icon-btn" disabled={uploading} aria-label="移除引用" onClick={() => setQuotes(previous => previous.filter(item => item !== quote))}><Icon name="i-x" /></button>
         </div>)}
         <div className={`ctx-chips${chips.length ? ' has' : ''}`}>
+          {chips.some(chip => chip.kind === 'knowledge') && <small>仅本轮 · 相关片段将发送至所选模型</small>}
           {chips.map((chip) => {
-            const role = chip.kind === 'agent' && roles.find(item => `team-${item.id}` === chip.id);
-            return <span className={`ctx-chip${role ? ' team-chip' : ''}`} key={chip.id} style={role ? {color:colors[role.color]} : undefined}
-              title={role ? `${role.description} · ${role.model ? `${role.provider} / ${role.model}` : '跟随会话模型'}` : chip.path ?? chip.name}>
-              <Icon name={role ? role.icon : KIND_ICON[chip.kind]} />
-              <span>{role && '@'}{chip.name}</span>
+            return <span className="ctx-chip" key={chip.id} title={chip.path ?? chip.name}>
+              <Icon name={KIND_ICON[chip.kind]} />
+              <span>{chip.name}</span>
               {chip.localFile && <small>{uploading ? '上传中' : '发送时上传'}</small>}
               <button type="button" disabled={uploading} aria-label={`移除 ${chip.name}`} onClick={() => setChips((prev) => prev.filter((c) => c.id !== chip.id))}>
                 <Icon name="i-x" />
@@ -438,29 +452,15 @@ export function Composer({ ref }: { ref: Ref<ComposerHandle> }) {
           })}
         </div>
 
-        <textarea
-          ref={areaRef}
-          readOnly={uploading}
-          onPaste={event => {
-            if (!event.clipboardData.files.length) return;
-            event.preventDefault();
-            addFiles(event.clipboardData.files);
+        <ComposerEditor ref={areaRef} readOnly={uploading} value={value} roles={choice === 'solo' ? NO_ROLES : roles}
+          files={addFiles} keyDown={onKeyDown} closeMenu={() => setMenu(null)}
+          replaceMember={(tokenStart,replaceTo) => setMenu({kind:'@',query:'',index:0,tokenStart,replaceTo})}
+          change={(text,caret) => {
+            setValue(text);
+            const token = caret === null ? null : composerToken(text.slice(0,caret), roles);
+            setMenu(token ? {...token,index:0} : null);
           }}
-          value={value}
-          rows={2}
-          aria-label="消息输入框"
           placeholder={`描述任务，或拖入文件…（/ 指令，@ 引用，${sendKey}发送${app.enterSends ? '，Shift+回车换行' : ''}）`}
-          onChange={(e) => {
-            setValue(e.target.value);
-            detectMenu(e.target.value, e.target.selectionStart ?? 0);
-          }}
-          onKeyDown={onKeyDown}
-          onKeyUp={(e) => {
-            if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) {
-              detectMenu(value, e.currentTarget.selectionStart ?? 0);
-            }
-          }}
-          onBlur={() => window.setTimeout(() => setMenu(null), 120)}
         />
 
         <div className="composer-bar">
@@ -504,13 +504,14 @@ export function Composer({ ref }: { ref: Ref<ComposerHandle> }) {
             ))}
           </div>}
 
+          {chatTools.ready && <ChatTools key={draftKey} tools={chatTools} focusComposer={() => areaRef.current?.focus()}/>}
           <ChatModelMenu key={app.agentId} />
           <Dropdown variant="ghost" className="chip-btn team-choice" label="协作模式" icon="i-cell" value={choice}
             title="按会话选择协作方式，也可在消息中 @多个智能体" choose={value => {
               if (value !== ':manage') return store.setTeamChoice(value);
               store.setView('settings'); store.setFilter('settings','team');
             }}
-            caption={choice === 'auto' ? '智能协作' : choice === 'solo' ? '单智能体' : roles.find(role => role.id === choice)?.name ?? '重新选择'}
+            caption={choice === 'auto' ? (selected.size ? `智能协作 · ${selected.size}` : '智能协作') : choice === 'solo' ? '单智能体' : roles.find(role => role.id === choice)?.name ?? '重新选择'}
             items={[{value:'solo',label:'单智能体',detail:'仅主智能体执行'}, {value:'auto',label:'智能协作',detail:'按需分工，可 @多位角色'},
               ...roles.map(role => ({value:role.id, label:role.name, icon:role.icon, iconColor:colors[role.color], group:'指定智能体', detail:role.model ? `${role.provider} / ${role.model}` : '跟随会话'})),
               {value:':manage',label:'管理智能体',icon:'i-settings',group:'设置'}]} />

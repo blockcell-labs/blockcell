@@ -218,11 +218,11 @@ impl AgentRuntime {
             if let Some(reasoning) = reasoning {
                 event["reasoning_content"] = reasoning.into();
             }
-            if !self
+            let pushed = self
                 .event_tx
                 .as_ref()
-                .is_some_and(|sender| sender.send(event.to_string()).is_ok())
-            {
+                .is_some_and(|sender| sender.send(event.to_string()).is_ok());
+            if !pushed && !(msg.channel == "cron" && kind == Some("reminder")) {
                 let _ = self
                     .turn
                     .delivery_error

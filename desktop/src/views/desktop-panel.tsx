@@ -60,6 +60,10 @@ export function DesktopPanel() {
             <Switch label="后台审批提醒" on={settings.tray && settings.notifications} disabled={busy || !settings.tray}
               onToggle={() => void update({ key: 'notifications', value: !settings.notifications })} />
           } />
+          <SettingRow title="后台定时提醒" desc="窗口不在前台时，通知所有智能体的新提醒，不展示名称或正文。实际投递取决于系统通知设置。" right={
+            <Switch label="后台定时提醒" on={!!settings.cronNotifications} disabled={busy || settings.cronNotifications === undefined}
+              onToggle={() => void update({ key:'cronNotifications', value:!settings.cronNotifications })} />
+          } />
           <button className="btn ghost" disabled={busy} onClick={() => void update()}>刷新系统状态</button>
         </>}
       </div>

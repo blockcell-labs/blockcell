@@ -11,10 +11,10 @@
 export type ViewId =
   | 'chat'
   | 'tasks'
-  | 'dashboard'
   | 'evolution'
   | 'skills'
   | 'memory'
+  | 'knowledge'
   | 'files'
   | 'cron'
   | 'about'
@@ -90,6 +90,10 @@ export interface ArtifactRef {
 }
 
 export interface ChatMessage {
+  compressedText?: Blob;
+  preview?: { length: number; anchor?: string; question: string };
+  history?: { turn: number; offset: number; id?: string; boundary: number; count?: number; generation?: string; remaining?: number };
+  teamIds?: string[];
   projectTurn?: string;
   reviewTurn?: string;
   refs?: ContextRef[];
@@ -104,6 +108,8 @@ export interface ChatMessage {
   approvalHistory?: Approval[];
   activities?: WorkActivity[];
   workSummary?: string;
+  knowledgeSources?: KnowledgeSource[];
+  knowledgeDrafts?: KnowledgeDraft[];
   drafts?: ArtifactDraft[];
   startedAt?: number;
   finishedAt?: number;
@@ -140,13 +146,17 @@ export interface SessionSummary {
 }
 
 /** 上下文引用（@ 文件 / 技能 / 智能体，或拖拽进来的文件） */
+export type KnowledgeSource = { path: string; line: number; title?: string; number?:number; cited?:boolean };
+export type KnowledgeDraft = { path: string; text: string; revision?: string; before?:string; after?:string; changes?:{before:string;after:string}[]; decision?:'saved'|'discarded'|'expired' };
+
 export interface ContextRef {
   id: string;
   name: string;
   path?: string;
   localFile?: File;
   bytes?: number;
-  kind: 'file' | 'skill' | 'agent' | 'folder';
+  kind: 'file' | 'skill' | 'agent' | 'folder' | 'knowledge';
+  scope?: 'all' | 'folder' | 'file';
   icon: string;
 }
 
@@ -168,10 +178,13 @@ export type DraftEvent = { id: string; chatId: string } & (
 );
 
 export type GatewayEvent = { agentId?: string } & (
+  | { type: 'cron_inbox_changed' }
   | DraftEvent
   | { type: 'permission_state'; chatId: string; changeId: string; mode?: string; error?: string; approved: string[] }
   | { type: 'token'; chatId: string; delta: string }
   | { type: 'work_summary'; chatId: string; summary: string }
+  | { type: 'knowledge_sources'; chatId: string; sources: KnowledgeSource[] }
+  | { type: 'knowledge_draft'; chatId: string; draft: KnowledgeDraft }
   /** content 是网关给的整段最终文本（斜杠命令只有这个，没有 token 流） */
   | { type: 'message_done'; chatId: string; meta?: string; content?: string }
   | { type: 'error'; chatId: string; message: string }
@@ -200,6 +213,7 @@ export type GatewayEvent = { agentId?: string } & (
 export interface ModelSelection { provider: string; model: string }
 
 export interface ChatRequest {
+  disabledMcpServers?: string[];
   team?: import('./team').TeamRequest;
   projectTicket?: string;
   modelSelection?: ModelSelection;
@@ -227,6 +241,7 @@ declare global {
     /** 浏览器联调配置；原生窗口通过 ensure_gateway 取得相同结构。 */
     __BLOCKCELL__?: {
       apiBase?: string;
+      mcpKey?: string;
       wsUrl?: string;
       token?: string;
       error?: string;

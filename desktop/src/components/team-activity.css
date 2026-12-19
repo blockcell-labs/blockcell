@@ -17,8 +17,10 @@
 .team-summary .ico, .team-identity .ico { flex:none; }
 .team-running, .team-count { color:var(--rust); background:var(--rust-soft); border-radius:12px; font-size:11px; padding:2px 7px; white-space:nowrap; }
 .team-count { margin-left:4px; padding:1px 5px; }
-.ctx-chip.team-chip { background:color-mix(in srgb,currentColor 10%,transparent); border-color:color-mix(in srgb,currentColor 22%,transparent); }
-.ctx-chip.team-chip .ico { color:inherit; }
+.team-chip { display:inline-flex; align-items:center; gap:3px; white-space:nowrap; vertical-align:middle; padding:0 5px; border-radius:5px; line-height:1.45; font-weight:500; background:color-mix(in srgb,currentColor 10%,transparent); }
+.team-chip .ico { color:inherit; width:1em; height:1em; }
+.composer-editor .team-chip { cursor:pointer; }
+.composer-editor .team-chip:hover { background:color-mix(in srgb,currentColor 18%,transparent); }
 .team-task:focus { outline:none; background:var(--panel-3); }
 .team-task > div:first-child { margin-bottom:5px; }
 .team-task ol { padding:0; margin:7px 0; max-height:220px; overflow:auto; }

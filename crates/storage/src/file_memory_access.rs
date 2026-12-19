@@ -31,11 +31,25 @@ fn read_optional(path: &Path) -> std::io::Result<Option<String>> {
 }
 
 impl FileMemoryAccessOps for LocalFileMemoryAccess {
+    fn canonical_revision(&self) -> Option<blockcell_runtime_api::file_memory::CanonicalRevision> {
+        Some([self.paths.user_md(), self.paths.memory_md()].map(|path| {
+            let metadata = std::fs::metadata(path).ok()?;
+            Some((metadata.modified().ok()?, metadata.len()))
+        }))
+    }
+
     fn read_canonical(&self, target: MemoryFileTarget) -> std::io::Result<Option<String>> {
-        read_optional(&match target {
-            MemoryFileTarget::User => self.paths.user_md(),
-            MemoryFileTarget::Memory => self.paths.memory_md(),
-        })
+        let (path, other) = match target {
+            MemoryFileTarget::User => (self.paths.user_md(), self.paths.memory_md()),
+            MemoryFileTarget::Memory => (self.paths.memory_md(), self.paths.user_md()),
+        };
+        let Some(text) = read_optional(&path)? else {
+            return Ok(None);
+        };
+        let other = read_optional(&other)?.unwrap_or_default();
+        crate::knowledge_index::prompt_text(target, &text, &other, &self.paths.knowledge_index_db())
+            .map(Some)
+            .map_err(std::io::Error::other)
     }
 
     fn read_session(

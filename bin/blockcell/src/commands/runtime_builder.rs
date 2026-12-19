@@ -72,6 +72,7 @@ impl RuntimeBuilder {
         paths: &Paths,
         provider_pool: &Arc<ProviderPool>,
         registry: ToolRegistry,
+        deferred_mcp: bool,
     ) -> anyhow::Result<AgentRuntime> {
         let mut runtime = Self::from_registry(config, paths, provider_pool, registry)?;
         match self {
@@ -94,7 +95,11 @@ impl RuntimeBuilder {
             }
             Self::Gateway => {}
         }
-        runtime.validate_intent_router()?;
+        if deferred_mcp {
+            runtime.validate_deferred_intent_router()?;
+        } else {
+            runtime.validate_intent_router()?;
+        }
         Ok(runtime)
     }
 }

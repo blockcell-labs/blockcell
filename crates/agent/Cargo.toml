@@ -16,6 +16,7 @@ blockcell-security = { path = "../security" }
 blockcell-kernel = { path = "../kernel" }
 blockcell-memory = { path = "../memory" }
 blockcell-knowledge = { path = "../knowledge" }
+blockcell-markdown-library = { path = "../markdown-library" }
 blockcell-learning = { path = "../learning" }
 tokio = { workspace = true }
 serde = { workspace = true }

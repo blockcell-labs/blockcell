@@ -163,7 +163,7 @@ textarea {
 }
 .palette-input input:focus-visible,
 .search input:focus-visible,
-.composer textarea:focus-visible,
+.composer-editor .cm-content:focus-visible,
 .mem-search input:focus-visible {
   outline: none;
 }

@@ -81,6 +81,15 @@ impl MemoryStore {
             END;
 
             -- Migration tracking
+            CREATE TABLE IF NOT EXISTS session_summaries (
+                session_key TEXT PRIMARY KEY NOT NULL,
+                content TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE VIEW IF NOT EXISTS user_memory_items AS
+                SELECT * FROM memory_items WHERE type != 'session_summary';
+
             CREATE TABLE IF NOT EXISTS memory_meta (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL

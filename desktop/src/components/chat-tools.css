@@ -1,0 +1,18 @@
+.mcp-activity { margin: 10px 0; font-size: 12px; color: var(--fg-3); line-height: 1.8; overflow-wrap: anywhere; }
+.mcp-activity summary { cursor: pointer; }
+.mcp-activity button { color: var(--rust); margin-left: 8px; }
+.cmenu.chat-tools { width: min(440px, calc(100% - 24px)); padding: 14px; font-size: 13px; color: var(--fg-2); }
+.chat-tools header, .chat-tools article > div { display: flex; align-items: center; gap: 8px; }
+.chat-tools button { color: var(--rust); margin-left: auto; white-space: nowrap; }
+.chat-tools button.grant-mcp { background: var(--rust-soft); border-radius: 6px; padding: 5px 12px; font-weight: 600; }
+.chat-tools p, .chat-tools small { color: var(--fg-3); font-size: 12px; line-height: 1.6; margin: 6px 0; }
+.chat-tools input[type=search] { width: 100%; padding: 8px; border: 1px solid var(--line); background: var(--panel-2); border-radius: 7px; color: inherit; }
+.chat-tools-list { max-height: min(320px, 34vh); overflow: auto; margin-top: 12px; overflow-wrap: anywhere; }
+.chat-tools article { border-bottom: 1px solid var(--line); padding: 6px 0; }
+.mcp-chat-actions { display: inline-flex; align-items: center; flex: none; gap: 6px; margin-left: auto; }
+.mcp-chat-actions .icon-btn { width: 26px; height: 26px; color: var(--fg-3); }
+.mcp-chat-actions .ico { width: 15px; height: 15px; }
+.mcp-chat-actions .icon-btn:is(:hover, :focus-visible) { color: var(--rust); background: var(--rust-soft); }
+.chat-tools input[role=switch] { accent-color: var(--rust); cursor: pointer; }
+.chat-tools summary { cursor: pointer; font-size: 12px; padding: 6px 0; }
+.chat-tools code { display: inline-block; max-width: 100%; background: var(--panel-2); padding: 3px 6px; margin: 2px; border-radius: 5px; font-size: 11px; }

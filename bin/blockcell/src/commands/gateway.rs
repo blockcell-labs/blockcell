@@ -50,6 +50,8 @@ mod failure_tests;
 mod files;
 mod hub;
 mod inbound;
+mod markdown_library;
+pub(crate) mod mcp;
 mod memory;
 mod message_router;
 mod outbound;
@@ -759,13 +761,16 @@ pub(super) async fn run_with_plan(
     ));
     startup.track(WorkerRole::Plain, "progress", progress_handle);
 
-    let mcp_manager =
+    let mcp_manager = if mcp::is_desktop() {
+        Arc::new(blockcell_tools::mcp::manager::McpManager::desktop())
+    } else {
         match agent_catalog::load_gateway_mcp(&paths, resolved_agents.iter().map(|(_, plan)| plan))
             .await
         {
             Ok(manager) => manager,
             Err(error) => return Err(startup.rollback("mcp manager", error).await),
-        };
+        }
+    };
 
     // ── Create tool registry (shared for listing tools) ──
     let host_registry = match super::agent_catalog::build_host_tool_registry(
@@ -775,7 +780,18 @@ pub(super) async fn run_with_plan(
     )
     .await
     {
-        Ok(registry) => Arc::new(registry),
+        Ok(mut registry) => {
+            if let Some(live) = &mcp_manager.live {
+                live.bind(
+                    &mut registry,
+                    "",
+                    agent_catalog::ToolExecution::Host(&host_plan).allows_mcp(),
+                    vec![],
+                    vec![],
+                );
+            }
+            Arc::new(registry)
+        }
         Err(error) => return Err(startup.rollback("host tool catalog", error).await),
     };
     let tool_registry_shared = host_registry;
@@ -1023,6 +1039,9 @@ pub(super) async fn run_with_plan(
             ..Default::default()
         },
     );
+    if let Some(live) = &mcp_manager.live {
+        mcp::start(live, &paths);
+    }
     let gateway_state = GatewayState {
         chat_pools: Arc::new(chat_pools),
         inbound_tx: inbound_tx.clone(),
@@ -1067,6 +1086,7 @@ pub(super) async fn run_with_plan(
             get(handle_session_get).delete(handle_session_delete),
         )
         .route("/v1/sessions/:id/rename", put(handle_session_rename))
+        .route("/v1/sessions/:id/outline", get(handle_session_outline))
         // P1: Config
         .route(
             "/v1/config",
@@ -1106,10 +1126,21 @@ pub(super) async fn run_with_plan(
             get(handle_memory_list).post(handle_memory_create),
         )
         .route("/v1/memory/stats", get(handle_memory_stats))
+        .route("/v1/memory/review", post(handle_memory_review))
+        .route(
+            "/v1/knowledge/documents",
+            post(markdown_library::handle).layer(DefaultBodyLimit::max(7 * 1024 * 1024)),
+        )
         .route("/v1/memory/:id", delete(handle_memory_delete))
         // P1: Tools / Skills / Evolution / Stats
         .route("/v1/tools", get(handle_tools))
         .route("/v1/skills", get(handle_skills))
+        .route(
+            "/v1/desktop/mcp",
+            post(mcp::handle)
+                .layer::<_, std::convert::Infallible>(axum::Extension(mcp_manager.clone()))
+                .layer(DefaultBodyLimit::max(256 * 1024)),
+        )
         .route("/v1/skills/search", post(handle_skills_search))
         .route("/v1/evolution", get(handle_evolution))
         .route(
@@ -1164,10 +1195,15 @@ pub(super) async fn run_with_plan(
         // P1: Cron
         .route("/v1/cron", get(handle_cron_list).post(handle_cron_create))
         .route(
+            "/v1/cron/inbox",
+            get(handle_cron_inbox).put(handle_cron_read),
+        )
+        .route(
             "/v1/cron/:id",
             delete(handle_cron_delete).put(handle_cron_update),
         )
         .route("/v1/cron/:id/run", post(handle_cron_run))
+        .route("/v1/cron/:id/runs/:run_id", get(handle_cron_output))
         // Toggles
         .route(
             "/v1/toggles",
@@ -1200,6 +1236,7 @@ pub(super) async fn run_with_plan(
         // P2: Files
         .route("/v1/files", get(handle_files_list))
         .route("/v1/files/content", get(handle_files_content))
+        .route("/v1/files/markdown", post(handle_markdown_document).layer(DefaultBodyLimit::max(4 * 1024 * 1024)))
         .route(
             "/v1/files/preview",
             post(handle_preview).layer(DefaultBodyLimit::max(16 * 1024)),

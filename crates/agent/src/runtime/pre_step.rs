@@ -56,7 +56,7 @@ impl AgentRuntime {
         session_key: &str,
         iteration: u32,
         messages: &mut Vec<ChatMessage>,
-        mut history: Option<&mut Vec<ChatMessage>>,
+        mut history: Option<&mut TurnHistory>,
         throttle: Option<std::time::Duration>,
     ) -> PreStepOutcome {
         self.dispatch_event(
@@ -150,7 +150,7 @@ impl AgentRuntime {
         msg: &InboundMessage,
         session_key: &str,
         messages: &mut Vec<ChatMessage>,
-        history: Option<&mut Vec<ChatMessage>>,
+        history: Option<&mut TurnHistory>,
         throttle: Option<std::time::Duration>,
     ) {
         for notification in self

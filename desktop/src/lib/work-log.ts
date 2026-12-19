@@ -2,7 +2,7 @@ import type { ToolCall } from './types';
 import { artifactPath } from './artifacts.ts';
 
 type Fields = Record<string, unknown>;
-const actions = new Map(Object.entries({
+export const toolActions: ReadonlyMap<string, string> = new Map(Object.entries({
   read_file: '读取文件', list_dir: '查看目录', grep: '搜索代码', glob: '查找文件',
   write_file: '写入文件', edit_file: '修改文件', apply_patch: '修改文件', file_ops: '操作文件',
   lsp: '分析代码', code_intelligence: '分析代码', project_context: '检查项目', git_inspect: '检查变更',
@@ -77,8 +77,12 @@ function relative(raw: string, root?: string) {
 const states = { run:'进行中', fail:'失败', cancelled:'已取消', rejected:'未执行', unknown:'未确认' };
 export function workRow(tool: ToolCall, root?: string) {
   const {name, status, work, changes} = tool;
+  if (name.includes('__')) {
+    const target = name.replace('__', ' · ');
+    return {action:'调用 MCP', target, title:target, detail:status === 'ok' ? tool.duration ?? '完成' : states[status]};
+  }
   const change = changes?.length === 1 ? changes[0] : undefined;
-  const action = change ? `${change.action === '新增' ? '新建' : change.action}文件` : work?.action ?? actions.get(name)
+  const action = change ? `${change.action === '新增' ? '新建' : change.action}文件` : work?.action ?? toolActions.get(name)
     ?? (name.startsWith('mcp') ? '调用 MCP' : name.startsWith('memory_') ? '处理记忆' : name.startsWith('knowledge_') ? '处理知识' : '调用工具');
   const paths = work?.paths?.length ? work.paths : changes?.map(change => change.path) ?? [];
   const directory = name === 'list_dir';

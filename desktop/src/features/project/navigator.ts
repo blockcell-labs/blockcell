@@ -78,10 +78,7 @@ async function open(recentId: string | undefined, destination: Destination, resu
       if (!store.enterProject(project, destination.session)) return false;
     } else {
       if (previous?.dirty || previous?.busy || previous?.running || previous?.consoleRunning || previous?.snippets.length) return false;
-      if (previous !== project) store.releaseProject(origin);
-      origin.project = project;
-      project.useChat(origin);
-      store.setInspTab(destination.tab);
+      store.attachProject(project, destination.tab);
     }
     const fresh = created === project;
     if (fresh) created = undefined;

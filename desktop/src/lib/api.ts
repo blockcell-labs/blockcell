@@ -19,7 +19,7 @@ export class ApiError extends Error {
   }
 }
 
-let endpoint: { base: string; token: string } | null = null;
+let endpoint: { base: string; token: string; mcpKey?: string } | null = null;
 const pending = new Set<AbortController>();
 
 export function resetApi(): void {
@@ -28,9 +28,21 @@ export function resetApi(): void {
   pending.clear();
 }
 
-export function configureApi(base: string, token: string): void {
-  if (endpoint?.base !== base || endpoint.token !== token) resetApi();
-  endpoint = { base: base.replace(/\/$/, ''), token };
+export function configureApi(base: string, token: string, mcpKey?: string): void {
+  if (endpoint?.base !== base || endpoint.token !== token || endpoint.mcpKey !== mcpKey) resetApi();
+  endpoint = { base: base.replace(/\/$/, ''), token, mcpKey };
+}
+
+export async function desktopMcp<T>(action: string, body: Record<string, unknown> = {}): Promise<T> {
+  if (!endpoint?.mcpKey || !/^http:\/\/127\.0\.0\.1:\d+$/.test(endpoint.base)) throw new Error('请使用新版 Desktop 本地网关管理 MCP 服务。');
+  const result = await api<T & {error?: string}>('/v1/desktop/mcp', {
+    method: 'POST', body: { ...body, action, key: endpoint.mcpKey }, timeoutMs: action === 'test' ? 70000 : 15000,
+  });
+  if (result.error) throw new Error(result.error);
+  if (action === 'list' && (!('invalid' in result) || !('expected' in result))) {
+    throw new Error('本地网关版本较旧，请完全退出 Desktop 并重新启动。');
+  }
+  return result;
 }
 
 export function apiReady(): boolean {
@@ -56,6 +68,7 @@ async function request<T>(path: string, options: RequestOptions, consume: (respo
   else options.signal?.addEventListener('abort', abort, { once: true });
   try {
     const response = await fetch(`${endpoint.base}${path}`, {
+      ...(path === '/v1/desktop/mcp' ? { redirect: 'error' as const, cache: 'no-store' as const } : {}),
       method: options.method ?? 'GET',
       headers: {
         Authorization: `Bearer ${endpoint.token}`,
@@ -97,6 +110,25 @@ async function toError(res: Response): Promise<ApiError> {
     /* 读不出 body 就用状态码 */
   }
   return new ApiError(res.status, message);
+}
+
+export function streamJson(path:string, options:RequestOptions, receive:(event:unknown)=>void) {
+  return request(path,options,async response => {
+    if (!response.body) throw new ApiError(0,'网关没有返回数据');
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    try {
+      for (;;) {
+        const {done,value} = await reader.read();
+        buffer += decoder.decode(value,{stream:!done});
+        const lines = buffer.split('\n');
+        buffer = done ? '' : lines.pop()!;
+        for (const line of lines) if (line.trim()) receive(JSON.parse(line));
+        if (done) break;
+      }
+    } finally { await reader.cancel().catch(() => {}); }
+  });
 }
 
 export async function api<T>(path: string, options: RequestOptions = {}): Promise<T> {
@@ -183,6 +215,8 @@ export interface ProviderProbe {
 }
 
 export interface SessionMessage {
+  id?: string;
+  position?: number;
   collaboration_task?: TaskInfo | null;
   role: string;
   content: unknown;
@@ -194,6 +228,12 @@ export interface SessionMessage {
 }
 
 export interface SessionDetail {
+  generation?: string;
+  provisional?: boolean;
+  start?: number;
+  offset?: number;
+  turns?: number[];
+  index?: { offset: number; id?: string; question: string; tools?: SessionMessage[] }[];
   session_id: string;
   account_id?: string | null;
   channel: string;
@@ -203,6 +243,8 @@ export interface SessionDetail {
 }
 
 export interface SkillEntry {
+  available?: boolean;
+  unavailable_reason?: string | null;
   name: string;
   description: string;
   category: string;
@@ -211,7 +253,7 @@ export interface SkillEntry {
   has_md: boolean;
   has_py: boolean;
   has_rhai: boolean;
-  meta?: { triggers?: string[]; requires?: { bins?: string[]; env?: string[] } };
+  meta?: { triggers?: string[]; tools?: string[]; capabilities?: string[]; requires?: { tools?: string[]; bins?: string[]; env?: string[] } };
 }
 
 export interface SkillsResponse {
@@ -240,11 +282,16 @@ export interface MemoryItem {
 }
 
 export interface MemoryEntry {
-  item: MemoryItem;
-  score: number;
+  item: MemoryItem | {
+    id: string; file_id: string; file: string; content: string; source: string;
+    scope: 'profile' | 'long_term'; type: string; updated_at: string;
+  };
+  score?: number;
 }
 
 export interface MemoryStats {
+  capacity?: Record<'profile' | 'memory', { used: number; limit: number; raw_used?: number; raw_limit?: number }>;
+  profile?: number;
   total_active: number;
   short_term: number;
   long_term: number;
@@ -275,7 +322,57 @@ export interface FilesResponse {
   entries: FileEntry[];
 }
 
+export interface CronReminder {
+  id: string;
+  jobId: string;
+  name: string;
+  message: string;
+  createdAtMs: number;
+  unread: boolean;
+}
+
+interface CronInboxResponse {
+  items: CronReminder[];
+  revision: string;
+  unchanged?: boolean;
+  error?: string;
+}
+
+export interface CronPolicy {
+  timeoutMinutes: number;
+  maxRetries: number;
+  fixedDelayMinutes?: number;
+}
+
+export interface CronRun {
+  retryNumber?: number;
+  nextRetryAtMs?: number;
+  hasOutput?: boolean;
+  scheduledAtMs?: number;
+  id: string;
+  jobId: string;
+  manual: boolean;
+  startedAtMs: number;
+  durationMs: number;
+  status: 'ok' | 'deliveryFailed' | 'error' | 'cancelled' | 'timedOut';
+  error?: string | null;
+}
+
+export interface CronScheduleInput {
+  cron_expr?: string;
+  every_seconds?: number;
+  at_ms?: number;
+}
+
 export interface CronJob {
+  policy?: CronPolicy;
+  activeRunId?: string;
+  startedAtMs?: number;
+  cancelling?: boolean;
+  requiresReview?: boolean;
+  running?: boolean;
+  runs?: CronRun[];
+  historyError?: string;
   id: string;
   name: string;
   enabled: boolean;
@@ -295,13 +392,14 @@ export interface CronJob {
     to?: string | null;
     skillName?: string | null;
   };
-  state: { nextRunAtMs?: number | null; lastRunAtMs?: number | null; lastStatus?: string | null };
+  state: { nextRunAtMs?: number | null; lastRunAtMs?: number | null; lastStatus?: string | null; lastError?: string; consecutiveFailures?: number };
   createdAtMs: number;
   updatedAtMs: number;
   deleteAfterRun?: boolean;
 }
 
 export interface CronResponse {
+  error?: string;
   count: number;
   jobs: CronJob[];
 }
@@ -359,16 +457,6 @@ export interface EvolutionSummary {
   tool_evolution: { total: number; active: number; completed: number; failed: number };
 }
 
-export interface StatsResponse {
-  active_tasks: number;
-  memory_items: number;
-  tools_count: number;
-  model: string;
-  uptime_secs: number;
-  tasks: { queued: number; running: number; completed: number; failed: number };
-  ghost: Record<string, number | Record<string, number>>;
-}
-
 /** 网关 config 是全量对象，桌面端只读写下面这些路径，其余原样回传 */
 export type ConfigDocument = Record<string, unknown> & { readonly _revision: string };
 
@@ -410,12 +498,13 @@ export interface ToolEntry {
   order?: number;
 }
 
-/** 人格文件（工作区根目录下的 AGENTS.md / SOUL.md / USER.md） */
-export interface PersonaFile {
-  name: string;
+export interface MarkdownDocument {
+  status: string;
+  error?: string;
   exists: boolean;
   content: string;
-  size: number;
+  source: string;
+  limit?: number;
 }
 
 export interface RawConfigResponse {
@@ -475,7 +564,6 @@ export const API = {
       method: 'POST', body: { patch, ...route }, timeoutMs: 50000,
     }),
   health: () => api<HealthResponse>('/v1/health', { timeoutMs: 3000 }),
-  stats: () => api<StatsResponse>('/v1/stats'),
 
   tasks: (agent = 'default') => api<TasksResponse>(scoped('/v1/tasks', agent)),
   task: (id: string, agent = 'default') => api<{ task: TaskInfo }>(scoped(`/v1/tasks/${encodeURIComponent(id)}`, agent)),
@@ -485,7 +573,18 @@ export const API = {
     api<{ status: string; task_id: string; error?: string }>(scoped(`/v1/tasks/${encodeURIComponent(id)}`, agent), { method: 'DELETE' }),
 
   sessions: (limit = 100, agent = 'default') => api<SessionsResponse>(scoped(`/v1/sessions?limit=${limit}`, agent)),
-  session: (id: string, agent = 'default') => api<SessionDetail>(scoped(`/v1/sessions/${encodeURIComponent(id)}`, agent), { timeoutMs: 15000 }),
+  session: (id: string, agent = 'default', page?: {limit: number; before?: number; signal?: AbortSignal; preview?: boolean; outline?:boolean; generation?: string}) => {
+    const query = new URLSearchParams();
+    if (page) {
+      query.set('limit',String(page.limit));
+      query.set('outline','false');
+      if (page.preview) query.set('preview','true');
+      if (page.before !== undefined) query.set('before',String(page.before));
+      if (page.generation) query.set('generation',page.generation);
+    }
+    const path = `/v1/sessions/${encodeURIComponent(id)}${page?.outline?'/outline':''}${page?'?'+query:''}`;
+    return api<SessionDetail>(scoped(path,agent), {timeoutMs:page?.before===undefined?60000:15000,signal:page?.signal});
+  },
   renameSession: (id: string, name: string, agent = 'default') =>
     api<{ status: string }>(scoped(`/v1/sessions/${encodeURIComponent(id)}/rename`, agent), {
       method: 'PUT',
@@ -508,17 +607,20 @@ export const API = {
       body: { category, name, enabled },
     }),
 
-  memory: (params: { q?: string; scope?: string; limit?: number; agent?: string } = {}) => {
+  memory: (params: { q?: string; offset?: number; agent?: string } = {}) => {
     const search = new URLSearchParams();
     if (params.q) search.set('q', params.q);
-    if (params.scope) search.set('scope', params.scope);
+    if (params.offset) search.set('offset', String(params.offset));
     // 不传 agent 时网关用隐式 default，传了才走 agent 独立记忆库
     if (params.agent) search.set('agent', params.agent);
-    search.set('limit', String(params.limit ?? 50));
-    return api<MemoryEntry[]>(`/v1/memory?${search.toString()}`);
+    search.set('limit', '200');
+    search.set('center', 'true');
+    return api<MemoryEntry[] | { entries: MemoryEntry[]; stats: MemoryStats; next_offset?: number | null } | { error: string }>(`/v1/memory?${search.toString()}`);
   },
+  reviewMemory: (body: { id: string; file: string; expected: string; action: 'confirm' | 'correct' | 'forget' | 'merge'; content?: string; other?: { id: string; expected: string } }, agent: string) =>
+    api<WriteResult>(scoped('/v1/memory/review', agent), { method: 'POST', body }),
   memoryStats: (agent?: string) =>
-    api<MemoryStats>(`/v1/memory/stats${agent ? `?agent=${encodeURIComponent(agent)}` : ''}`),
+    api<MemoryStats>(`/v1/memory/stats?center=true${agent ? `&agent=${encodeURIComponent(agent)}` : ''}`),
   deleteMemory: (id: string, agent = 'default') =>
     api<WriteResult>(scoped(`/v1/memory/${encodeURIComponent(id)}`, agent), { method: 'DELETE' }),
 
@@ -544,7 +646,18 @@ export const API = {
     apiBlob(scoped(`/v1/files/download?path=${encodeURIComponent(path)}`, agent)),
 
   cron: (agent: string) => api<CronResponse>(scoped('/v1/cron', agent)),
+  cronSkills: (agent: string, signal: AbortSignal) => api<SkillsResponse & {error?:string}>(scoped('/v1/skills', agent), {signal}),
+  cronOutput: (agent: string, jobId: string, runId: string, signal: AbortSignal) =>
+    api<{output?: string; error?: string}>(scoped(`/v1/cron/${encodeURIComponent(jobId)}/runs/${encodeURIComponent(runId)}`, agent), {signal}),
+  cronInbox: (agent: string, revision?: string) => api<CronInboxResponse>(scoped('/v1/cron/inbox', agent) +
+    (revision === undefined ? '' : `&revision=${encodeURIComponent(revision)}`)),
+  readCronReminders: (agent: string, ids: string[]) => api<CronInboxResponse>(scoped('/v1/cron/inbox', agent), {
+    method: 'PUT', body: {ids},
+  }),
   createCron: (body: {
+    policy?: CronPolicy;
+    kind?: 'agent' | 'script';
+    skill_name?: string;
     name: string;
     message: string;
     cron_expr?: string;
@@ -552,6 +665,10 @@ export const API = {
     at_ms?: number;
     deliver?: boolean;
   }, agent: string) => api<CronReceipt>(scoped('/v1/cron', agent), { method: 'POST', body }),
+  editCron: (id: string, body: {name: string; message: string; expected_updated_at_ms: number; schedule?: CronScheduleInput; policy?: CronPolicy}, agent: string) =>
+    api<CronReceipt>(scoped(`/v1/cron/${encodeURIComponent(id)}`, agent), {method:'PUT', body}),
+  controlCron: (id: string, body: {cancel_run_id:string} | {retry_at_ms:number}, agent: string) =>
+    api<CronReceipt>(scoped(`/v1/cron/${encodeURIComponent(id)}`, agent), {method:'PUT', body}),
   setCronEnabled: (id: string, enabled: boolean, agent: string) =>
     api<CronReceipt>(scoped(`/v1/cron/${encodeURIComponent(id)}`, agent), {
       method: 'PUT',
@@ -639,13 +756,8 @@ export const API = {
     scope?: 'short_term';
   }, agent = 'default') => api<WriteResult>(scoped('/v1/memory', agent), { method: 'POST', body, timeoutMs: 15000 }),
 
-  personaFiles: () => api<{ files: PersonaFile[] }>('/v1/persona/files'),
-  savePersona: (name: string, content: string) =>
-    api<WriteResult>('/v1/persona/file', {
-      method: 'PUT',
-      body: { name, content },
-      timeoutMs: 15000,
-    }),
+  markdown: (agent: string, body: { path: string; action: 'read' | 'save' | 'convert'; expected?: string; content?: string; raw?: boolean }) =>
+    api<MarkdownDocument>(scoped('/v1/files/markdown', agent), { method: 'POST', body, timeoutMs: 20000 }),
 
   /**
    * 原始 config.json5 文本。`PUT` 只收整篇文本，服务端会先跑

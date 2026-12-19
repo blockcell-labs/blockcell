@@ -138,6 +138,7 @@ impl BuiltinToolCatalog {
             scoped: ScopedRegistry::new(),
             view: ToolScopeView::default(),
             capability_origins: HashMap::new(),
+            live_mcp: None,
         }
     }
 
@@ -162,6 +163,7 @@ pub struct ToolRegistry {
     /// 当前查询视图，决定哪些作用域工具可见、可执行。
     view: ToolScopeView,
     capability_origins: HashMap<String, ToolCapabilityOrigin>,
+    pub(crate) live_mcp: Option<tokio::sync::watch::Receiver<Arc<ToolRegistry>>>,
 }
 
 struct RegisteredToolOperation {
@@ -333,11 +335,23 @@ impl ToolRegistry {
         self.insert_tool(tool, model_hidden, Some(ToolCapabilityOrigin::McpAllowlist));
     }
 
+    fn live_snapshot(&self) -> Option<Arc<Self>> {
+        self.live_mcp.as_ref().map(|view| view.borrow().clone())
+    }
+
     pub fn capability_grants(&self) -> HashMap<String, ToolCapabilityOrigin> {
         let mut grants = self.capability_origins.clone();
+        if let Some(snapshot) = self.live_snapshot() {
+            for (name, origin) in &snapshot.capability_origins {
+                if !self.tools.contains_key(name) {
+                    grants.insert(name.clone(), *origin);
+                }
+            }
+        }
         for name in self.visible_scoped().into_keys() {
             grants.insert(name, ToolCapabilityOrigin::ScopedRegistration);
         }
+        grants.retain(|name, _| !blockcell_tool_api::mcp::disabled_for_turn(name));
         grants
     }
 
@@ -452,11 +466,17 @@ impl ToolRegistry {
     /// 当前视图下的有效工具集合：全局工具叠加可见的作用域工具。
     fn effective_tools(&self) -> HashMap<String, Arc<dyn Tool>> {
         let mut tools = self.tools.clone();
+        if let Some(snapshot) = self.live_snapshot() {
+            for (name, tool) in &snapshot.tools {
+                tools.entry(name.clone()).or_insert_with(|| tool.clone());
+            }
+        }
         tools.extend(
             self.visible_scoped()
                 .into_iter()
                 .map(|(name, entry)| (name, entry.tool)),
         );
+        tools.retain(|name, _| !blockcell_tool_api::mcp::disabled_for_turn(name));
         tools
     }
 
@@ -470,9 +490,21 @@ impl ToolRegistry {
 
     /// 工具最终的展示方式：注册展示叠加 agent 配置覆盖。未注册的工具返回 `None`。
     pub fn presentation(&self, name: &str) -> Option<ToolPresentation> {
+        if blockcell_tool_api::mcp::disabled_for_turn(name) {
+            return None;
+        }
         let base = match self.visible_scoped().remove(name) {
             Some(entry) => entry.presentation,
-            None => self.registered_presentation.get(name)?.clone(),
+            None => self
+                .registered_presentation
+                .get(name)
+                .cloned()
+                .or_else(|| {
+                    self.live_snapshot()?
+                        .registered_presentation
+                        .get(name)
+                        .cloned()
+                })?,
         };
         Some(match self.presentation_overrides.get(name) {
             Some(overrides) => base.with_overrides(overrides),
@@ -591,9 +623,16 @@ impl ToolRegistry {
 
     /// 当前视图下名为 `name` 的工具：可见的作用域工具优先于全局工具。
     pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
+        if blockcell_tool_api::mcp::disabled_for_turn(name) {
+            return None;
+        }
         match self.visible_scoped().remove(name) {
             Some(entry) => Some(entry.tool),
-            None => self.tools.get(name).cloned(),
+            None => self
+                .tools
+                .get(name)
+                .cloned()
+                .or_else(|| self.live_snapshot()?.tools.get(name).cloned()),
         }
     }
 

@@ -1,10 +1,12 @@
 import { Dropdown } from '../components/Dropdown';
 import { PageActions, RefreshAction } from '../components/page-actions';
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
+import { memorySuggestions } from '../lib/memory-quality';
 import { Icon } from '../components/icons';
 import { Busy, Empty, LoadError, Modal, Skeleton } from '../components/ui';
 import { store, useApp } from '../lib/store';
 import { copyText } from '../lib/clipboard';
+import { MemoryEditModal, type MemoryKind } from './memory-edit-modal';
 
 /** memory_upsert 接受的 type，顺序按"人最可能想记的"排 */
 const TYPES: [string, string][] = [
@@ -30,33 +32,53 @@ const IMPORTANCE: [string, string][] = [
 
 export function MemoryView() {
   const app = useApp();
+  return <MemoryCenter key={app.agentId} />;
+}
+
+function MemoryCenter() {
+  const app = useApp();
   const [creating, setCreating] = useState(false);
+  const [editing, setEditing] = useState<MemoryKind | null>(null);
   const [detailId, setDetail] = useState<string | null>(null);
+  const [edit, setEdit] = useState<{ original: string; draft: string; other?: { id: string; expected: string } } | null>(null);
+  const inferredOnly = app.memoryInferred;
   const detail = detailId ? app.memory.flatMap(group => group.rows).find(row => row.id === detailId) : undefined;
+  const reviewing = Boolean(detail && app.pending[`memory:review:${detail.id}`]);
+  function closeDetail() {
+    setEdit(null);
+    setDetail(null);
+  }
   function clearSearch() {
     store.setFilter('memory', 'all');
+    store.filterInferred(false);
     store.setMemoryQuery('');
   }
   const load = app.loads.memory;
   const stats = app.memoryStats;
   const query = app.memoryQuery;
   const scope = app.filters.memory ?? 'all';
+  const suggestions = useMemo(() => memorySuggestions(app.memory
+    .filter(group => scope === 'all' || group.id === scope)
+    .flatMap(group => group.rows).filter(row => !inferredOnly || row.canonical?.source === 'inferred')), [app.memory, scope, inferredOnly]);
   const firstLoad = app.live && load.loading && app.memory.length === 0 && !stats;
-  const groups = scope === 'all' ? app.memory : app.memory.filter((g) => g.id === scope);
+  const selected = scope === 'all' ? app.memory : app.memory.filter((group) => group.id === scope);
+  const groups = inferredOnly ? selected.map(group => ({ ...group,
+    rows: group.rows.filter(row => row.canonical?.source === 'inferred'),
+  })).filter(group => group.rows.length) : selected.filter(group => !query || group.rows.length);
   const total = groups.reduce((n, g) => n + g.rows.length, 0);
 
   const cards: [string, string, string][] = stats
     ? [
         ['记忆总量', String(stats.total_active), '条'],
+        ['用户画像', String(stats.profile ?? '—'), '条'],
         ['长期记忆', String(stats.long_term), '条'],
         ['短期记忆', String(stats.short_term), '条'],
-        ['回收站', String(stats.deleted_in_recycle_bin), '条'],
       ]
     : [
         ['记忆总量', '—', '条'],
+        ['用户画像', '—', '条'],
         ['长期记忆', '—', '条'],
         ['短期记忆', '—', '条'],
-        ['回收站', '—', '条'],
       ];
 
   return (
@@ -81,10 +103,23 @@ export function MemoryView() {
         ))}
       </div>
 
+      {stats?.capacity && <details className="stat" style={{ marginTop: 8 }}>
+        <summary style={{ cursor: 'pointer' }}>记忆健康检查 · 当前范围 {suggestions.length ? `${suggestions.length} 项待整理` : '未发现明显问题'}</summary>
+        <p className="hint">根据文字相似度、否定词、数字和明确的截止日期提示，仅供核对。不会自动修改记忆。</p>
+        {suggestions.map(({ row, other, reason }) => <div key={`${row.id}:${reason}`} className="more-bar" style={{ justifyContent: 'flex-start' }}>
+          <strong>{reason}</strong><button className="btn" onClick={() => setDetail(row.id)}>{row.title}</button>
+          {other && <><button className="btn" onClick={() => setDetail(other.id)}>{other.title}</button>
+            <button className="btn" onClick={() => {
+              setDetail(row.id);
+              setEdit({ original: row.content!, draft: row.content!.replace(/\s*\n\s*/g, ' '), other: { id: other.canonical!.id, expected: other.content! } });
+            }}>预览合并</button></>}
+        </div>)}
+      </details>}
+
       {stats?.vector && (
         <div className="more-bar" style={{ justifyContent: 'flex-start', marginTop: 8 }}>
           <span className="mono">
-            向量后端 {stats.vector.backend ?? '未配置'} ·{' '}
+            向量后端 {typeof stats.vector.backend === 'string' ? stats.vector.backend : stats.vector.enabled ? '已配置' : '未配置'} ·{' '}
             {stats.vector.enabled ? (stats.vector.healthy === false ? '不健康' : '可用') : '未启用'} ·
             待写入 {stats.vector.pending_upserts} · 待删除 {stats.vector.pending_deletes}
           </span>
@@ -97,7 +132,7 @@ export function MemoryView() {
           data-page-search
           aria-label="检索记忆"
           value={query}
-          placeholder="语义检索，例如「构建门禁」「配色习惯」…（回车立即检索）"
+          placeholder="搜索用户画像、长期知识和短期记忆…"
           onChange={(e) => store.setMemoryQuery(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === 'Enter') {
@@ -106,9 +141,12 @@ export function MemoryView() {
             }
           }}
         />
-        {query && <span className="mem-hit">{total} 条命中</span>}
+        {stats?.profile != null && <button className="btn" aria-pressed={inferredOnly} onClick={() => store.filterInferred(!inferredOnly)}>
+          {inferredOnly ? '显示全部来源' : '只看自动推断'}
+        </button>}
+        {(query || inferredOnly) && <span className="mem-hit">{total} 条命中</span>}
         <span className="kbd">⏎</span>
-        {(query || scope !== 'all') && <button className="btn ghost" onClick={clearSearch}>清空检索</button>}
+        {(query || inferredOnly || scope !== 'all') && <button className="btn ghost" onClick={clearSearch}>清空检索</button>}
       </div>
 
       {app.live && load.error && (
@@ -125,19 +163,31 @@ export function MemoryView() {
         </div>
       )}
 
-      {groups.map((group) => (
+      {groups.map((group) => {
+        const profile = group.id === 'profile';
+        const kind = profile ? 'profile' : group.id === 'long_term' ? 'memory' : null;
+        const capacity = kind && stats?.capacity?.[kind];
+        const ratio = capacity ? Math.max(capacity.used / capacity.limit,
+          capacity.raw_limit ? (capacity.raw_used ?? 0) / capacity.raw_limit : 0) : 0;
+        return (
         <div className="panel mem-sec" key={group.id}>
           <div className="panel-head">
             <b>{group.title}</b>
             <span>
               {group.rows.length} 条 · {group.desc}
             </span>
+            {app.live && kind && <button className="btn" style={{ marginLeft: 'auto' }} aria-label={`编辑${group.title}`}
+              onClick={() => setEditing(kind)}>编辑</button>}
           </div>
           <div className="panel-body" style={{ paddingTop: 0, paddingBottom: 0 }}>
+            {!group.rows.length && kind && app.live && <div className="tl-empty">
+              <p>{profile ? '告诉我如何称呼你，或写下你的交流偏好。' : '在这里记录跨会话保留的项目事实、经验和重要决策。'}</p>
+              <button className="btn" onClick={() => setEditing(kind)}>{profile ? '填写用户画像' : '添加长期记忆'}</button>
+            </div>}
             {group.rows.map((row) => (
               <div className="mem-row" key={row.id}>
                 <div className="m-txt">
-                  <b>{row.title}</b>
+                  {!row.canonical && <b>{row.title}</b>}
                   <p>{row.body}</p>
                   <div className="m-meta">
                     {row.meta.map((m) => (
@@ -147,48 +197,73 @@ export function MemoryView() {
                 </div>
                 <div className="mem-acts">
                   {row.hit && <span className="mem-hit">{row.hit}</span>}
-                  <button className="btn" onClick={() => setDetail(row.id)}>查看全文</button>
-                  <button
+                  <button className="btn" onClick={() => { setEdit(null); setDetail(row.id); }}>{row.canonical ? '查看与管理' : '查看全文'}</button>
+                  {!row.canonical && <button
                     className="icon-btn"
                     title="删除记忆"
                     disabled={app.pending[`memory:delete:${row.id}`]}
                     onClick={() => void store.deleteMemory(row.id)}
                   >
                     <Icon name="i-x" />
-                  </button>
+                  </button>}
                 </div>
               </div>
             ))}
+            {capacity && <div className="mem-capacity">
+              <progress aria-label={`${group.title}容量`} max={capacity.limit} value={capacity.used} />
+              {capacity.used.toLocaleString()} / {capacity.limit.toLocaleString()} 字符
+              {ratio >= 0.8 && <span role="status">{ratio >= 1 ? '空间已满，请精简记忆' : ratio >= 0.9 ? '已暂停自动新增，仍可手动整理' : '空间即将用完，建议整理记忆'}</span>}
+            </div>}
           </div>
         </div>
-      ))}
+      ); })}
 
-      {detail && <Modal title={detail.title} sub="记忆详情" width={600} onClose={() => setDetail(null)} footer={<>
-        <button className="btn" onClick={() => void copyText(detail.content ?? detail.body, '正文')}>复制正文</button>
-        <button className="btn" onClick={() => setDetail(null)}>关闭</button>
+      {editing && <MemoryEditModal kind={editing} agent={app.agentId} onClose={() => setEditing(null)} />}
+
+      {detail && <Modal title={detail.canonical ? '管理记忆' : detail.title} sub="记忆详情" width={600} onClose={closeDetail} footer={<>
+        {edit ? <>
+          <button className="btn" disabled={reviewing} onClick={() => setEdit(null)}>取消</button>
+          <button className="btn primary" disabled={reviewing || edit.original !== detail.content || !edit.draft.trim() || (!edit.other && edit.draft.trim() === edit.original)}
+            onClick={async () => { if (await store.reviewMemory(detail.id, edit.other ? 'merge' : 'correct', edit.draft.trim(), edit.other)) closeDetail(); }}>{edit.other ? '确认合并为一条' : '保存并确认'}</button>
+        </> : <>
+          {detail.canonical && <>
+            <button className="btn" disabled={reviewing} onClick={async () => { if (await store.reviewMemory(detail.id, 'forget')) closeDetail(); }}>遗忘</button>
+            <button className="btn" disabled={reviewing} onClick={() => setEdit({ original: detail.content!, draft: detail.content! })}>修正</button>
+            {detail.canonical.source !== 'user_statement' && <button className="btn primary" disabled={reviewing}
+              onClick={async () => { if (await store.reviewMemory(detail.id, 'confirm')) closeDetail(); }}>确认属实</button>}
+          </>}
+          <button className="btn" onClick={() => void copyText(detail.content ?? detail.body, '正文')}>复制正文</button>
+          <button className="btn" onClick={closeDetail}>关闭</button>
+        </>}
       </>}>
         <p className="hint">{detail.meta.join(' · ')}</p>
-        <pre className="task-pre">{detail.content ?? detail.body}</pre>
+        {edit ? <div className="field">
+          {edit.other && <><pre className="task-pre">{edit.original}</pre><pre className="task-pre">{edit.other.expected}</pre>
+            <span className="hint">将以以下内容替换两条原文，默认只保留第一条。请核对并补充需要保留的信息。</span></>}
+          <label>{edit.other ? '合并后的记忆' : '修正后的记忆'}</label>
+          <input value={edit.draft} disabled={reviewing} onChange={event => setEdit({ ...edit, draft: event.target.value })} />
+          <span className="hint">{edit.original !== detail.content ? '原文已变化，请取消后重新编辑。' : '保存后会替换原文，旧内容不再自动写入。'}</span>
+        </div> : <pre className="task-pre">{detail.content ?? detail.body}</pre>}
       </Modal>}
       {!firstLoad && groups.length === 0 && (
         <Empty
           icon="i-mem"
           title={
-            query
+            inferredOnly ? '当前范围没有匹配的自动推断' : query
               ? `没有命中「${query}」的记忆`
               : scope !== 'all'
                 ? '这个作用域下没有记忆'
                 : '还没有记忆'
           }
           hint={
-            query
-              ? '换个说法试试；语义检索对同义词不总是命中。'
+            query || inferredOnly
+              ? '试试更短的关键词，或清空筛选条件。'
               : scope !== 'all'
                 ? '切到「全部记忆」看看其他作用域。'
-                : '记忆在会话中自动抽取：稳定的项目事实、你的偏好、跨会话的结论。'
+                : '点击「记一条」保存事实或偏好。会话摘要和后台巡检记录不在这里展示。'
           }
           action={
-            query ? (
+            query || inferredOnly ? (
               <button className="btn" onClick={clearSearch}>
                 清空检索
               </button>

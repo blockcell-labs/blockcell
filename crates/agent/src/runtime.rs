@@ -17,6 +17,7 @@ use blockcell_runtime_api::audit::AuditSinkHandle;
 use blockcell_runtime_api::ghost_ledger::{GhostEpisodeSource, NewGhostEpisode};
 use blockcell_runtime_api::session::{SessionStoreHandle, SessionStoreOps};
 use blockcell_runtime_api::skills::SkillCard;
+use blockcell_runtime_api::session::TurnHistory;
 use blockcell_runtime_api::{
     CapabilityRegistryHandle, CoreEvolutionHandle, EventEmitterHandle, MemoryStoreHandle,
     SessionSearchOps, SystemEventEmitter, TaskManagerHandle,
@@ -106,6 +107,8 @@ mod ghost_services_tests;
 mod hook_audit_tests;
 mod lightweight_handle;
 mod message_dispatch;
+pub mod knowledge_agent;
+mod markdown_library;
 pub(crate) use message_dispatch::service_retry_delay_ms;
 mod work_activity;
 mod approval_description;
@@ -2139,7 +2142,7 @@ pub(crate) fn persist_session_key_for(msg: &InboundMessage) -> String {
 pub(crate) struct FinalResponseContext<'a> {
     msg: &'a InboundMessage,
     persist_session_key: &'a str,
-    history: &'a mut [ChatMessage],
+    history: &'a TurnHistory,
     session_metadata: &'a serde_json::Value,
     final_response: &'a str,
     collected_media: Vec<String>,
@@ -2661,6 +2664,20 @@ pub struct AgentRuntime {
     one_shot_cli_auto_coding: bool,
 }
 
+fn registry_mcp_allows(
+    registry: &dyn blockcell_tool_api::ToolRegistryOps,
+    config: &Config,
+    name: &str,
+) -> bool {
+    registry.live_mcp_grant(name).unwrap_or_else(|| {
+        blockcell_tool_api::mcp::mcp_access_allows(
+            &config.agents.defaults.allowed_mcp_servers,
+            &config.agents.defaults.allowed_mcp_tools,
+            name,
+        )
+    })
+}
+
 pub fn skill_tool_snapshot(
     runtime: &dyn blockcell_tool_api::ToolRuntime,
     config: &Config,
@@ -2674,11 +2691,7 @@ pub fn skill_tool_snapshot(
     let origins = registry.capability_grants();
     let permitted = |name: &str| {
         origins.get(name) != Some(&blockcell_tool_api::ToolCapabilityOrigin::McpAllowlist)
-            || blockcell_tool_api::mcp::mcp_access_allows(
-                &config.agents.defaults.allowed_mcp_servers,
-                &config.agents.defaults.allowed_mcp_tools,
-                name,
-            )
+            || registry_mcp_allows(registry, config, name)
     };
     let mut available = if uses_static_tool_scope(config) {
         let granted = origins
@@ -2738,11 +2751,7 @@ impl AgentRuntime {
             .into_iter()
             .filter(|(name, origin)| {
                 *origin != blockcell_tool_api::ToolCapabilityOrigin::McpAllowlist
-                    || blockcell_tool_api::mcp::mcp_access_allows(
-                        &self.config.agents.defaults.allowed_mcp_servers,
-                        &self.config.agents.defaults.allowed_mcp_tools,
-                        name,
-                    )
+                    || registry_mcp_allows(&self.tool_registry, &self.config, name)
             })
             .map(|(name, _)| name)
             .collect();
@@ -2830,11 +2839,7 @@ impl AgentRuntime {
     fn mcp_registration_allows(&self, name: &str) -> bool {
         self.tool_registry.capability_grants().get(name)
             != Some(&blockcell_tool_api::ToolCapabilityOrigin::McpAllowlist)
-            || blockcell_tool_api::mcp::mcp_access_allows(
-                &self.config.agents.defaults.allowed_mcp_servers,
-                &self.config.agents.defaults.allowed_mcp_tools,
-                name,
-            )
+            || registry_mcp_allows(&self.tool_registry, &self.config, name)
     }
 
     pub fn bind_chat_pool(

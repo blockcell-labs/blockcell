@@ -7,6 +7,10 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+blockcell-jsonl = { path = "../jsonl" }
+crc32fast = "1"
+ring = "0.17"
+tempfile.workspace = true
 blockcell-core = { path = "../core" }
 blockcell-runtime-api = { path = "../runtime-api" }
 blockcell-security = { path = "../security" }
@@ -28,7 +32,6 @@ fs2 = "0.4"
 
 [dev-dependencies]
 blockcell-skills = { path = "../skills" }
-tempfile = "3.8"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }

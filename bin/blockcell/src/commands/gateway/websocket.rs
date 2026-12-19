@@ -106,7 +106,11 @@ fn ws_event_visible_to_connection(
     };
 
     let event_type = event.event_type.as_deref().unwrap_or("");
-    if (event_type.starts_with("artifact_") || event_type == "work_summary")
+    if (event_type.starts_with("artifact_")
+        || matches!(
+            event_type,
+            "work_summary" | "knowledge_sources" | "knowledge_draft"
+        ))
         && (event.ws_connection_id.as_deref() != Some(connection_id)
             || connection_id.is_empty()
             || event.agent_id.as_deref().unwrap_or_default().is_empty())
@@ -469,6 +473,14 @@ pub(super) async fn handle_ws_connection(socket: WebSocket, state: GatewayState)
                             };
 
                             let project = parsed.get("project_ticket");
+                            if let Some(scope) = parsed.get("knowledge") {
+                                if content.starts_with('/')
+                                    || blockcell_markdown_library::Scope::parse(scope).is_err()
+                                {
+                                    let _ = direct_tx.send(serde_json::json!({"type":"error","channel":"ws","chat_id":client_chat_id,"agent_id":resolved_agent_id,"message":"知识库引用无效，请重新选择范围，不可与斜杠指令同时使用"}).to_string()).await;
+                                    continue;
+                                }
+                            }
                             if let Some(ticket) = project {
                                 if !ticket
                                     .as_str()
@@ -484,6 +496,20 @@ pub(super) async fn handle_ws_connection(socket: WebSocket, state: GatewayState)
                                     }).to_string()).await;
                                     continue;
                                 }
+                            }
+                            let disabled_mcp = parsed.get("disabled_mcp_servers");
+                            if disabled_mcp.is_some_and(|value| {
+                                !value.as_array().is_some_and(|servers| {
+                                    servers.iter().all(|server| {
+                                        server.as_str().is_some_and(blockcell_core::mcp_config::valid_mcp_server_name)
+                                    })
+                                })
+                            }) {
+                                let _ = direct_tx.send(serde_json::json!({
+                                    "type":"error", "channel":"ws", "message":"会话 MCP 服务选择无效，请重新选择",
+                                    "chat_id":client_chat_id, "agent_id":resolved_agent_id,
+                                }).to_string()).await;
+                                continue;
                             }
                             let selection = parsed.get("model_selection");
                             if let Some(route) = selection {
@@ -645,6 +671,9 @@ pub(super) async fn handle_ws_connection(socket: WebSocket, state: GatewayState)
                             if let Some(route) = selection {
                                 ws_metadata["model_selection"] = serde_json::json!({"provider":route["provider"], "model":route["model"]});
                             }
+                            if let Some(servers) = disabled_mcp {
+                                ws_metadata["disabled_mcp_servers"] = servers.clone();
+                            }
                             if let Some(team) = parsed.get("team") {
                                 let path = state.paths.config_file();
                                 let request = team.clone();
@@ -684,6 +713,12 @@ pub(super) async fn handle_ws_connection(socket: WebSocket, state: GatewayState)
                             }
                             if let Some(ticket) = project {
                                 ws_metadata["project_ticket"] = ticket.clone();
+                            }
+                            if let Some(scope) = parsed.get("knowledge") {
+                                ws_metadata["markdown_scope"] = scope.clone();
+                            }
+                            if parsed["knowledge_save"] == true && !content.starts_with('/') {
+                                ws_metadata["markdown_save"] = serde_json::json!(true);
                             }
                             let inbound = InboundMessage {
                                 channel: "ws".to_string(),

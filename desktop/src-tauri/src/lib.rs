@@ -1,4 +1,6 @@
 mod gateway;
+#[cfg(target_os = "macos")]
+mod history_export;
 mod native;
 #[cfg(target_os = "macos")]
 mod project;
@@ -30,6 +32,21 @@ async fn ensure_gateway(
         manager.ensure(|stage| {
             let _ = progress.send(stage);
         })
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn restart_gateway(window: tauri::WebviewWindow) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("仅主窗口可以重启本地网关".into());
+    }
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<DesktopState>();
+        let mut manager = state.gateway.lock().map_err(|_| "网关管理器不可用")?;
+        manager.restart()
     })
     .await
     .map_err(|error| error.to_string())?
@@ -147,7 +164,10 @@ pub fn run() {
         ))
         .invoke_handler(tauri::generate_handler![
             ensure_gateway,
+            restart_gateway,
             open_gateway_logs,
+            #[cfg(target_os = "macos")]
+            history_export::history_export,
             #[cfg(target_os = "macos")]
             project::choose_project,
             #[cfg(target_os = "macos")]
@@ -166,6 +186,8 @@ pub fn run() {
             gateway: Mutex::default(),
         })
         .setup(|app| {
+            #[cfg(target_os = "macos")]
+            app.manage(history_export::Exports::default());
             native::setup(app.handle());
             if let Err(error) = build_tray(app) {
                 eprintln!("[blockcell] 托盘不可用，关窗将退出：{error}");
@@ -173,28 +195,24 @@ pub fn run() {
             let window =
                 WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
                     .title("BlockCell Desktop")
-                    .inner_size(1440.0, 900.0)
-                    .min_inner_size(1024.0, 680.0)
-                    // 13 寸本的有效高度常常不到 900：不收缩会顶到菜单栏下面、
-                    // 底边被 Dock 盖住，标题栏和状态栏都看不全。
-                    .prevent_overflow_with_margin(tauri::Size::Logical(tauri::LogicalSize::new(
-                        24.0, 24.0,
-                    )))
-                    .center()
+                    .inner_size(native::DEFAULT_SIZE.width, native::DEFAULT_SIZE.height)
+                    .prevent_overflow()
                     .title_bar_style(tauri::TitleBarStyle::Overlay)
                     .hidden_title(true)
                     .disable_drag_drop_handler()
                     .visible(false)
                     .build()?;
-            native::restore(&window);
+            if let Err(error) = native::fit_startup(&window) {
+                eprintln!("[blockcell] 启动窗口适配失败：{error}");
+            }
             window.show()?;
             let _ = window.set_focus();
+            native::watch_reminders(app.handle().clone());
 
             Ok(())
         })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
-                native::remember(window);
                 api.prevent_close();
                 if native::background(window.app_handle()) {
                     let _ = window.hide();
@@ -206,11 +224,6 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("failed to build BlockCell Desktop")
         .run(|app, event| match event {
-            RunEvent::ExitRequested { .. } => {
-                if let Some(window) = app.get_webview_window("main") {
-                    native::remember(&window.as_ref().window());
-                }
-            }
             RunEvent::Exit => {
                 if let Some(state) = app.try_state::<DesktopState>() {
                     if let Ok(mut guard) = state.gateway.lock() {

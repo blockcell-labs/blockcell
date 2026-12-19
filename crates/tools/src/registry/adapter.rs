@@ -35,6 +35,14 @@ impl ToolRegistryOps for ToolRegistry {
     fn capability_grants(&self) -> HashMap<String, ToolCapabilityOrigin> {
         ToolRegistry::capability_grants(self)
     }
+    fn live_mcp_grant(&self, name: &str) -> Option<bool> {
+        if blockcell_tool_api::mcp::disabled_for_turn(name) {
+            return Some(false);
+        }
+        self.live_snapshot().map(|snapshot| {
+            !self.tools.contains_key(name) && snapshot.capability_origins.contains_key(name)
+        })
+    }
     fn register_model_hidden(&mut self, tool: Arc<dyn Tool>) {
         ToolRegistry::register_model_hidden(self, tool)
     }

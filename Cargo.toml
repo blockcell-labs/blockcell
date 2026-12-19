@@ -11,6 +11,7 @@ members = [
     "crates/model-api",
     "crates/memory",
     "crates/knowledge",
+    "crates/markdown-library",
     "crates/learning",
     "crates/dream",
     "crates/agent",
@@ -23,6 +24,7 @@ members = [
     "crates/providers",
     "crates/updater",
     "crates/storage",
+    "crates/jsonl",
     "bin/blockcell",
 ]
 # 桌面壳（Tauri 2）是独立 workspace，有自己的 lockfile 与依赖树；

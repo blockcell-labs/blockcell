@@ -7,13 +7,15 @@ impl AgentRuntime {
         &mut self,
         msg: &InboundMessage,
         persist_session_key: &str,
-        history: &mut Vec<ChatMessage>,
+        history: &mut TurnHistory,
         metrics: &mut ProcessingMetrics,
     ) {
         // Post-Sampling Hooks: Layer 3 & Layer 5
         // 在主循环结束后执行 Session Memory 和 Auto Memory 提取
         // 使用 tokio::spawn 非阻塞执行，不延迟用户响应
         // 预先获取共享引用（避免借用冲突）
+        let extract_memory =
+            self.background_tasks_enabled && turn_flow::allows_memory_extraction(msg);
         let reload_flag = self.memory_injector_reload_flag();
         let cursor_reload_flag = self
             .memory_system
@@ -34,7 +36,7 @@ impl AgentRuntime {
             // 执行顺序：先 spawn 提取任务（clone 历史），再同步执行 Compact。
 
             // 1. Session Memory 提取
-            if self.background_tasks_enabled && actions.session_memory {
+            if extract_memory && actions.session_memory {
                 info!("[post-sampling] Spawning Session Memory extraction task");
 
                 let memory_io = memory_system.memory_io();
@@ -149,7 +151,7 @@ impl AgentRuntime {
             }
 
             // 2. Auto Memory 提取
-            if self.background_tasks_enabled && !actions.auto_memory_types.is_empty() {
+            if extract_memory && !actions.auto_memory_types.is_empty() {
                 info!(
                     memory_types = ?actions.auto_memory_types,
                     "[post-sampling] Spawning Auto Memory extraction tasks"
