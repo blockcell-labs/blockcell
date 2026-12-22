@@ -1,5 +1,56 @@
 use super::*;
 
+fn chat_card_hint(channel: &str, version: Option<u64>, mode: InteractionMode) -> Option<&'static str> {
+    if channel != "ws" || !matches!(mode, InteractionMode::Chat | InteractionMode::General) {
+        return None;
+    }
+    match version {
+        Some(1) => Some(include_str!("../../../../desktop/chat-ui/protocol.md")),
+        Some(2) => Some(concat!(
+            include_str!("../../../../desktop/chat-ui/protocol.md"),
+            include_str!("../../../../desktop/chat-ui/analysis.md")
+        )),
+        Some(3) => Some(concat!(
+            include_str!("../../../../desktop/chat-ui/protocol.md"),
+            include_str!("../../../../desktop/chat-ui/analysis.md"),
+            include_str!("../../../../desktop/chat-ui/work.md")
+        )),
+        _ => None,
+    }
+}
+
+fn chat_card_focus(focus: &serde_json::Value) -> Option<String> {
+    let card @ 1..=6 = focus["card"].as_u64()? else { return None };
+    let series @ 1..=8 = focus["series"].as_u64()? else { return None };
+    let style @ ("area" | "line" | "bar") = focus["style"].as_str()? else { return None };
+    Some(format!("\nRelated follow-up only: previous answer's blockcell-ui #{card}, selected series #{series} (1-based), style {style}. Ignore if missing or unrelated. User overrides selection."))
+}
+
+pub fn desktop_chat_ui_hint(
+    channel: &str,
+    version: Option<u64>,
+    mode: InteractionMode,
+    request: &str,
+    focus: &serde_json::Value,
+) -> Option<std::borrow::Cow<'static, str>> {
+    let hint = chat_card_hint(channel, version, mode)?;
+    static PLAIN: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?i)^(?:你好|您好|谢谢你?|好的?|收到|再见|hi|hello|thanks|thank you|ok)[！!。.,，\s]*$",
+            r"|^(?:请)?(?:只用文字回答|只输出纯文本|不要卡片|不要使用卡片|只返回原始json)",
+            r"|(?:做成|导出为|输出为|保存为)\s*(?:html|pdf|xlsx?|csv|docx?|pptx?)(?:格式|文件|表格|页面)?[。！!\s]*$",
+            r"|^(?:please\s+)?(?:return|output)\s+only\s+(?:json|plain text|csv|html)\b"
+        )).expect("desktop answer format regex")
+    });
+    if PLAIN.is_match(request.trim()) {
+        return None;
+    }
+    if let Some(selection) = version.filter(|version| *version == 3).and_then(|_| chat_card_focus(focus)) {
+        return Some(format!("{hint}{selection}").into());
+    }
+    Some(hint.into())
+}
+
 pub(super) fn cron_validation_hint(
     name: &str,
     args: &serde_json::Value,
@@ -564,6 +615,12 @@ impl AgentRuntime {
             })
             .collect::<Vec<_>>();
         tool_names.extend(provider_tool_names);
+        if msg.channel != "ws" || (crate::desktop_project::active() && !crate::desktop_project::plugin_project_active()) {
+            tool_names.retain(|name| name != "plugin_project");
+        } else if available_tools.contains("plugin_project") && !uses_static_tool_scope(&self.config)
+            && !profile_denies_tool(&self.config, routed_agent_id, "plugin_project") {
+            tool_names.push("plugin_project".into());
+        }
 
         // Late runtime additions cannot widen the static agent ceiling.
         if let Some(team) = &self.turn.team {
@@ -631,6 +688,9 @@ impl AgentRuntime {
             .prefetch_project_environment(&persist_session_key)
             .await;
         let mut user_content = msg.content.clone();
+        if msg.channel == "ws" && !crate::desktop_project::active() && (msg.content.contains("插件") || msg.content.to_ascii_lowercase().contains("plugin")) {
+            user_content.push_str("\n\nFor BlockCell Desktop plugin development only: no plugin project is authorized yet. For creation use plugin_project(action=create,names=[...]) once with all independent names; for edits use open with the exact installed name. Ask if ambiguous. After proposing, stop for Desktop confirmation. If unavailable, explain the missing project binding. Never write into the default workspace, create a standalone HTML substitute, or claim installation. Installed plugins support scoped HTTPS, model inference, private files, SQLite and read-only MCP via the SDK; query plugin_project(action=capabilities) for details. Do not propose for questions, planning or other platforms.");
+        }
         if let Some(hint) = recovered.hint() {
             user_content.push_str(&hint);
         }
@@ -729,6 +789,14 @@ impl AgentRuntime {
         if let Some(hint) = lexical_routing_hint(&self.config, &decision.chat_intents) {
             messages = append_ephemeral_context_to_latest_user_message(&messages, Some(&hint))
                 .into_owned();
+        }
+        if !review && !coding_enabled && !crate::desktop_project::active() {
+            if let Some(hint) = desktop_chat_ui_hint(
+                &msg.channel, msg.metadata["chat_ui"].as_u64(), decision.mode,
+                &msg.content, &msg.metadata["chat_ui_focus"],
+            ) {
+                append_ephemeral_context_in_place(&mut messages, hint.trim());
+            }
         }
 
         if coding_enabled && crate::desktop_project::active() {
@@ -869,7 +937,7 @@ impl AgentRuntime {
                             &skill_tools,
                             &granted_tools,
                             &msg.content,
-                        ) || (coding_enabled && matches!(name.as_str(), "update_plan" | "lsp"))
+                        ) || name.as_str() == "plugin_project" || (coding_enabled && matches!(name.as_str(), "update_plan" | "lsp"))
                     })
                     .collect()
             };

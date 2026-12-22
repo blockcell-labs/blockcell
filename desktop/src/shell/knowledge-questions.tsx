@@ -5,6 +5,7 @@ import { Icon } from '../components/icons';
 import { CitationLinks, Markdown } from '../components/markdown';
 import { Dropdown } from '../components/Dropdown';
 import { KnowledgeDraftCard } from '../components/knowledge-draft';
+import { KnowledgeSources } from '../components/knowledge-sources';
 import { RunElapsed } from '../components/run-elapsed';
 import { library, type Entry } from '../lib/knowledge';
 import { copyText } from '../lib/clipboard';
@@ -30,25 +31,6 @@ function UserQuestion({question,scope}: Pick<Turn,'question'|'scope'>) {
   return <div className="kb-user" aria-label="我的问题">
     {scope && <small title={scope.path}>{scope.path ?? '整个知识库'}</small>}
     <div className="kb-user-bubble">{question}</div>
-  </div>;
-}
-
-function References({sources,open}: {sources:KnowledgeSource[]; open:(path:string,line:number)=>void}) {
-  const [expanded,toggle] = useState(false);
-  const cited = sources.filter(item => item.cited);
-  const limit = Math.min(3,cited.length || sources.length);
-  if (!sources.length) return null;
-  return <div className="kb-sources">
-    <span>{cited.length ? `引用资料 · ${cited.length}` : `检索资料 · ${sources.length}`}</span>
-    {(expanded ? sources : sources.slice(0,limit)).map((source,index) => {
-      const label = `${source.path}${source.title ? ` · ${source.title}` : source.line > 1 ? ` · 第 ${source.line} 行` : ''}`;
-      return <button className="kb-source" key={index} title={label} onClick={() => open(source.path,source.line)}>
-        <Icon name="i-book" /><span>{source.number && `[${source.number}] `}{label}{cited.length>0 && !source.cited && ' · 其他检索'}</span>
-      </button>;
-    })}
-    {sources.length > limit && <button className="kb-source-toggle" aria-expanded={expanded} onClick={() => toggle(!expanded)}>
-      <Icon name="i-chev-d" />{expanded ? '收起' : `展开其余 ${sources.length-limit} 条`}
-    </button>}
   </div>;
 }
 
@@ -216,7 +198,7 @@ export function Questions({path, folder, close, dirty, open, saved,entries,saveA
           {turn.answer && <CitationLinks.Provider value={new Map(turn.sources.flatMap(source=>source.number ? [[source.number,()=>open(source.path,source.line)] as const] : []))}>
             <Markdown text={turn.answer} />
           </CitationLinks.Provider>}
-          <References sources={turn.sources} open={open} />
+          <KnowledgeSources sources={turn.sources} open={source => open(source.path, source.line)} />
           {turn.drafts?.map((draft,index) => <KnowledgeDraftCard key={index} disabled={dirty || !!pending} draft={draft} saved={saved} open={target=>open(target,1)}
             receipt={!turn.unsaved && /^\d+$/.test(turn.id)?{thread,turn:turn.id,index}:undefined} />)}
           <div className="kb-turn-actions">

@@ -6,6 +6,7 @@ import {
 } from 'lucide-react';
 import { getConfig, getProviderPresets, patchConfig, testProvider, reloadConfig } from '@/lib/api';
 import { useT } from '@/lib/i18n';
+import { ActionDialog } from '../action-dialog';
 import { mergeLlmConfig, normalizeProviders } from '@/lib/config-merge';
 
 import { apiTypes, canTestProvider, isApiType, newProviderConfig, resolveApiType, type ApiType, type ProviderPreset } from '@/lib/provider';
@@ -137,8 +138,8 @@ export function LLMPage() {
     setShowAddProvider(false);
   };
 
+  const [removing, setRemoving] = useState<string>();
   const removeProvider = (id: string) => {
-    if (!confirm(t('llm.deleteConfirm', { name: id }))) return;
     setProviders(prev => { const n = { ...prev }; delete n[id]; return n; });
     setModelPool(prev => prev.filter(e => e.provider !== id));
     if (selectedProvider === id) {
@@ -221,6 +222,8 @@ export function LLMPage() {
 
   return (
     <div className="flex flex-col h-full overflow-hidden">
+      {removing && <ActionDialog title={t('llm.deleteProvider')} message={t('llm.deleteConfirm', { name: removing })}
+        label={t('common.delete')} close={() => setRemoving(undefined)} confirm={() => removeProvider(removing)} />}
       {/* Header */}
       <div className="border-b border-border py-4 pl-6 pr-16 flex items-center justify-between shrink-0">
         <div className="flex items-center gap-3">
@@ -324,7 +327,7 @@ export function LLMPage() {
                     </label>
                   </div>
                   <button
-                    onClick={() => removeProvider(selectedProvider)}
+                    onClick={() => setRemoving(selectedProvider)}
                     className="flex items-center gap-1 px-2 py-1 text-xs text-destructive hover:bg-destructive/10 rounded transition-colors"
                   >
                     <Trash2 size={11} />

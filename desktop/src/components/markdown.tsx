@@ -4,6 +4,8 @@ import { artifactPath } from '../lib/artifacts';
 import { store } from '../lib/store';
 import { CopyButton } from './CopyButton';
 import { Diagram } from './diagram';
+import { ChatCardView } from './chat-card';
+import { cardBlocks, cardText } from '../lib/chat-ui';
 import { usePreviewSelection } from './preview-selection';
 
 export const ArtifactLinks = createContext<string[]>([]);
@@ -129,7 +131,8 @@ function parseBlocks(src: string, starts?:number[]): Block[] {
     const fence = FENCE.exec(line);
     if (fence) {
       const width = fence[1].length;
-      const lang = fence[2].trim();
+      const info = fence[2].trim();
+      const lang = /^blockcell-ui$/i.test(info) ? 'blockcell-ui' : info;
       const body: string[] = [];
       i += 1;
       while (i < lines.length) {
@@ -292,24 +295,37 @@ function tableText(block: Extract<Block, {kind:'table'}>) {
   return [block.headers, ...block.rows].map(row => row.map(inlineText).join('\t')).join('\n');
 }
 
+function cardSource(block: Block) {
+  return block.kind === 'code' && block.closed && block.lang === 'blockcell-ui' ? block.text : undefined;
+}
+
 export function plainText(text: string) {
-  return parseBlocks(text).map(block => {
+  const blocks = parseBlocks(text);
+  const parsed = cardBlocks({deduplicate:true})(blocks.map(cardSource));
+  return blocks.map((block,index) => {
     if (block.kind === 'table') return tableText(block);
-    if (block.kind === 'code') return block.text;
+    if (block.kind === 'code') {
+      const card = parsed[index];
+      if (card === false) return '';
+      return card ? cardText(card) : block.text;
+    }
     if (block.kind === 'hr') return '—';
     if ('items' in block) return block.items.map((item, index) => `${block.kind === 'ol' ? `${index + 1}.` : '•'} ${inlineText(item)}`).join('\n');
     return inlineText(block.text);
   }).join('\n\n');
 }
 
-export function Markdown({ text, foldCode = false, passive = false, compact, projectRoot, preview }: { text: string; foldCode?: boolean; passive?: boolean; compact?:boolean; projectRoot?:string; preview?:boolean }) {
+export function Markdown({ text, foldCode = false, passive = false, compact, projectRoot, preview, cards, messageId }: { text: string; foldCode?: boolean; passive?: boolean; compact?:boolean; projectRoot?:string; preview?:boolean; messageId?:string; cards?:'streaming'|'ready'|'history' }) {
   const [collapsed, collapse] = useState(false);
   const selection = usePreviewSelection();
   const {starts,blocks} = useMemo(() => {
     const starts = preview ? [] as number[] : undefined;
     return {starts,blocks:parseBlocks(text,starts)};
   }, [text,preview]);
+  const parseCards = useMemo(() => cardBlocks({deduplicate:true}),[messageId]);
+  const parsed = useMemo(() => cards && !preview && !passive ? parseCards(blocks.map(cardSource)) : [], [blocks, cards, preview, passive, parseCards]);
   const long = foldCode && (blocks.length > 18 || text.length > 4000);
+  let cardNumber = 0;
   return (
     <ProjectRoot.Provider value={passive ? undefined : projectRoot}><Passive.Provider value={passive}>
     {long && <button className="reply-fold" aria-expanded={!collapsed} onClick={() => collapse(!collapsed)}>{collapsed ? '展开完整回复' : '收起长回复'}</button>}
@@ -333,6 +349,13 @@ export function Markdown({ text, foldCode = false, passive = false, compact, pro
               </table>
             </div></div>;
           case 'code': {
+            if (cards && !preview && !passive && block.lang === 'blockcell-ui') {
+              cardNumber++;
+              if (!block.closed && cards === 'streaming') return <div className="chat-card-pending" role="status" key={key}>正在整理数据…</div>;
+              const card = parsed[idx];
+              if (card === false) return null;
+              if (card) return <ChatCardView key={`${key}:${block.text}`} cacheKey={`${messageId}:${key}:${block.text}`} messageId={messageId} ordinal={cardNumber} card={card} allowPlugin={cards === 'ready'} />;
+            }
             const flow = /^flowchart(?:\.js)?(?:\s+(TD|LR|BT|RL|TB))?$/i.exec(block.lang);
             if (block.closed && (flow || block.lang.toLowerCase() === 'mermaid')) {
               const diagram = <Diagram key={key} language={flow ? 'flowchart' : 'mermaid'} direction={flow?.[1]?.toUpperCase()} text={block.text} passive={passive} />;
@@ -344,6 +367,9 @@ export function Markdown({ text, foldCode = false, passive = false, compact, pro
                 <pre className="code md-pre"><code>{block.text}</code></pre>
               </div>
             );
+            if (cards && !preview && !passive && block.lang === 'blockcell-ui') return <details className="folded-code chat-card-invalid" key={key}>
+              <summary>卡片暂时无法展示 · 查看原文</summary>{code}
+            </details>;
             const lines = foldCode ? block.text.split('\n').length : 0;
             return lines > (compact ? 15 : 20) ? <details className="folded-code" key={key}>
               <summary>{block.lang || '代码'} · {lines} 行</summary>{code}

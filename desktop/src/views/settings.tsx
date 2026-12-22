@@ -11,6 +11,7 @@ import { teamConfig, teamError } from '../lib/team';
 import { store, useApp } from '../lib/store';
 import { ChannelPanel, PersonaPanel, RawConfigModal } from './settings-panels';
 import { DesktopPanel } from './desktop-panel';
+import { WebPanel } from './web-panel';
 import { UsagePanel } from './usage';
 
 /** 网关里是枚举值，界面上说人话 */
@@ -423,6 +424,7 @@ export function SettingsView() {
 
           {section === 'usage' && <UsagePanel key={app.agentId}/>}
           {section === 'desktop' && <DesktopPanel />}
+          {section === 'web' && <WebPanel />}
           <RetainedPanel active={section === 'channel'}><ChannelPanel /></RetainedPanel>
           <RetainedPanel active={section === 'persona'}><PersonaPanel /></RetainedPanel>
         </div>

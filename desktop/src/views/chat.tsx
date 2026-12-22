@@ -2,7 +2,9 @@ import { memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState
 import { createPortal } from 'react-dom';
 import { MessageComposer } from '../components/composer';
 import { CopyButton, IconButton } from '../components/CopyButton';
+import { Icon } from '../components/icons';
 import { MessageRow } from '../components/message';
+import { CardMemory, type CardState } from '../components/chat-card';
 import type { ChatMessage, SessionSummary } from '../lib/types';
 import { decodePage, decodeRange, expandReply, readOutline } from '../lib/history';
 import { API } from '../lib/api';
@@ -130,6 +132,7 @@ export const ChatView = memo(function ChatView({ messages, session, compact, pro
   messages: ChatMessage[]; session?: SessionSummary; compact?: boolean; projectRoot?: string;
 }) {
   const rootRef = useRef<HTMLDivElement>(null);
+  const cardMemory = useMemo(() => new Map<string, CardState>(), [session?.id, session?.agent]);
   const marker = messages[0]?.history?.count ? messages[0] : undefined;
   const older = marker?.history?.count ?? 0;
   const turns = useMemo(() => {
@@ -160,10 +163,12 @@ export const ChatView = memo(function ChatView({ messages, session, compact, pro
       <SelectionActions root={rootRef} />
       <QuestionNav messages={questions} root={rootRef} jump={window.jump} marker={marker} session={session} />
       <div className="stream">
-        {window.render(index => index < older || turns[index-older][0].history ? page(index,rows) : rows(turns[index-older]))}
+        <CardMemory.Provider value={cardMemory}>
+          {window.render(index => index < older || turns[index-older][0].history ? page(index,rows) : rows(turns[index-older]))}
+        </CardMemory.Provider>
       </div>
       {window.paused && <div className="jump-latest">
-        <button className="btn primary" onClick={() => window.jump(-1)}>回到最新消息</button>
+        <button className="icon-btn" aria-label="回到最新消息" title="回到最新消息" onClick={() => window.jump(-1)}><Icon name="i-chev-d" /></button>
       </div>}
     </section>
   );

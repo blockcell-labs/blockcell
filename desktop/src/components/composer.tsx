@@ -1,4 +1,5 @@
 import { Dropdown } from './Dropdown';
+import type { CardPlugin } from '../lib/chat-ui';
 import { ChatTools, useChatTools } from './chat-tools';
 import { ComposerEditor, type ComposerInput } from './composer-editor';
 import { colors, composerToken, memberHint, teamConfig, teamMentions, type Member } from '../lib/team';
@@ -12,6 +13,8 @@ import { API } from '../lib/api';
 import { library, reference, type Entry } from '../lib/knowledge';
 import { isTauri } from '../lib/tauri';
 import { ProjectMenu, ProjectBar } from '../features/project/controls';
+import { pluginForEdit, pluginNames, wantsPlugin } from '../plugins/project';
+import { supportsPackages } from '../plugins/packages';
 import { useProjectSearch } from '../features/project/search';
 import { checkAttachments, uploadWorkspaceFile } from '../lib/attachments';
 
@@ -39,6 +42,7 @@ interface MenuItem {
 export interface ComposerHandle {
   focus(): void;
   append(text: string): void;
+  fromCard(intent: CardPlugin): void;
   quote(text: string): void;
 }
 
@@ -98,12 +102,13 @@ export function Composer({ ref }: { ref: Ref<ComposerHandle> }) {
   const mentioned = useMemo(() => [...new Set(teamMentions(value, roles).map(hit => hit.role.id))], [value,roles]);
   const selected = new Set(choice === 'solo' ? [] : choice === 'auto' ? mentioned : [...mentioned,choice]);
   const [quotes, setQuotes] = useState<string[]>(saved?.quotes ?? []);
+  const [cardPlugin, setCardPlugin] = useState(saved?.cardPlugin);
   const [chips, setChips] = useState<ContextRef[]>(saved?.chips ?? []);
   const [planOnly, setPlanOnly] = useState(saved?.planOnly ?? false);
   useLayoutEffect(() => {
-    if (value || chips.length || quotes.length) store.drafts.set(draftKey, { value, chips, planOnly, quotes });
+    if (value || chips.length || quotes.length || cardPlugin) store.drafts.set(draftKey, { value, chips, planOnly, quotes, cardPlugin });
     else store.drafts.delete(draftKey);
-  }, [draftKey, value, chips, planOnly, quotes]);
+  }, [draftKey, value, chips, planOnly, quotes, cardPlugin]);
   const [drag, setDrag] = useState(false);
   const [menu, setMenu] = useState<{ kind: '/' | '@'; query: string; index: number; tokenStart: number; replaceTo?: number } | null>(
     null,
@@ -114,6 +119,10 @@ export function Composer({ ref }: { ref: Ref<ComposerHandle> }) {
   const transfer = useRef<AbortController | null>(null);
   const [uploading, setUploading] = useState(false);
   const project = store.output.project;
+  const pluginMode = supportsPackages() && !planOnly;
+  const creating = pluginMode && (!!cardPlugin || wantsPlugin(value));
+  const target = pluginMode && !creating ? pluginForEdit(value, app.messages[app.activeId] ?? [], app.localPackages) : undefined;
+  const pluginRequest = !!target || creating;
   const matches = useProjectSearch(project, menu?.kind === '@' ? menu.query : undefined);
   const append = useCallback((text: string) => {
       if (transfer.current) return store.toast('请等待附件上传完成');
@@ -121,7 +130,12 @@ export function Composer({ ref }: { ref: Ref<ComposerHandle> }) {
       setValue(previous => previous ? `${previous}\n${text}` : text);
       areaRef.current?.focus();
   }, []);
-  useImperativeHandle(ref, () => ({ focus: () => areaRef.current?.focus(), append, quote(text) {
+  useImperativeHandle(ref, () => ({ focus: () => areaRef.current?.focus(), append, fromCard(intent) {
+    if (transfer.current) return store.toast('请等待当前操作完成');
+    setMenu(null);
+    setCardPlugin(intent);
+    areaRef.current?.focus();
+  }, quote(text) {
     if (transfer.current) return store.toast('请等待附件上传完成');
     setMenu(null);
     setQuotes(previous => previous.includes(text) ? previous : [...previous, text]);
@@ -255,6 +269,7 @@ export function Composer({ ref }: { ref: Ref<ComposerHandle> }) {
       setValue('');
       setChips([]);
       setQuotes([]);
+      setCardPlugin(undefined);
       store.newSession();
       store.toast('已开新会话，上一轮留在左侧列表里');
       return;
@@ -278,13 +293,37 @@ export function Composer({ ref }: { ref: Ref<ComposerHandle> }) {
     setMenu(item.id === 'kb-picker' ? {...menu, query:'知识库/', index:0} : null);
   }
 
-  async function submit() {
+  async function submit(asChat = false) {
     if (transfer.current) return;
     const snippets = project?.snippets.slice() ?? [];
-    const prompt = [value.trim(), ...snippets.map(item => item.content)].filter(Boolean).join('\n\n') || (chips.some(chip => chip.kind === 'file') ? '请查看附件。' : '');
+    const prompt = [cardPlugin?.prompt, value.trim(), ...snippets.map(item => item.content)].filter(Boolean).join('\n\n') || (chips.some(chip => chip.kind === 'file') ? '请查看附件。' : '');
     if (!prompt) return;
     const text = [...quotes.map(quote => quote.replace(/^/gm, '> ')), prompt].join('\n\n');
     const refs = [...chips];
+    const createPlugin = pluginRequest && !asChat;
+    if (createPlugin && app.plugins.safeMode) return store.toast('请先退出插件安全模式');
+    if (createPlugin && refs.some(chip => chip.kind === 'file')) return store.toast('请移除工作区附件后再生成插件');
+    if (createPlugin) {
+      if (!app.live) return store.toast('请先连接本地网关');
+      const origin = store.output;
+      const controller = new AbortController();
+      transfer.current = controller;
+      setUploading(true);
+      try {
+        const names = cardPlugin ? [cardPlugin.name] : target ? [target.manifest.name] : pluginNames(value);
+        const draft = await store.preparePlugin(target, names, controller.signal);
+        if (!draft || controller.signal.aborted) return;
+        const current = store.getSnapshot();
+        if (origin !== store.output || current.agentId !== app.agentId || current.activeId !== app.activeId || current.view !== 'chat') return;
+        if (!store.output.project?.info.trusted) return store.toast('只读项目不能生成插件，请信任后再发送');
+      } catch (reason) {
+        store.toast(`未发送：${reason instanceof Error ? reason.message : String(reason)}`);
+        return;
+      } finally {
+        transfer.current = null;
+        if (!controller.signal.aborted) setUploading(false);
+      }
+    }
     if (project?.info.trusted && refs.some(chip => chip.kind === 'file')) return store.toast('项目执行不使用默认工作区附件，请从项目编辑器引用代码');
     if (refs.some(chip => chip.localFile)) {
       if (app.conn !== 'ready') return store.toast('请在网关连接后发送附件');
@@ -313,12 +352,13 @@ export function Composer({ ref }: { ref: Ref<ComposerHandle> }) {
         if (!controller.signal.aborted) setUploading(false);
       }
     }
-    if (!store.send(planOnly ? `先给计划，不要执行：${text}` : text, refs, undefined, mentioned)) return;
+    if (!store.send(planOnly ? `先给计划，不要执行：${text}` : text, refs, undefined, mentioned, createPlugin)) return;
     if (project && snippets.length) { project.snippets = project.snippets.filter(item => !snippets.includes(item)); project.update(); }
     store.drafts.delete(draftKey);
     setValue('');
     setChips([]);
     setQuotes([]);
+    setCardPlugin(undefined);
     setMenu(null);
   }
 
@@ -434,6 +474,13 @@ export function Composer({ ref }: { ref: Ref<ComposerHandle> }) {
         }}
       >
         {project && <ProjectBar project={project} />}
+        {cardPlugin ? <div className="reply-quote">
+          <Icon name="i-folder" /><span title={cardPlugin.prompt}>{planOnly ? '规划插件' : '制作插件'} · {cardPlugin.name}</span>
+          <button type="button" className="icon-btn" disabled={uploading} aria-label="移除插件引用" onClick={() => setCardPlugin(undefined)}><Icon name="i-x" /></button>
+        </div> : pluginRequest && <div className="reply-quote">
+          <Icon name="i-folder" /><span>{target ? target.source === 'project' ? `修改「${target.manifest.name}」的原项目 · 已安装 v${target.manifest.version}` : `改编「${target.manifest.name}」的项目副本，保留原插件` : '自动创建独立插件项目，完成后可预览、安装或导出'}</span>
+          <button type="button" className="btn" disabled={uploading} onClick={() => void submit(true)}>普通发送</button>
+        </div>}
         {quotes.map((quote, index) => <div key={index} className="reply-quote">
           <Icon name="i-quote" /><span title={quote}>{quote}</span>
           <button type="button" className="icon-btn" disabled={uploading} aria-label="移除引用" onClick={() => setQuotes(previous => previous.filter(item => item !== quote))}><Icon name="i-x" /></button>
@@ -534,7 +581,7 @@ export function Composer({ ref }: { ref: Ref<ComposerHandle> }) {
                 className="chip-btn"
                 title={`排队发送，当前任务结束后自动执行 · ${sendKey}`}
                 disabled={uploading}
-                onClick={submit}
+                onClick={() => void submit()}
               >
                 <Icon name="i-send" />
                 排队

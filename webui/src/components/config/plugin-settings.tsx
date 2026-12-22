@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { ArrowLeft, Loader2, RefreshCw, Save } from 'lucide-react';
 import { getPluginConfig, updatePluginConfig } from '@/lib/api';
 import { useT } from '@/lib/i18n';
+import { ActionDialog } from '../action-dialog';
 import { editPluginList, setOnlyMode, type PluginConfig, type PluginSelection } from '@/lib/plugin-selection';
 
 export function PluginSettings({ onBack }: { onBack: () => void }) {
@@ -15,7 +16,14 @@ export function PluginSettings({ onBack }: { onBack: () => void }) {
   const [query, setQuery] = useState('');
   const dirty = config && JSON.stringify(draft) !== JSON.stringify(config.selection);
   const busy = loading || saving;
-  const canDiscard = () => !dirty || window.confirm(t('plugins.discard'));
+  const [discard, setDiscard] = useState<'back' | 'refresh' | null>(null);
+  function navigate(target: 'back' | 'refresh', confirmed = false) {
+    if (dirty && !confirmed) return setDiscard(target);
+    if (target === 'back') return onBack();
+    setError('');
+    setMessage('');
+    setLoading(true);
+  }
 
   useEffect(() => {
     if (!loading) return;
@@ -63,15 +71,12 @@ export function PluginSettings({ onBack }: { onBack: () => void }) {
   const plugins = config?.plugins.filter(plugin => plugin.id.toLowerCase().includes(query.trim().toLowerCase()));
   return (
     <div className="flex h-full flex-col text-sm">
+      {discard && <ActionDialog title={t('plugins.title')} message={t('plugins.discard')}
+        close={() => setDiscard(null)} confirm={() => navigate(discard, true)} />}
       <header className="flex flex-wrap items-center gap-2 border-b border-border px-4 py-3">
-        <button title={t('common.back')} disabled={saving} onClick={() => canDiscard() && onBack()} className="rounded p-2 hover:bg-accent"><ArrowLeft size={16} /></button>
+        <button title={t('common.back')} disabled={saving} onClick={() => navigate('back')} className="rounded p-2 hover:bg-accent"><ArrowLeft size={16} /></button>
         <h1 className="mr-auto text-lg font-semibold">{t('plugins.title')}</h1>
-        <button title={t('common.refresh')} disabled={busy} className="rounded p-2 hover:bg-accent" onClick={() => {
-          if (!canDiscard()) return;
-          setError('');
-          setMessage('');
-          setLoading(true);
-        }}><RefreshCw size={16} className={loading ? 'animate-spin' : ''} /></button>
+        <button title={t('common.refresh')} disabled={busy} className="rounded p-2 hover:bg-accent" onClick={() => navigate('refresh')}><RefreshCw size={16} className={loading ? 'animate-spin' : ''} /></button>
         <button disabled={!dirty || busy} onClick={save} className="flex items-center gap-2 rounded-md bg-primary px-3 py-2 text-primary-foreground disabled:opacity-50">
           {saving ? <Loader2 size={15} className="animate-spin" /> : <Save size={15} />}{t('common.save')}
         </button>

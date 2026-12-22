@@ -344,7 +344,12 @@ pub(crate) fn append_ephemeral_context_to_latest_user_message<'a>(
         return std::borrow::Cow::Borrowed(messages);
     };
     let mut api_messages = messages.to_vec();
-    if let Some(message) = api_messages
+    append_ephemeral_context_in_place(&mut api_messages, context_block);
+    std::borrow::Cow::Owned(api_messages)
+}
+
+pub(super) fn append_ephemeral_context_in_place(messages: &mut [ChatMessage], context_block: &str) {
+    if let Some(message) = messages
         .iter_mut()
         .rev()
         .find(|message| message.role == "user")
@@ -362,7 +367,6 @@ pub(crate) fn append_ephemeral_context_to_latest_user_message<'a>(
             }
         }
     }
-    std::borrow::Cow::Owned(api_messages)
 }
 
 /// Build outbound metadata containing reply-to information from an inbound message.

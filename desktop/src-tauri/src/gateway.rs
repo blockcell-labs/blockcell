@@ -8,11 +8,25 @@ use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub struct GatewayManager {
+    pub config_dir: Option<PathBuf>,
     handle: Option<GatewayHandle>,
     closed: bool,
 }
 
 impl GatewayManager {
+    #[cfg(target_os = "macos")]
+    pub fn plugin_workspace(&self, agent: &str) -> Result<PathBuf, String> {
+        self.handle.as_ref().and_then(|handle| handle.workspaces.get(agent)).cloned()
+            .ok_or_else(|| "本地工作区尚未就绪，请稍后重试".into())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn plugin_endpoint(&mut self, agent: &str) -> Result<(u16, String, String), String> {
+        self.workspace(agent)?;
+        let handle = self.handle.as_ref().ok_or("本地网关未连接")?;
+        Ok((handle.port, handle.token.clone().filter(|value| !value.is_empty()).ok_or("本地网关尚未就绪")?, handle.mcp_key.clone()))
+    }
+
     pub fn reminder_inboxes(&self) -> Vec<PathBuf> {
         let Some(handle) = &self.handle else {
             return Vec::new();
@@ -70,7 +84,7 @@ impl GatewayManager {
             self.handle.take();
         }
         progress("spawn");
-        let handle = GatewayHandle::spawn(progress)?;
+        let handle = GatewayHandle::spawn(progress, self.config_dir.as_deref())?;
         let connection = handle.connection();
         self.handle = Some(handle);
         Ok(connection)
@@ -96,11 +110,15 @@ pub struct GatewayHandle {
 }
 
 impl GatewayHandle {
-    fn spawn(progress: impl Fn(&'static str)) -> Result<Self, String> {
+    fn spawn(progress: impl Fn(&'static str), config_dir: Option<&std::path::Path>) -> Result<Self, String> {
         let port = free_port().map_err(|e| format!("找不到可用端口: {e}"))?;
         let binary = resolve_binary()?;
 
         let mut command = Command::new(&binary);
+        command.env_remove("BLOCKCELL_DESKTOP_CONFIG_DIR");
+        if let Some(directory) = config_dir {
+            command.env("BLOCKCELL_DESKTOP_CONFIG_DIR", directory);
+        }
         command
             .args([
                 "gateway",

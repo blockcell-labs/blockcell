@@ -1,0 +1,3 @@
+- metrics snapshot: items≤6 {name,value:number or string≤48,unit?,hint?≤96}.
+- compare alternatives: options:2–4 names, rows≤20 {name,values:one number or string≤160 per option in order}.
+- dashboard linked trends: labels:2–60 chronological strings≤32, series≤4 {name,unit?,values:number[] matching labels}, style? as chart. Last point is displayed, not total. No global unit.

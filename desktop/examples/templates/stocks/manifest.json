@@ -1,0 +1,20 @@
+{
+  "id": "local.template.stocks",
+  "name": "自选股看板",
+  "version": "1.0.0",
+  "apiVersion": 1,
+  "minAppVersion": "0.1.0",
+  "entry": "main.js",
+  "styles": "styles.css",
+  "description": "手动维护自选股与价格，按昨收比较涨跌，不提供实时行情。",
+  "author": "BlockCell Examples",
+  "icon": "chart-line",
+  "iconColor": "teal",
+  "capabilities": [
+    "ui.workspace",
+    "storage.private"
+  ],
+  "activationEvents": [
+    "onView:main"
+  ]
+}

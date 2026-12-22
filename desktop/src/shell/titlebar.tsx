@@ -6,6 +6,8 @@ import { isTauri as inNativeWindow } from '../lib/tauri';
 
 export function TitleBar() {
   const app = useApp();
+  const workspace = app.pluginWorkspace;
+  const themeAction = app.theme === 'dark' ? '切到浅色' : '切到深色';
   const { badge, urgent, running } = store.activity;
   const label = NAV.find((n) => n.id === app.view)?.label ?? '会话';
   const isTauri = inNativeWindow();
@@ -18,7 +20,7 @@ export function TitleBar() {
       - 按钮是 clickable 元素，drag.js 会跳过它们，所以点按钮不会变成拖窗
       注意别用 `-webkit-app-region: drag` —— 那是 Electron 的 API，Tauri 不读。
     */
-    <header className="titlebar" data-tauri-drag-region="deep">
+    <header className="titlebar" data-tauri-drag-region="deep" data-tip-inline={workspace ? '' : undefined}>
       {/* Tauri 下用系统红绿灯（titleBarStyle: Overlay），浏览器里才画装饰灯 */}
       {!isTauri && (
         <div className="traffic">
@@ -44,7 +46,7 @@ export function TitleBar() {
         {(['back', 'forward'] as const).map(direction => {
           const action = shortcuts[direction];
           return <button key={direction} className="tb-icon" aria-label={action.label}
-            title={`${action.label} ${action.kbd}`} disabled={!app[`${direction}Views`].length} onClick={action.run}>
+            data-tip={`${action.label} ${action.kbd}`} disabled={!app[`${direction}Views`].length} onClick={action.run}>
             <Icon name="i-chev-r" />
           </button>;
         })}
@@ -58,15 +60,28 @@ export function TitleBar() {
       </div>
 
       <div className="tb-right">
-        <button className="cmd-btn" onClick={() => store.setPalette(true)} title="命令面板 ⌘K">
+        <button className="cmd-btn" onClick={() => store.setPalette(true)} data-tip="命令面板 ⌘K">
           <Icon name="i-search" />
           <span>搜索或执行命令</span>
           <span className="kbd">⌘K</span>
         </button>
 
+        {workspace && <>
+          <button className="tb-icon" data-tip="独立窗口打开" aria-label="独立窗口打开" disabled={!workspace.ready}
+            onClick={() => void store.detachPlugin()}>
+            <Icon name="i-ext" />
+          </button>
+          {workspace.item.manifest.commands?.some(command => command.id === 'settings') && (
+            <button className="tb-icon" data-tip="插件设置" aria-label="插件设置" disabled={!workspace.ready}
+              onClick={() => void store.runPluginCommand('settings')}>
+              <Icon name="i-settings" />
+            </button>
+          )}
+        </>}
+
         <button
           className="tb-icon"
-          title="工作动态 ⌘⇧T"
+          data-tip="工作动态 ⌘⇧T"
           aria-label={badge ? `工作动态，${badge} 条未读或待处理` : running ? '工作动态，有任务进行中' : '工作动态'}
           aria-controls="tray-panel"
           onClick={() => store.setTray(!app.tray)}
@@ -79,7 +94,8 @@ export function TitleBar() {
 
         <button
           className="tb-icon"
-          title={app.theme === 'dark' ? '切到浅色' : '切到深色'}
+          data-tip={themeAction}
+          aria-label={themeAction}
           onClick={() => store.toggleTheme()}
         >
           <Icon name={app.theme === 'dark' ? 'i-sun' : 'i-moon'} />

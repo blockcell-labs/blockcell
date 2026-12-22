@@ -47,6 +47,8 @@ struct JsonRpcError {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct McpTool {
+    #[serde(default)]
+    pub annotations: Value,
     pub name: String,
     pub description: Option<String>,
     #[serde(rename = "inputSchema")]

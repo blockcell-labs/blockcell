@@ -3,6 +3,9 @@ import { useDialogFocus } from '../components/focus';
 import { Icon, type IconName } from '../components/icons';
 import { store, useApp } from '../lib/store';
 import { NAV } from '../lib/nav';
+import { resolveView } from '../plugins/registry';
+import { pluginActions } from '../plugins/actions';
+import { PluginIcon } from '../plugins/plugin-icon';
 import { matchesHistory, readAgents } from '../lib/history';
 import { listModel } from '../lib/view-meta';
 import { bindings, shortcuts } from './use-shortcuts';
@@ -11,6 +14,7 @@ interface Entry {
   id: string;
   group: string;
   icon: IconName;
+  iconPath?: string;
   label: string;
   hint?: string;
   sessionId?: string;
@@ -111,7 +115,7 @@ export function CommandPalette() {
       },
     }));
 
-    const pages: Entry[] = NAV.map((n) => ({
+    const pages: Entry[] = NAV.filter(item => resolveView(item.id, app.plugins) === item.id).map((n) => ({
       id: `p-${n.id}`,
       group: '页面',
       icon: n.icon,
@@ -143,8 +147,11 @@ export function CommandPalette() {
       },
     }));
     const available = actions.filter(action => action.id !== 'a-insp' || app.view === 'chat');
-    return [...available, ...pages, ...sections, ...agents, ...sessions, ...tasks, ...files];
-  }, [app.palette, help, app.config, app.agentId, app.files, app.sessions, app.tasks, app.theme, app.inspector, app.density, app.view]);
+    const plugins: Entry[] = pluginActions(app.localPackages, app.plugins.safeMode).map(({ action, ...entry }) => ({
+      ...entry, group: '插件', icon: 'i-files', run: () => void store.managePackages(action),
+    }));
+    return [...available, ...pages, ...plugins, ...sections, ...agents, ...sessions, ...tasks, ...files];
+  }, [app.palette, help, app.config, app.agentId, app.files, app.sessions, app.tasks, app.theme, app.inspector, app.density, app.view, app.plugins, app.localPackages]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -240,7 +247,7 @@ export function CommandPalette() {
                   onMouseMove={() => setIndex(i)}
                   onClick={() => run(entry)}
                 >
-                  <Icon name={entry.icon} />
+                  <PluginIcon path={entry.iconPath} fallback={entry.icon} />
                   <span className="p-label">{entry.label}</span>
                   {entry.hint ? <span className="p-hint">{entry.hint}</span> : null}
                   {entry.kbd && <span className="p-kbd">{entry.kbd}</span>}

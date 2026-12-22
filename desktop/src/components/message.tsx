@@ -1,4 +1,6 @@
-import { memo, useContext } from 'react';
+import { memo, useContext, useEffect, useState } from 'react';
+import { API } from '../lib/api';
+import { activeReceipt, runLabel } from '../lib/web-run-state';
 import { Icon } from './icons';
 import { ArtifactLinks, Markdown, plainText } from './markdown';
 import { IconButton, useCopy } from './CopyButton';
@@ -10,6 +12,8 @@ import { workRow } from '../lib/work-log';
 import { colors, memberHint, teamConfig, teamMentions } from '../lib/team';
 import { saveToLibrary } from '../lib/knowledge';
 import { KnowledgeDraftCard } from './knowledge-draft';
+import { KnowledgeSources } from './knowledge-sources';
+import { WorkSources } from './work-card';
 import { collectArtifacts } from '../lib/artifacts';
 import type { ChatMessage, ToolCall } from '../lib/types';
 import { WorkActivity } from './work-activity';
@@ -17,6 +21,43 @@ import { ApprovalCard } from './approval-card';
 import { TeamActivity } from './team-activity';
 import { Delivery, TeamDelivery } from './delivery';
 import { ReviewFiles } from '../features/project/review/Review';
+import { ProjectPlugin, PluginProposal } from '../plugins/project-card';
+
+function WebReplyStatus({msg}:{msg:ChatMessage}) {
+  const {activeId,agentId} = useApp();
+  const [status,setStatus] = useState('checking');
+  useEffect(() => {
+    const request = new AbortController();
+    const {signal} = request;
+    let timer:number | undefined;
+    let tracked:string | undefined;
+    async function check() {
+      try {
+        const {runs} = await API.webRuns(agentId,signal);
+        if (signal.aborted) return;
+        const receipt = runs.find(item => item.chat === activeId && (!tracked || item.id === tracked));
+        if (!activeReceipt(receipt?.status)) {
+          if (tracked || receipt?.status === 'completed') await store.refreshWebReply(msg,signal);
+          if (!signal.aborted) setStatus(receipt?.status ?? 'unknown');
+          return;
+        }
+        tracked = receipt!.id;
+        setStatus(receipt!.status);
+      } catch {
+        if (signal.aborted) return;
+        setStatus('offline');
+      }
+      timer = window.setTimeout(check,3000);
+    }
+    void check();
+    return () => { request.abort(); window.clearTimeout(timer); };
+  },[activeId,agentId,msg]);
+  const checking = status === 'checking' || status === 'offline' || activeReceipt(status);
+  return <div className="stopped" role="status">
+    {status === 'checking' ? '正在同步任务状态' : status === 'offline' ? '暂时无法确认任务状态，正在重试' : runLabel(status)}
+    {!checking && msg.stopped && <button className="btn" onClick={() => store.resume()}>继续</button>}
+  </div>;
+}
 
 function MentionText({msg}: {msg: ChatMessage}) {
   const {config} = useApp();
@@ -118,6 +159,7 @@ export const MessageRow = memo(function MessageRow({ msg, compact, latest, proje
   const mcpCalls = !msg.streaming ? msg.tools?.filter(tool => tool.name.includes('__')) : undefined;
   if (!mcpCalls?.length && !msg.reviewTurn && !msg.text.trim() && !msg.streaming && !msg.failed && !msg.stopped && !msg.incomplete && !waiting && !files.length && !delegated && !changed && !msg.knowledgeDrafts?.length) return null;
   const active = msg.tools?.find(tool => tool.status === 'run');
+  const webReply = latest && msg.incomplete && store.getSnapshot().activeId.startsWith('s-web2-');
   const working = msg.streaming && !waiting;
   const typing = working && !!msg.text.trim() && !active && !msg.activities?.length && !msg.drafts?.length;
   return (
@@ -128,7 +170,7 @@ export const MessageRow = memo(function MessageRow({ msg, compact, latest, proje
       <div className="msg-body">
         <div className="msg-head">
           <span className="who">BlockCell</span>
-          {!msg.streaming && msg.meta && <span className="meta">{msg.meta}</span>}
+          {!msg.streaming && !webReply && msg.meta && <span className="meta">{msg.meta}</span>}
           {msg.finishedAt && msg.startedAt && msg.finishedAt >= msg.startedAt && <span className="meta">耗时 {Math.max(1,Math.round((msg.finishedAt-msg.startedAt)/1000))} 秒</span>}
           <span className="time">{msg.time}</span>
         </div>
@@ -138,7 +180,10 @@ export const MessageRow = memo(function MessageRow({ msg, compact, latest, proje
           {working && <WorkActivity msg={msg} />}
         </div>
         {msg.text.trim() ? <ArtifactLinks.Provider value={files.map(file => file.path)}>
-          <Markdown text={msg.text} projectRoot={root} foldCode={!msg.streaming} compact={compact} />
+          <WorkSources.Provider value={msg.knowledgeSources}>
+            <Markdown text={msg.text} messageId={msg.id} projectRoot={root} foldCode={!msg.streaming} compact={compact}
+              cards={msg.failed || msg.stopped || msg.incomplete || msg.projectTurn ? undefined : msg.streaming ? 'streaming' : projectRoot ? 'history' : 'ready'} />
+          </WorkSources.Provider>
         </ArtifactLinks.Provider> : null}
         {msg.knowledgeDrafts?.map(draft => <KnowledgeDraftCard key={draft.path} draft={draft} />)}
         {!!mcpCalls?.length && <details className="mcp-activity" open={mcpCalls.some(tool => ['fail','rejected'].includes(tool.status))}>
@@ -147,11 +192,8 @@ export const MessageRow = memo(function MessageRow({ msg, compact, latest, proje
             {isTauri() && ['fail','rejected'].includes(tool.status) && <button onClick={() => store.openMcp(tool.name.split('__')[0])}>检查连接与授权 →</button>}
           </div>)}
         </details>}
-        {!!msg.knowledgeSources?.length && <div className="kb-sources">{msg.streaming ? '已检索' : '参考资料'}
-          {msg.knowledgeSources.map(source => <button key={`${source.path}:${source.line}`} onClick={() => {
-            store.setFilter('knowledge', JSON.stringify(source)); store.setView('knowledge');
-          }}><Icon name="i-book" />{source.path}{source.title && ` · ${source.title}`}</button>)}
-        </div>}
+        {!!msg.knowledgeSources?.length && <KnowledgeSources key={msg.id} sources={msg.knowledgeSources} streaming={msg.streaming}
+          open={source => { store.setFilter('knowledge', JSON.stringify(source)); store.setView('knowledge'); }} />}
         {msg.approval && (waiting || msg.streaming) && <ApprovalCard key={msg.approval.requestId} approval={msg.approval} />}
         {!msg.streaming && !waiting && !msg.failed && !msg.stopped && !msg.incomplete && (!msg.projectTurn || root) &&
           (delegated ? <TeamDelivery msg={msg} files={files} root={root ?? (!msg.projectTurn ? projectRoot : undefined)} /> :
@@ -162,7 +204,7 @@ export const MessageRow = memo(function MessageRow({ msg, compact, latest, proje
           <Recover messageId={msg.id} tools={msg.tools ?? []} />
         )}
 
-        {(msg.stopped || msg.incomplete) && (
+        {webReply ? <WebReplyStatus msg={msg}/> : (msg.stopped || msg.incomplete) && (
           <div className="stopped">
             <Icon name="i-stop" />
             {msg.incomplete ? '此轮回复未完成' : '已停止生成'}
@@ -172,6 +214,8 @@ export const MessageRow = memo(function MessageRow({ msg, compact, latest, proje
           </div>
         )}
         {!msg.streaming && msg.reviewTurn && root && store.output.project && <ReviewFiles project={store.output.project} turn={msg.reviewTurn} />}
+        {latest && projectRoot && !waiting && <ProjectPlugin message={msg} />}
+        {latest && !projectRoot && !msg.streaming && !waiting && !msg.failed && !msg.stopped && !msg.incomplete && <PluginProposal message={msg} />}
         <MessageActions msg={msg} latest={latest} />
       </div>
     </div>

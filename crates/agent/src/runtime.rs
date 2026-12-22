@@ -141,6 +141,7 @@ mod wiring;
 pub(crate) use fork_spawn::{normalize_typed_agent_result, resolve_typed_workspace_scope};
 pub(crate) use ghost_boundary::*;
 pub use lightweight_handle::*;
+pub use process_message_inner::desktop_chat_ui_hint;
 pub(crate) use message_task::*;
 use session_state::SessionState;
 pub(crate) use subagent::*;
@@ -1620,6 +1621,7 @@ fn budget_initial_tool_schemas(
         .collect();
     let mut protected: HashSet<String> = global_core_tool_names().into_iter().collect();
     protected.insert("tool_search".into());
+    protected.insert("plugin_project".into());
     protected.insert(ACTIVATE_SKILL_TOOL_NAME.into());
     // Uncatalogued/provider schemas cannot be recovered through tool_search.
     protected.extend(names.iter().filter(|n| !catalog.contains(*n)).cloned());

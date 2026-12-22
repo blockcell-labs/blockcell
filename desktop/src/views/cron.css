@@ -30,5 +30,4 @@
 .cron-policy summary { color: var(--fg-2); cursor: pointer; font-size: 13px; }
 .cron-policy[open] summary { margin-bottom: 12px; }
 .cron-policy .field { display: grid; grid-template-columns: 90px 1fr; align-items: center; }
-.cron-policy select { padding: 6px 8px; border: 1px solid var(--line); border-radius: 7px; color: var(--fg); background: var(--panel-2); font: inherit; }
 .cron-day article.cancelled::before { background: var(--fg-3); }

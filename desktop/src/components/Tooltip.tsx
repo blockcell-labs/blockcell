@@ -18,7 +18,8 @@ export function Tooltip() {
     }
     function enter(event: Event) {
       const button = event.target instanceof Element && event.target.closest<HTMLElement>('[data-tip]');
-      if (!button || button === target || button.matches(':disabled,[aria-expanded=true]')) return;
+      if (!button || button === target || button.matches('[aria-expanded=true]')) return;
+      if (button.matches(':disabled') && !button.closest('.titlebar')) return;
       const keyboard = event.type === 'focusin';
       if (keyboard && !button.matches(':focus-visible')) return;
       hide();
@@ -62,6 +63,12 @@ export function Tooltip() {
       if (!anchor!.isConnected) return show(undefined);
       const rect = anchor!.getBoundingClientRect();
       node!.textContent = anchor!.dataset.tip ?? '';
+      if (anchor!.closest('[data-tip-inline]')) {
+        const left = rect.left - node!.offsetWidth - 6;
+        node!.style.left = `${left >= 6 ? left : rect.right + 6}px`;
+        node!.style.top = `${rect.top + (rect.height - node!.offsetHeight) / 2}px`;
+        return;
+      }
       node!.style.left = `${Math.max(6, Math.min(innerWidth - node!.offsetWidth - 6, rect.left + (rect.width - node!.offsetWidth) / 2))}px`;
       node!.style.top = `${rect.top > node!.offsetHeight + 10 ? rect.top - node!.offsetHeight - 6 : rect.bottom + 6}px`;
     }

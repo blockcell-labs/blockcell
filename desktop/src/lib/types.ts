@@ -9,6 +9,7 @@
  */
 
 export type ViewId =
+  | 'plugins'
   | 'chat'
   | 'tasks'
   | 'evolution'
@@ -213,6 +214,7 @@ export type GatewayEvent = { agentId?: string } & (
 export interface ModelSelection { provider: string; model: string }
 
 export interface ChatRequest {
+  chartFocus?: import('./chat-ui').ChartFocus;
   disabledMcpServers?: string[];
   team?: import('./team').TeamRequest;
   projectTicket?: string;

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { copyText } from '../lib/clipboard';
 import { store } from '../lib/store';
 import { isTauri } from '../lib/tauri';
@@ -12,6 +12,7 @@ const stages = {
   health: [70, '正在检查服务状态'],
   socket: [85, '正在建立连接'],
   prepare: [95, '正在加载会话和设置'],
+  ready: [100, '启动完成'],
 } as const;
 
 function advice(error: string) {
@@ -34,16 +35,38 @@ async function openLogs() {
   }
 }
 
-function StartupProgress({ stage, retrying }: { stage: BootStage; retrying: boolean }) {
+type ProgressProps = { stage: BootStage | null; retrying: boolean; setStarting: (starting: boolean) => void };
+
+function StartupProgress({ stage, retrying, setStarting }: ProgressProps) {
   const [elapsed, setElapsed] = useState(0);
+  const [width, setWidth] = useState(0);
+  const [target, label] = stages[stage ?? 'ready'];
+  const firstFrame = useRef<number | undefined>(undefined);
+  const progress = useRef(0);
+  useLayoutEffect(() => {
+    const from = progress.current;
+    const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    let start: number | undefined;
+    let frame: number;
+    function advance(now: number) {
+      firstFrame.current ??= now;
+      start ??= now;
+      const duration = Math.max(100, 200 - (start - firstFrame.current));
+      const fraction = Math.min(1, (now - start) / duration);
+      progress.current = from + (target - from) * fraction;
+      setWidth(reduced && fraction < 1 ? from : Math.floor(progress.current));
+      if (fraction < 1) frame = requestAnimationFrame(advance);
+      else if (target === 100) frame = requestAnimationFrame(() => setStarting(false));
+    }
+    frame = requestAnimationFrame(advance);
+    return () => cancelAnimationFrame(frame);
+  }, [target, setStarting]);
   useEffect(() => {
-    const timers = [300, 3000, 8000].map(ms => window.setTimeout(() => setElapsed(ms), ms));
+    const timers = [3000, 8000].map(ms => window.setTimeout(() => setElapsed(ms), ms));
     return () => timers.forEach(timer => window.clearTimeout(timer));
   }, []);
-  if (!elapsed) return null;
-  const [width, label] = stages[stage];
   const slow = stage === 'prepare' ? '会话和设置仍在加载，请稍候' : stage === 'socket' ? '正在等待连接，请稍候' : '服务仍在启动，请稍候';
-  const text = retrying ? '连接中断，正在自动重试' : elapsed >= 3000 ? slow : label;
+  const text = retrying ? '连接中断，正在自动重试' : stage && elapsed >= 3000 ? slow : label;
   return <section className="boot-content">
     <img width="56" height="56" src="./favicon.svg" alt="" />
     <h1>BlockCell</h1>
@@ -58,10 +81,10 @@ function StartupProgress({ stage, retrying }: { stage: BootStage; retrying: bool
   </section>;
 }
 
-export function BootScreen({ stage, error, retrying }: { stage: BootStage; error: string; retrying: boolean }) {
+export function BootScreen({ stage, error, retrying, setStarting }: ProgressProps & { error: string }) {
   const safeError = redact(error.replace(/(\w+:\/\/)[^/\s]+@/g, '$1[已隐藏]@'))
     .replace(/\/(Users|home)\/[^/\s]+/g, '~').slice(0, 600);
-  const detail = `失败阶段：${stages[stage][1]}\n${safeError}`;
+  const detail = `失败阶段：${stages[stage ?? 'ready'][1]}\n${safeError}`;
   return <main className="boot-screen">
     {error ? <section className="boot-content boot-error">
       <h1>BlockCell 启动失败</h1>
@@ -74,6 +97,6 @@ export function BootScreen({ stage, error, retrying }: { stage: BootStage; error
         <pre>{detail}</pre>
         <button className="btn" onClick={() => void copyText(detail, '启动详情')}>复制详情</button>
       </details>
-    </section> : <StartupProgress stage={stage} retrying={retrying} />}
+    </section> : <StartupProgress stage={stage} retrying={retrying} setStarting={setStarting} />}
   </main>;
 }

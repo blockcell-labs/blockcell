@@ -1,7 +1,7 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useId, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Dropdown } from '../components/Dropdown';
-import { useDialogFocus } from '../components/focus';
+import { Modal } from '../components/ui';
 import { library, type Entry, type SaveRequest } from '../lib/knowledge';
 import { store } from '../lib/store';
 import '../styles/knowledge.css';
@@ -21,7 +21,7 @@ export function LibraryDialog({agent, operation, close, done}: {
   const [folders, setFolders] = useState<string[]>();
   const [busy, setBusy] = useState(false);
   const [error, fail] = useState('');
-  const modal = useDialogFocus(true, () => { if (!busy) close(); });
+  const formId = useId();
   const title = {mkdir:'新建文件夹', save:text === undefined ? '新建文档' : '保存到知识库', move:'重命名或移动'}[action];
   useEffect(() => {
     const request = new AbortController();
@@ -44,17 +44,18 @@ export function LibraryDialog({agent, operation, close, done}: {
       if (store.getSnapshot().agentId === agent) done(to);
     } catch (reason) { fail(reason instanceof Error ? reason.message : String(reason)); setBusy(false); }
   }
-  return createPortal(<div className="kb-overlay"><div role="dialog" aria-modal="true" aria-label={title} ref={modal}>
-    <form onSubmit={event => {event.preventDefault(); void submit();}}>
-      <strong>{title}</strong>
+  return createPortal(<Modal title={title} onClose={() => { if (!busy) close(); }} footer={<>
+    <span className="spacer" />
+    <button type="button" className="btn" disabled={busy} onClick={close}>取消</button>
+    <button type="submit" form={formId} className="btn primary" disabled={busy || !folders}>保存</button>
+  </>}>
+    <form id={formId} className="kb-form" onSubmit={event => {event.preventDefault(); if (!busy && folders) void submit();}}>
         <label>{folder ? '文件夹名' : '文档名'}<input data-initial-focus value={name} onChange={event => rename(event.target.value)} placeholder={folder ? '文件夹名称' : '未命名.md'} /></label>
         <Dropdown label="保存位置" searchable variant="standard" icon="i-folder" value={dir} choose={change}
           items={(folders ?? []).map(value => ({value, label:value || '知识库根目录'}))} />
       {error && <span role="alert">{error}</span>}
-      <footer><button type="button" className="btn" disabled={busy} onClick={close}>取消</button>
-        <button type="submit" className="btn primary" disabled={busy || !folders}>保存</button></footer>
     </form>
-  </div></div>, document.body);
+  </Modal>, document.body);
 }
 
 export function SaveHost() {

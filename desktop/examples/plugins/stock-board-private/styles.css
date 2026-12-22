@@ -1,0 +1,11 @@
+.stock-board { padding: 12px; }
+.stock-board h2 { font-size: 17px; }
+.stock-board fieldset { display: flex; flex-wrap: wrap; gap: 16px; border: 0; padding: 12px 0 24px; }
+.stock-board label, .stock-board button { cursor: pointer; }
+.stock-board button { margin-left: auto; }
+.stock-board div { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 14px; }
+.stock-board article { padding: 16px; border: 1px solid #8886; border-radius: 12px; }
+.stock-board strong { display: block; margin: 10px 0; font-size: 22px; }
+.stock-board .up { color: #d84f42; }
+.stock-board .down { color: #198965; }
+.stock-board p { font-size: 13px; opacity: .8; }

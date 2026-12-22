@@ -1,0 +1,13 @@
+{
+  "id": "local.demo.locknote-search",
+  "name": "笔记搜索",
+  "version": "1.2.0",
+  "apiVersion": 1,
+  "minAppVersion": "0.1.0",
+  "entry": "main.js",
+  "styles": "styles.css",
+  "description": "通过本机 Locknote 搜索笔记。仅在提交关键词时查询，不修改笔记。",
+  "author": "BlockCell Demo",
+  "capabilities": ["ui.workspace", "mcp.call:locknote:search_notes"],
+  "activationEvents": ["onView:search"]
+}

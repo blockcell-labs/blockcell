@@ -38,6 +38,10 @@ export function Dropdown({ label, placeholder, items, value, disabled, choose, s
     }
     const close = () => show(false);
     function outside(event: Event) {
+      if (event.type === 'scroll') {
+        const current = anchor.getBoundingClientRect();
+        if (current.top === rect.top && current.left === rect.left) return;
+      }
       if (!anchor.contains(event.target as Node) && !menu.contains(event.target as Node)) close();
     }
     document.addEventListener('pointerdown', outside, true);

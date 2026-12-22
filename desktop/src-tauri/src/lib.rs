@@ -1,7 +1,12 @@
+#[cfg(target_os = "macos")]
+mod dialog;
 mod gateway;
 #[cfg(target_os = "macos")]
 mod history_export;
 mod native;
+mod plugins;
+#[cfg(all(target_os = "macos", feature = "market-publisher"))]
+pub use plugins::run_market_publisher;
 #[cfg(target_os = "macos")]
 mod project;
 mod workspace_files;
@@ -162,14 +167,26 @@ pub fn run() {
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             None,
         ))
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(plugins::main_only(tauri::generate_handler![
             ensure_gateway,
             restart_gateway,
             open_gateway_logs,
             #[cfg(target_os = "macos")]
+            dialog::answer_dialog,
+            #[cfg(target_os = "macos")]
+            plugins::commands::desktop_packages,
+            #[cfg(target_os = "macos")]
+            plugins::broker::answer_plugin_mcp,
+            #[cfg(target_os = "macos")]
+            plugins::commands::cancel_plugin_open,
+            #[cfg(target_os = "macos")]
+            plugins::runtime::plugin_workspace,
+            #[cfg(target_os = "macos")]
             history_export::history_export,
             #[cfg(target_os = "macos")]
             project::choose_project,
+            #[cfg(target_os = "macos")]
+            project::prepare_plugin_project,
             #[cfg(target_os = "macos")]
             project::recent_projects,
             #[cfg(target_os = "macos")]
@@ -181,11 +198,12 @@ pub fn run() {
             workspace_files::workspace_file,
             native::desktop_settings,
             native::sync_activity
-        ])
+        ]))
         .manage(DesktopState {
             gateway: Mutex::default(),
         })
         .setup(|app| {
+            app.state::<DesktopState>().gateway.lock().unwrap().config_dir = app.path().app_config_dir().ok();
             #[cfg(target_os = "macos")]
             app.manage(history_export::Exports::default());
             native::setup(app.handle());
@@ -200,6 +218,12 @@ pub fn run() {
                     .title_bar_style(tauri::TitleBarStyle::Overlay)
                     .hidden_title(true)
                     .disable_drag_drop_handler()
+                    .on_page_load(|window, payload| {
+                        #[cfg(target_os = "macos")]
+                        if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+                            let _ = plugins::runtime::sync(&window, true, String::new());
+                        }
+                    })
                     .visible(false)
                     .build()?;
             if let Err(error) = native::fit_startup(&window) {
@@ -215,6 +239,7 @@ pub fn run() {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
                 if native::background(window.app_handle()) {
+                    let _ = window.emit("plugin://leave-workspace", ());
                     let _ = window.hide();
                 } else {
                     window.app_handle().exit(0);

@@ -49,6 +49,15 @@ export function apiReady(): boolean {
   return endpoint !== null;
 }
 
+export async function desktopWeb<T>(action:string, fields:Record<string,unknown> = {}):Promise<T> {
+  if (!endpoint?.mcpKey || !/^http:\/\/127\.0\.0\.1:\d+$/.test(endpoint.base)) throw new Error('请在 Desktop 主窗口连接本机网关后管理远程访问。');
+  const result = await api<T & {error?:string}>('/v1/desktop/web',{
+    method:'POST', body:{...fields,action,key:endpoint.mcpKey}, timeoutMs:15000,
+  });
+  if (result.error) throw new Error(result.error);
+  return result;
+}
+
 export interface RequestOptions {
   method?: 'GET' | 'POST' | 'PUT' | 'DELETE';
   body?: unknown;
@@ -68,7 +77,7 @@ async function request<T>(path: string, options: RequestOptions, consume: (respo
   else options.signal?.addEventListener('abort', abort, { once: true });
   try {
     const response = await fetch(`${endpoint.base}${path}`, {
-      ...(path === '/v1/desktop/mcp' ? { redirect: 'error' as const, cache: 'no-store' as const } : {}),
+      ...(path.startsWith('/v1/desktop/') ? { redirect: 'error' as const, cache: 'no-store' as const } : {}),
       method: options.method ?? 'GET',
       headers: {
         Authorization: `Bearer ${endpoint.token}`,
@@ -566,6 +575,7 @@ export const API = {
   health: () => api<HealthResponse>('/v1/health', { timeoutMs: 3000 }),
 
   tasks: (agent = 'default') => api<TasksResponse>(scoped('/v1/tasks', agent)),
+  webRuns: (agent:string, signal:AbortSignal) => api<{runs:import('./web-run-state').WebReceipt[]}>(scoped('/v1/web-runs',agent),{signal}),
   task: (id: string, agent = 'default') => api<{ task: TaskInfo }>(scoped(`/v1/tasks/${encodeURIComponent(id)}`, agent)),
   cancelTask: (id: string, agent = 'default') =>
     api<{ status: string; task_id: string; error?: string }>(scoped(`/v1/tasks/${encodeURIComponent(id)}/cancel`, agent), { method: 'POST' }),

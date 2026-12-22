@@ -1,9 +1,12 @@
 mod git;
 mod files;
 mod recent;
+mod plugin;
+pub(crate) use plugin::{plugin_files, verify_plugin_project};
 mod review;
 mod runner;
 mod search;
+use crate::dialog::{Choice, Dialog, Prompt};
 use rustix::fs::{openat, renameat, unlinkat, AtFlags, Dir, FileType, Mode, OFlags};
 use serde_json::{json, Value};
 use std::{
@@ -29,6 +32,7 @@ const LIMIT: usize = 1024 * 1024;
 
 struct Project {
     root: PathBuf,
+    recent_id: Option<String>,
     handle: File,
     trusted: bool,
     trust_history: Option<PathBuf>,
@@ -66,6 +70,7 @@ impl Project {
         let handle = File::open(&root).map_err(error)?;
         Ok(Self {
             root,
+            recent_id: None,
             handle,
             trusted,
             trust_history: None,
@@ -256,6 +261,7 @@ fn recent_path(window: &tauri::WebviewWindow) -> Result<PathBuf> {
 
 #[tauri::command]
 pub(super) async fn choose_project(
+    dialog: Dialog,
     window: tauri::WebviewWindow,
     recent_id: Option<String>,
     resume: Option<bool>,
@@ -280,20 +286,70 @@ pub(super) async fn choose_project(
     project.trusted = recent::trusted(&history, &project);
     let mut temporary_trust = false;
     if !project.trusted && !restoring {
-        let choice = rfd::AsyncMessageDialog::new().set_title("信任此项目？")
-        .set_description(format!("{}\n只读模式限制编辑器和 AI，手动打开的终端仍能以你的系统权限读写文件。信任后，此目录将成为当前对话的工作目录。AI 可读写文件、运行命令，读取的内容可能发送给模型供应商。仍遵循会话审批，Shell 并非仅限此目录，Git 可能执行仓库配置的程序。本机会记住此目录。", project.root.display()))
-        .set_buttons(rfd::MessageButtons::YesNoCancelCustom("只读打开".into(), "信任并编辑".into(), "取消".into())).show().await;
+        let details = format!("{}\n只读模式限制编辑器和 AI，手动打开的终端仍能以你的系统权限读写文件。信任后，此目录将成为当前对话的工作目录。AI 可读写文件、运行命令，读取的内容可能发送给模型供应商。仍遵循会话审批，Shell 并非仅限此目录，Git 可能执行仓库配置的程序。本机会记住此目录。", project.root.display());
+        let choice = Prompt::new("信任此项目？", details, "只读打开", false)
+            .alternative("信任并编辑", false).ask(&dialog).await?;
         match choice {
-            rfd::MessageDialogResult::Custom(label) if label == "信任并编辑" => {
+            Choice::Alternative => {
                 temporary_trust = recent::set_trust(&history, &project, true).is_err();
                 project.trusted = true;
             }
-            rfd::MessageDialogResult::Custom(label) if label == "只读打开" => (),
+            Choice::Confirm => (),
             _ => return Ok(Value::Null),
         }
     }
+    project.recent_id = recent::remember(&history, &project.root).ok();
+    register_project(project, history, temporary_trust)
+}
+
+#[tauri::command]
+pub(super) async fn prepare_plugin_project(
+    window: tauri::WebviewWindow,
+    source: Option<String>,
+    revision: Option<String>,
+    name: Option<String>,
+    names: Option<Vec<String>>,
+) -> Result<Value> {
+    use tauri::Manager;
+    let history = recent_path(&window)?;
+    let data = window.path().app_data_dir().map_err(error)?.join("plugins");
+    tauri::async_runtime::spawn_blocking(move || {
+        let draft = Uuid::new_v4().to_string();
+        if let Some(items) = &names {
+            if source.is_some() || !(2..=8).contains(&items.len()) || items.iter().any(|item| !valid(item) || item.trim().is_empty() || item.chars().count() > 40)
+                || items.iter().collect::<std::collections::HashSet<_>>().len() != items.len() {
+                return Err("无效的批量插件名称".into());
+            }
+        }
+        std::fs::create_dir_all(&data).map_err(error)?;
+        let (name, files) = match (source, revision) {
+            (Some(source), Some(revision)) => {
+                let files = crate::plugins::commands::fork_files(&data, &source, &revision, &draft)?;
+                let manifest: Value = serde_json::from_slice(files.get("manifest.json").ok_or("缺少插件清单")?).map_err(error)?;
+                (manifest["name"].as_str().ok_or("缺少插件名称")?.to_owned(), files)
+            }
+            (None, None) => (name.unwrap_or_else(|| "新插件".into()), Default::default()),
+            _ => return Err("插件来源不完整".into()),
+        };
+        let name = if valid(&name) && !name.starts_with('.') { &name } else { "插件项目" };
+        let mut project = plugin::create_copy(&data, &history, name, &draft, &files)?;
+        let mut batch = Vec::new();
+        for (index, name) in names.into_iter().flatten().enumerate() {
+            let child = if index == 0 { draft.clone() } else { Uuid::new_v4().to_string() };
+            rustix::fs::mkdirat(&project.handle, format!("plugin-{child}"), rustix::fs::Mode::RWXU).map_err(error)?;
+            batch.push(json!({"draft":child,"name":name}));
+        }
+        project.recent_id = Some(recent::remember(&history, &project.root)?);
+        let mut info = register_project(project, history, false)?;
+        info["draft"] = json!(draft);
+        info["batch"] = json!(batch);
+        Ok(info)
+    }).await.map_err(error)?
+}
+
+fn register_project(mut project: Project, history: PathBuf, temporary_trust: bool) -> Result<Value> {
     let id = Uuid::new_v4().to_string();
-    let recent_id = recent::remember(&history, &project.root).ok();
+    let recent_id = project.recent_id.clone();
     if project.trusted {
         let meta = project.handle.metadata().map_err(error)?;
         let identity = format!("{}:{}:{}", project.root.display(), meta.dev(), meta.ino());
@@ -318,6 +374,8 @@ pub(super) async fn project_ticket(
     agent: String,
     chat: String,
     turn: String,
+    plugin: Option<String>,
+    batch: Option<Vec<Value>>,
 ) -> Result<String> {
     use tauri::Manager;
     if window.label() != "main"
@@ -338,6 +396,18 @@ pub(super) async fn project_ticket(
     if !project.trusted {
         return Err("只读项目不能执行任务".into());
     }
+    let batch = batch.unwrap_or_default();
+    if batch.len() > 8 || (!batch.is_empty() && plugin.is_none()) {
+        return Err("无效的插件项目列表".into());
+    }
+    for item in &batch {
+        let draft = item["draft"].as_str().ok_or("缺少插件标识")?;
+        if !Uuid::parse_str(draft).is_ok_and(|id| id.to_string() == draft)
+            || !item["name"].as_str().is_some_and(|name| valid(name) && name.chars().count() <= 40) {
+            return Err("无效的插件项目".into());
+        }
+        project.directory(&format!("plugin-{draft}"))?;
+    }
     let current = project.root.metadata().map_err(error)?;
     let original = project.handle.metadata().map_err(error)?;
     if (current.dev(), current.ino()) != (original.dev(), original.ino()) {
@@ -350,7 +420,7 @@ pub(super) async fn project_ticket(
             directory: project.review_dir.clone().ok_or("无法定位审阅目录")?,
             turn,
         };
-        let grant = json!({"token":token,"id":id,"agent":agent,"chat":chat,"root":project.root,"dev":current.dev(),"ino":current.ino(),"review":review});
+        let grant = json!({"token":token,"id":id,"agent":agent,"chat":chat,"root":project.root,"dev":current.dev(),"ino":current.ino(),"review":review,"plugin":plugin,"batch":batch});
         let state = app.state::<crate::DesktopState>();
         let mut gateway = state.gateway.lock().map_err(error)?;
         gateway.grant_project(grant)?;
@@ -371,6 +441,7 @@ pub(super) async fn project_action(
     slot: Option<usize>,
     filters: Option<search::Options>,
     progress: Option<tauri::ipc::JavaScriptChannelId>,
+    dialog: Option<tauri::ipc::JavaScriptChannelId>,
 ) -> Result<Value> {
     if window.label() != "main" {
         return Err("仅主窗口可以操作项目".into());
@@ -400,11 +471,22 @@ pub(super) async fn project_action(
     if options.request != 0 && matches!(action.as_str(), "names" | "search" | "code_index") {
         project.search_request.store(options.request, std::sync::atomic::Ordering::Relaxed);
     }
+    let dialog: Option<Dialog> = dialog.map(|id| id.channel_on(window.as_ref().clone()));
+    let ask = move |title: &str, body: String, button: &str, danger: bool| -> Result<bool> {
+        let channel = dialog.as_ref().ok_or("缺少确认通道")?;
+        Ok(Prompt::new(title, body, button, danger).wait(channel)? == Choice::Confirm)
+    };
     tauri::async_runtime::spawn_blocking(move || match action.as_str() {
+        "plugin_check" => crate::plugins::commands::inspect_project(&id, &path),
         "review_list" | "review_decide" | "review_undo" => project.review(&action, text.as_deref()),
         "location" => Ok(json!(project.location(&path)?)),
-        "open_document" => crate::workspace_files::open_document(&project.location(&path)?)
-            .map(|_| Value::Null),
+        "open_document" => {
+            let target = project.location(&path)?;
+            if !project.trusted && crate::workspace_files::is_html(&target) {
+                return Err("请先信任项目再打开网页".into());
+            }
+            crate::workspace_files::open_document(&target).map(|_| Value::Null)
+        }
         "reveal" => crate::workspace_files::show(&project.location(&path)?, !path.is_empty())
             .map(|_| Value::Null),
         "shell" => project.shell(slot.ok_or("缺少终端编号")?).map(|_| Value::Null),
@@ -420,7 +502,7 @@ pub(super) async fn project_action(
             .stop_console(slot.ok_or("缺少终端编号")?)
             .map(|_| Value::Null),
         "git_overview" => project.git_overview(),
-        "discard_worktree" => project.discard(&text.ok_or("缺少文件清单")?),
+        "discard_worktree" => project.discard(&text.ok_or("缺少文件清单")?, ask),
         "git_stats" => project.git_stats(),
         "new_diff" => {
             let content = project.read(&path)?;
@@ -434,7 +516,7 @@ pub(super) async fn project_action(
         "git_history" => project.history_page(&path, slot.unwrap_or_default()),
         "stash_diff" => project.stash_diff(&path).map(Value::String),
         "git_graph" => project.git_graph().map(Value::String),
-        "git_operation" => project.git_operation(&path, &text.ok_or("缺少 Git 操作信息")?, true),
+        "git_operation" => project.git_operation(&path, &text.ok_or("缺少 Git 操作信息")?, ask),
         "move" | "copy" => project
             .transfer(&path, &text.ok_or("缺少目标路径")?, action == "copy")
             .map(|_| Value::Null),
@@ -464,6 +546,7 @@ pub(super) async fn project_action(
             &text.ok_or("缺少提交说明")?,
             &base.ok_or("缺少仓库标识")?,
             action == "amend",
+            ask,
         ),
         "stage_batch" | "unstage_batch" => project
             .stage_batch(&text.ok_or("缺少文件清单")?, action == "stage_batch")

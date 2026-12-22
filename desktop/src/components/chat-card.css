@@ -1,0 +1,70 @@
+.chat-card {
+  container-type: inline-size;
+  display: grid;
+  grid-template-columns: minmax(0,1fr);
+  gap: 12px;
+  margin: 14px 0;
+  padding: clamp(14px, 2vw, 22px);
+  border: 1px solid var(--line-2);
+  border-radius: 16px;
+  background: var(--panel);
+  color: var(--fg);
+  font-size: var(--text-body);
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.chat-card-head, .chat-series, .chat-filter { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.chat-card-head { justify-content: space-between; }
+.chat-card-head strong { font-size: var(--text-title); }
+.chat-caption, .chat-items details div { color: var(--fg-2); }
+.chat-card-tools { display: flex; align-items: center; margin-left: auto; }
+.chat-filter input { flex: 1 1 120px; }
+.chat-filter span { font-size: var(--text-control); }
+.chat-series button, .chat-card input[type=search] { background: var(--panel-2); color: var(--fg); border: 1px solid var(--line-2); border-radius: 8px; padding: 7px 11px; font: inherit; max-width: 100%; min-width: 0; }
+.chat-chart-tools { display: flex; align-items: center; gap: 12px; margin-left: auto; }
+.chat-chart-tools .ui-select { height: 28px; padding: 0 7px; }
+.chat-card :is(button,summary) { overflow-wrap: anywhere; max-width: 100%; }
+.chat-card + .chat-card { margin-top: 10px; }
+.chat-card-invalid summary { color: var(--fg-2); cursor: pointer; }
+.chat-series button[aria-pressed=true] { border-color: var(--rust); background: var(--rust-soft); color: var(--rust-2); }
+.chat-link { color: var(--rust-2); font-weight: 550; }
+.chat-card :is(button,summary) { cursor: pointer; }
+.chat-card :is(button,summary):hover { color: var(--rust); }
+.chat-plot > [data-bc-ui] { --bc-series-1: var(--green); --bc-text-muted: var(--fg-2); --bc-border: var(--line-2); --bc-accent: var(--rust); color: var(--fg); }
+.chat-plot > .bc-chart { color: var(--bc-series-1); }
+.chat-plot > .bc-chart svg { height: 155px; }
+.chat-data { overflow: auto; max-height: 340px; }
+.chat-data table { width: 100%; border-collapse: collapse; }
+.chat-data :is(th,td) { text-align: left; min-width: 88px; padding: 9px; border-bottom: 1px solid var(--line); }
+.chat-data th { background: var(--panel-2); position: sticky; top: 0; padding: 0; }
+.chat-data th button { display: block; width: 100%; padding: 9px; text-align: left; }
+.chat-items details { padding: 10px 0; border-top: 1px solid var(--line); }
+.chat-items details div { padding-top: 6px; }
+.chat-metrics { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(145px,100%),1fr)); gap: 10px; }
+.chat-metric { display: grid; align-content: start; gap: 5px; padding: 13px 15px; border-radius: 12px; text-align: left; min-width: 0; background: var(--panel-2); border: 1px solid var(--line); font: inherit; color: var(--fg); }
+.chat-metric > span, .chat-metric small { color: var(--fg-2); font-size: var(--text-control); font-weight: 450; }
+.chat-metric strong { font-size: 22px; line-height: 1.25; font-weight: 620; }
+.chat-metric[aria-pressed=true] { border-color: var(--green); background: color-mix(in srgb,var(--green) 7%,var(--panel)); }
+.chat-mini .bc-sparkline { width: 100%; color: var(--fg-2); }
+.chat-mini .bc-sparkline > svg { height: 28px; }
+.chat-metric[aria-pressed=true] .bc-sparkline { color: var(--green); }
+.chat-diff { display: inline-flex; gap: 6px; align-items: center; cursor: pointer; }
+.chat-diff input { accent-color: var(--rust); }
+.chat-compare th { padding: 9px; }
+.chat-compare tbody th { top: auto; left: 0; font-weight: 500; }
+.chat-compare thead th { z-index: 1; }
+.chat-compare thead th:first-child { left: 0; z-index: 2; }
+.chat-choices { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(180px,100%),1fr)); gap: 12px; }
+.chat-choices > div { display: grid; gap: 6px; min-width: 0; }
+.chat-choices > button { grid-column: 1 / -1; justify-self: start; }
+.chat-card-pending { padding: 16px; border-radius: 12px; color: var(--fg-2); background: var(--panel-2); }
+@container (max-width: 360px) {
+  .chat-card-head { gap: 6px; }
+  .chat-card-head strong { font-size: var(--text-body); }
+  .chat-series button { padding: 5px 8px; }
+  .chat-metrics { grid-template-columns: repeat(auto-fit,minmax(min(112px,100%),1fr)); gap: 7px; }
+  .chat-metric { padding: 10px; }
+  .chat-metric strong { font-size: 19px; }
+  .chat-plot > .bc-chart svg { height: 130px; }
+}

@@ -381,6 +381,7 @@ impl Project {
         message: &str,
         expected: &str,
         amend: bool,
+        ask: impl FnOnce(&str, String, &str, bool) -> Result<bool>,
     ) -> Result<Value> {
         let _guard = self
             .git_operation_lock
@@ -427,22 +428,15 @@ impl Project {
             } else {
                 ("提交可能包含敏感信息的文件？", "仍然提交")
             };
-            let choice = rfd::MessageDialog::new()
-                .set_title(title)
-                .set_description(format!(
-                    "{} · {}\n{}\n\n{}\n\n{}",
-                    self.root.display(),
-                    plan["branch"].as_str().unwrap(),
-                    warnings.join("\n"),
-                    paths.join("\n"),
-                    message
-                ))
-                .set_buttons(rfd::MessageButtons::OkCancelCustom(
-                    button.into(),
-                    "取消".into(),
-                ))
-                .show();
-            if choice != rfd::MessageDialogResult::Custom(button.into()) {
+            let description = format!(
+                "{} · {}\n{}\n\n{}\n\n{}",
+                self.root.display(),
+                plan["branch"].as_str().unwrap(),
+                warnings.join("\n"),
+                paths.join("\n"),
+                message
+            );
+            if !ask(title, description, button, true)? {
                 return Ok(Value::Bool(false));
             }
         }
@@ -522,25 +516,27 @@ impl Project {
         self.git(&args)
     }
 
-    pub(super) fn discard(&self, payload: &str) -> Result<Value> {
+    pub(super) fn discard(
+        &self,
+        payload: &str,
+        ask: impl FnOnce(&str, String, &str, bool) -> Result<bool>,
+    ) -> Result<Value> {
         let _guard = self
             .git_operation_lock
             .try_lock()
             .map_err(|_| "已有 Git 操作在进行")?;
         let plan = self.discard_plan(payload)?;
-        let choice = rfd::MessageDialog::new()
-            .set_title(format!("放弃 {} 个文件的未暂存修改？", plan.0.len()))
-            .set_description(format!(
-                "将恢复为暂存区版本，已暂存内容不变。此操作无法撤销。\n{}\n\n{}",
-                self.root.display(),
-                plan.0.join("\n")
-            ))
-            .set_buttons(rfd::MessageButtons::OkCancelCustom(
-                "放弃修改".into(),
-                "取消".into(),
-            ))
-            .show();
-        if choice != rfd::MessageDialogResult::Custom("放弃修改".into()) {
+        let description = format!(
+            "将恢复为暂存区版本，已暂存内容不变。此操作无法撤销。\n{}\n\n{}",
+            self.root.display(),
+            plan.0.join("\n")
+        );
+        if !ask(
+            &format!("放弃 {} 个文件的未暂存修改？", plan.0.len()),
+            description,
+            "放弃修改",
+            true,
+        )? {
             return Ok(Value::Bool(false));
         }
         self.restore_worktree(payload, &plan)?;

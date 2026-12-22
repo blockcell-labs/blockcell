@@ -19,7 +19,7 @@ struct View {
     selected: bool,
     servers: Vec<String>,
     tools: Vec<String>,
-    permits: HashMap<String, Arc<()>>,
+    permits: HashMap<String, (u64, Arc<()>)>,
 }
 
 struct Service {
@@ -42,6 +42,8 @@ impl Drop for Service {
 
 #[derive(Default)]
 struct State {
+    policy_epoch: u64,
+    session_permit: Arc<()>,
     services: BTreeMap<String, Service>,
     views: HashMap<String, View>,
     generation: u64,
@@ -49,6 +51,8 @@ struct State {
 
 impl State {
     fn publish(&mut self) {
+        self.policy_epoch += 1;
+        self.session_permit = Arc::new(());
         for (id, view) in &mut self.views {
             if !view.selected {
                 continue;
@@ -69,8 +73,11 @@ impl State {
                     {
                         continue;
                     }
-                    let permit = view.permits.remove(&qualified).unwrap_or_default();
-                    wrappers.push(McpToolWrapper::live(name, tool.clone(), client, &permit));
+                    let permit = view
+                        .permits
+                        .remove(&qualified)
+                        .unwrap_or_else(|| (self.policy_epoch, Arc::new(())));
+                    wrappers.push(McpToolWrapper::live(name, tool.clone(), client, &permit.1));
                     permits.insert(qualified, permit);
                     index.push((name.clone(), tool.clone()));
                 }
@@ -85,6 +92,17 @@ impl State {
             view.permits = permits;
             view.sender.send_replace(Arc::new(registry));
         }
+    }
+}
+
+pub struct ReadonlyCall(McpToolWrapper);
+
+impl ReadonlyCall {
+    pub async fn invoke(
+        &self,
+        args: serde_json::Value,
+    ) -> blockcell_core::Result<serde_json::Value> {
+        self.0.invoke(args).await
     }
 }
 
@@ -103,6 +121,63 @@ impl Default for LiveMcp {
 }
 
 impl LiveMcp {
+    pub fn readonly_binding(
+        &self,
+        agent: &str,
+        server: &str,
+        method: &str,
+        expected: &McpServerConfig,
+    ) -> Option<(u64, ReadonlyCall)> {
+        self.bind_readonly(agent, server, method, expected, false)
+    }
+
+    pub fn session_readonly_binding(
+        &self,
+        agent: &str,
+        server: &str,
+        method: &str,
+        expected: &McpServerConfig,
+    ) -> Option<(u64, ReadonlyCall)> {
+        self.bind_readonly(agent, server, method, expected, true)
+    }
+
+    fn bind_readonly(
+        &self,
+        agent: &str,
+        server: &str,
+        method: &str,
+        expected: &McpServerConfig,
+        session: bool,
+    ) -> Option<(u64, ReadonlyCall)> {
+        let state = self.state.lock().ok()?;
+        let view = state.views.get(agent)?;
+        let service = state.services.get(server)?;
+        let name = format!("{server}__{method}");
+        let tool = service.tools.iter().find(|item| item.name == method)?;
+        let client = service.client.as_ref()?;
+        McpToolTarget::parse(&name)?;
+        let (epoch, permit) = if session {
+            (&state.policy_epoch, &state.session_permit)
+        } else {
+            let (epoch, permit) = view.permits.get(&name)?;
+            (epoch, permit)
+        };
+        if agent.is_empty()
+            || !view.selected
+            || !expected.enabled
+            || &service.definition != expected
+            || !client.is_connected()
+            || tool.annotations["readOnlyHint"] != true
+            || tool.annotations["destructiveHint"] == true
+        {
+            return None;
+        }
+        Some((
+            *epoch,
+            ReadonlyCall(McpToolWrapper::live(server, tool.clone(), client, permit)),
+        ))
+    }
+
     pub fn bind(
         &self,
         registry: &mut ToolRegistry,

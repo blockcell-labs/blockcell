@@ -120,10 +120,15 @@ pub async fn workspace_file(
 }
 
 #[cfg(target_os = "macos")]
+pub(crate) fn is_html(target: &Path) -> bool {
+    target.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm"))
+}
+
+#[cfg(target_os = "macos")]
 fn document_allowed(target: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     let extension = target.extension().and_then(|part| part.to_str()).unwrap_or_default().to_ascii_lowercase();
-    matches!(extension.as_str(), "pdf" | "docx" | "xlsx" | "pptx" | "txt" | "md" | "csv" | "png" | "jpg" | "jpeg" | "gif" | "webp" | "mp3" | "wav" | "mp4" | "mov")
+    (is_html(target) || matches!(extension.as_str(), "pdf" | "docx" | "xlsx" | "pptx" | "txt" | "md" | "csv" | "png" | "jpg" | "jpeg" | "gif" | "webp" | "mp3" | "wav" | "mp4" | "mov"))
         && target.symlink_metadata().is_ok_and(|info| info.is_file() && info.permissions().mode() & 0o111 == 0)
 }
 

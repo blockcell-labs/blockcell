@@ -1,10 +1,17 @@
 import { useSyncExternalStore } from 'react';
+import type { ChartFocus } from './chat-ui';
+import { builtins, parsePluginState, resolveView, type PluginState } from '../plugins/registry';
+import { pluginBatch, selectedPlugins, sessionPlugin, type PluginEntry } from '../plugins/project';
+import { NAV } from './nav';
+import { cancelPluginOpen, desktopPackages, placePlugin, supportsPackages, type DesktopAction, type InstalledPackage, type MarketEntry, type OnlineMarket, type PackageAction, type PreviewResult, type RetainedData } from '../plugins/packages';
+import { enableSummary } from '../plugins/catalog-model';
+import { PluginOpenQueue } from '../plugins/open-queue';
 import { teamConfig, teamRequest, type TeamRequest } from './team';
 import { proposalText } from '../features/project/assistant';
 import { association, lastProjectChat } from '../features/project/sessions';
 import { internalChannel, recentTasks } from './activity';
-import { resumeProject } from '../features/project/navigator';
-import type { Project } from '../features/project/model';
+import { refreshProjects, resumeProject } from '../features/project/navigator';
+import { Project, type ProjectInfo } from '../features/project/model';
 import { MockGateway } from './mock-gateway';
 import { mergeTool } from './tool-events';
 import { approvalsOf, withApprovals } from './approval';
@@ -106,16 +113,33 @@ const allIdle = (): Record<LoadKey, LoadState> => ({
 });
 
 /** 危险动作前的确认框。由 `<ConfirmHost/>` 渲染，`resolve` 把结果交回调用方。 */
+type DialogChoice = 'confirm' | 'alternative' | 'cancel' | 'installAndEnable';
+
 export interface ConfirmState {
+  id?: string;
   title: string;
   body: string;
+  plugin?: (ReturnType<typeof enableSummary> & { author?: string; activation?: boolean | null; requested?: string[]; temporary?: boolean }) | null;
+  alternative?: string | null;
+  alternativeDanger?: boolean;
   confirmLabel: string;
   danger: boolean;
-  resolve: (ok: boolean) => void;
+  resolve: (choice: DialogChoice) => void;
 }
 
 export interface AppState {
   view: ViewId;
+  plugins: PluginState;
+  localPackages: InstalledPackage[];
+  retainedData: RetainedData[];
+  legacyBytes: number;
+  pluginMarket: MarketEntry[];
+  onlineMarket: OnlineMarket | null;
+  marketActivity: string;
+  packageBusy: boolean;
+  openingPackage: string | null;
+  pluginWorkspace: { ticket: string; item: InstalledPackage; ready: boolean; pendingCommand?: string } | null;
+  packageError: string;
   backViews: ViewId[];
   forwardViews: ViewId[];
   theme: ThemeMode;
@@ -348,6 +372,7 @@ function toSessionSummary(entry: SessionEntry): SessionSummary {
 
 /** 页面 → 进页时要保证已加载的数据源 */
 const VIEW_LOAD: Record<ViewId, LoadKey[]> = {
+  plugins: [],
   chat: ['sessions', 'tasks'],
   tasks: ['tasks'],
   evolution: ['evolution'],
@@ -365,7 +390,7 @@ const STALE_MS = 20_000;
 
 /* ---------------- Store ---------------- */
 
-function appearance(key: 'theme' | 'density' | 'chatSize' | 'enterSends' | 'inspector', value?: string): string | null {
+function appearance(key: 'theme' | 'density' | 'chatSize' | 'enterSends' | 'inspector' | 'plugins', value?: string): string | null {
   try {
     const name = `blockcell.desktop.${key}`;
     if (value !== undefined) window.localStorage.setItem(name, value);
@@ -383,20 +408,9 @@ function readDeepLink(): Partial<AppState> {
   const params = new URLSearchParams(location.search);
   const patch: Partial<AppState> = {};
   const view = params.get('view');
-  const views: ViewId[] = [
-    'chat',
-    'tasks',
-    'evolution',
-    'skills',
-    'memory',
-    'knowledge',
-    'files',
-    'cron',
-    'about',
-    'settings',
-  ];
-  if (view && (views as string[]).includes(view)) {
-    patch.view = view as ViewId;
+  const page = NAV.find(item => item.id === view);
+  if (page) {
+    patch.view = page.id;
     patch.inspector = view === 'chat';
   }
   const theme = params.get('theme');
@@ -414,7 +428,7 @@ function readDeepLink(): Partial<AppState> {
 }
 
 type AgentChat = Pick<AppState, 'sessions' | 'messages' | 'activeId' | 'approvals'>;
-type Turn = { content: string; refs: ContextRef[]; team?: TeamRequest; modelSelection?: ModelSelection; disabledMcpServers?: string[]; project?: OutputState['project']; onReply?: (reply: ChatMessage) => void };
+type Turn = { content: string; refs: ContextRef[]; chartFocus?: ChartFocus; team?: TeamRequest; modelSelection?: ModelSelection; disabledMcpServers?: string[]; project?: OutputState['project']; createPlugin?: boolean; onReply?: (reply: ChatMessage) => void };
 type Run = {
   agentId: string; id: string; chatId: string; started: number; queue: Turn[];
   delta?: string; frame?: number;
@@ -425,7 +439,16 @@ const runKey = (agentId: string, id: string) => JSON.stringify([agentId, id]);
 const scopedLoads: LoadKey[] = ['sessions', 'tasks', 'memory', 'files', 'cron'];
 
 class Store {
-  readonly drafts = new Map<string, { value: string; chips: ContextRef[]; planOnly: boolean; quotes?: string[] }>();
+  private readonly chartFocus = new WeakMap<ChatMessage, ChartFocus>();
+
+  focusChart(messageId:string, focus?:ChartFocus) {
+    const latest = this.state.messages[this.state.activeId]?.at(-1);
+    if (!latest || latest.id !== messageId || latest.role !== 'assistant' || latest.streaming) return;
+    if (focus) this.chartFocus.set(latest,focus);
+    else this.chartFocus.delete(latest);
+  }
+
+  readonly drafts = new Map<string, { value: string; chips: ContextRef[]; planOnly: boolean; quotes?: string[]; cardPlugin?: import('./chat-ui').CardPlugin }>();
   private readonly chatModels = new Map<string, ModelSelection | null>();
   private readonly teams = new Map<string, string>();
   private readonly mcpExclusions = new Map<string, string[]>();
@@ -530,6 +553,102 @@ class Store {
     if (session.demo || !desktopSession(session) || (session.agent && session.agent !== agent)) return;
     const active = this.outputs.get(runKey(agent, session.id))?.project;
     return active ? active.info.recentId ?? null : association(session.chatId ?? session.id, agent) ?? undefined;
+  }
+
+  pluginSession({ manifest, origin }: InstalledPackage) {
+    if (!origin || origin.agent !== this.state.agentId) return;
+    const draft = sessionPlugin(origin.agent, origin.chat, origin.recent);
+    if (!draft) return;
+    try {
+      if (manifest.id !== `local.generated.${draft}` && !pluginBatch(draft).some(entry => manifest.id === `local.generated.${entry.draft}`)) return;
+    } catch { return; }
+    return this.state.sessions.find(item => (item.chatId ?? item.id) === origin.chat && this.projectId(item) === origin.recent)?.id;
+  }
+
+  startPluginEdit(item: InstalledPackage) {
+    const key = runKey(this.state.agentId, 'new');
+    if (this.drafts.has(key) || this.outputs.get(key)?.project) return this.toast('请先处理新对话中已有的草稿或项目');
+    this.drafts.set(key, { value: `请帮我修改「${item.manifest.name}」插件：`, chips: [], planOnly: false });
+    if (!this.showBlank()) this.drafts.delete(key);
+  }
+
+  async preparePlugin(item: InstalledPackage | undefined, names: string[], signal: AbortSignal): Promise<string | undefined> {
+    const multiple = names.length > 1;
+    const name = multiple ? `${names[0]}等 ${names.length} 个插件` : names[0];
+    const { agentId, activeId } = this.state;
+    const origin = this.output;
+    const project = origin.project;
+    const chat = this.permissionChat ?? (activeId === 'new' ? newChatId() : undefined);
+    if (!chat) throw Error('请回到可编辑的桌面会话');
+    const recent = project ? project.info.recentId : association(chat, agentId);
+    const current = () => !signal.aborted && this.output === origin && this.state.view === 'chat' &&
+      this.state.agentId === agentId && this.state.activeId === activeId &&
+      (this.permissionChat ?? (activeId === 'new' ? chat : undefined)) === chat;
+    const check = () => {
+      if (!current() || origin.project !== project || this.state.running ||
+          project?.dirty || project?.busy || project?.running || !this.state.live || this.state.plugins.safeMode ||
+          (item && !this.state.localPackages.some(pkg => pkg.source === item.source && pkg.manifest.id === item.manifest.id && pkg.revision === item.revision && pkg.digest === item.digest))) {
+        throw Error('项目、会话或插件状态已变化，请保存文件并确认后重试');
+      }
+    };
+    check();
+    const source = item?.manifest.id;
+    const link = item?.source === 'project' ? item.origin : undefined;
+    if (item?.source === 'project' && (!link || link.agent !== agentId)) throw Error('请切换到创建此插件的智能体后再修改');
+    const forkKey = `plugin-fork:${JSON.stringify([agentId, source])}`;
+    const saved = source && !link ? window.localStorage.getItem(forkKey) : null;
+    const existing = recent && sessionPlugin(agentId, chat, recent);
+    const matches = existing && (source === `local.generated.${existing}` || pluginBatch(existing).some(entry => source === `local.generated.${entry.draft}`) || window.localStorage.getItem(`plugin-sample:${existing}`) === source);
+    if ((project || recent) && !matches && !(link && link.recent === recent)) {
+      throw Error('当前会话已绑定其他项目，请在普通新对话中创建或修改插件');
+    }
+    const destination = link?.recent ?? (matches ? recent : saved);
+    const consent = 'AI 可读写项目文件、按会话权限运行命令，文件内容可能发送给模型服务商。命令的访问范围不限于该目录。';
+    if (destination && item) {
+      const draft = sessionPlugin(agentId, chat, destination) ?? (link ? item.manifest.id.slice('local.generated.'.length) : undefined);
+      if (!draft || (link ? source !== `local.generated.${draft}` && !pluginBatch(draft).some(entry => source === `local.generated.${entry.draft}`) : window.localStorage.getItem(`plugin-sample:${draft}`) !== source)) throw Error('找不到对应源码，请从最近项目中打开原会话');
+      if (!matches && !await this.confirmDialog({ title: '需要修改插件项目', confirmLabel: '确认修改', danger: false,
+        body: `将当前对话绑定到「${item.manifest.name}」${link ? '的原项目' : '已有的独立副本'}，保留现有修改。完成后可预览和更新插件。\n\n${consent}` })) return;
+      check();
+      if (!project && !await resumeProject(destination, current, true)) return;
+      const bound = origin.project;
+      if (!current() || !bound?.info.trusted || bound.info.recentId !== destination || bound.running || bound.busy || bound.dirty || this.state.plugins.safeMode) throw Error('请检查原项目授权、运行状态和未保存的文件');
+      if (sessionPlugin(agentId, chat, destination, draft) !== draft) throw Error('此会话已有其他插件草稿');
+      if (activeId === 'new') this.draftChats.set(agentId, chat);
+      return draft;
+    }
+    const description = multiple ? `${names.map((entry, index) => `${index + 1}. ${entry}`).join('\n')}\n\n将创建并信任一个项目，每个插件使用独立目录，可分别预览、安装和导出 ZIP。`
+      : `将为「${item?.manifest.name ?? name}」自动创建并信任独立项目，当前对话将切换为项目对话。${item ? '原插件保持不变，不复制数据或授权，副本需单独安装。' : '完成后可预览、安装或导出 ZIP。'}`;
+    const limits = !item ? '\n\n创建项目不会授予运行权限。安装时可查看并确认插件需要访问的网站、模型和工具。' : '';
+    if (!await this.confirmDialog({ title: item ? '需要修改插件项目' : multiple ? `创建 ${names.length} 个插件` : '创建插件项目', confirmLabel: item ? '确认修改' : '确认创建', danger: false,
+      body: `${description}${limits}\n\n${consent}` })) return;
+    check();
+    const { invoke } = await import('@tauri-apps/api/core');
+    const info = await invoke<ProjectInfo & { draft: string; batch?: PluginEntry[] }>('prepare_plugin_project', { source, revision: item?.revision, name, names: multiple ? names : undefined });
+    const copy = new Project(info);
+    try {
+      copy.root = (await copy.call<string>('location')).replaceAll('\\', '/').replace(/\/+$/, '');
+      check();
+      if (multiple) {
+        if (info.batch?.length !== names.length || info.batch.some((entry, index) => entry.name !== names[index]) || info.batch[0].draft !== info.draft) throw Error('桌面端未建立完整的插件目录，请重新启动更新后的 Desktop');
+        window.localStorage.setItem(`plugin-batch:${info.draft}`, JSON.stringify(info.batch));
+        pluginBatch(info.draft);
+      }
+      if (!copy.root || !info.trusted || !info.recentId || association(chat, agentId) ||
+          sessionPlugin(agentId, chat, info.recentId, info.draft) !== info.draft) throw Error('未能关联插件项目，请在最近项目中检查副本');
+      if (source) {
+        window.localStorage.setItem(`plugin-sample:${info.draft}`, source);
+        window.localStorage.setItem(forkKey, info.recentId);
+      }
+      if (activeId === 'new') this.draftChats.set(agentId, chat);
+      this.attachProject(copy, 'project');
+      void copy.refresh();
+      void copy.review.load();
+      return info.draft;
+    } finally {
+      if (origin.project !== copy) copy.close();
+      void refreshProjects();
+    }
   }
 
   openWorkspace(recentId: string, target?: string) {
@@ -641,6 +760,9 @@ class Store {
     this.gateway = mock;
     this.state = {
       view: 'chat',
+      plugins: parsePluginState(appearance('plugins')),
+      pluginWorkspace: null,
+      localPackages: [], retainedData: [], legacyBytes: 0, pluginMarket: [], onlineMarket: null, marketActivity: '', packageBusy: false, openingPackage: null, packageError: '',
       backViews: [],
       forwardViews: [],
       theme: appearance('theme') === 'light' ? 'light' : 'dark',
@@ -695,6 +817,7 @@ class Store {
       toast: null,
       ...readDeepLink(),
     };
+    this.state.view = resolveView(this.state.view, this.state.plugins);
     this.onResize();
     this.narrow?.addEventListener?.('change', this.onResize);
 
@@ -792,6 +915,7 @@ class Store {
 
   dispose(): void {
     if (this.disposed) return;
+    if (this.state.pluginWorkspace) this.closePlugin(this.state.pluginWorkspace.ticket);
     this.disposed = true;
     this.threadRequest?.abort();
     this.toolsRequest?.abort();
@@ -1083,6 +1207,15 @@ class Store {
         (patch.filePath !== undefined && patch.filePath !== this.state.filePath && this.state.view === 'files')) {
       patch.pageQuery = '';
     }
+    const workspace = this.state.pluginWorkspace;
+    if (workspace && ((patch.view && !patch.pluginWorkspace) || patch.bootStage || patch.plugins?.safeMode ||
+        (patch.agentId !== undefined && patch.agentId !== this.state.agentId) ||
+        (patch.localPackages && !patch.localPackages.some(item => item.revision === workspace.item.revision && item.enabled && item.runnable)))) {
+      patch.pluginWorkspace = null;
+      const pending = this.pluginOpens.leave();
+      if (pending) void cancelPluginOpen(pending).catch(() => {});
+      this.closePlugin(workspace.ticket);
+    }
     this.state = { ...this.state, ...patch };
     if (patch.activeId !== undefined || patch.agentId !== undefined) {
       const output = this.outputs.get(runKey(this.state.agentId, this.state.activeId));
@@ -1215,7 +1348,7 @@ class Store {
 
   /** 进页时按需加载：没加载过、或数据已过期才拉 */
   ensureLoaded(view: ViewId): void {
-    if (!apiReady()) return;
+    if (!apiReady() || resolveView(view, this.state.plugins) !== view) return;
     const stale = Date.now() - STALE_MS;
     for (const key of VIEW_LOAD[view] ?? []) {
       const state = this.state.loads[key];
@@ -1400,6 +1533,195 @@ class Store {
     return !term || fields.some(field => field?.toLowerCase().includes(term));
   }
 
+  private refreshPackagesAfterAction = false;
+
+  expirePluginCatalog(catalog: OnlineMarket): void {
+    if (this.state.onlineMarket === catalog && !catalog.expired && Date.now() >= catalog.expiresAt * 1000) {
+      this.set({ onlineMarket: { ...catalog, expired: true } });
+    }
+  }
+  private pluginOpens = new PluginOpenQueue();
+
+  private closePlugin(ticket: string) {
+    void placePlugin(ticket, { kind: 'close' }).catch(error => this.toast(messageOf(error)));
+  }
+
+  pluginExited(ticket: string) {
+    if (this.state.pluginWorkspace?.ticket === ticket) this.set({ pluginWorkspace: null });
+  }
+
+  pluginMounted(ticket: string) {
+    const workspace = this.state.pluginWorkspace;
+    if (workspace?.ticket !== ticket || !workspace.pendingCommand) return;
+    this.set({ pluginWorkspace: { ...workspace, pendingCommand: undefined } });
+    void this.runPluginCommand(workspace.pendingCommand);
+  }
+
+  async runPluginCommand(id: string) {
+    const workspace = this.state.pluginWorkspace;
+    if (!workspace?.ready || this.state.plugins.safeMode || !workspace.item.manifest.commands?.some(command => command.id === id)) return;
+    try { await placePlugin(workspace.ticket, { kind: 'command', id }); }
+    catch (error) {
+      if (this.state.pluginWorkspace?.ticket === workspace.ticket) this.toast(messageOf(error));
+    }
+  }
+
+  async detachPlugin() {
+    const workspace = this.state.pluginWorkspace;
+    if (!workspace?.ready) return;
+    try {
+      await placePlugin(workspace.ticket, { kind: 'detach' });
+      this.pluginExited(workspace.ticket);
+    } catch (error) {
+      this.toast(messageOf(error));
+    }
+  }
+
+  async managePackages(action: PackageAction, onPreview?: (result: PreviewResult) => void): Promise<void> {
+    if (!supportsPackages()) return;
+    if (action.kind === 'open' && this.deferEditorExit(() => void this.managePackages(action))) return;
+    if (this.state.packageBusy) {
+      if (action.kind === 'open' && this.state.openingPackage && !this.state.plugins.safeMode) {
+        const cancel = this.pluginOpens.replace(action);
+        if (this.pluginOpens.switching) this.set({ openingPackage: action.id, marketActivity: '正在切换插件…' });
+        if (cancel) {
+          try { await cancelPluginOpen(cancel); }
+          catch { return; }
+        }
+      }
+      if (action.kind === 'list') this.refreshPackagesAfterAction = true;
+      if (action.kind === 'sync') {
+        this.pluginOpens.sync(this.state.agentId, action.paused);
+        this.refreshPackagesAfterAction = true;
+        try { await desktopPackages(action, this.state.agentId); }
+        catch (error) { this.set({ packageError: messageOf(error) }); }
+      }
+      return;
+    }
+    if (this.state.plugins.safeMode && (action.kind === 'open' || action.kind === 'enable' || action.kind.startsWith('preview'))) return;
+    let request: DesktopAction;
+    if (action.kind === 'enable') {
+      const agent = this.state.agentId;
+      const candidate = () => this.state.localPackages.find(item => item.manifest.id === action.id &&
+        item.revision === action.revision && item.runnable && !item.enabled);
+      const item = candidate();
+      if (!item) return this.toast('插件状态已变化，请刷新后重试');
+      const body = enableSummary(item);
+      if (!item.reviewed && !await this.confirmDialog({ title: '启用插件', body: '', plugin: body, confirmLabel: '启用插件', danger: false })) return;
+      if (this.state.packageBusy || this.state.plugins.safeMode || this.state.agentId !== agent || candidate()?.digest !== body.digest) {
+        return this.toast('插件状态已变化，请刷新后重试');
+      }
+      request = { ...action, digest: body.digest, review: !item.reviewed };
+    } else {
+      request = action;
+    }
+    const marketActivity = action.kind === 'previewSample' ? '正在打开独立试用窗口，等待样例就绪…'
+      : action.kind === 'refreshMarket' ? '正在获取并验证市场目录…'
+      : action.kind === 'importZip' ? '正在读取并校验插件 ZIP…'
+      : action.kind === 'installMarket' ? '正在下载并校验安装包…' : '';
+    let ticket: string | undefined;
+    if (action.kind === 'open') {
+      const item = this.state.localPackages.find(pkg => pkg.manifest.id === action.id && pkg.revision === action.revision && pkg.enabled && pkg.runnable);
+      if (!item) return this.toast('插件状态已变化，请刷新后重试');
+      const current = this.state.pluginWorkspace;
+      if (current?.ready && current.item.revision === item.revision) {
+        if (action.command) await this.runPluginCommand(action.command);
+        return;
+      }
+      if (current) this.closePlugin(current.ticket);
+      ticket = this.pluginOpens.start(action, this.state.agentId);
+      this.set({ view: 'plugins', tray: false, inspector: false, pluginWorkspace: { ticket, item, ready: false, pendingCommand: action.command } });
+    }
+    this.set({ packageBusy: true, marketActivity, openingPackage: action.kind === 'open' ? action.id : null, packageError: action.kind === 'list' ? this.state.packageError : '' });
+    const packageAgent = this.state.agentId;
+    try {
+      const { packages, market, online, message, retained, legacyBytes, workspace, preview } = await desktopPackages(
+        request, packageAgent, ticket, this.state.theme === 'dark',
+      );
+      if (packageAgent !== this.state.agentId) {
+        if (ticket) this.closePlugin(ticket);
+        this.refreshPackagesAfterAction = true;
+        return;
+      }
+      if (ticket) {
+        const current = this.state.pluginWorkspace;
+        if (!this.pluginOpens.accepts(ticket) || current?.ticket !== ticket) {
+          this.closePlugin(ticket);
+          return;
+        }
+        this.set({ pluginWorkspace: workspace ? { ...current, ready: true } : null });
+      }
+      if (action.kind === 'previewProject' && preview) onPreview?.(preview);
+      const filter = this.state.filters.plugins;
+      const importing = action.kind === 'import' || action.kind === 'importZip';
+      const installed = message && (importing || action.kind.startsWith('install'))
+        ? packages.find(item => !this.state.localPackages.some(old => old.revision === item.revision)) : undefined;
+      const imported = importing && this.state.view === 'plugins' ? installed : undefined;
+      const changed = 'id' in action ? packages.find(item => item.manifest.id === action.id) : undefined;
+      const updated = (action.kind === 'installMarket' || action.kind === 'installSample' || action.kind === 'rollback') &&
+        filter === 'attention' && changed && this.state.localPackages.some(old => old.manifest.id === changed.manifest.id && old.revision !== changed.revision);
+      const keepVisible = updated || (message && (action.kind === 'restoreData' || (action.kind === 'clearData' && filter === 'enabled')))
+        || (action.kind === 'open' && filter === 'enabled' && (changed?.failures === 3 || changed?.exits === 3))
+        || (action.kind === 'list' && filter === 'enabled' && packages.some(item => item.exits === 3 && this.state.localPackages.some(old => old.revision === item.revision && old.enabled)))
+        || (action.kind === 'enable' && filter === 'disabled' && changed?.enabled);
+      const reveal = imported ?? (updated ? changed : undefined);
+      this.set({ localPackages: packages, retainedData: retained ?? [], legacyBytes: legacyBytes ?? 0, pluginMarket: market ?? [], onlineMarket: online ?? null,
+        ...(reveal ? { pageQuery: reveal.manifest.id } : {}),
+        ...(imported || keepVisible || (!packages.length && filter === 'local')
+          ? { filters: { ...this.state.filters, plugins: keepVisible ? 'local' : 'all' } } : {}) });
+      if (message && !this.pluginOpens.switching) {
+        const open = installed?.enabled && installed.runnable && !this.state.plugins.safeMode ? {
+          label: '立即打开', run: () => void this.managePackages({ kind: 'open', id: installed.manifest.id, revision: installed.revision }),
+        } : undefined;
+        this.toast(message, open);
+      }
+    } catch (error) {
+      if (ticket) {
+        this.closePlugin(ticket);
+        if (!this.pluginOpens.accepts(ticket)) return;
+        this.pluginExited(ticket);
+      }
+      if (action.kind === 'open') this.refreshPackagesAfterAction = true;
+      this.set({ packageError: messageOf(error) });
+      if (action.kind === 'open' || action.kind === 'enable' || action.kind === 'setGrant' || action.kind === 'revokeGrants' || action.kind === 'installProject' || action.kind === 'exportProject' || action.kind === 'previewProject') this.toast(messageOf(error));
+    } finally {
+      const next = this.pluginOpens.finish(this.state.agentId, this.state.plugins.safeMode);
+      this.set({ packageBusy: false, marketActivity: '', openingPackage: null });
+      if (next) {
+        void this.managePackages(next);
+      } else if (this.refreshPackagesAfterAction) {
+        this.refreshPackagesAfterAction = false;
+        void this.managePackages({ kind: 'list' });
+      }
+    }
+  }
+
+  private updatePlugins(plugins: PluginState): void {
+    const { view, backViews, forwardViews } = this.state;
+    const available = (item: ViewId) => resolveView(item, plugins) === item;
+    const saved = JSON.stringify(plugins);
+    this.set({
+      plugins,
+      ...(!available(view) ? { view: 'plugins' as const } : {}),
+      backViews: backViews.filter(available),
+      forwardViews: forwardViews.filter(available),
+    });
+    if (appearance('plugins', saved) !== saved) this.toast('插件设置仅本次生效，无法保存到本机');
+  }
+
+  setPluginEnabled(id: string, enabled: boolean): void {
+    const plugins = this.state.plugins;
+    if (plugins.safeMode || !builtins.some(plugin => plugin.id === id)) return;
+    const disabled = new Set(plugins.disabled);
+    if (enabled) disabled.delete(id);
+    else disabled.add(id);
+    this.updatePlugins({ ...plugins, disabled: [...disabled] });
+  }
+
+  setPluginSafeMode(safeMode: boolean): void {
+    this.updatePlugins({ ...this.state.plugins, safeMode });
+  }
+
   setView(view: ViewId): void {
     this.navigate(view);
   }
@@ -1416,6 +1738,7 @@ class Store {
   }
 
   private navigate(view: ViewId, history?: Pick<AppState, 'backViews' | 'forwardViews'>): void {
+    view = resolveView(view, this.state.plugins);
     if (view !== 'files' && this.deferEditorExit(() => this.navigate(view, history))) return;
     const editor = this.state.fileEdit;
     const isChat = view === 'chat';
@@ -1499,17 +1822,23 @@ class Store {
   /* ------- 确认框 ------- */
 
   confirmDialog(opts: Omit<ConfirmState, 'resolve'>): Promise<boolean> {
-    // 同一时刻只允许一个确认框：旧的按取消处理，否则它的 Promise 永远悬着
-    this.state.confirm?.resolve(false);
-    return new Promise<boolean>((resolve) => {
-      this.set({ confirm: { ...opts, resolve } });
-    });
+    return new Promise(resolve => this.showDialog({ ...opts, resolve: choice => resolve(choice === 'confirm') }));
   }
 
-  resolveConfirm(ok: boolean): void {
+  chooseDialog(opts: Omit<ConfirmState, 'resolve'>): Promise<DialogChoice> {
+    return new Promise(resolve => this.showDialog({ ...opts, resolve }));
+  }
+
+  private showDialog(confirm: ConfirmState): void {
+    // 同一时刻只允许一个确认框：旧的按取消处理，否则它的 Promise 永远悬着
+    this.state.confirm?.resolve('cancel');
+    this.set({ confirm });
+  }
+
+  resolveConfirm(choice: DialogChoice): void {
     const pending = this.state.confirm;
     this.set({ confirm: null });
-    pending?.resolve(ok);
+    pending?.resolve(choice);
   }
 
   /* ------- 会话 ------- */
@@ -1710,6 +2039,17 @@ class Store {
     }
   }
 
+  async refreshWebReply(message:ChatMessage, signal:AbortSignal) {
+    const {activeId,agentId,sessions,messages} = this.state;
+    const session = sessions.find(item => item.id === activeId);
+    if (!session?.serverId || messages[activeId]?.at(-1) !== message || !message.incomplete) return;
+    const detail = await API.session(session.serverId,agentId,{limit:30,signal});
+    if (signal.aborted || this.state.activeId !== activeId || this.state.agentId !== agentId ||
+        this.state.messages[activeId]?.at(-1) !== message) return;
+    checkHistory(detail,session);
+    if (detail.messages.at(-1)?.outcome !== 'incomplete') this.cacheThread(activeId,indexedHistory(activeId,detail),true);
+  }
+
   private cacheThread(id:string, messages:ChatMessage[], evictable:boolean) {
     const cache = { ...this.state.messages, [id]: messages };
     if (evictable) this.historyCache.add(messages);
@@ -1812,7 +2152,7 @@ class Store {
     this.send('继续');
   }
 
-  send(text: string, refs: ContextRef[] = [], retryRole?: string, mentioned?: string[]): boolean {
+  send(text: string, refs: ContextRef[] = [], retryRole?: string, mentioned?: string[], createPlugin = false): boolean {
     if (this.state.pending[`thread:${this.state.activeId}`] && !this.state.messages[this.state.activeId]) {
       this.toast('正在读取历史，请稍后发送'); return false;
     }
@@ -1852,7 +2192,15 @@ class Store {
       this.toast(project.dirty ? '请先保存或关闭未保存的项目文件' : '项目执行不支持工作区附件或斜杠指令');
       return false;
     }
-    const turn: Turn = { content, refs, modelSelection: this.chatModel, project };
+    if (createPlugin && (!project?.info.recentId || !sessionPlugin(agentId, this.permissionChat ?? '', project.info.recentId))) {
+      this.toast('未绑定插件项目，请重新发送创建或修改请求');
+      return false;
+    }
+    const turn: Turn = { content, refs, modelSelection: this.chatModel, project, createPlugin };
+    const previous = messages[activeId]?.at(-1);
+    if (!local && !retryRole && !content.startsWith('/') && previous && !previous.failed && !previous.stopped && !previous.incomplete) {
+      turn.chartFocus = this.chartFocus.get(previous);
+    }
     if (this.disabledMcpServers.length) turn.disabledMcpServers = this.disabledMcpServers;
     const team = teamConfig(this.state.config);
     const choice = retryRole ?? this.teamChoice;
@@ -1939,13 +2287,21 @@ class Store {
       sessions: sessions.map(item => item.id === id ? { ...item, state: 'run', notice: undefined, preview: '正在执行…', updatedAt: Date.now() } : item),
       messages: { ...messages, [id]: [...previous, user, reply] },
     });
-    const { project, onReply, ...request } = turn;
+    const { project, onReply, createPlugin, ...request } = turn;
     run.onReply = onReply;
     if (!project) return this.gateway.chat({ chatId: run.chatId, agentId, ...request });
     project.running = true;
     project.update();
     const gateway = this.gateway;
-    void project.ticket(agentId, run.chatId, reply.reviewTurn!).then(projectTicket => {
+    const plugin = sessionPlugin(agentId, run.chatId, project.info.recentId ?? project.info.id);
+    if (createPlugin && !plugin) { this.failRun(run, '无法保存插件与项目的关联，请检查本机存储'); return; }
+    let batch: PluginEntry[];
+    try {
+      batch = pluginBatch(plugin);
+      const selected = selectedPlugins(request.content, batch, previous);
+      if (selected.length) batch = selected;
+    } catch (reason) { this.failRun(run, messageOf(reason)); return; }
+    void project.ticket(agentId, run.chatId, reply.reviewTurn!, plugin, batch).then(projectTicket => {
       if (this.runs.get(runKey(agentId, id)) !== run) return;
       if (!projectTicket || gateway !== this.gateway || !(gateway instanceof WsGateway) || !gateway.canSend) throw Error('项目授权失效，请重新连接网关');
       gateway.chat({ chatId: run.chatId, agentId, ...request, projectTicket });

@@ -1,7 +1,8 @@
 use async_trait::async_trait;
 use blockcell_core::{Error, Result};
 use serde_json::{json, Value};
-use tracing::{debug, info, warn};
+use std::time::Duration;
+use tracing::info;
 
 use crate::{Tool, ToolContext, ToolSchema};
 
@@ -10,6 +11,26 @@ use crate::{Tool, ToolContext, ToolSchema};
 /// Uses `imagecapture` CLI on macOS to take photos from connected cameras.
 /// Falls back to `ffmpeg` if imagecapture is not available.
 pub struct CameraCaptureTool;
+
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const CAPTURE_TIMEOUT: Duration = Duration::from_secs(15);
+
+async fn camera_output(
+    command: &mut tokio::process::Command,
+    limit: Duration,
+) -> std::io::Result<std::process::Output> {
+    command
+        .kill_on_drop(true)
+        .stdin(std::process::Stdio::null());
+    tokio::time::timeout(limit, command.output())
+        .await
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "摄像头响应超时，请检查相机权限或设备占用情况",
+            )
+        })?
+}
 
 #[async_trait]
 impl Tool for CameraCaptureTool {
@@ -95,10 +116,11 @@ impl Tool for CameraCaptureTool {
 /// List available cameras on macOS.
 async fn list_cameras() -> Result<Value> {
     // Method 1: Try system_profiler for camera info
-    let sp_result = tokio::process::Command::new("system_profiler")
-        .args(["SPCameraDataType", "-json"])
-        .output()
-        .await;
+    let sp_result = camera_output(
+        tokio::process::Command::new("system_profiler").args(["SPCameraDataType", "-json"]),
+        PROBE_TIMEOUT,
+    )
+    .await;
 
     let mut cameras = Vec::new();
 
@@ -134,10 +156,18 @@ async fn list_cameras() -> Result<Value> {
 
     // Method 2: Try ffmpeg device listing as fallback
     if cameras.is_empty() {
-        let ff_result = tokio::process::Command::new("ffmpeg")
-            .args(["-f", "avfoundation", "-list_devices", "true", "-i", ""])
-            .output()
-            .await;
+        let ff_result = camera_output(
+            tokio::process::Command::new("ffmpeg").args([
+                "-f",
+                "avfoundation",
+                "-list_devices",
+                "true",
+                "-i",
+                "",
+            ]),
+            PROBE_TIMEOUT,
+        )
+        .await;
 
         if let Ok(output) = ff_result {
             // ffmpeg outputs device list to stderr
@@ -209,39 +239,22 @@ async fn capture_photo(device_index: usize, output_path: &str, format: &str) -> 
     }
 
     // Method 2: Try ffmpeg with avfoundation
-    let ffmpeg_result = try_ffmpeg_capture(device_index, output_path, format).await;
-    if let Ok(result) = ffmpeg_result {
-        return Ok(result);
-    }
-
-    // Method 3: Try screencapture (captures screen, not camera, but useful as last resort)
-    // Only use this if explicitly requested or as degraded fallback
-    debug!("📷 Camera capture methods exhausted, trying screencapture as fallback");
-    let screencapture_result = try_screencapture(output_path).await;
-    if let Ok(result) = screencapture_result {
-        return Ok(result);
-    }
-
-    Err(Error::Tool(
-        "Failed to capture photo. Tried: imagecapture, ffmpeg (avfoundation), screencapture. \
-         Make sure a camera is connected and accessible. \
-         Install ffmpeg via 'brew install ffmpeg' for best camera support."
-            .to_string(),
-    ))
+    try_ffmpeg_capture(device_index, output_path, format).await
 }
 
 /// Try capturing with macOS `imagecapture` command.
 async fn try_imagecapture(output_path: &str) -> Result<Value> {
     // imagecapture -t <format> <output_path>
     // Note: imagecapture was removed in newer macOS versions
-    let output = tokio::process::Command::new("imagecapture")
-        .args(["-t", "jpg", output_path])
-        .output()
-        .await
-        .map_err(|e| Error::Tool(format!("imagecapture not available: {}", e)))?;
+    let output = camera_output(
+        tokio::process::Command::new("imagecapture").args(["-t", "jpg", output_path]),
+        PROBE_TIMEOUT,
+    )
+    .await
+    .map_err(|e| Error::Tool(format!("imagecapture not available: {}", e)))?;
 
-    if output.status.success() {
-        let file_size = std::fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
+    let file_size = std::fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
+    if output.status.success() && file_size > 0 {
         info!(path = %output_path, size = file_size, "📷 Photo captured via imagecapture");
         Ok(json!({
             "success": true,
@@ -290,12 +303,11 @@ async fn try_ffmpeg_capture(device_index: usize, output_path: &str, format: &str
     }
     cmd.args(["-y", output_path]); // -y to overwrite
 
-    let output = cmd
-        .output()
+    let output = camera_output(&mut cmd, CAPTURE_TIMEOUT)
         .await
         .map_err(|e| Error::Tool(format!("ffmpeg execution failed: {}", e)))?;
 
-    if output.status.success() || std::path::Path::new(output_path).exists() {
+    if output.status.success() {
         let file_size = std::fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
 
         if file_size > 0 {
@@ -317,32 +329,6 @@ async fn try_ffmpeg_capture(device_index: usize, output_path: &str, format: &str
     )))
 }
 
-/// Try screencapture as a last resort (captures screen, not camera).
-async fn try_screencapture(output_path: &str) -> Result<Value> {
-    // screencapture -C -x <output_path>
-    // -C captures the cursor, -x no sound
-    let output = tokio::process::Command::new("screencapture")
-        .args(["-C", "-x", output_path])
-        .output()
-        .await
-        .map_err(|e| Error::Tool(format!("screencapture failed: {}", e)))?;
-
-    if output.status.success() {
-        let file_size = std::fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
-        warn!(path = %output_path, "📷 Used screencapture (screen, not camera) as fallback");
-        Ok(json!({
-            "success": true,
-            "path": output_path,
-            "method": "screencapture",
-            "file_size_bytes": file_size,
-            "note": "This captured the screen, not the camera. Install ffmpeg for camera support: brew install ffmpeg"
-        }))
-    } else {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        Err(Error::Tool(format!("screencapture failed: {}", stderr)))
-    }
-}
-
 /// Get detailed camera information.
 async fn camera_info() -> Result<Value> {
     let mut info = json!({
@@ -353,13 +339,11 @@ async fn camera_info() -> Result<Value> {
     // Check available capture methods
     let has_imagecapture = which::which("imagecapture").is_ok();
     let has_ffmpeg = which::which("ffmpeg").is_ok();
-    let has_screencapture = which::which("screencapture").is_ok();
 
     info["capture_methods"] = json!({
         "imagecapture": has_imagecapture,
         "ffmpeg": has_ffmpeg,
-        "screencapture": has_screencapture,
-        "recommended": if has_ffmpeg { "ffmpeg" } else if has_imagecapture { "imagecapture" } else { "screencapture" },
+        "recommended": if has_ffmpeg { Some("ffmpeg") } else if has_imagecapture { Some("imagecapture") } else { None },
     });
 
     // Get camera list
@@ -368,10 +352,11 @@ async fn camera_info() -> Result<Value> {
 
     // Check ffmpeg version if available
     if has_ffmpeg {
-        if let Ok(output) = tokio::process::Command::new("ffmpeg")
-            .arg("-version")
-            .output()
-            .await
+        if let Ok(output) = camera_output(
+            tokio::process::Command::new("ffmpeg").arg("-version"),
+            PROBE_TIMEOUT,
+        )
+        .await
         {
             let version_line = String::from_utf8_lossy(&output.stdout)
                 .lines()

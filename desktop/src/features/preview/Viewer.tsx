@@ -9,6 +9,7 @@ import { folderLabel, workspaceFile } from '../../lib/native-files';
 import { dirOf, formatBytes } from '../../lib/format';
 import { copyText } from '../../lib/clipboard';
 import { store } from '../../lib/store';
+import { isTauri } from '../../lib/tauri';
 import { redact } from '../../lib/approval';
 import { renderer } from './registry';
 import { load, loadProject, MiB, segment, useBlob, useResource, type Content, type FileRef, type Location } from './source';
@@ -58,6 +59,12 @@ export function Viewer({ file, files, agent, output = false, member, revealChat,
   const text = value?.text === undefined ? undefined : /(^|\/)\.env(\.|$)/i.test(file.path)
     ? redact(value.text).replace(/^(\s*[^#\s=]+\s*=).*$/gm, '$1••••••') : value.text;
   const canSwitch = value && ['html', 'markdown', 'json', 'csv'].includes(value.kind);
+  const canOpenBrowser = output && !member && renderer(file.path) === 'html' && (!project || project.info.trusted)
+    && isTauri() && navigator.platform.includes('Mac');
+  function openBrowser() {
+    if (project) void project.call('open_document', file.path).catch(error => store.toast(String(error)));
+    else void workspaceFile(agent, file.path, 'open_document');
+  }
   const start = value?.start ?? 0;
   return <div className="preview-engine">
     <div className="output-actions">
@@ -76,6 +83,7 @@ export function Viewer({ file, files, agent, output = false, member, revealChat,
       ]} />}
       <div className="spacer" />
       <button data-tip="刷新预览" aria-label="刷新预览" onClick={refreshFile}><Icon name="i-refresh" /></button>
+      {canOpenBrowser && <button data-tip="打开默认浏览器" aria-label="打开默认浏览器" onClick={openBrowser}><Icon name="i-globe" /></button>}
       {text !== undefined && (!output || source || !canSwitch) && <CopyButton text={text} label={output ? '复制源码' : '复制正文'} />}
       {project ? <button data-tip={folderLabel} aria-label={folderLabel} onClick={() => void pathAction(project, file.path, 'reveal')}><Icon name="i-folder" /></button>
         : !member && <><button data-tip="下载文件" aria-label="下载文件" onClick={() => void store.downloadFile(file.path)}><Icon name="i-download" /></button>

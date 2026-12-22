@@ -6,7 +6,7 @@ import { desktopMcp } from '../lib/api';
 import { isHttp, parseServer, parseServers, template, templates, type Definition, type Directory } from '../lib/mcp';
 import { store, useApp } from '../lib/store';
 
-export type Panel = {type:'picker' | 'import'} | {type:'permissions'; service?:string} | {type:'editor'; draft:Definition; editing:boolean};
+export type Panel = {type:'picker' | 'import'} | {type:'permissions'; service?:string} | {type:'editor'; draft:Definition; editing:boolean; fixedName?:boolean};
 type Props = { panel:Panel; data:Directory; open:(panel?:Panel)=>void; saved:(next?:Directory)=>void };
 
 export function McpDialog({panel, data, open, saved}: Props) {
@@ -32,7 +32,7 @@ export function McpDialog({panel, data, open, saved}: Props) {
       store.toast(`已导入 ${batch.length} 个服务，请检查配置后逐个启用`);
     } catch (reason) { setError((reason as Error).message); setBusy(false); }
   }
-  if (panel.type === 'editor') return <Editor draft={panel.draft} editing={panel.editing} data={data} close={()=>open()} saved={saved}/>;
+  if (panel.type === 'editor') return <Editor draft={panel.draft} editing={panel.editing} fixedName={panel.fixedName} data={data} close={()=>open()} saved={saved}/>;
   if (panel.type === 'permissions') return <McpAccess data={data} agentId={agentId} service={panel.service} close={()=>open()} saved={saved}/>;
   if (panel.type === 'picker') return <Modal title="添加 MCP 服务" width={560} onClose={()=>open()} footer={<>
     <button className="btn ghost" onClick={()=>open({type:'import'})}>导入 JSON</button><span className="spacer"/><button className="btn" onClick={()=>open()}>取消</button>
@@ -71,7 +71,7 @@ function sensitiveArgument(args: string[], index: number) {
     (args[index].includes('=') && flag.test(args[index].split('=')[0]));
 }
 
-function Editor({draft, editing, data, close, saved}: DialogProps & {draft:Definition;editing:boolean}) {
+function Editor({draft, editing, fixedName, data, close, saved}: DialogProps & {draft:Definition;editing:boolean;fixedName?:boolean}) {
   const [form,setForm] = useState(draft);
   const http = isHttp(form);
   const initialValues = http ? draft.headers : draft.env;
@@ -134,7 +134,7 @@ function Editor({draft, editing, data, close, saved}: DialogProps & {draft:Defin
     <button className="btn primary" disabled={busy || (editing&&!dirty)} onClick={()=>submit('save')}>保存配置</button>
   </>}>
     <fieldset className="mcp-form" disabled={busy}>
-      <div className="field-row"><label className="field">服务标识<input value={form.name} readOnly={editing} onChange={event=>update({name:event.target.value})}/></label>
+      <div className="field-row"><label className="field">服务标识<input value={form.name} readOnly={editing || fixedName} onChange={event=>update({name:event.target.value})}/></label>
         {http ? <label className="field">服务地址<input type="url" value={form.url??''} placeholder="https://example.org/mcp" onChange={event=>update({url:event.target.value})}/></label> :
           <label className="field">启动命令<input value={form.command??''} placeholder="npx、uvx 或可执行文件路径" onChange={event=>update({command:event.target.value})}/></label>}</div>
       {http ? <p className="hint">仅 localhost 和回环 IP 允许 HTTP，其他地址须用 HTTPS。请用请求头传递凭据。</p> : <><b>启动参数</b>

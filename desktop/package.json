@@ -6,6 +6,12 @@
   "description": "BlockCell 桌面端前端（独立于 webui，只共享网关协议）",
   "scripts": {
     "test": "node --test tests/*.test.mjs",
+    "test:chat-quality": "node scripts/chat-ui-quality.mjs",
+    "test:plugin-window": "bash tests/plugin-window.sh",
+    "test:plugins": "bash scripts/check-plugins.sh",
+    "plugin:ui-prompt": "node scripts/plugin-ui-prompt.mjs --write",
+    "plugin:market": "cargo run --manifest-path src-tauri/Cargo.toml --features market-publisher --example plugin-market --",
+    "build:official": "bash scripts/build-official.sh",
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview --port 4173 --strictPort",
@@ -38,6 +44,7 @@
     "react-dom": "^19.1.0"
   },
   "devDependencies": {
+    "@babel/parser": "7.29.18",
     "@types/prismjs": "1.26.6",
     "@types/react": "^19.1.0",
     "@types/react-dom": "^19.1.0",

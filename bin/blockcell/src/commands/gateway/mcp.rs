@@ -16,9 +16,14 @@ use std::{
 };
 
 static DESKTOP_KEY: OnceLock<String> = OnceLock::new();
+mod plugin_sdk;
 
 pub(super) fn is_desktop() -> bool {
     DESKTOP_KEY.get().is_some()
+}
+
+pub(super) fn authorized(body: &Value) -> bool {
+    DESKTOP_KEY.get().is_some_and(|key| secure_eq(key, body["key"].as_str().unwrap_or_default()))
 }
 
 pub(super) fn start(live: &LiveMcp, paths: &Paths) {
@@ -462,6 +467,93 @@ fn remove_grants(config: &mut Config, name: &str) {
     }
 }
 
+fn search_args(input: &Value) -> anyhow::Result<Value> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Search {
+        query: String,
+        limit: u8,
+    }
+    let args: Search =
+        serde_json::from_value(input.clone()).map_err(|_| anyhow!("搜索参数无效"))?;
+    let query = args.query.trim();
+    ensure!(
+        !query.is_empty()
+            && query.chars().count() <= 256
+            && !query.chars().any(char::is_control)
+            && (1..=10).contains(&args.limit),
+        "搜索参数无效"
+    );
+    Ok(json!({"query":query,"limit":args.limit}))
+}
+
+fn search_text(result: Value) -> anyhow::Result<String> {
+    let Value::String(text) = result else {
+        return Err(anyhow!("仅支持文本搜索结果"));
+    };
+    ensure!(text.len() <= 65536, "搜索结果过大，请缩小范围");
+    Ok(text)
+}
+
+fn plugin_binding(
+    live: &LiveMcp,
+    catalog: &Catalog,
+    config: &Config,
+    agent: &str,
+    server: &str,
+    method: &str,
+    session_tools: &Value,
+) -> Option<(u64, blockcell_tools::mcp::live::ReadonlyCall)> {
+    let defaults = config.resolve_agent_spec(agent)?.defaults;
+    let name = format!("{server}__{method}");
+    if config.tool_profile(Some(agent)).is_some_and(|profile| profile.denies_tool(&name)) {
+        return None;
+    }
+    let definition = catalog.resolved.servers.get(server)?;
+    if session_tools.get(&name).and_then(Value::as_str) == Some(catalog.version.as_str()) {
+        return live.session_readonly_binding(agent, server, method, definition);
+    }
+    if !blockcell_tools::mcp::manager::mcp_access_allows(
+        &defaults.allowed_mcp_servers, &defaults.allowed_mcp_tools, &name,
+    ) {
+        return None;
+    }
+    live.readonly_binding(agent, server, method, definition)
+}
+
+fn search_binding(
+    live: &LiveMcp,
+    catalog: &Catalog,
+    config: &Config,
+    agent: &str,
+    session_tools: &Value,
+) -> anyhow::Result<(u64, blockcell_tools::mcp::live::ReadonlyCall, String)> {
+    let server = catalog
+        .resolved
+        .servers
+        .get("locknote")
+        .context("请先配置 locknote 服务")?;
+    let address = server
+        .endpoint
+        .url
+        .as_deref()
+        .and_then(|url| reqwest::Url::parse(url).ok())
+        .context("仅支持本机 Locknote HTTP 服务")?;
+    ensure!(
+        address.scheme() == "http"
+            && address.host_str() == Some("127.0.0.1")
+            && address.path() == "/mcp"
+            && address.username().is_empty()
+            && address.password().is_none()
+            && address.query().is_none()
+            && address.fragment().is_none(),
+        "仅支持本机 Locknote HTTP 服务"
+    );
+    let (epoch, client) = plugin_binding(live, catalog, config, agent, "locknote", "search_notes", session_tools)
+        .context("Locknote 未连接、未授权或未声明只读搜索")?;
+    Ok((epoch, client, address.to_string()))
+}
+
 async fn run(state: GatewayState, manager: Arc<McpManager>, body: Value) -> anyhow::Result<Value> {
     let live = manager.live.as_ref().context("当前不是桌面网关")?;
     let action = body["action"].as_str().context("缺少操作")?;
@@ -475,6 +567,37 @@ async fn run(state: GatewayState, manager: Arc<McpManager>, body: Value) -> anyh
         ))
     })
     .await??;
+    if matches!(action, "plugin_search_bind" | "plugin_search") {
+        let agent = body["agent"].as_str().context("缺少智能体")?;
+        let session_tools = &body["sessionTools"];
+        let (epoch, client, address) = search_binding(live, &catalog, &config, agent, session_tools)?;
+        if action == "plugin_search_bind" {
+            return Ok(json!({"version":catalog.version,"epoch":epoch,"address":address}));
+        }
+        catalog.check(body["version"].as_str().unwrap_or_default())?;
+        ensure!(
+            body["epoch"].as_u64() == Some(epoch),
+            "连接或权限已变化，请重新打开插件"
+        );
+        let args = search_args(&body["args"])?;
+        drop(guard);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(10), client.invoke(args))
+            .await
+            .context("搜索超时")?
+            .map_err(|_| anyhow!("搜索失败，请检查 Locknote 连接"))?;
+        let _guard = state.config_write_lock.lock().await;
+        let paths = state.paths.clone();
+        let (latest, policy) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            Ok((Catalog::read(&paths)?, Config::load(&paths.config_file())?))
+        })
+        .await??;
+        latest.check(&catalog.version)?;
+        ensure!(
+            search_binding(live, &latest, &policy, agent, session_tools)?.0 == epoch,
+            "授权已变化，已丢弃结果"
+        );
+        return Ok(json!({"text":search_text(result)?}));
+    }
     if action == "list" {
         let mut servers = Vec::new();
         let running = live.definitions();
@@ -685,16 +808,17 @@ pub(super) async fn handle(
     State(state): State<GatewayState>,
     axum::Extension(manager): axum::Extension<Arc<McpManager>>,
     Json(body): Json<Value>,
-) -> Json<Value> {
-    if !DESKTOP_KEY
-        .get()
-        .is_some_and(|key| secure_eq(key, body["key"].as_str().unwrap_or_default()))
-    {
-        return Json(json!({"error":"仅限本机 Desktop 主窗口管理 MCP"}));
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if !authorized(&body) {
+        return Json(json!({"error":"仅限本机 Desktop 主窗口管理 MCP"})).into_response();
+    }
+    if body["action"] == "plugin_sdk" {
+        return plugin_sdk::run(&state, &manager, &body).await.unwrap_or_else(|error| Json(json!({"error":error.to_string()})).into_response());
     }
     Json(
         run(state, manager, body)
             .await
             .unwrap_or_else(|error| json!({"error":error.to_string()})),
-    )
+    ).into_response()
 }

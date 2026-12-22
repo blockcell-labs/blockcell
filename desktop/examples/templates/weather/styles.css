@@ -1,0 +1,2 @@
+.temperature { font-size: clamp(32px, 4vw, 48px); line-height: 1.1; letter-spacing: -.04em; }
+.bc-stack:empty { display: none; }

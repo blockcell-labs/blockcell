@@ -1,4 +1,5 @@
 import { useEffect, useState, useCallback, useRef } from 'react';
+import { ActionDialog } from '../action-dialog';
 import {
   GitBranch, RefreshCw, Dna, Zap, CheckCircle, XCircle, Clock,
   Plus, Trash2, ChevronDown, ChevronRight, AlertTriangle, FlaskConical,
@@ -150,6 +151,7 @@ function PipelineStages({ status, stages, stoppedFromStatus }: { status: string;
 
 export function EvolutionPage() {
   const t = useT();
+  const [notice, setNotice] = useState('');
   const [tab, setTab] = useState<Tab>('overview');
   const [summary, setSummary] = useState<EvolutionSummary | null>(null);
   const [skillRecords, setSkillRecords] = useState<EvolutionRecord[]>([]);
@@ -274,7 +276,7 @@ export function EvolutionPage() {
     // Check if evolution is in progress
     const inProgressStates = ['Triggered', 'Generating', 'Generated', 'Auditing', 'AuditPassed', 'CompilePassed', 'RollingOut'];
     if (inProgressStates.includes(status)) {
-      alert(t('evolution.mustStopFirst'));
+      setNotice(t('evolution.mustStopFirst'));
       return;
     }
     await deleteEvolution(id);
@@ -286,7 +288,7 @@ export function EvolutionPage() {
       await resumeEvolution(id);
       fetchAll();
     } catch (e: any) {
-      alert(e.message || 'Failed to resume evolution');
+      setNotice(e.message || 'Failed to resume evolution');
     }
   }, []);
 
@@ -295,7 +297,7 @@ export function EvolutionPage() {
       await stopEvolution(id);
       fetchAll();
     } catch (e: any) {
-      alert(e.message || 'Failed to stop evolution');
+      setNotice(e.message || 'Failed to stop evolution');
     }
   }, []);
 
@@ -371,6 +373,7 @@ export function EvolutionPage() {
 
   return (
     <div className="flex flex-col h-full overflow-y-auto">
+      {notice && <ActionDialog title={t('evolution.title')} message={notice} close={() => setNotice('')} />}
       {/* Header */}
       <div className="border-b border-border py-4 pl-6 pr-16 flex items-center justify-between">
         <div className="flex items-center gap-3">
@@ -589,6 +592,7 @@ export function EvolutionPage() {
                   expanded={expandedId === rec.id}
                   onToggle={() => setExpandedId(expandedId === rec.id ? null : rec.id)}
                   onDelete={() => handleDelete(rec.id, rec.status)}
+                  onDeleteBlocked={() => setNotice(t('evolution.mustStopFirst'))}
                   onStop={() => handleStop(rec.id)}
                   onResume={() => handleResume(rec.id)}
                   t={t}
@@ -983,12 +987,13 @@ function EmptyState({ message }: { message: string }) {
 }
 
 function SkillRecordCard({
-  record, expanded, onToggle, onDelete, onStop, onResume, t,
+  record, expanded, onToggle, onDelete, onDeleteBlocked, onStop, onResume, t,
 }: {
   record: EvolutionRecord;
   expanded: boolean;
   onToggle: () => void;
   onDelete: () => void;
+  onDeleteBlocked: () => void;
   onStop: () => void;
   onResume: () => void;
   t: (key: string, params?: Record<string, string | number>) => string;
@@ -1076,7 +1081,7 @@ function SkillRecordCard({
             </button>
           )}
           <button
-            onClick={e => { e.stopPropagation(); canDelete ? setDeleteConfirm(true) : alert(t('evolution.mustStopFirst')); }}
+            onClick={e => { e.stopPropagation(); canDelete ? setDeleteConfirm(true) : onDeleteBlocked(); }}
             className="p-1.5 rounded-md hover:bg-destructive/20 text-muted-foreground hover:text-destructive transition-colors"
             title={canDelete ? t('evolution.deleteRecord') : t('evolution.mustStopFirst')}
           >

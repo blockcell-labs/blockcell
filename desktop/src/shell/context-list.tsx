@@ -13,6 +13,7 @@ import { RecentProjects, SessionSignal, useCollapsed } from './recent-projects';
 import { sessionDay, sidebarSessions } from '../features/project/sessions';
 
 const PLACEHOLDER: Record<ViewId, string> = {
+  plugins: '搜索名称、来源或权限',
   chat: '搜索会话或已加载内容',
   tasks: '搜索任务',
   evolution: '搜索提案',

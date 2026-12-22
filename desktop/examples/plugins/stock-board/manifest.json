@@ -1,0 +1,13 @@
+{
+  "id": "local.demo.stock-board",
+  "name": "我的股票看板",
+  "version": "1.0.0",
+  "apiVersion": 1,
+  "minAppVersion": "0.1.0",
+  "entry": "main.js",
+  "styles": "styles.css",
+  "description": "展示四只自选股的模拟行情，不连接账户。",
+  "author": "BlockCell Demo",
+  "capabilities": ["ui.workspace"],
+  "activationEvents": ["onView:board"]
+}

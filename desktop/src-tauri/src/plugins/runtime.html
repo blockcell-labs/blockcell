@@ -1,0 +1,317 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-__NONCE__' data:; style-src 'nonce-__NONCE__' data:; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; worker-src 'none'">
+<meta http-equiv="x-dns-prefetch-control" content="off">
+<style nonce="__NONCE__">
+html {
+  color-scheme: light dark; font: 14px system-ui;
+  --bc-bg: #f7f8fa; --bc-surface: #fff; --bc-text: #1d2433; --bc-text-muted: #737b8c;
+  --bc-border: #e5e7eb; --bc-accent: #e2570c; --bc-radius: 12px; --bc-spacing: 16px;
+}
+@media (prefers-color-scheme: dark) {
+  html {
+    --bc-bg: #17191d; --bc-surface: #21242a; --bc-text: #e8eaf0; --bc-text-muted: #9ca3af;
+    --bc-border: #343841; --bc-accent: #f97316;
+  }
+}
+body { margin: 0; background: var(--bc-bg); color: var(--bc-text); }
+__UI_STYLES__
+main :where(select:not([multiple]):is(:not([size]),[size="0"],[size="1"])) {
+  font: inherit; color: var(--bc-text); background-color: var(--bc-surface);
+  border: 1px solid var(--bc-border); border-radius: 8px; padding: 7px 10px;
+  min-width: 0; max-width: 100%; box-sizing: border-box;
+}
+main select:not([multiple]):is(:not([size]),[size="0"],[size="1"]) {
+  appearance: none; -webkit-appearance: none; cursor: pointer; text-overflow: ellipsis;
+  padding-right: 32px;
+  background-image: linear-gradient(45deg, transparent 48%, currentColor 50% 68%, transparent 70%),
+                    linear-gradient(-45deg, transparent 48%, currentColor 50% 68%, transparent 70%);
+  background-position: right 15px center, right 10px center;
+  background-repeat: no-repeat; background-size: 5px 5px;
+}
+main select:disabled { cursor: not-allowed; }
+main select:focus-visible, main select[aria-expanded=true] { border-color: var(--bc-accent); outline: 2px solid color-mix(in srgb, var(--bc-accent) 15%, transparent); }
+.bc-select-menu {
+  position: fixed; z-index: 2147483647; box-sizing: border-box; overflow: auto; overscroll-behavior: contain;
+  background: var(--bc-surface); color: var(--bc-text); border: 1px solid var(--bc-border);
+  border-radius: 10px; padding: 4px; box-shadow: 0 6px 24px #0002; font-size: 13px;
+}
+.bc-select-menu > [role=option] {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; cursor: pointer;
+  border-radius: 6px; padding: 7px 9px; overflow-wrap: anywhere; outline: none;
+}
+.bc-select-menu > [role=option]:is(:focus,:hover) { background: var(--bc-surface-hover); }
+.bc-select-menu > [aria-disabled=true] { opacity: .5; cursor: not-allowed; }
+.bc-select-menu > [aria-selected=true]::after { content: '✓'; color: var(--bc-accent); }
+.bc-select-menu > small { display: block; padding: 6px 9px; color: var(--bc-text-muted); }
+</style>
+<link rel="stylesheet" href="data:text/css;base64,__STYLE__">
+<main></main>
+<script nonce="__NONCE__" type="module" id="plugin-bootstrap">
+__PREVIEW_SDK__
+__COMMAND_SDK__
+__UI_COMPONENTS__
+const commands = commandRegistry(__COMMAND_IDS__);
+window.runPluginCommand = id => commands.run(id);
+const lifecycle = window.webkit.messageHandlers.blockcellLifecycle;
+const report = lifecycle.postMessage.bind(lifecycle);
+const challenge = '__LIFECYCLE__';
+document.getElementById('plugin-bootstrap').remove();
+const expectedView = '__VIEW_ID__';
+const preview = '__PREVIEW__';
+const container = document.querySelector('main');
+function installSelectMenus() {
+  const lifetime = new AbortController();
+  let dismiss;
+  function show(select) {
+    dismiss?.();
+    const menu = document.createElement('div');
+    menu.className = 'bc-select-menu';
+    menu.dataset.bcUi = '1';
+    menu.setAttribute('role', 'listbox');
+    menu.setAttribute('aria-label', select.getAttribute('aria-label') || select.name || '选择');
+    const items = [];
+    let group;
+    for (const option of select.options) {
+      const parent = option.parentElement;
+      if (option.hidden || parent.hidden) continue;
+      if (parent !== group && parent.tagName === 'OPTGROUP') {
+        const heading = document.createElement('small');
+        heading.textContent = parent.label;
+        menu.append(heading);
+      }
+      group = parent;
+      const item = document.createElement('div');
+      item.textContent = option.label;
+      item.setAttribute('role', 'option');
+      item.setAttribute('aria-selected', String(option.selected));
+      menu.append(item);
+      if (option.matches(':disabled')) {
+        item.setAttribute('aria-disabled', 'true');
+        continue;
+      }
+      items.push(item);
+      item.tabIndex = -1;
+      item.onclick = () => {
+        dismiss?.(true);
+        if (!select.isConnected || option.closest('select') !== select || option.selected || option.matches(':disabled') || select.matches(':disabled')) return;
+        select.selectedIndex = option.index;
+        select.dispatchEvent(new Event('input', {bubbles:true}));
+        select.dispatchEvent(new Event('change', {bubbles:true}));
+      };
+    }
+    if (!items.length) return;
+    const rect = select.getBoundingClientRect();
+    const width = Math.min(innerWidth - 16, Math.max(rect.width, 160));
+    menu.style.width = `${width}px`;
+    menu.style.left = `${Math.max(8, Math.min(rect.left, innerWidth - width - 8))}px`;
+    document.body.append(menu);
+    const below = innerHeight - rect.bottom - 12;
+    const above = rect.top - 12;
+    const up = below < Math.min(menu.offsetHeight, 280) && above > below;
+    menu.style.maxHeight = `${Math.min(280, up ? above : below)}px`;
+    menu.style.top = `${up ? rect.top - menu.offsetHeight - 4 : rect.bottom + 4}px`;
+    select.setAttribute('aria-expanded', 'true');
+    const session = new AbortController();
+    const capture = {capture:true, signal:session.signal};
+    const observer = new MutationObserver(() => {
+      if (!select.isConnected || select.matches(':disabled') || !menu.isConnected) dismiss?.();
+    });
+    observer.observe(document.body, {subtree:true, childList:true, attributes:true, attributeFilter:['disabled']});
+    dismiss = restore => {
+      dismiss = undefined;
+      observer.disconnect();
+      session.abort();
+      menu.remove();
+      select.removeAttribute('aria-expanded');
+      if (restore) select.focus({preventScroll:true});
+    };
+    const outside = event => { if (!menu.contains(event.target)) dismiss?.(); };
+    document.addEventListener('pointerdown', outside, capture);
+    document.addEventListener('focusin', outside, capture);
+    document.addEventListener('scroll', outside, capture);
+    window.addEventListener('resize', () => dismiss?.(), capture);
+    window.addEventListener('blur', () => dismiss?.(), {signal:session.signal});
+    menu.onkeydown = event => {
+      const index = items.indexOf(document.activeElement);
+      const moves = {ArrowDown:index + 1, ArrowUp:index - 1, Home:0, End:items.length - 1};
+      if (event.key === 'Tab') return dismiss?.(true);
+      if (!Object.hasOwn(moves, event.key) && !['Escape','Enter',' '].includes(event.key)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.key === 'Escape') dismiss?.(true);
+      else if (event.key === 'Enter' || event.key === ' ') items[index]?.click();
+      else items[(moves[event.key] + items.length) % items.length].focus();
+    };
+    (items.find(item => item.getAttribute('aria-selected') === 'true') || items[0]).focus();
+  }
+  function open(event) {
+    const select = event.target;
+    if (!(select instanceof HTMLSelectElement) || select.multiple || select.size > 1 || select.matches(':disabled') || event.defaultPrevented) return;
+    if (event.type === 'mousedown' ? event.button !== 0 : !['ArrowUp','ArrowDown','Enter',' '].includes(event.key)) return;
+    event.preventDefault();
+    show(select);
+  }
+  container.addEventListener('mousedown', open, {signal:lifetime.signal});
+  container.addEventListener('keydown', open, {signal:lifetime.signal});
+  return () => { dismiss?.(); lifetime.abort(); };
+}
+const stopSelectMenus = installSelectMenus();
+const dark = matchMedia('(prefers-color-scheme: dark)');
+const listeners = new Map([['theme:change', new Set()], ['visibility:change', new Set()]]);
+let registration, activation, plugin, stopped = false, mounting = false;
+const context = {
+  ui: createPluginUI(document, __UI_ICONS__),
+  commands: Object.freeze({ register: commands.register }),
+  get theme() { return dark.matches ? 'dark' : 'light'; },
+  events: { on(event, listener) {
+    const group = listeners.get(event);
+    group.add(listener);
+    return { dispose: () => group.delete(listener) };
+  } },
+  views: { register(view) {
+    if (stopped || mounting || registration || view.id !== expectedView || view.location !== 'workspace') throw Error('Invalid view');
+    mounting = true;
+    let cleanup;
+    try { cleanup = view.mount(container); } finally { mounting = false; }
+    if (cleanup !== undefined && typeof cleanup !== 'function') throw Error('Invalid cleanup');
+    const releaseLabels = preview ? previewLabels(preview, container) : undefined;
+    registration = { dispose() {
+      if (!registration) return;
+      registration = undefined;
+      releaseLabels?.();
+      cleanup?.();
+    } };
+    return registration;
+  } },
+};
+const search = window.webkit?.messageHandlers?.blockcellSearch;
+const storage = window.webkit?.messageHandlers?.blockcellStorage;
+let trial, stopMonitoring;
+if (preview && preview !== 'project') {
+  if (search || storage) throw Error('试用窗口不允许原生接口');
+  trial = previewCapabilities(preview);
+  if (trial.storage) context.storage = trial.storage;
+  if (trial.mcp) context.mcp = trial.mcp;
+} else if (search || storage) {
+  async function request(endpoint, message) {
+    if (stopped) throw Error('插件已停止');
+    const reply = JSON.parse(await endpoint.postMessage(JSON.stringify(message)));
+    if (stopped) throw Error('插件已停止');
+    if (reply.error) throw Error(reply.error);
+    return reply.value;
+  }
+  if (search) {
+    const subscribers = new Set();
+    let timer, last, pending, monitoring;
+    function checkServer(server) {
+      if (stopped || server !== 'locknote') throw Error('服务不可用');
+    }
+    async function send(message) {
+      checkServer(message.server);
+      if (monitoring) await monitoring;
+      checkServer(message.server);
+      if (pending) throw Error('已有请求正在进行');
+      pending = request(search, message);
+      try { return await pending; } finally { pending = undefined; }
+    }
+    async function control(server, op) {
+      const status = await send({server, op});
+      if (status !== last && !stopped) {
+        last = status;
+        subscribers.forEach(listener => release(() => listener(status)));
+      }
+      return status;
+    }
+    function monitor() {
+      if (!pending && !monitoring && !stopped && !document.hidden) {
+        monitoring = control('locknote', 'status').catch(() => {}).finally(() => { monitoring = undefined; });
+      }
+    }
+    stopMonitoring = () => { clearInterval(timer); subscribers.clear(); };
+    context.mcp = Object.freeze({
+      getStatus: server => control(server, 'status'),
+      requestAccess: server => control(server, 'requestAccess'),
+      reconnect: server => control(server, 'reconnect'),
+      openSettings: server => control(server, 'openSettings'),
+      onStatusChange(server, listener) {
+        checkServer(server);
+        if (typeof listener !== 'function') throw Error('无效监听器');
+        subscribers.add(listener);
+        if (subscribers.size === 1 && !timer) timer = setInterval(monitor, 5000);
+        return { dispose() { subscribers.delete(listener); if (!subscribers.size) { clearInterval(timer); timer = undefined; } } };
+      },
+      call: (server, tool, args) => send({ server, tool, args }),
+    });
+  }
+  const permissions = __SDK_CAPS__;
+  if (storage && permissions.includes('storage.private')) context.storage = Object.freeze({
+    get: key => request(storage, { op: 'get', key }),
+    set: async (key, value) => { await request(storage, { op: 'set', key, value }); },
+    delete: async key => { await request(storage, { op: 'delete', key }); },
+  });
+  installSdk(context, permissions, message => request(storage, message));
+}
+const onTheme = () => listeners.get('theme:change').forEach(listener => listener(context.theme));
+const onVisibility = () => listeners.get('visibility:change').forEach(listener => listener(!document.hidden));
+dark.addEventListener('change', onTheme);
+document.addEventListener('visibilitychange', onVisibility);
+function release(callback) {
+  try { Promise.resolve(callback()).catch(() => {}); } catch {}
+}
+window.stopPlugin = () => {
+  if (stopped) return;
+  stopped = true;
+  stopSelectMenus();
+  commands.dispose();
+  stopMonitoring?.();
+  dark.removeEventListener('change', onTheme);
+  document.removeEventListener('visibilitychange', onVisibility);
+  trial?.dispose();
+  listeners.forEach(group => group.clear());
+  release(() => activation?.dispose?.());
+  release(() => registration?.dispose());
+  release(() => plugin?.deactivate?.());
+};
+addEventListener('pagehide', window.stopPlugin, { once: true });
+const checking = preview.startsWith('project');
+let startupError = false;
+const recordError = () => { startupError = true; };
+if (checking) {
+  window.addEventListener('error', recordError);
+  window.addEventListener('unhandledrejection', recordError);
+}
+let failure = 'failed';
+try {
+  for (const name of ['RTCPeerConnection', 'webkitRTCPeerConnection', 'WebTransport']) {
+    Object.defineProperty(window, name, { value: undefined, configurable: false, writable: false });
+  }
+  plugin = await import('data:text/javascript;base64,__MODULE__');
+  if (stopped) release(() => plugin?.deactivate?.());
+  else {
+    activation = await plugin.activate(context);
+    if (stopped) release(() => activation?.dispose?.());
+    else {
+      if (!registration) throw Error('Missing view');
+      if (checking) {
+        await new Promise(resolve => setTimeout(resolve, 200));
+        if (startupError) failure = 'startupError';
+        else if (!container.isConnected || (!container.childElementCount && !container.textContent.trim())) failure = 'empty';
+        if (failure !== 'failed') throw Error('Preview startup check failed');
+      }
+      if (!stopped) await report(challenge + ':ready');
+    }
+  }
+} catch {
+  if (!stopped) {
+    try { window.stopPlugin(); } catch {}
+    container.textContent = '插件加载失败，请关闭窗口后重新打开。';
+    await report(challenge + ':' + failure).catch(() => {});
+  }
+} finally {
+  if (checking) {
+    window.removeEventListener('error', recordError);
+    window.removeEventListener('unhandledrejection', recordError);
+  }
+}
+</script>

@@ -1,0 +1,21 @@
+{
+  "id": "local.template.translate",
+  "name": "翻译助手",
+  "version": "1.0.0",
+  "apiVersion": 1,
+  "minAppVersion": "0.1.0",
+  "entry": "main.js",
+  "styles": "styles.css",
+  "description": "按需调用已配置的模型翻译文本，支持取消、互换和复制。",
+  "author": "BlockCell Examples",
+  "icon": "languages",
+  "iconColor": "purple",
+  "capabilities": [
+    "ui.workspace",
+    "llm.chat",
+    "clipboard.write"
+  ],
+  "activationEvents": [
+    "onView:main"
+  ]
+}

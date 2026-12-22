@@ -1,0 +1,21 @@
+{
+  "id": "local.template.weather",
+  "name": "城市天气",
+  "version": "1.0.0",
+  "apiVersion": 1,
+  "minAppVersion": "0.1.0",
+  "entry": "main.js",
+  "styles": "styles.css",
+  "description": "四城当前天气与七日预报，支持离线查看上次结果。",
+  "author": "BlockCell Examples",
+  "icon": "calendar",
+  "iconColor": "blue",
+  "capabilities": [
+    "ui.workspace",
+    "storage.private",
+    "http.request:api.open-meteo.com"
+  ],
+  "activationEvents": [
+    "onView:main"
+  ]
+}

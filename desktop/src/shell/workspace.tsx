@@ -5,26 +5,30 @@ import { lazy, Suspense, useEffect, useState } from 'react';
 import { Icon } from '../components/icons';
 import { Composer, type ComposerHandle } from '../components/composer';
 import { RunElapsed } from '../components/run-elapsed';
-import { Busy, Empty, LoadError } from '../components/ui';
+import { Busy, Empty, LoadError, PageLoading } from '../components/ui';
 import { store, useApp } from '../lib/store';
 import { VIEW_TITLES } from '../lib/nav';
 import { viewSubtitle } from '../lib/view-meta';
 import { ChatView } from '../views/chat';
 import { EmptyView } from '../views/empty';
 import { TasksView } from '../views/tasks';
-import { EvolutionView } from '../views/evolution';
 import { MemoryView } from '../views/memory';
 import { CronView } from '../views/cron';
 import { AboutView } from '../views/about';
 import { SettingsView } from '../views/settings';
+import { builtins } from '../plugins/registry';
+import { BuiltinView } from '../plugins/builtin-view';
+import { PluginWorkspace } from '../plugins/surface';
+import { pluginSection, sectionTitles } from '../plugins/catalog-model';
 
 const FilesView = lazy(() => import('../views/files'));
+const PluginCenter = lazy(() => import('../plugins/center'));
 
 function PaneHead({ slot }: { slot: (node: HTMLDivElement | null) => void }) {
   const app = useApp();
   const session = app.sessions.find((s) => s.id === app.activeId);
   const isChat = app.view === 'chat';
-  const title = VIEW_TITLES[app.view];
+  const title = app.view === 'plugins' ? sectionTitles[pluginSection(app.filters.plugins)] : VIEW_TITLES[app.view];
   const sub = viewSubtitle(app.view, app);
   const waiting = (app.messages[app.activeId] ?? []).some((m) => m.approval && !m.approval.resolution);
   return (
@@ -62,13 +66,17 @@ function PaneHead({ slot }: { slot: (node: HTMLDivElement | null) => void }) {
         </div>
       </div>
 
-      <div className="pane-actions" ref={slot}>{isChat && <ChatActions key={app.activeId} />}</div>
+      <div className="pane-actions" ref={slot}>
+        {isChat && <ChatActions key={app.activeId} />}
+      </div>
     </div>
   );
 }
 
 function Body({ onTemplate }: { onTemplate: (text: string) => void }) {
   const app = useApp();
+  const plugin = builtins.find(item => item.view === app.view);
+  if (plugin) return <BuiltinView key={plugin.id} plugin={plugin} />;
   switch (app.view) {
     case 'chat': {
       const messages = app.messages[app.activeId];
@@ -88,12 +96,13 @@ function Body({ onTemplate }: { onTemplate: (text: string) => void }) {
     }
     case 'tasks':
       return <TasksView />;
-    case 'evolution':
-      return <EvolutionView />;
+    case 'plugins':
+      if (app.pluginWorkspace) return <PluginWorkspace key={app.pluginWorkspace.ticket} {...app.pluginWorkspace} />;
+      return <Suspense fallback={<PageLoading label={VIEW_TITLES.plugins} />}><PluginCenter /></Suspense>;
     case 'memory':
       return <MemoryView key={app.agentId} />;
     case 'files':
-      return <Suspense fallback={<Busy label="加载文件…" />}><FilesView /></Suspense>;
+      return <Suspense fallback={<PageLoading label={VIEW_TITLES.files} />}><FilesView /></Suspense>;
     case 'cron':
       return <CronView key={app.agentId} />;
     case 'about':
@@ -111,7 +120,7 @@ export function Workspace({ composer }: { composer: React.RefObject<ComposerHand
   }, [app.newSessionSeq]);
   return (
     <main className="pane">
-      <PaneHead slot={setSlot} />
+      {!app.pluginWorkspace && <PaneHead slot={setSlot} />}
       <div className="pane-body">
         <ActionSlot.Provider value={slot}>
           <Body key={app.agentId} onTemplate={text => composer.current?.append(text)} />
@@ -119,7 +128,7 @@ export function Workspace({ composer }: { composer: React.RefObject<ComposerHand
       </div>
       {app.view === 'chat' && (store.historyOnly ? (
         <div className="p-empty">其他渠道的会话仅供查阅。 <button className="btn" onClick={() => store.newSession()}>新建桌面会话</button></div>
-      ) : <Composer ref={composer} key={JSON.stringify([app.agentId, app.activeId, app.activeId === 'new' && store.output.project?.info.id])} />)}
+      ) : <Composer ref={composer} key={JSON.stringify([app.agentId, app.activeId, app.activeId === 'new' && app.newSessionSeq])} />)}
     </main>
   );
 }

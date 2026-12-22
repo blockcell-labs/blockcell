@@ -11,12 +11,13 @@ type Props = {
   data: Directory;
   agentId: string;
   service?: string;
+  suggestedTool?: string;
   chat?: boolean;
   close: () => void;
   saved: (next?:Directory) => void;
 };
 
-export function McpAccess({data, agentId, service, chat, close, saved}: Props) {
+export function McpAccess({data, agentId, service, suggestedTool, chat, close, saved}: Props) {
   const [id, setId] = useState(agentId);
   const [target, setTarget] = useState(service);
   const [query, setQuery] = useState('');
@@ -26,7 +27,7 @@ export function McpAccess({data, agentId, service, chat, close, saved}: Props) {
     items={data.agents.map(entry => ({value:entry.id, label:entry.id}))} choose={setId} icon="i-cell"/>;
   const visible = data.servers.filter(entry => entry.name.toLowerCase().includes(query.trim().toLowerCase()));
   return createPortal(server && agent ? <ServiceGrant key={`${id}:${server.name}`} data={data} server={server} agent={agent}
-    close={service ? close : () => setTarget(undefined)} saved={saved} picker={picker} /> :
+    close={service ? close : () => setTarget(undefined)} saved={saved} picker={picker} suggestedTool={suggestedTool} /> :
     <Modal title="MCP 访问权限" width={540} onClose={close} footer={<><span className="spacer"/><button className="btn" onClick={close}>完成</button></>}>
       <div className="mcp-access">
         {picker}
@@ -46,20 +47,21 @@ export function McpAccess({data, agentId, service, chat, close, saved}: Props) {
     </Modal>, document.body);
 }
 
-function ServiceGrant({data, agent, server, picker, close, saved}: Pick<Props, 'data'|'close'|'saved'> & {
+function ServiceGrant({data, agent, server, picker, close, saved, suggestedTool}: Pick<Props, 'data'|'close'|'saved'|'suggestedTool'> & {
   agent: McpAgent; server: Server; picker: React.ReactNode;
 }) {
   const {name, tools} = server;
   const {configured, selected, access} = serviceAccess(server, agent);
   const existing = configured || selected.length > 0 || access !== '未授权';
   const [scope, setScope] = useState<'all'|'selected'|'none'>(configured ? 'all' : 'selected');
-  const [checked, setChecked] = useState(selected);
+  const denied = (method: string) => agent.deniedTools?.includes(`${name}__${method}`);
+  const [checked, setChecked] = useState(() => suggestedTool && tools.includes(suggestedTool) && !denied(suggestedTool) && !selected.includes(suggestedTool)
+    ? [...selected, suggestedTool] : selected);
   const [query, setQuery] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const options = [...new Set([...tools, ...selected])];
   const visible = options.filter(method => method.toLowerCase().includes(query.trim().toLowerCase()));
-  const denied = (method: string) => agent.deniedTools?.includes(`${name}__${method}`);
   const selectable = visible.filter(method => !denied(method) && tools.includes(method));
   const allChecked = selectable.every(method => checked.includes(method));
   const unchanged = scope === 'all' ? configured : scope === 'selected' && !configured &&

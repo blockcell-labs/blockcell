@@ -352,7 +352,7 @@ impl Project {
         &self,
         action: &str,
         payload: &str,
-        confirm: bool,
+        ask: impl FnOnce(&str, String, &str, bool) -> Result<bool>,
     ) -> Result<Value> {
         let _guard = self
             .git_operation_lock
@@ -373,23 +373,14 @@ impl Project {
                         ])
                         .is_ok()
             });
-        if let Some((title, button)) =
-            confirmation(action, trusted_push).filter(|_| confirm || !cfg!(test))
-        {
+        if let Some((title, button)) = confirmation(action, trusted_push) {
             let description = if matches!(action, "push" | "publish") && history.is_some() {
                 format!("{plan}\n\n推送成功后，本机会记住此项目的远端地址和分支。")
             } else {
                 plan.clone()
             };
-            let choice = rfd::MessageDialog::new()
-                .set_title(title)
-                .set_description(description)
-                .set_buttons(rfd::MessageButtons::OkCancelCustom(
-                    button.into(),
-                    "取消".into(),
-                ))
-                .show();
-            if choice != rfd::MessageDialogResult::Custom(button.into()) {
+            let danger = matches!(action, "delete_branch" | "drop_stash" | "remove_remote");
+            if !ask(title, description, button, danger)? {
                 return Ok(Value::Bool(false));
             }
             if self.operation_plan(action, &request)? != plan {

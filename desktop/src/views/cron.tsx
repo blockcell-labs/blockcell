@@ -342,20 +342,16 @@ function PolicyEditor({policy, change}: {policy:CronPolicy; change:(value:CronPo
   }}>
     <summary>高级设置 · 超时与重试</summary>
     <div className="field"><label>执行超时</label>
-      <select aria-label="执行超时" value={policy.timeoutMinutes} onChange={event => change({...policy,timeoutMinutes:Number(event.target.value)})}>
-        {minutes.map(value => <option value={value} key={value}>{value} 分钟</option>)}
-      </select>
+      <Dropdown variant="standard" label="执行超时" value={String(policy.timeoutMinutes)} choose={value => change({...policy,timeoutMinutes:Number(value)})}
+        items={minutes.map(value => ({value:String(value),label:`${value} 分钟`}))} />
     </div>
     <div className="field"><label>失败重试</label>
-      <select aria-label="失败重试" value={policy.maxRetries} onChange={event => change({...policy,maxRetries:Number(event.target.value)})}>
-        {[0,1,2,3,4,5].map(count => <option key={count} value={count}>{count ? `最多重试 ${count} 次` : '不重试'}</option>)}
-      </select>
+      <Dropdown variant="standard" label="失败重试" value={String(policy.maxRetries)} choose={value => change({...policy,maxRetries:Number(value)})}
+        items={[0,1,2,3,4,5].map(count => ({value:String(count),label:count ? `最多重试 ${count} 次` : '不重试'}))} />
     </div>
     {policy.maxRetries > 0 && <div className="field"><label>重试间隔</label>
-      <select aria-label="重试间隔" value={policy.fixedDelayMinutes ?? 0} onChange={event => change({...policy,fixedDelayMinutes:Number(event.target.value) || undefined})}>
-        <option value="0">指数退避</option>
-        {[...new Set([...minutes,policy.fixedDelayMinutes ?? 1])].map(value => <option key={value} value={value}>固定 {value} 分钟</option>)}
-      </select>
+      <Dropdown variant="standard" label="重试间隔" value={String(policy.fixedDelayMinutes ?? 0)} choose={value => change({...policy,fixedDelayMinutes:Number(value) || undefined})}
+        items={[{value:'0',label:'指数退避'}, ...[...new Set([...minutes,policy.fixedDelayMinutes ?? 1])].map(value => ({value:String(value),label:`固定 ${value} 分钟`}))]} />
     </div>}
     <span className="hint">{policyText(policy)}。周期任务在等待期后的计划时间执行。结果未知时暂停，核实后才能恢复。</span>
   </details>;

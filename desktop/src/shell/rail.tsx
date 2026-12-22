@@ -1,17 +1,21 @@
 import { Icon } from '../components/icons';
 import { store, useApp } from '../lib/store';
-import { NAV } from '../lib/nav';
+import { sidebarNav, type NavItem } from '../lib/nav';
+import { localPackageVisible } from '../plugins/registry';
+import { PluginIcon } from '../plugins/plugin-icon';
+import { pluginVisual } from '../plugins/identity';
 
 export function Rail() {
   const app = useApp();
-  const main = NAV.filter((n) => n.group === '主');
-  const capability = NAV.filter((n) => n.group === '能力');
-  const system = NAV.filter((n) => n.group === '系统');
+  const items = sidebarNav(app.plugins);
+  const main = items.filter((n) => n.group === '主');
+  const capability = items.filter((n) => n.group === '能力');
+  const system = items.filter((n) => n.group === '系统');
 
-  const button = (item: (typeof NAV)[number]) => (
+  const button = (item: NavItem) => (
     <button
       key={item.id}
-      className={`rail-btn${app.view === item.id ? ' active' : ''}`}
+      className={`rail-btn${app.view === item.id && !app.pluginWorkspace ? ' active' : ''}`}
       data-tip={item.label + (item.kbd ? `  ${item.kbd}` : '')}
       aria-label={item.label}
       onClick={() => store.setView(item.id)}
@@ -25,6 +29,12 @@ export function Rail() {
       {main.map(button)}
       <div className="rail-divider" />
       {capability.map(button)}
+      {app.localPackages.filter(item => localPackageVisible(item, app.plugins.safeMode)).map(({ manifest, revision }) => (
+        <button key={manifest.id} className={`rail-btn${app.pluginWorkspace?.item.manifest.id === manifest.id ? ' active' : ''}`} data-tip={manifest.name} aria-label={manifest.name}
+          aria-busy={app.openingPackage === manifest.id} disabled={app.packageBusy && (!app.openingPackage || app.openingPackage === manifest.id)} onClick={() => void store.managePackages({ kind: 'open', id: manifest.id, revision })}>
+          <PluginIcon path={pluginVisual(manifest).path} fallback="i-files" />
+        </button>
+      ))}
       <div className="rail-gap" />
       {system.map(button)}
     </nav>

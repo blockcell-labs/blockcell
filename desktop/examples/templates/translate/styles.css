@@ -1,0 +1,2 @@
+.bc-row > select { width: auto; flex: 1 1 80px; }
+textarea.bc-control { font-size: 16px; line-height: 1.7; resize: vertical; }

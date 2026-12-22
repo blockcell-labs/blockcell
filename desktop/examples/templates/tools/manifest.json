@@ -1,0 +1,19 @@
+{
+  "id": "local.template.tools",
+  "name": "开发者工具箱",
+  "version": "1.0.0",
+  "apiVersion": 1,
+  "minAppVersion": "0.1.0",
+  "entry": "main.js",
+  "styles": "styles.css",
+  "description": "本地格式化 JSON、转换 URL 与 UTF-8 Base64。",
+  "author": "BlockCell Examples",
+  "icon": "code",
+  "iconColor": "slate",
+  "capabilities": [
+    "ui.workspace"
+  ],
+  "activationEvents": [
+    "onView:main"
+  ]
+}

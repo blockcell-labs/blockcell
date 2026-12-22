@@ -34,6 +34,7 @@ export function listModel(view: ViewId, app: AppState): ListModel | null {
   const selected = app.filters[view];
 
   switch (view) {
+    case 'plugins': return null;
     case 'tasks': {
       const counts = new Map<string, number>();
       const tasks = taskWindow(app.tasks, app.filters.taskRange);
@@ -224,6 +225,7 @@ export function listModel(view: ViewId, app: AppState): ListModel | null {
           { id: 'memory', icon: 'i-mem', name: '进化与记忆', meta: '自动改进开关' },
           { id: 'appearance', icon: 'i-sun', name: '外观', meta: '主题 / 密度 / 字号 / 回车发送' },
           { id: 'desktop', icon: 'i-tray', name: '系统集成', meta: '托盘 / 快捷键 / 登录项' },
+          { id: 'web', icon: 'i-radio', name: 'Web 远程访问', meta: 'WebUI / 设备 / 共享项目' },
           { id: 'channel', icon: 'i-bell', name: '通道', meta: '启停 / 凭据' },
           { id: 'persona', icon: 'i-dna', name: '人格设定', meta: '行为规范与表达风格' },
           { id: 'advanced', icon: 'i-settings', name: '高级', meta: '网关 / 日志 / 原始配置' },
@@ -237,6 +239,7 @@ export function listModel(view: ViewId, app: AppState): ListModel | null {
 
 /** 顶部副标题：全部来自真实计数，没有就写没有 */
 export function viewSubtitle(view: ViewId, app: AppState): string {
+  if (view === 'plugins') return app.plugins.safeMode ? '安全模式 · 已暂停插件页面' : '管理本机插件 · 所有智能体共用';
   if (view === 'knowledge') return 'Markdown 文档';
   switch (view) {
     case 'chat':

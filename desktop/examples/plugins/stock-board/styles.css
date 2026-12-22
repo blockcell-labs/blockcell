@@ -1,0 +1,6 @@
+.stock-board { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 14px; padding: 16px; }
+.stock-board h2 { grid-column: 1 / -1; font-size: 16px; }
+.stock-board article { padding: 16px; border: 1px solid #8886; border-radius: 12px; }
+.stock-board strong { display: block; margin: 10px 0; font-size: 22px; }
+.stock-board .up { color: #d84f42; }
+.stock-board .down { color: #198965; }

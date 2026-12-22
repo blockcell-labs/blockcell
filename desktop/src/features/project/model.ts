@@ -350,15 +350,20 @@ export class Project {
     this.revision++; this.listeners.forEach(listener => listener());
   };
   async call<T>(action: string, path = '', extra: { base?: string; text?: string; slot?: number; filters?: SearchFilters; progress?: import('@tauri-apps/api/core').Channel<SearchResults['items']> } = {}) {
+    const args = { id: this.info.id, action, path, ...extra };
+    if (['commit', 'amend', 'git_operation', 'discard_worktree'].includes(action)) {
+      const { invokeWithDialog } = await import('../../lib/desktop-dialog');
+      return invokeWithDialog<T>('project_action', args);
+    }
     const { invoke } = await import('@tauri-apps/api/core');
-    return invoke<T>('project_action', { id: this.info.id, action, path, ...extra });
+    return invoke<T>('project_action', args);
   }
-  async ticket(agent: string, chat: string, turn: string) {
+  async ticket(agent: string, chat: string, turn: string, plugin?: string, batch?: { draft: string; name: string }[]) {
     if (!this.info.trusted) throw Error('只读项目不能执行任务');
     if (!this.running) throw Error('任务已取消');
     if (this.dirty || this.busy) throw Error('请先保存项目文件并等待操作完成');
     const { invoke } = await import('@tauri-apps/api/core');
-    return invoke<string>('project_ticket', { id: this.info.id, agent, chat, turn });
+    return invoke<string>('project_ticket', { id: this.info.id, agent, chat, turn, plugin, batch });
   }
   async synchronize() {
     const token = ++this.sync;

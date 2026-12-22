@@ -224,6 +224,7 @@ export class WsGateway implements Gateway {
       chat_id: req.chatId,
       agent_id: req.agentId,
       content: composeContent(req),
+      ...(!req.projectTicket && !req.content.trimStart().startsWith('/') ? { chat_ui: 1, chat_ui_max: 3, chat_ui_focus:req.chartFocus } : {}),
       ...(req.projectTicket ? { project_ticket: req.projectTicket } : {}),
       ...(req.modelSelection ? { model_selection: req.modelSelection } : {}),
       ...(req.disabledMcpServers?.length ? { disabled_mcp_servers: req.disabledMcpServers } : {}),

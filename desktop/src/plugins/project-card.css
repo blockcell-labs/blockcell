@@ -1,0 +1,10 @@
+.project-plugin { display: grid; gap: 8px; margin: 14px 0; padding: 16px; overflow-wrap: anywhere; }
+.project-plugin > span, .plugin-card-heading small, .plugin-card-heading p { color: var(--fg-3); font-size: var(--text-control); }
+.plugin-card-heading { display: grid; grid-template-columns: auto 1fr auto; gap: 12px; align-items: start; }
+.plugin-card-heading small { margin-left: 8px; }
+.plugin-card-heading p { margin: 4px 0 0; }
+.project-plugin [role="alert"] { color: var(--amber); }
+.plugin-card-actions:not(:empty) { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
+.project-plugin .primary { margin-left: auto; }
+.plugin-progress-row { display: flex; justify-content: space-between; gap: 12px; font-size: var(--text-control); }
+.plugin-progress-row > span:last-child { color: var(--fg-3); flex-shrink: 0; }

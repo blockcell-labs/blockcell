@@ -20,8 +20,8 @@ pub(crate) use blockcell_tools::fork_executor::with_forked_shell_executor;
 pub(crate) use blockcell_tools::fork_executor::{
     build_view_response_for_skill, execute_shell_command, find_skill_dir_forked,
     is_dangerous_shell_command, list_dir_files, normalize_path_lexically, read_meta_json,
-    resolve_forked_path, resolve_to_existing_ancestor, simple_glob_match, truncate_output,
-    validate_edit_content, validate_path_safety, validate_skill_frontmatter,
+    resolve_forked_path, resolve_to_existing_ancestor, truncate_output, validate_edit_content,
+    validate_path_safety, validate_skill_frontmatter,
 };
 
 /// Legacy entry point using the production local executor.

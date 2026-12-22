@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef } from 'react';
+import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { collectArtifacts } from './lib/artifacts';
 import { IconSprite } from './components/icons';
 import { Tooltip } from './components/Tooltip';
@@ -6,13 +6,16 @@ import { MessageComposer, type ComposerHandle } from './components/composer';
 import { TitleBar } from './shell/titlebar';
 import { BootScreen } from './shell/boot-screen';
 import { Rail } from './shell/rail';
+import { PluginSidebar } from './plugins/sidebar';
+import { PluginMcpHost } from './plugins/mcp-host';
 import { ContextList } from './shell/context-list';
 import { SessionLayout, useSessionLayout } from './shell/project-layout';
 import { Workspace } from './shell/workspace';
 import { StatusBar } from './shell/statusbar';
 import { CommandPalette } from './shell/palette';
 import { Toast, Tray } from './shell/tray';
-import { ConfirmHost } from './components/ui';
+import { ConfirmHost, PageLoading } from './components/ui';
+import { VIEW_TITLES } from './lib/nav';
 import { useShortcuts } from './shell/use-shortcuts';
 import { store, useApp } from './lib/store';
 import { onTauriEvent } from './lib/tauri';
@@ -26,11 +29,12 @@ const Inspector = lazy(() => import('./shell/inspector').then(module => ({ defau
 
 export function App() {
   const app = useApp();
+  const [starting, setStarting] = useState(!!app.bootStage);
   const composer = useRef<ComposerHandle>(null);
   const showInspector = app.view === 'chat' && app.inspector;
   const scope = JSON.stringify([app.agentId, app.activeId, store.output.project?.info.id]);
   const layout = useSessionLayout(app.view === 'chat' && !!store.output.project, scope);
-  const bodyClass = ['body', !showInspector && 'no-insp', layout.enabled && 'project-mode',
+  const bodyClass = ['body', !showInspector && 'no-insp', app.view === 'plugins' && 'plugins-mode', layout.enabled && 'project-mode',
     layout.pinned ? 'sessions-pinned' : layout.open && 'sessions-open'].filter(Boolean).join(' ');
   const previous = useRef('');
   const messages = app.view === 'chat' ? app.messages[app.activeId] : undefined;
@@ -41,6 +45,25 @@ export function App() {
     previous.current = app.view === 'chat' ? scope : '';
   }, [scope, files, app.view]);
   useShortcuts();
+
+  useEffect(() => {
+    void store.managePackages({ kind: 'sync', paused: app.plugins.safeMode });
+  }, [app.plugins.safeMode, app.agentId]);
+
+  useEffect(() => {
+    if (app.conn === 'ready') void store.managePackages({ kind: 'list' });
+  }, [app.conn]);
+
+  useEffect(() => onTauriEvent('plugin://leave-workspace', () => {
+    if (store.getSnapshot().pluginWorkspace) store.setView('plugins');
+  }), []);
+
+  useEffect(() => onTauriEvent<[string, number | null]>('plugin://runtime-exit', ([ticket, count]) => {
+    store.pluginExited(ticket);
+    store.toast(count === 3 ? '插件运行中累计异常退出 3 次，已自动停用。可在插件中心重新启用或回滚。'
+      : count ? `插件运行中异常退出（${count}/3），可在插件中心重试。` : '插件运行中异常退出，请检查插件状态。');
+    void store.managePackages({ kind: 'list' });
+  }), []);
 
   useEffect(() => {
     const markRead = () => store.markActiveSessionRead();
@@ -78,11 +101,11 @@ export function App() {
     return () => offStop();
   }, []);
 
-  if (app.bootStage) return (
+  if (app.bootStage || starting) return (
     <div className="app boot-shell">
       <IconSprite />
       <header className="titlebar" data-tauri-drag-region="deep" />
-      <BootScreen stage={app.bootStage} error={app.bootError} retrying={app.reconnecting} />
+      <BootScreen stage={app.bootStage} error={app.bootError} retrying={app.reconnecting} setStarting={setStarting} />
       <Toast />
     </div>
   );
@@ -96,9 +119,12 @@ export function App() {
         <SessionLayout.Provider value={layout}>
           <div className={bodyClass}>
             <Rail />
-            {app.view === 'skills' ? <Suspense fallback={<div>正在打开技能与工具…</div>}><SkillsTools /></Suspense> :
-            app.view === 'knowledge' ? <Suspense fallback={<div>正在打开知识库…</div>}><Knowledge key={app.agentId} /></Suspense> : <>
-            <ContextList key={app.agentId} />
+            {app.view === 'skills' || app.view === 'knowledge' ? (
+              <Suspense fallback={<PageLoading label={VIEW_TITLES[app.view]} />}>
+                {app.view === 'skills' ? <SkillsTools /> : <Knowledge key={app.agentId} />}
+              </Suspense>
+            ) : <>
+            {app.view === 'plugins' ? !app.pluginWorkspace && <PluginSidebar /> : <ContextList key={app.agentId} />}
             <MessageComposer.Provider value={store.historyOnly ? null : composer}>
               <Workspace composer={composer} />
               {showInspector && <Suspense fallback={<aside className="insp" aria-busy="true" />}><Inspector key={scope} files={files} /></Suspense>}
@@ -111,6 +137,7 @@ export function App() {
       <CommandPalette />
       <Tray />
       <Toast />
+      <PluginMcpHost key={app.agentId} />
       <ConfirmHost />
       <SaveHost key={app.agentId} />
     </>

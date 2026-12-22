@@ -35,6 +35,7 @@ use crate::network_monitor::NetworkMonitorTool;
 use crate::ocr::OcrTool;
 use crate::office_write::OfficeWriteTool;
 use crate::plan::UpdatePlanTool;
+use crate::plugin_project::PluginProjectTool;
 use crate::send_message::SendMessageTool;
 use crate::session_recall::SessionRecallTool;
 use crate::session_search::SessionSearchTool;
@@ -145,7 +146,7 @@ pub(crate) const BUILTIN_PACKAGES: &[BuiltinToolPackage] = &[
     package!(
         "tools.planning",
         planning,
-        &["update_plan", "get_context_remaining"],
+        &["update_plan", "get_context_remaining", "plugin_project"],
     ),
     package!(
         "tools.execution",
@@ -356,7 +357,7 @@ factories! {
         ReadFileTool::default(), WriteFileTool::default(), EditFileTool::default(),
         crate::patch::ApplyPatch, ListDirTool::default(), GrepTool, GlobTool,
     ];
-    planning => [UpdatePlanTool, GetContextRemainingTool];
+    planning => [UpdatePlanTool, GetContextRemainingTool, PluginProjectTool];
     web => [WebSearchTool, WebFetchTool];
     messaging => [MessageTool];
     agents => [SpawnTool, AgentTool, ListTasksTool, CancelTaskTool, SendMessageTool];

@@ -2,7 +2,9 @@
 .diagram { margin: 10px 0; }
 .diagram dialog { margin: auto; padding: 0; width: 96vw; height: 94vh; max-width: 96vw; max-height: 94vh; }
 .diagram dialog[open] { display: flex; flex-direction: column; }
-.diagram dialog::backdrop { background: #0008; }
+.diagram dialog { border-radius: 14px; border-color: var(--line-2); box-shadow: var(--shadow); }
+.diagram dialog::backdrop { background: rgba(4, 6, 10, 0.62); backdrop-filter: blur(3px); }
+[data-theme="light"] .diagram dialog::backdrop { background: rgba(60, 48, 32, 0.32); }
 .diagram-bar, .diagram-zoom { display: flex; align-items: center; flex-wrap: wrap; gap: 3px; padding: 5px 8px; font-size: 12px; color: var(--fg-2); user-select: none; }
 .diagram-bar { background: var(--panel-2); }
 .diagram-bar strong { margin-right: auto; }

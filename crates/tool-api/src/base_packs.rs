@@ -49,7 +49,7 @@ pub fn tool_names(pack: ToolBasePack) -> Vec<&'static str> {
         ToolBasePack::Coding => CODING_DEFAULT_TOOL_NAMES
             .iter()
             .copied()
-            .chain(["shell_poll", "shell_input", "shell_close", "glob"])
+            .chain(["shell_poll", "shell_input", "shell_close", "glob", "plugin_project"])
             .collect(),
         ToolBasePack::Skills => vec!["exec_skill_script", "exec_local", "activate_skill"],
         ToolBasePack::Discovery => vec!["tool_search", crate::MCP_SEARCH_TOOL_NAME],

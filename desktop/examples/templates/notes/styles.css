@@ -1,0 +1,4 @@
+.bc-row > input[type="search"] { flex: 1 1 150px; }
+article { line-height: 1.8; white-space: pre-wrap; overflow-wrap: anywhere; }
+.bc-split { align-items: start; }
+.bc-split .bc-button { text-align: left; justify-content: start; width: 100%; }

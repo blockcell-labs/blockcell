@@ -1,0 +1,18 @@
+section { max-width: 760px; margin: auto; padding: 28px 20px; }
+h2 { font-size: 20px; margin: 0 0 6px; }
+p { color: var(--bc-text-muted); font-size: 13px; margin: 6px 0; line-height: 1.65; }
+form, [role=status] > div { display: flex; gap: 10px; }
+form { margin: 20px 0; }
+input, button { font: inherit; border: 1px solid var(--bc-border); border-radius: 9px; padding: 9px 14px; }
+input, .secondary { background: var(--bc-surface); color: var(--bc-text); }
+input { flex: 1; min-width: 0; }
+button { background: #b94106; color: white; border-color: transparent; cursor: pointer; }
+button:disabled { opacity: .55; cursor: default; }
+:focus-visible { outline: 2px solid var(--bc-accent); outline-offset: 2px; }
+.empty { text-align: center; padding: clamp(32px, 13vh, 108px) 0; }
+.empty strong { font-size: 16px; }
+.empty > div { justify-content: center; margin-top: 18px; }
+.banner, output:not(:empty) { border-radius: var(--bc-radius); background: var(--bc-surface); border: 1px solid var(--bc-border); padding: 16px; margin-top: 12px; }
+.banner { border-left: 3px solid var(--bc-accent); }
+.banner > div { margin-top: 10px; }
+output { display: block; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.7; }

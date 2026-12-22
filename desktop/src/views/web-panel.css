@@ -1,0 +1,15 @@
+.remote-web { display:grid; gap:14px; min-width:0 }
+.remote-web fieldset { border:0; padding:0; min-width:0; margin:0 }
+.remote-web summary { cursor:pointer; padding:12px 0; color:var(--fg-2) }
+.remote-web [role=alert] { color:var(--rust); padding:10px 0 }
+.remote-address { background:var(--panel-2); padding:16px; border-radius:14px; display:flex; align-items:center; justify-content:space-between; gap:14px; flex-wrap:wrap }
+.remote-address img { width:150px; height:150px; border-radius:10px; background:white }
+.remote-address code { user-select:text; overflow-wrap:anywhere; font-size:13px }
+.remote-address > div > div,.remote-password > div,.remote-actions { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin:8px 0 14px }
+.remote-web input:not([type=checkbox]) { min-width:0; padding:8px 10px; border:1px solid var(--line-2); color:var(--fg); border-radius:8px; background:var(--panel); font:inherit; width:100px }
+.remote-web .remote-password { padding:14px 0 }
+.remote-password input { flex:1 1 220px; user-select:text }
+.remote-projects { display:grid; gap:6px; max-height:220px; overflow:auto }
+.remote-projects label { display:flex; align-items:center; gap:8px; padding:8px 10px; background:var(--panel-2); border-radius:8px; cursor:pointer; overflow-wrap:anywhere }
+.remote-projects input { accent-color:var(--green) }
+.remote-actions { justify-content:flex-end; margin-top:16px }
