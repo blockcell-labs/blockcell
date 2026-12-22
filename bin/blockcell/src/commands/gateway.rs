@@ -45,6 +45,8 @@ mod config_api;
 mod confirmation;
 mod cors;
 mod cron;
+#[cfg(feature = "webui-v2")]
+mod desktop_web;
 #[cfg(test)]
 mod failure_tests;
 mod files;
@@ -63,6 +65,12 @@ mod startup_probe;
 mod streams;
 mod toggles;
 mod util;
+mod web_access;
+mod web_push;
+mod web_runs;
+mod web_sessions;
+mod web_projects;
+mod web_workbench;
 mod websocket;
 mod webui;
 #[cfg(test)]
@@ -178,6 +186,7 @@ type ChatPools =
 
 #[derive(Clone)]
 struct GatewayState {
+    web_projects: Arc<web_projects::Catalog>,
     chat_pools: Arc<ChatPools>,
     inbound_tx: mpsc::Sender<InboundMessage>,
     task_manager: TaskManager,
@@ -207,6 +216,7 @@ struct GatewayState {
     web_password: String,
     /// Per-client failed login tracking for the public WebUI login endpoint.
     login_rate_limiter: Arc<Mutex<LoginRateLimiter>>,
+    web_access: Arc<Mutex<web_access::Sessions>>,
     /// Channel manager for status reporting
     channel_manager: Arc<blockcell_channels::ChannelManager>,
     /// Shared EvolutionService for trigger/delete/status handlers
@@ -321,7 +331,7 @@ fn create_session_clear_callback(
 
 async fn auth_middleware(
     State(state): State<GatewayState>,
-    req: Request<axum::body::Body>,
+    mut req: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
     let token = match &state.api_token {
@@ -330,7 +340,7 @@ async fn auth_middleware(
     };
 
     let path = req.uri().path();
-    if path == "/v1/health" || path == "/v1/auth/login" {
+    if matches!(path, "/v1/health" | "/v1/auth/login" | "/v1/auth/web-login") {
         return next.run(req).await;
     }
     // Browser WebSockets cannot set Authorization. The upgrade handler validates
@@ -350,6 +360,15 @@ async fn auth_middleware(
     };
 
     if authorized_by_header {
+        next.run(req).await
+    } else if let Some(value) = auth_header.and_then(|value| value.strip_prefix("Bearer web2_")) {
+        let Some(lease) = state.web_access.lock().await.authenticate(value) else {
+            return StatusCode::UNAUTHORIZED.into_response();
+        };
+        if !web_access::allowed(&req) {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        req.extensions_mut().insert(lease);
         next.run(req).await
     } else {
         (
@@ -577,6 +596,7 @@ pub(super) async fn run_with_plan(
     no_webui: bool,
 ) -> anyhow::Result<()> {
     let mut paths = Paths::new();
+    let web_projects = Arc::new(web_projects::Catalog::Configured(Arc::new(web_projects::load()?)));
     let _host_activity = blockcell_core::host_activity::HostActivityGuard::shared(&paths)?;
     super::env_file::ensure_and_load_blockcell_env(&paths)?;
     let mut config = Config::load_or_default(&paths)?;
@@ -1043,6 +1063,7 @@ pub(super) async fn run_with_plan(
         mcp::start(live, &paths);
     }
     let gateway_state = GatewayState {
+        web_projects,
         chat_pools: Arc::new(chat_pools),
         inbound_tx: inbound_tx.clone(),
         task_manager,
@@ -1061,6 +1082,7 @@ pub(super) async fn run_with_plan(
         evaluation,
         web_password: web_password.clone(),
         login_rate_limiter: Arc::new(Mutex::new(LoginRateLimiter::default())),
+        web_access: Default::default(),
         channel_manager: Arc::clone(&channel_manager),
         evolution_service: shared_evo_service,
         response_caches: response_caches.clone(),
@@ -1069,10 +1091,22 @@ pub(super) async fn run_with_plan(
     let app = Router::new()
         // Auth
         .route("/v1/auth/login", post(handle_login))
+        .route("/v1/auth/web-login", post(handle_login).layer(DefaultBodyLimit::max(8192)))
+        .route("/v1/web-access", get(web_access::list).post(web_access::revoke))
+        .route("/v1/web-agents", get(web_access::agents))
         // P0: Core
         .route("/v1/chat", post(handle_chat))
         .route("/v1/health", get(handle_health))
         .route("/v1/tasks", get(handle_tasks))
+        .route("/v1/web-runs", get(web_runs::list))
+        .route("/v1/web-sessions/search", post(web_sessions::search).layer(DefaultBodyLimit::max(32768)))
+        .route("/v1/web-sessions/remove", post(web_sessions::remove).layer(DefaultBodyLimit::max(4096)))
+        .route(
+            "/v1/web-push",
+            get(web_push::config)
+                .post(web_push::manage)
+                .layer(DefaultBodyLimit::max(8192)),
+        )
         .route(
             "/v1/tasks/:id",
             get(handle_task_get).delete(handle_task_delete),
@@ -1081,6 +1115,8 @@ pub(super) async fn run_with_plan(
         .route("/v1/ws", get(handle_ws_upgrade))
         // P0: Sessions
         .route("/v1/sessions", get(handle_sessions_list))
+        .route("/v1/web-projects", get(web_projects::list))
+        .route("/v1/web-projects/:id/workbench", get(web_workbench::handle))
         .route(
             "/v1/sessions/:id",
             get(handle_session_get).delete(handle_session_delete),
@@ -1246,15 +1282,7 @@ pub(super) async fn run_with_plan(
         .route(
             "/v1/files/upload",
             post(handle_files_upload).layer(DefaultBodyLimit::max(MAX_FILE_UPLOAD_BODY_BYTES)),
-        )
-        .layer(middleware::from_fn_with_state(
-            gateway_state.clone(),
-            auth_middleware,
-        ))
-        .layer(build_api_cors_layer(&config))
-        .with_state(gateway_state)
-        .merge(blockcell_channels::webhook_router(channel_manager.clone()));
-
+        );
     let bind_addr = format!("{}:{}", host, port);
     #[cfg(all(test, unix))]
     if let Err(error) = startup_probe::checkpoint("before_api", None).await {
@@ -1264,6 +1292,16 @@ pub(super) async fn run_with_plan(
         Ok(listener) => listener,
         Err(error) => return Err(startup.rollback("api listener", error.into()).await),
     };
+    #[cfg(feature = "webui-v2")]
+    let app = desktop_web::attach(app, &gateway_state, shutdown_tx.subscribe()).await;
+    let app = app
+        .layer(middleware::from_fn_with_state(
+            gateway_state.clone(),
+            auth_middleware,
+        ))
+        .layer(build_api_cors_layer(&config))
+        .with_state(gateway_state)
+        .merge(blockcell_channels::webhook_router(channel_manager.clone()));
 
     // ── WebUI static file server (embedded via rust-embed) ──
     // `--no-webui` 时整块跳过：桌面端的 sidecar 不需要它，而它监听的是 config
@@ -1271,7 +1309,7 @@ pub(super) async fn run_with_plan(
     let webui_host = config.gateway.webui_host.clone();
     let webui_port = config.gateway.webui_port;
     let webui_bind = format!("{}:{}", webui_host, webui_port);
-    let webui_app = webui::router(&config);
+    let webui_app = webui::router(&config, listener.local_addr().map_or(port, |addr| addr.port()));
     #[cfg(all(test, unix))]
     if !no_webui {
         if let Err(error) =
@@ -1323,6 +1361,10 @@ pub(super) async fn run_with_plan(
 
     let webui_shutdown_rx = shutdown_tx.subscribe();
     let webui_failure_tx = server_failure_tx.clone();
+    let webui_port = webui_listener
+        .as_ref()
+        .and_then(|listener| listener.local_addr().ok())
+        .map_or(webui_port, |addr| addr.port());
     let webui_handle = webui_listener.map(|webui_listener| {
         tokio::spawn(async move {
             let result = axum::serve(webui_listener, webui_app)

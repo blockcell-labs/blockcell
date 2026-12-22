@@ -98,11 +98,33 @@ fi
 BIN="$REPO/target/$PROFILE_DIR/blockcell"
 
 if [ "$MODE" != "nobuild" ]; then
+  WEBUI="$REPO/webui"
+  WEBUI_V2="$REPO/webui-v2"
+  if [ ! -x "$WEBUI_V2/node_modules/.bin/vite" ] || [ ! -x "$WEBUI_V2/node_modules/.bin/tsc" ]; then
+    npm --prefix "$WEBUI_V2" ci
+  fi
+  V2_INPUTS=("$WEBUI_V2/src" "$WEBUI_V2/public" "$WEBUI_V2/index.html" "$WEBUI_V2/package-lock.json"
+    "$WEBUI_V2/tsconfig.json" "$WEBUI_V2/vite.config.js" "$REPO/desktop/chat-ui" "$REPO/desktop/src/lib/chat-ui.ts"
+    "$REPO/desktop/src/lib/web-run-state.ts" "$REPO/desktop/src/components/chat-card.css" "$REPO/desktop/src/components/work-card.css" "$REPO/desktop/plugin-sdk")
+  if [ ! -s "$WEBUI_V2/dist/index.html" ] || [ -n "$(find "${V2_INPUTS[@]}" -newer "$WEBUI_V2/dist/index.html" -print -quit)" ]; then
+    npm --prefix "$WEBUI_V2" run build
+  fi
+  if [ ! -s "$WEBUI/dist/index.html" ] || ! node "$WEBUI/scripts/source-hashes.mjs" --check >/dev/null 2>&1; then
+    log "内嵌 WebUI 缺失或已过期，正在重新构建…"
+    (
+      cd "$WEBUI"
+      if [ ! -x node_modules/.bin/vite ] || [ ! -x node_modules/.bin/tsc ]; then
+        npm ci
+      fi
+      npm run build
+      node scripts/source-hashes.mjs --check
+    )
+  fi
   # 开发模式也照常跑 cargo build：它是增量的，没改动时不到 1 秒。
   # 以前这里是「可执行文件存在就复用」，结果改了主仓 Rust 代码后 ./dev.sh
   # 悄悄用旧二进制起网关 —— 改了等于没改。要跳过编译请显式 --no-build。
   log "编译 blockcell（${PROFILE_DIR}，增量）…"
-  ( cd "$REPO" && "$CARGO" build "${BUILD_ARGS[@]}" )
+  ( cd "$REPO" && "$CARGO" build "${BUILD_ARGS[@]}" --features webui-v2 )
 fi
 [ -x "$BIN" ] || die "找不到 $BIN —— 先跑一次不带 --no-build 的 ./dev.sh"
 

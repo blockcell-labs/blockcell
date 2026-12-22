@@ -13,6 +13,7 @@ pub(super) struct PendingWsConfirmScope {
 
 #[derive(Default)]
 pub(super) struct WsConfirmations {
+    pub(super) web_receipts: HashMap<String, (String, Option<super::web_push::Target>)>,
     pub(super) pending: HashMap<String, PendingWsConfirm>,
     grants: std::collections::HashSet<PendingWsConfirmScope>,
 }
@@ -83,6 +84,7 @@ impl WsConfirmations {
 
 pub(super) struct PendingWsConfirm {
     pub(super) scope: PendingWsConfirmScope,
+    pub(super) prompt: serde_json::Value,
     pub(super) response_tx: tokio::sync::oneshot::Sender<bool>,
 }
 
@@ -212,6 +214,11 @@ impl ConfirmationService {
             let _ = req.response_tx.send(false);
             return;
         };
+        let event = serde_json::json!({
+            "type": "confirm_request", "channel":"ws", "request_id": request_id,
+            "tool_name": req.tool_name, "description": req.description, "paths": req.paths,
+            "agent_id": agent_id, "chat_id": chat_id, "ws_connection_id": ws_connection_id,
+        });
         {
             let mut state = self.ws.lock().await;
             let scope = PendingWsConfirmScope {
@@ -224,26 +231,22 @@ impl ConfirmationService {
                 let _ = req.response_tx.send(true);
                 return;
             }
+            if let Some((_, Some(target))) = ws_connection_id
+                .strip_prefix("web2:")
+                .and_then(|id| state.web_receipts.get(id))
+            {
+                target.notify("waiting");
+            }
             let map = &mut state.pending;
             map.insert(
                 request_id.clone(),
                 PendingWsConfirm {
                     scope,
+                    prompt: event.clone(),
                     response_tx: req.response_tx,
                 },
             );
         }
-        let mut event = serde_json::json!({
-            "type": "confirm_request",
-            "request_id": request_id,
-            "tool_name": req.tool_name,
-            "description": req.description,
-            "paths": req.paths,
-            "agent_id": agent_id,
-            "channel": "ws",
-            "chat_id": chat_id,
-        });
-        event["ws_connection_id"] = serde_json::json!(ws_connection_id);
         let _ = events.send(event.to_string());
     }
 

@@ -124,9 +124,10 @@ pub(super) fn print_startup_banner(
         eprintln!("  {}└{}┘{}", ansi::YELLOW, "─".repeat(box_w), ansi::RESET);
     } else {
         // Configured stable password
+        let web_password = "••••••••";
         eprintln!("  {}┌{}┐{}", ansi::GREEN, "─".repeat(box_w), ansi::RESET);
         let pw_label = "🔑 WebUI Password: ";
-        let pw_visible = 2 + display_width(pw_label) + web_password.len();
+        let pw_visible = 2 + display_width(pw_label) + display_width(web_password);
         let pw_pad = box_w.saturating_sub(pw_visible);
         eprintln!(
             "  {}│{}  {}{}{}{}{}{}│",
@@ -258,6 +259,11 @@ pub(super) fn print_startup_banner(
             ansi::RESET,
             webui_host,
             webui_port,
+        );
+        #[cfg(feature = "webui-v2")]
+        eprintln!(
+            "  {}WebUI V2:{} http://{}:{}/v2/",
+            ansi::CYAN, ansi::RESET, webui_host, webui_port,
         );
     }
 

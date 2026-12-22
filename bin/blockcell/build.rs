@@ -68,6 +68,14 @@ fn parse_manifest(contents: &str) -> BTreeMap<PathBuf, String> {
 
 fn main() {
     let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("manifest dir"));
+    if env::var_os("CARGO_FEATURE_WEBUI_V2").is_some() {
+        let dist = manifest_dir.join("../../webui-v2/dist");
+        assert!(
+            dist.join("index.html").is_file() && dist.join("assets").is_dir(),
+            "WebUI V2 is not built; run `npm --prefix webui-v2 ci && npm --prefix webui-v2 run build`"
+        );
+        println!("cargo:rerun-if-changed={}", dist.display());
+    }
     let webui_root = manifest_dir.join("../../webui");
     let hash_manifest = webui_root.join("dist/source-hashes.txt");
     let contents = fs::read_to_string(&hash_manifest).unwrap_or_else(|_| {

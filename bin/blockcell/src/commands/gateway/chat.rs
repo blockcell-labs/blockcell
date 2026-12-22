@@ -47,6 +47,11 @@ struct ChatResponse {
 
 #[derive(Serialize)]
 struct HealthResponse {
+    web_runs: u8,
+    web_activity: u8,
+    web_push: u8,
+    web_projects: u8,
+    web_workbench: u8,
     status: String,
     model: String,
     uptime_secs: u64,
@@ -98,7 +103,7 @@ impl LoginRateLimiter {
         }
     }
 
-    fn is_allowed(&mut self, ip: IpAddr, now: Instant) -> bool {
+    pub(super) fn is_allowed(&mut self, ip: IpAddr, now: Instant) -> bool {
         self.entries.retain(|_, entry| {
             entry.blocked_until.is_some_and(|until| until > now)
                 || entry.failures.back().is_some_and(|failure| {
@@ -122,7 +127,7 @@ impl LoginRateLimiter {
         true
     }
 
-    fn record_failure(&mut self, ip: IpAddr, now: Instant) {
+    pub(super) fn record_failure(&mut self, ip: IpAddr, now: Instant) {
         let entry = self.entries.entry(ip).or_insert_with(|| LoginAttemptState {
             failures: VecDeque::new(),
             blocked_until: None,
@@ -140,7 +145,7 @@ impl LoginRateLimiter {
         }
     }
 
-    fn record_success(&mut self, ip: IpAddr) {
+    pub(super) fn record_success(&mut self, ip: IpAddr) {
         self.entries.remove(&ip);
     }
 }
@@ -148,13 +153,18 @@ impl LoginRateLimiter {
 #[derive(Deserialize)]
 pub(super) struct LoginRequest {
     password: String,
+    device: Option<String>,
 }
 
 pub(super) async fn handle_login(
     State(state): State<GatewayState>,
+    route: axum::extract::MatchedPath,
     axum::extract::ConnectInfo(peer_addr): axum::extract::ConnectInfo<std::net::SocketAddr>,
     Json(req): Json<LoginRequest>,
 ) -> Response {
+    if mcp::is_desktop() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let peer_ip = peer_addr.ip();
     let now = Instant::now();
     if !state
@@ -186,6 +196,10 @@ pub(super) async fn handle_login(
         .lock()
         .await
         .record_success(peer_ip);
+    if route.as_str() == "/v1/auth/web-login" {
+        let token = state.web_access.lock().await.issue(req.device.unwrap_or_default());
+        return ([(header::CACHE_CONTROL, "no-store")], Json(serde_json::json!({"token":token}))).into_response();
+    }
     // Return the api_token as the Bearer token for subsequent API requests
     match &state.api_token {
         Some(token) if !token.is_empty() => {
@@ -281,6 +295,11 @@ pub(super) async fn handle_health(State(state): State<GatewayState>) -> impl Int
     let (active_model, _, _) = active_model_and_provider(&state.config);
 
     Json(HealthResponse {
+        web_runs: 1,
+        web_activity: 1,
+        web_push: u8::from(super::web_push::contact().is_some()),
+        web_projects: 1,
+        web_workbench: 1,
         status: "ok".to_string(),
         model: active_model,
         uptime_secs: start.elapsed().as_secs(),

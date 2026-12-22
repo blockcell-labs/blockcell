@@ -483,6 +483,7 @@ dependencies = [
  "qrcode",
  "reqwest",
  "rhai",
+ "ring",
  "rusqlite",
  "rust-embed",
  "serde",

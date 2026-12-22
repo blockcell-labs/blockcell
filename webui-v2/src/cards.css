@@ -1,0 +1,25 @@
+.chat-card,.chat-card-pending,.chat-card-invalid {
+  --panel:var(--paper); --panel-2:var(--soft); --fg:var(--ink); --fg-2:var(--muted);
+  --line-2:var(--line); --rust-2:var(--rust); --rust-soft:var(--wash);
+  --text-body:var(--chat); --text-title:1.07em; --text-control:13px;
+}
+.chat-card { box-shadow:0 3px 14px #191d1510 }
+.chat-card button,.chat-card th { white-space:normal }
+.chat-card .chat-chart-tools { flex-wrap:wrap; gap:5px; max-width:100% }
+.cardOptions { display:flex; flex-wrap:wrap; gap:3px; padding:3px; background:var(--soft); border-radius:10px; min-width:0 }
+.cardOptions button { font-size:13px; padding:6px 10px; border-radius:7px; color:var(--muted) }
+.cardOptions button[aria-pressed=true] { color:var(--rust); background:var(--paper); box-shadow:0 1px 5px #24221b16; font-weight:600 }
+.chat-card .chat-data table { display:table; margin:0 }
+.chat-card .chat-data :is(th,td) { border:0; border-bottom:1px solid var(--line); overflow-wrap:anywhere }
+.chat-card .chat-data th { white-space:normal }
+.chat-card .chat-plot svg,.chat-card .chat-mini svg { stroke:none; stroke-linecap:butt }
+.chat-card .bc-ring > svg { height:auto; aspect-ratio:1 }
+.chat-card .bc-legend-item > svg { width:10px; height:10px }
+.chat-card .bc-legend-item { grid-template-columns:10px minmax(0,1fr) minmax(0,auto) 48px }
+.chat-card .bc-legend { min-width:0 }
+.chat-card .chat-plot > [data-bc-ui] { --bc-surface:var(--paper); --bc-text:var(--ink); --bc-surface-raised:var(--paper) }
+.chat-card-invalid pre { max-height:16rem; white-space:pre-wrap; overflow:auto; overflow-wrap:anywhere }
+@media (pointer:coarse) {
+  .chat-card button,.chat-card label,.chat-card summary { min-height:40px }
+  .chat-card input[type=search] { font-size:16px }
+}

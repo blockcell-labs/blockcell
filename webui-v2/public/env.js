@@ -1,0 +1,1 @@
+window.BLOCKCELL_API_BASE = ''

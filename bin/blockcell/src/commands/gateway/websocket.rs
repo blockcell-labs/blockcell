@@ -11,6 +11,37 @@ struct WsSessionScope {
     chat_id: String,
 }
 
+#[derive(Default)]
+struct WebRunSubscriptions(HashMap<String, WsSessionScope>);
+
+impl WebRunSubscriptions {
+    fn register(&mut self, reply: &serde_json::Value) {
+        if reply["status"] != "accepted" { return; }
+        if let (Some(owner), Some(agent), Some(chat)) = (
+            reply["ws_connection_id"].as_str(), reply["agent_id"].as_str(), reply["chat_id"].as_str(),
+        ) {
+            self.0.insert(owner.into(), WsSessionScope { agent_id: agent.into(), chat_id: chat.into() });
+        }
+    }
+
+    fn accepts(&mut self, message: &str) -> bool {
+        let Ok(event) = serde_json::from_str::<WsEventRouting>(message) else { return false; };
+        let Some(owner) = event.ws_connection_id.as_deref() else { return false; };
+        let Some(scope) = self.0.get(owner) else { return false; };
+        if event.channel.as_deref() != Some("ws")
+            || event.agent_id.as_deref() != Some(scope.agent_id.as_str())
+            || event.chat_id.as_deref() != Some(scope.chat_id.as_str())
+        {
+            return false;
+        }
+        match event.event_type.as_deref() {
+            Some("web_status") => { self.0.remove(owner); true }
+            Some("confirm_request" | "confirm_expired" | "error") => true,
+            _ => false,
+        }
+    }
+}
+
 /// Only the fields needed to route a broadcast event to a connection. Used
 /// instead of `serde_json::Value` so visibility checks skip the heavy payload
 /// (`content`/`token`/…) without allocating a full JSON tree — this runs once
@@ -212,22 +243,26 @@ pub(super) async fn handle_ws_upgrade(
         });
     // Validate token inside the WS handler so we can close with code 4401
     // instead of rejecting the HTTP upgrade with 401 (which gives client code 1006).
+    let mut lease = None;
     let token_valid = match &state.api_token {
         Some(t) if !t.is_empty() => {
             let auth_header = req
                 .headers()
                 .get(header::AUTHORIZATION)
                 .and_then(|v| v.to_str().ok());
-            let from_header = match auth_header {
-                Some(h) if h.starts_with("Bearer ") => secure_eq(&h[7..], t.as_str()),
-                _ => false,
-            };
-            let from_protocol = requested_protocol
+            let protocol_token = requested_protocol
                 .as_deref()
-                .and_then(token_from_websocket_protocol)
-                .map(|v| secure_eq(&v, t.as_str()))
-                .unwrap_or(false);
-            from_header || from_protocol
+                .and_then(token_from_websocket_protocol);
+            let supplied = auth_header.and_then(|value| value.strip_prefix("Bearer "))
+                .or(protocol_token.as_deref()).unwrap_or_default();
+            if secure_eq(supplied, t) {
+                true
+            } else if let Some(secret) = supplied.strip_prefix("web2_") {
+                lease = state.web_access.lock().await.authenticate(secret);
+                lease.is_some()
+            } else {
+                false
+            }
         }
         _ => true, // no token configured → open access
     };
@@ -250,7 +285,7 @@ pub(super) async fn handle_ws_upgrade(
                     .await;
                 return;
             }
-            handle_ws_connection(socket, state).await;
+            handle_ws_connection(socket, state, lease).await;
         })
 }
 
@@ -331,12 +366,14 @@ async fn set_ws_permission(
     reply.to_string()
 }
 
-pub(super) async fn handle_ws_connection(socket: WebSocket, state: GatewayState) {
+async fn handle_ws_connection(socket: WebSocket, state: GatewayState, lease: Option<web_access::Lease>) {
     info!("WebSocket client connected");
 
     let (mut ws_sender, mut ws_receiver) = socket.split();
     let mut broadcast_rx = state.ws_broadcast.subscribe();
     let subscriptions = Arc::new(Mutex::new(std::collections::HashSet::new()));
+    let web_owners = Arc::new(Mutex::new(WebRunSubscriptions::default()));
+    let send_owners = Arc::clone(&web_owners);
     let (direct_tx, mut direct_rx) = mpsc::channel::<String>(16);
     let connection_id = format!("ws_{}", uuid::Uuid::new_v4().simple());
 
@@ -346,10 +383,19 @@ pub(super) async fn handle_ws_connection(socket: WebSocket, state: GatewayState)
     // Task: forward broadcast events to this WS client
     let send_subscriptions = Arc::clone(&subscriptions);
     let send_connection_id = connection_id.clone();
+    let expiry = web_access::Lease::wait(lease.clone());
     let mut send_task = tokio::spawn(async move {
+        tokio::pin!(expiry);
         let mut direct_open = true;
         loop {
             tokio::select! {
+                biased;
+                _ = &mut expiry => {
+                    let _ = ws_sender.send(WsMessage::Close(Some(axum::extract::ws::CloseFrame {
+                        code: 4401, reason: "Session expired".into(),
+                    }))).await;
+                    break;
+                }
                 direct = direct_rx.recv(), if direct_open => {
                     let Some(msg) = direct else {
                         direct_open = false;
@@ -363,10 +409,13 @@ pub(super) async fn handle_ws_connection(socket: WebSocket, state: GatewayState)
                     let Ok(msg) = received else {
                         break;
                     };
-                    let visible = {
+                    let mut visible = {
                         let subscriptions = send_subscriptions.lock().await;
                         ws_event_visible_to_connection(&subscriptions, &send_connection_id, &msg)
                     };
+                    if !visible && msg.contains("web2:") {
+                        visible = send_owners.lock().await.accepts(&msg);
+                    }
                     if !visible {
                         continue;
                     }
@@ -387,6 +436,9 @@ pub(super) async fn handle_ws_connection(socket: WebSocket, state: GatewayState)
         _ = &mut send_task => None,
         incoming = ws_receiver.next() => incoming,
     } {
+        if lease.as_ref().is_some_and(web_access::Lease::expired) {
+            continue;
+        }
         let msg = match msg {
             Ok(m) => m,
             Err(e) => {
@@ -417,7 +469,23 @@ pub(super) async fn handle_ws_connection(socket: WebSocket, state: GatewayState)
                         .and_then(|v| v.as_str())
                         .unwrap_or("chat");
 
+                    if lease.is_some() && mcp::is_desktop() {
+                        if !matches!(msg_type, "chat" | "web_resume" | "web_decision" | "web_cancel") { continue; }
+                        if msg_type == "chat" && (parsed.get("project_ticket").is_some() || !parsed["web_run"].is_string()
+                            || parsed["content"].as_str().is_some_and(|text| text.trim_start().starts_with('/'))) {
+                            let _ = direct_tx.send(serde_json::json!({"type":"error","channel":"ws","agent_id":parsed["agent_id"],"chat_id":parsed["chat_id"],"message":"远程访问仅支持普通任务和已共享项目，不支持桌面凭据或斜杠指令。"}).to_string()).await;
+                            continue;
+                        }
+                    }
                     match msg_type {
+                        "web_resume" | "web_decision" | "web_cancel" => {
+                            let agent = parsed["agent_id"].as_str().unwrap_or_default();
+                            let chat = parsed["chat_id"].as_str().unwrap_or_default();
+                            let reply = web_runs::handle(&state, &parsed, agent, chat, None).await;
+                            web_owners.lock().await.register(&reply);
+                            if direct_tx.send(reply.to_string()).await.is_err() { break; }
+                        }
+                        "set_permission" if lease.is_some() => continue,
                         "set_permission" => {
                             let reply = set_ws_permission(&state, &connection_id, &parsed).await;
                             if direct_tx.try_send(reply).is_err() {
@@ -540,6 +608,17 @@ pub(super) async fn handle_ws_connection(socket: WebSocket, state: GatewayState)
                                     }).to_string()).await;
                                     continue;
                                 }
+                            }
+                            let web_run = parsed.get("web_run").is_some();
+                            if parsed.get("web_project").is_some() && (!web_run || !media.is_empty() || parsed.get("knowledge").is_some()) {
+                                let error = WsEvent::error(resolved_agent_id, client_chat_id, "项目会话需要任务回执，暂不支持工作区附件和知识库引用");
+                                let _ = direct_tx.send(error.to_json()).await;
+                                continue;
+                            }
+                            if web_run && (content.starts_with('/') || project.is_some() || client_chat_id.trim().is_empty() || client_chat_id.trim() == "default") {
+                                let error = WsEvent::error(resolved_agent_id, client_chat_id, "后台回执不支持斜杠指令、桌面项目凭据或默认会话");
+                                let _ = direct_tx.send(error.to_json()).await;
+                                continue;
                             }
                             let chat_id = assign_session_id(&client_chat_id, &resolved_agent_id);
                             {
@@ -713,6 +792,17 @@ pub(super) async fn handle_ws_connection(socket: WebSocket, state: GatewayState)
                             }
                             if let Some(ticket) = project {
                                 ws_metadata["project_ticket"] = ticket.clone();
+                            } else if parsed["chat_ui"] == 1 && !content.trim_start().starts_with('/') {
+                                let version = parsed["chat_ui_max"].as_u64().unwrap_or(1).clamp(1, 3);
+                                ws_metadata["chat_ui"] = serde_json::json!(version);
+                                if version == 3 {
+                                    let focus = &parsed["chat_ui_focus"];
+                                    if let (Some(card @ 1..=6), Some(series @ 1..=8), Some(style @ ("area" | "line" | "bar"))) =
+                                        (focus["card"].as_u64(), focus["series"].as_u64(), focus["style"].as_str())
+                                    {
+                                        ws_metadata["chat_ui_focus"] = serde_json::json!({"card":card,"series":series,"style":style});
+                                    }
+                                }
                             }
                             if let Some(scope) = parsed.get("knowledge") {
                                 ws_metadata["markdown_scope"] = scope.clone();
@@ -733,7 +823,13 @@ pub(super) async fn handle_ws_connection(socket: WebSocket, state: GatewayState)
 
                             let inbound = with_route_agent_id(inbound, &resolved_agent_id);
 
-                            enqueue_ws_inbound(&inbound_tx, &direct_tx, inbound);
+                            if web_run {
+                                let reply = web_runs::handle(&state, &parsed, &resolved_agent_id, &chat_id, Some(inbound)).await;
+                                web_owners.lock().await.register(&reply);
+                                if direct_tx.send(reply.to_string()).await.is_err() { break; }
+                            } else {
+                                enqueue_ws_inbound(&inbound_tx, &direct_tx, inbound);
+                            }
                         }
                         "confirm_response" => {
                             let request_id = parsed
@@ -843,7 +939,7 @@ pub(super) async fn handle_ws_connection(socket: WebSocket, state: GatewayState)
                             enqueue_ws_inbound(&inbound_tx, &direct_tx, inbound);
                         }
                     }
-                } else {
+                } else if lease.is_none() || !mcp::is_desktop() {
                     // Plain text fallback
                     {
                         let mut subscriptions = subscriptions.lock().await;

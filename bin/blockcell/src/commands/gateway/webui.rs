@@ -7,36 +7,81 @@ use super::*;
 #[folder = "../../webui/dist"]
 struct WebUiAssets;
 
-pub(super) fn router(config: &Config) -> Router {
+#[cfg(feature = "webui-v2")]
+#[derive(Embed)]
+#[folder = "../../webui-v2/dist"]
+struct WebUiV2Assets;
+
+pub(super) fn router(config: &Config, api_port: u16) -> Router {
     let script = axum::body::Bytes::from(webui_env_js(
-        config.gateway.port,
+        api_port,
         config
             .gateway
             .public_api_base
             .as_deref()
             .unwrap_or_default(),
     ));
-    Router::new()
-        .route(
-            "/env.js",
-            get(move || {
-                let script = script.clone();
-                async move {
+    let env = get(move || {
+        let script = script.clone();
+        async move {
+            (
+                [
                     (
-                        [
-                            (
-                                header::CONTENT_TYPE,
-                                "application/javascript; charset=utf-8",
-                            ),
-                            (header::CACHE_CONTROL, "no-store, no-cache, must-revalidate"),
-                        ],
-                        script,
-                    )
-                }
-            }),
+                        header::CONTENT_TYPE,
+                        "application/javascript; charset=utf-8",
+                    ),
+                    (header::CACHE_CONTROL, "no-store, no-cache, must-revalidate"),
+                ],
+                script,
+            )
+        }
+    });
+    let app = Router::new().route("/env.js", env.clone());
+    #[cfg(feature = "webui-v2")]
+    let env = if config.gateway.public_api_base.as_deref().unwrap_or_default().trim().is_empty() {
+        let script = format!("{}\nif (location.protocol === 'https:') window.BLOCKCELL_API_BASE = location.origin;", webui_env_js(api_port, ""));
+        get(move || {
+            let script = script.clone();
+            async move { ([(header::CONTENT_TYPE, "application/javascript"), (header::CACHE_CONTROL, "no-store")], script) }
+        })
+    } else { env };
+    #[cfg(feature = "webui-v2")]
+    let app = app
+        .route(
+            "/v2",
+            get(|| async { axum::response::Redirect::permanent("/v2/") }),
         )
-        .fallback(handle_webui_static)
+        .route("/v2/", get(handle_v2_static))
+        .route("/v2/env.js", env)
+        .route("/v2/*path", get(handle_v2_static));
+    app.fallback(handle_webui_static)
         .layer(build_webui_cors_layer(config))
+}
+
+#[cfg(feature = "webui-v2")]
+pub(super) async fn handle_v2_static(uri: axum::http::Uri) -> axum::response::Response {
+    let path = uri.path().trim_start_matches("/v2/");
+    let (file, cache) = match path {
+        "" | "index.html" => ("index.html", "no-store"),
+        "sw.js" | "app.webmanifest" | "icon-192.png" | "icon-512.png" => (path, "no-cache"),
+        asset if asset.starts_with("assets/") => (asset, "public, max-age=31536000, immutable"),
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    let Some(content) = WebUiV2Assets::get(file) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let mime = mime_guess::from_path(file).first_or_octet_stream();
+    (
+        [
+            (header::CONTENT_TYPE, mime.as_ref()),
+            (header::CACHE_CONTROL, cache),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::X_FRAME_OPTIONS, "DENY"),
+            (header::CONTENT_SECURITY_POLICY, "frame-ancestors 'none'; base-uri 'none'; object-src 'none'; script-src 'self'"),
+        ],
+        content.data,
+    )
+        .into_response()
 }
 
 async fn handle_webui_static(uri: axum::http::Uri) -> impl IntoResponse {

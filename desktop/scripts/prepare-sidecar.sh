@@ -21,7 +21,7 @@ TRIPLE="$(rustc -vV | sed -n 's/^host: //p')"
 SRC="${BLOCKCELL_BIN:-$REPO/target/$PROFILE/blockcell}"
 if [ ! -x "$SRC" ]; then
   echo "找不到可执行文件：$SRC" >&2
-  echo "先编译：cd \"$REPO\" && cargo build --release -p blockcell" >&2
+  echo "先编译：cd \"$REPO\" && npm --prefix webui-v2 run build && cargo build --release -p blockcell --features webui-v2" >&2
   exit 1
 fi
 
