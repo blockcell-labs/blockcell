@@ -519,3 +519,188 @@ pub(super) fn summarize(state: &CodingState, result: &str) -> String {
     })
     .to_string()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn references_use_visible_grep_and_literal_identifiers_only() {
+        let mut tools = vec![json!({"function":{"name":"grep"}})];
+        let view = project(&mut tools, &["grep".into()], true);
+        let mut call = ToolCallRequest {
+            id: "references".into(),
+            name: "find_references".into(),
+            arguments: json!({"symbol":"turn_id","path":"src","max_results":9999}),
+            thought_signature: None,
+        };
+        view.resolve(&mut call);
+        assert_eq!(call.name, "grep");
+        assert_eq!(call.arguments["pattern"], r"\bturn_id\b");
+        assert_eq!(call.arguments["path"], "src");
+        assert_eq!(call.arguments["max_results"], 20);
+        call.name = "find_references".into();
+        call.arguments = json!({"symbol":"save", "view":"impact", "path":"src"});
+        view.resolve(&mut call);
+        assert_eq!(call.name, "grep");
+        assert_eq!(call.arguments["view"], "impact");
+        assert_eq!(call.arguments["path"], "src");
+        call.name = "find_references".into();
+        call.arguments = json!({"symbol":".*"});
+        view.resolve(&mut call);
+        assert_eq!(call.name, "find_references");
+        let mut hidden = Vec::new();
+        project(&mut hidden, &["grep".into()], true);
+        assert!(hidden.is_empty());
+    }
+
+    #[test]
+    fn overlapping_coder_batches_reject_every_conflicting_participant() {
+        let coder = |scope: &str| ToolCallRequest {
+            id: scope.into(),
+            name: "agent".into(),
+            arguments: json!({"subagent_type":"coder","workspace_scope":[scope]}),
+            thought_signature: None,
+        };
+        let calls = [
+            coder("src/"),
+            coder("src/main.rs"),
+            coder("src2/"),
+            coder("tests/unit.rs"),
+        ];
+        assert_eq!(
+            coder_conflicts(&calls, Path::new(".")),
+            BTreeSet::from([0, 1])
+        );
+    }
+
+    #[test]
+    fn shell_projection_respects_scope_and_does_not_forward_arbitrary_fields() {
+        let run = json!({"function":{"name":"shell_run","parameters":{"properties":{}}}});
+        let mut tools = vec![run];
+        let view = project(&mut tools, &["shell_run".into(), "shell_poll".into()], true);
+        assert!(view.shell && !view.input);
+        assert!(tools
+            .iter()
+            .any(|schema| schema["function"]["name"] == "exec_command"));
+        let mut call = ToolCallRequest {
+            id: "1".into(),
+            name: "write_stdin".into(),
+            arguments: json!({"session_id":"a","chars":""}),
+            thought_signature: None,
+        };
+        view.resolve(&mut call);
+        assert_eq!(call.name, "shell_poll");
+        call.name = "git_inspect".into();
+        call.arguments =
+            json!({"operation":"status","command":"bad","sandbox_policy":"full-access"});
+        view.resolve(&mut call);
+        assert_eq!(call.name, "shell_run");
+        assert!(call.arguments["command"]
+            .as_str()
+            .unwrap()
+            .ends_with("status --porcelain=v1 --branch"));
+        assert_eq!(call.arguments["sandbox_policy"], "read-only");
+        assert!(git_command(&json!({"operation":"blame","path":"a;id"})).is_none());
+    }
+
+    #[test]
+    fn workflow_projection_only_runs_suggested_checks_and_isolates_review_git() {
+        let mut tools =
+            vec![json!({"function":{"name":"shell_run","parameters":{"properties":{}}}})];
+        let view = project(&mut tools, &["shell_run".into()], true);
+        let mut state = CodingState::default();
+        let mut call = ToolCallRequest {
+            id: "verify".into(),
+            name: "verify".into(),
+            arguments: json!({"command":"cargo test","sandbox_policy":"full-access"}),
+            thought_signature: None,
+        };
+        view.resolve_workflow(&mut call, &state);
+        assert_eq!(call.name, "verify");
+        state.checks.push("cargo test".into());
+        view.resolve_workflow(&mut call, &state);
+        assert_eq!(call.name, "shell_run");
+        assert!(call.arguments.get("sandbox_policy").is_none());
+        state.review = true;
+        call.name = "git_inspect".into();
+        call.arguments = json!({"operation":"diff","session_id":"old"});
+        view.resolve_workflow(&mut call, &state);
+        assert_eq!(call.arguments["sandbox_policy"], "read-only");
+        assert!(call.arguments.get("session_id").is_none());
+    }
+
+    #[test]
+    fn git_inspection_never_discovers_a_parent_repository() {
+        let parent = tempfile::tempdir().unwrap();
+        let project = parent.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let init = |dir: &std::path::Path| {
+            assert!(std::process::Command::new("git")
+                .args(["init", "-q", "--initial-branch=main"])
+                .current_dir(dir)
+                .status()
+                .unwrap()
+                .success());
+        };
+        init(parent.path());
+        std::fs::write(parent.path().join("parent-only.txt"), "private").unwrap();
+        let inspect = || {
+            let command = git_command(&json!({"operation":"status"})).unwrap();
+            let mut args = command.split_whitespace();
+            std::process::Command::new(args.next().unwrap())
+                .args(args)
+                .current_dir(&project)
+                .output()
+                .unwrap()
+        };
+        let outside = inspect();
+        assert!(!outside.status.success() && outside.stdout.is_empty());
+        init(&project);
+        std::fs::write(project.join("local.txt"), "local").unwrap();
+        let inside = inspect();
+        assert!(inside.status.success());
+        assert!(String::from_utf8_lossy(&inside.stdout).contains("local.txt"));
+    }
+
+    #[test]
+    fn git_status_preserves_columns_and_incomplete_output() {
+        let args = json!({"operation":"status"});
+        let mut response = json!({"output":"## main\n M src/file name\n?? new\n", "running":false,"truncated":false,"exit_code":0});
+        let parsed: Value = serde_json::from_str(&git_result(&args, response.to_string())).unwrap();
+        assert_eq!(parsed["output"]["changes"][0]["status"], " M");
+        assert_eq!(
+            parsed["output"]["changes"][0]["path_display"],
+            "src/file name"
+        );
+        response["truncated"] = json!(true);
+        assert_eq!(
+            git_result(&args, response.to_string()),
+            response.to_string()
+        );
+    }
+
+    #[test]
+    fn rules_are_scoped_ordered_and_refresh_when_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("AGENTS.md"), "root").unwrap();
+        std::fs::write(root.join("src/AGENTS.md"), "nested").unwrap();
+        let mut state = CodingState::default();
+        let rules = state.rules(root, &[root.join("src/a.rs")], |_| true);
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[1]["text"], "nested");
+        assert!(state
+            .rules(root, &[root.join("src/b.rs")], |_| true)
+            .is_empty());
+        std::fs::write(root.join("src/AGENTS.md"), "new").unwrap();
+        assert!(state
+            .rules(root, &[root.join("src/b.rs")], |_| false)
+            .is_empty());
+        assert_eq!(
+            state.rules(root, &[root.join("src/b.rs")], |_| true)[0]["text"],
+            "new"
+        );
+    }
+}

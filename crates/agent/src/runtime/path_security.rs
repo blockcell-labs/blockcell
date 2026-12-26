@@ -2331,6 +2331,102 @@ mod sandbox_expansion_tests {
     }
 
     #[test]
+    fn efficiency_inline_routes_keep_real_file_operands() {
+        let root = tempfile::tempdir().unwrap();
+        let command = r#"python3 -B -c 'from server import dispatch; assert dispatch("/test-route",[]) == {}; assert dispatch("/health",[]) == {}; open("/test-route"); open("/etc/hosts")
+try: dispatch("/test-missing",[])
+except KeyError as err: assert err.args==("/test-missing",)'"#;
+        let normalized = expand(command, root.path()).unwrap().0;
+        assert_eq!(normalized.matches("/test-route").count(), 1);
+        assert!(!normalized.contains("/health") && !normalized.contains("/test-missing"));
+        assert!(extract_command_paths(&normalized).contains(&"/etc/hosts".to_owned()));
+        assert!(expand(&format!("{command}; cat /secret"), root.path()).is_none());
+        assert!(expand(
+            r#"python3 -c 'print("; assert dispatch(\"/other\",[])")'"#,
+            root.path()
+        )
+        .is_none());
+        assert!(expand(r#"python3 -c 'assert dispatch("/etc",[])'"#, root.path()).is_none());
+        assert!(sandboxed_shell_expansion(
+            command,
+            root.path(),
+            root.path(),
+            SandboxBackend::MacOsSeatbelt,
+            SandboxPolicy::FullAccess
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn reliability_node_division_keeps_file_operands() {
+        let root = tempfile::tempdir().unwrap();
+        let command = "node --input-type=module -e 'assert.equal(parseTime(ms / 1000), 42); readFileSync(\"/etc/hosts\")'";
+        let normalized = expand(command, root.path()).unwrap().0;
+        assert!(!normalized.contains("ms / 1000"));
+        assert!(normalized.contains("/etc/hosts"));
+        assert!(expand(&format!("{command}; cat /secret"), root.path()).is_none());
+        assert!(expand("node -e 'readFileSync(\"a / 1000\")'", root.path()).is_none());
+    }
+
+    #[test]
+    fn recovery_route_assertions_require_a_matching_route() {
+        let temp = tempfile::tempdir().unwrap();
+        let command = "PYTHONDONTWRITEBYTECODE=1 python3 - <<'PY'\nwith open('/input.json') as src: assert dispatch('/sample-api-report', src)\ntry: dispatch('/sample-api-missing', [])\nexcept KeyError as exc: assert exc.args == ('/sample-api-missing',)\nassert exc.args == ('/other-sample',)\nopen('/sample-api-missing')\nPY\nnode --version";
+        let (normalized, _) = expand(command, temp.path()).unwrap();
+        assert!(!normalized.contains("/sample-api-report"));
+        assert_eq!(normalized.matches("/sample-api-missing").count(), 1);
+        assert!(normalized.contains("open('/sample-api-missing')"));
+        assert!(normalized.contains("/other-sample"));
+        assert!(normalized.contains("/input.json"));
+        assert!(expand(
+            &command.replace("PYTHONDONTWRITEBYTECODE=1", "HOME=/tmp"),
+            temp.path()
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn recovery_mixed_scripts_preserve_following_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let suffix = "\nnode --input-type=module - <<'JS'\ndispatch('/second-stage', []);\nreadFileSync('/etc/hosts');\nJS";
+        let command = format!("python3 - <<'PY'\nassert dispatch('/sample-api-report', [])\ntry: dispatch('/sample-api-missing', [])\nexcept KeyError: pass\nPY{suffix}");
+        let (normalized, _) = expand(&command, temp.path()).unwrap();
+        assert!(normalized.ends_with(suffix));
+        assert!(!normalized.contains("/sample-api"));
+        assert!(extract_command_paths(&normalized)
+            .iter()
+            .any(|path| path == "/etc/hosts"));
+        assert!(expand(&command.replace("\nPY\n", "\nPYx\n"), temp.path()).is_none());
+    }
+
+    #[test]
+    fn route_arguments_do_not_hide_filesystem_operands() {
+        let temp = tempfile::tempdir().unwrap();
+        let command = "python3 -B - <<'PY'\nfrom server import dispatch\nassert dispatch('/sample-api-report', [])\nopen('/etc/hosts')\nopen('/sample-api-log')\ndispatch('/etc', [])\nPY";
+        let (normalized, _) = expand(command, temp.path()).unwrap();
+        let paths = extract_command_paths(&normalized);
+        assert!(!paths.iter().any(|path| path == "/sample-api-report"));
+        for expected in ["/etc/hosts", "/sample-api-log", "/etc"] {
+            assert!(paths.iter().any(|path| path == expected));
+        }
+        let mixed = command.replace("/sample-api-log", "/sample-api-report");
+        assert!(
+            extract_command_paths(&expand(&mixed, temp.path()).unwrap().0)
+                .iter()
+                .any(|path| path == "/sample-api-report")
+        );
+        assert!(sandboxed_shell_expansion(
+            command,
+            temp.path(),
+            temp.path(),
+            SandboxBackend::MacOsSeatbelt,
+            SandboxPolicy::FullAccess
+        )
+        .is_none());
+        assert!(expand(&command.replace("'PY'", "PY"), temp.path()).is_none());
+    }
+
+    #[test]
     fn bounded_find_loop_exposes_concrete_workspace_reads() {
         let temp = tempfile::tempdir().unwrap();
         std::fs::create_dir(temp.path().join("proj")).unwrap();

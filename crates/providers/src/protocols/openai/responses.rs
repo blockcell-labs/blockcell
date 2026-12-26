@@ -958,6 +958,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn responses_stream_indexed_preview_does_not_replace_terminal_calls() {
+        let chunks = collect_responses_stream(concat!(
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":2,\"item\":{\"type\":\"function_call\",\"name\":\"write_file\"}}\n\n",
+            "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":2,\"delta\":\"{\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"call_id\":\"call_a\",\"name\":\"write_file\",\"arguments\":\"{}\"}]}}\n\n",
+        ).into()).await;
+        assert!(
+            matches!(&chunks[0], StreamChunk::ToolPreview { index: 2, name: Some(name), .. } if name == "write_file")
+        );
+        assert!(
+            matches!(&chunks[1], StreamChunk::ToolPreview { index: 2, name: None, delta } if delta == "{")
+        );
+        assert!(
+            matches!(&chunks[2], StreamChunk::Done { response } if response.tool_calls.len() == 1)
+        );
+    }
+
+    #[tokio::test]
     async fn responses_stream_preserves_structured_sse_errors() {
         use blockcell_core::FailureKind;
         for (code, kind) in [
@@ -1280,6 +1298,7 @@ mod tests {
     #[tokio::test]
     async fn responses_stream_requests_sse_and_preserves_unicode_and_tools() {
         let terminal = json!({"status":"completed","output":[
+            {"type":"reasoning","summary":[{"type":"summary_text","text":"检查工具参数"}]},
             {"type":"message","content":[{"type":"output_text","text":"你好🙂"}]},
             {"type":"function_call","call_id":"call_a","name":"read_file","arguments":"{\"path\":\"中文.txt\"}"},
             {"type":"function_call","call_id":"call_b","name":"grep","arguments":"{\"pattern\":\"x\"}"}],
@@ -1298,14 +1317,12 @@ mod tests {
             .await
             .unwrap();
         let mut text = String::new();
-        let mut reasoning = String::new();
+        let mut summary = String::new();
         let mut done = None;
         while let Some(chunk) = stream.recv().await {
             match chunk {
                 blockcell_core::types::StreamChunk::TextDelta { delta } => text.push_str(&delta),
-                blockcell_core::types::StreamChunk::ReasoningDelta { delta } => {
-                    reasoning.push_str(&delta)
-                }
+                StreamChunk::SummaryDelta { delta } => summary.push_str(&delta),
                 blockcell_core::types::StreamChunk::Done { response } => done = Some(response),
                 StreamChunk::Activity => {}
                 blockcell_core::types::StreamChunk::Error { message } => panic!("{message}"),
@@ -1314,8 +1331,9 @@ mod tests {
         }
         assert_eq!(capture.await.unwrap()["stream"], true);
         assert_eq!(text, "你好🙂");
-        assert_eq!(reasoning, "检查工具参数");
+        assert_eq!(summary, "检查工具参数");
         let response = done.unwrap();
+        assert!(response.reasoning_content.is_none());
         assert_eq!(response.tool_calls.len(), 2);
         assert_eq!(response.tool_calls[0].arguments["path"], "中文.txt");
         assert_eq!(response.finish_reason, "tool_calls");

@@ -242,6 +242,30 @@ mod tests {
     }
 
     #[test]
+    fn compact_accepts_visible_text_without_exact_english_headings() {
+        for text in [
+            "1. User Request\nKeep compatibility\n2. Current State\nParser ready",
+            "### 当前状态\n解析器已完成，需复核类型检查。",
+            "## Current State\nParser ready\n## Remaining\nReview the VM",
+            "**Keep the current task open.**",
+        ] {
+            let summary = parse_summary_from_messages(&[ChatMessage::assistant(text)]).unwrap();
+            assert!(summary.to_markdown().contains(text));
+        }
+        assert!(CompactSummary::generate_compact_prompt().contains("## User Request"));
+    }
+
+    #[test]
+    fn compact_uses_only_visible_summary_blocks() {
+        let mut reply = ChatMessage::assistant_with_reasoning("  ", Some("private".into()));
+        assert!(parse_summary_from_messages(&[reply.clone()]).is_err());
+        reply.content = serde_json::json!([{"type":"reasoning", "text":"private"},
+            {"type":"text", "text":"Review the VM"}]);
+        let output = parse_summary_from_messages(&[reply]).unwrap().to_markdown();
+        assert!(output.contains("Review the VM") && !output.contains("private"));
+    }
+
+    #[test]
     fn test_parse_markdown_sections() {
         let content = r#"## User Request
 *What the user asked for*
@@ -254,10 +278,9 @@ Build a REST API with authentication.
 Working on JWT implementation.
 "#;
 
-        let mut summary = CompactSummary::empty();
-        parse_markdown_sections(content, &mut summary);
-
-        assert_eq!(summary.sections.len(), 2);
+        let summary = parse_summary_from_messages(&[ChatMessage::assistant(content)]).unwrap();
+        assert_eq!(summary.to_markdown().matches("## ").count(), 2);
+        assert!(summary.to_markdown().contains(content.trim()));
         assert!(summary.total_tokens > 0);
     }
 }

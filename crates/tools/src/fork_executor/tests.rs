@@ -214,6 +214,21 @@ fn request(name: &str, input: serde_json::Value) -> ForkToolRequest {
 }
 
 #[tokio::test]
+async fn forked_read_supports_one_based_windows_without_changing_full_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("text"), "first\n第二行\nthird\n").unwrap();
+    let mut call = request(
+        "read_file",
+        json!({"file_path":"text","offset":2,"limit":1}),
+    );
+    call.working_dir = Some(dir.path().to_path_buf());
+    assert_eq!(
+        LocalForkToolExecutor.execute(call).await.unwrap(),
+        "第二行\n"
+    );
+}
+
+#[tokio::test]
 async fn disallowed_tools_precede_policy_and_observer() {
     let mut call = request("read_file", json!({}));
     call.disallowed_tools = vec!["read_file".into(), "read_file".into()];

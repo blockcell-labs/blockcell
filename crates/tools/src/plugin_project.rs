@@ -51,6 +51,46 @@ fn reference(params: &Value) -> Result<&'static Template> {
         .ok_or_else(|| Error::Validation("请选择内置插件模板".into()))
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn references_are_fixed_read_only_examples() {
+        for name in ["weather", "stocks", "notes", "translate", "ledger", "tools"] {
+            assert!(PluginProjectTool
+                .validate(&json!({"action":"reference","template":name}))
+                .is_ok());
+        }
+        for name in ["../weather", "", "unknown"] {
+            assert!(PluginProjectTool
+                .validate(&json!({"action":"reference","template":name}))
+                .is_err());
+        }
+    }
+
+    #[test]
+    fn plugin_project_accepts_only_named_proposals() {
+        for invalid in [
+            json!({"action":"create","names":[]}),
+            json!({"action":"open","names":["../secret"]}),
+            json!({"action":"install"}),
+            json!({"action":"create","names":["天气","天气"]}),
+        ] {
+            assert!(PluginProjectTool.validate(&invalid).is_err());
+        }
+        assert!(PluginProjectTool
+            .validate(&json!({"action":"create","names":["天气","翻译"]}))
+            .is_ok());
+        assert!(PluginProjectTool
+            .validate(&json!({"action":"capabilities"}))
+            .is_ok());
+        assert!(PluginProjectTool
+            .validate(&json!({"action":"list"}))
+            .is_ok());
+    }
+}
+
 #[async_trait]
 impl Tool for PluginProjectTool {
     fn coding_exposure(&self) -> crate::base_packs::CodingExposure {

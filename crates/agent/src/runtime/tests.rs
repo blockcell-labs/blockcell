@@ -4,9 +4,21 @@
 use super::process_message_inner::merge_verification_answer;
 use super::*;
 use blockcell_tools::ToolRegistry;
+mod acceptance_memory_learning;
+mod acceptance_state;
+mod agent_pool;
 mod budget_ledger;
+mod coding_context;
 mod cron_accounts;
+mod delegation_baseline;
+mod final_arguments;
+mod markdown_library_turn;
+mod memory_review;
 mod provider_usage;
+mod registration_authority;
+mod skill_data;
+mod spawn_data;
+mod state_ownership;
 use blockcell_core::types::LLMResponse;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -170,6 +182,7 @@ fn static_scope_named_packs_do_not_enable_other_packs() {
         "write_file",
         "shell_run",
         "shell_poll",
+        "plugin_project",
         "grep",
         "glob",
     ] {
@@ -679,6 +692,146 @@ struct ScopeSchemaProvider {
     search_query: Option<&'static str>,
 }
 
+#[tokio::test]
+async fn coding_repeated_read_round_trip_preserves_history_and_resumes_review() {
+    #[derive(Default)]
+    struct ReadProject(Mutex<Vec<Vec<ChatMessage>>>);
+
+    #[async_trait::async_trait]
+    impl Provider for ReadProject {
+        async fn chat(
+            &self,
+            messages: &[ChatMessage],
+            _: &[serde_json::Value],
+        ) -> Result<LLMResponse> {
+            let mut turns = self.0.lock().unwrap();
+            turns.push(messages.to_vec());
+            let reading = turns.len() <= 2;
+            let mut calls = Vec::new();
+            if reading {
+                calls.push(tool_call_with_id(
+                    &format!("read-{}", turns.len()),
+                    "read_file",
+                    serde_json::json!({"path":"src/lib.rs"}),
+                ));
+            }
+            Ok(LLMResponse {
+                content: (!reading).then(|| "review complete".into()),
+                reasoning_content: None,
+                tool_calls: calls,
+                finish_reason: if reading { "tool_calls" } else { "stop" }.into(),
+                usage: serde_json::Value::Null,
+            })
+        }
+    }
+
+    let provider = Arc::new(ReadProject::default());
+    let mut runtime = test_runtime_with_provider(provider.clone());
+    runtime.tool_registry = ToolRegistry::with_defaults().into();
+    runtime.config.agents.ghost.learning.enabled = false;
+    let workspace = runtime.paths.workspace();
+    std::fs::create_dir_all(workspace.join("src")).unwrap();
+    std::fs::write(
+        workspace.join("Cargo.toml"),
+        "[package]\nname='fixture'\nversion='0.1.0'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.join("src/lib.rs"),
+        format!(
+            "{}pub fn project_marker() {{}}\n",
+            "// context fixture\n".repeat(200)
+        ),
+    )
+    .unwrap();
+    let mut msg = test_main_session_inbound("cli", "coding-read-round-trip");
+    msg.content = "/review src/lib.rs".into();
+    runtime.process_message(msg.clone()).await.unwrap();
+    let (history, metadata) = runtime
+        .session_store
+        .load_snapshot(&msg.session_key())
+        .unwrap();
+    let count = |messages: &[ChatMessage]| {
+        messages
+            .iter()
+            .filter(|message| {
+                message.role == "tool"
+                    && message
+                        .content
+                        .as_str()
+                        .is_some_and(|text| text.contains("project_marker"))
+            })
+            .count()
+    };
+    assert_eq!(count(&history), 2);
+    {
+        let requests = provider.0.lock().unwrap();
+        assert_eq!(count(&requests[2]), 1);
+        let read_body = |step: usize, id: &str| {
+            requests[step]
+                .iter()
+                .find(|row| row.tool_call_id.as_deref() == Some(id))
+                .unwrap()
+                .content
+                .clone()
+        };
+        assert_eq!(
+            read_body(1, "read-1"),
+            read_body(2, "read-1"),
+            "first visible read must remain stable"
+        );
+        let repeated: serde_json::Value =
+            serde_json::from_str(read_body(2, "read-2").as_str().unwrap()).unwrap();
+        assert_eq!(repeated["unchanged"], true);
+        assert!(repeated.get("content").is_none());
+    }
+    assert_eq!(metadata["coding_progress_v1"]["inspected"][0], "src/lib.rs");
+    msg.content = "继续".into();
+    runtime.process_message(msg).await.unwrap();
+    let turns = provider.0.lock().unwrap();
+    let resumed = turns.last().unwrap();
+    assert!(resumed
+        .iter()
+        .any(|message| message.content.as_str().is_some_and(|text| text
+            .contains("previous-coding-progress")
+            && text.contains("src/lib.rs"))));
+    assert!(count(resumed) <= 1);
+}
+
+#[tokio::test]
+async fn review_remains_read_only_on_continuation() {
+    let provider = Arc::new(ScopeSchemaProvider::default());
+    let mut runtime = test_runtime_with_provider(provider.clone());
+    runtime.tool_registry = ToolRegistry::with_defaults().into();
+    runtime.config.agents.ghost.learning.enabled = false;
+    let mut msg = test_main_session_inbound("cli", "review-continuation");
+    for request in ["/review src", "继续"] {
+        msg.content = request.into();
+        runtime.process_message(msg.clone()).await.unwrap();
+        let schemas = provider.schemas.lock().unwrap();
+        let tools = schemas.last().unwrap();
+        assert!(
+            tools
+                .iter()
+                .any(|tool| tool["function"]["name"] == "read_file"),
+            "{tools:?}"
+        );
+        assert!(tools.iter().all(|tool| matches!(
+            tool["function"]["name"].as_str(),
+            Some(
+                "read_file"
+                    | "list_dir"
+                    | "glob"
+                    | "grep"
+                    | "find_references"
+                    | "code_intelligence"
+                    | "project_context"
+                    | "git_inspect"
+            )
+        )));
+    }
+}
+
 #[async_trait::async_trait]
 impl Provider for ScopeSchemaProvider {
     async fn chat(
@@ -1056,6 +1209,7 @@ async fn static_scope_mcp_search_does_not_return_denied_schema() {
             (
                 "demo".to_string(),
                 blockcell_tools::mcp::client::McpTool {
+                    annotations: serde_json::Value::Null,
                     name: name.into(),
                     description: Some("Lookup data".into()),
                     input_schema: serde_json::json!({"type":"object","properties":{}}),
@@ -1208,6 +1362,7 @@ async fn static_scope_mcp_tools_stay_exposed_without_tool_search() {
             vec![(
                 "demo".to_string(),
                 blockcell_tools::mcp::client::McpTool {
+                    annotations: serde_json::Value::Null,
                     name: "lookup".into(),
                     description: Some("Lookup data".into()),
                     input_schema: serde_json::json!({"type":"object","properties":{}}),
@@ -1461,17 +1616,21 @@ fn identical_tool_call_failures_trip_after_three_attempts() {
         arguments: serde_json::json!({"path": "missing.rs"}),
         thought_signature: None,
     };
-    let mut tracker = ToolLoopGuard::new(10, HashMap::new());
+    let mut tracker = ToolLoopGuard::new(10);
 
     assert!(!tracker.record(&call, true));
+    assert!(tracker.recovery_hint().is_none());
     assert!(!tracker.record(&call, true));
+    assert!(tracker.recovery_hint().is_some());
     assert!(tracker.record(&call, true));
+    assert!(tracker.recovery_hint().is_none());
+    assert!(!tracker.record(&call, false));
+    assert!(tracker.recovery_hint().is_none());
 }
 
 #[test]
-fn loop_guard_enforces_default_and_per_tool_call_limits() {
-    // default=4 且 {exec:1} → global_limit=4：read_file 四次占满全局预算。
-    let mut guard = ToolLoopGuard::new(4, HashMap::from([("exec".to_string(), 1)]));
+fn loop_guard_enforces_one_shared_limit() {
+    let mut guard = ToolLoopGuard::new(4);
 
     assert!(guard.admit("read_file").is_ok());
     assert!(guard.admit("read_file").is_ok());
@@ -1484,15 +1643,27 @@ fn loop_guard_enforces_default_and_per_tool_call_limits() {
     // exec 自身余量尚存，但全局预算已耗尽 → 全局拒绝
     let denied = guard.admit("exec").unwrap_err();
     assert!(denied.contains("max total tool iterations (4)"), "{denied}");
-    // 再次尝试则 per-tool 上限先命中
-    assert!(guard.admit("exec").unwrap_err().contains("(1)"));
     assert_eq!(guard.call_counts().get("read_file"), Some(&5));
+}
+
+#[test]
+fn loop_guard_default_budget_allows_256_calls_across_tools() {
+    let defaults = Config::default().agents.defaults;
+    let mut guard = ToolLoopGuard::new(defaults.max_tool_iterations);
+    for _ in 0..128 {
+        guard.admit("read_file").unwrap();
+        guard.admit("list_dir").unwrap();
+    }
+    let denial: serde_json::Value =
+        serde_json::from_str(&guard.admit("read_file").unwrap_err()).unwrap();
+    assert_eq!(denial["code"], "TOOL_TOTAL_CALL_LIMIT_EXCEEDED");
+    assert_eq!(denial["limit"], 256);
 }
 
 #[test]
 fn loop_guard_enforces_global_limit_across_distinct_tools() {
     // 默认上限同时构成回合总上限：两个工具各调 1+2 次共 3 次即顶到 global=2。
-    let mut guard = ToolLoopGuard::new(2, HashMap::new());
+    let mut guard = ToolLoopGuard::new(2);
     assert!(guard.admit("read_file").is_ok());
     assert!(guard.admit("exec").is_ok());
     let denied = guard.admit("web_fetch").unwrap_err();
@@ -1501,7 +1672,7 @@ fn loop_guard_enforces_global_limit_across_distinct_tools() {
 
 #[test]
 fn loop_guard_limit_rejections_have_stable_codes() {
-    let mut guard = ToolLoopGuard::new(1, HashMap::new());
+    let mut guard = ToolLoopGuard::new(1);
     assert!(guard.admit("exec").is_ok());
     let per_tool: serde_json::Value =
         serde_json::from_str(&guard.admit("exec").unwrap_err()).unwrap();
@@ -1509,7 +1680,7 @@ fn loop_guard_limit_rejections_have_stable_codes() {
     assert_eq!(per_tool["limit"], 1);
     assert_eq!(per_tool["tool"], "exec");
 
-    let mut guard = ToolLoopGuard::new(1, HashMap::new());
+    let mut guard = ToolLoopGuard::new(1);
     assert!(guard.admit("exec").is_ok());
     let total: serde_json::Value =
         serde_json::from_str(&guard.admit("read_file").unwrap_err()).unwrap();
@@ -1519,23 +1690,9 @@ fn loop_guard_limit_rejections_have_stable_codes() {
 
 #[test]
 fn loop_guard_batch_reserves_budget_before_prefetch() {
-    let guard = ToolLoopGuard::new(1, HashMap::new());
-    let mut pending = HashMap::new();
-    assert!(guard.would_admit_batch("read_file", &pending, 0));
-    pending.insert("read_file".to_string(), 1);
-    assert!(!guard.would_admit_batch("read_file", &pending, 1));
-}
-
-#[test]
-fn loop_guard_global_limit_yields_to_larger_per_tool_override() {
-    // 显式放宽某工具上限会抬高总上限至该值（exec: 5 → 总共允许 5 次）。
-    let mut guard = ToolLoopGuard::new(2, HashMap::from([("exec".to_string(), 5)]));
-    for _ in 0..4 {
-        assert!(guard.admit("exec").is_ok());
-    }
-    assert!(guard.admit("read_file").is_ok());
-    let denied = guard.admit("read_file").unwrap_err();
-    assert!(denied.contains("max total tool iterations (5)"), "{denied}");
+    let guard = ToolLoopGuard::new(1);
+    assert!(guard.would_admit_batch(0));
+    assert!(!guard.would_admit_batch(1));
 }
 
 #[test]
@@ -1578,7 +1735,7 @@ fn changed_arguments_or_success_reset_consecutive_tool_failures() {
         arguments: serde_json::json!({"path": "second.rs"}),
         thought_signature: None,
     };
-    let mut tracker = ToolLoopGuard::new(10, HashMap::new());
+    let mut tracker = ToolLoopGuard::new(10);
 
     assert!(!tracker.record(&first, true));
     assert!(!tracker.record(&first, true));
@@ -4420,6 +4577,7 @@ fn test_static_coding_scope_keeps_core_tools_and_shell_run() {
         "read_file",
         "write_file",
         "edit_file",
+        "apply_patch",
         "list_dir",
         "grep",
         "glob",
@@ -4452,8 +4610,10 @@ fn test_static_coding_scope_keeps_core_tools_and_shell_run() {
         "read_file",
         "write_file",
         "edit_file",
+        "apply_patch",
         "grep",
         "shell_run",
+        "update_plan",
         "tool_search",
     ] {
         assert!(tools.contains(&required.to_string()), "missing {required}");
@@ -4464,7 +4624,10 @@ fn test_static_coding_scope_keeps_core_tools_and_shell_run() {
             "read_file",
             "write_file",
             "edit_file",
+            "apply_patch",
             "shell_run",
+            "lsp",
+            "update_plan",
             "grep",
             "tool_search",
         ]
@@ -5070,6 +5233,13 @@ async fn test_stream_retry_emits_reset_before_retrying_ws_response() {
         .find(|event| event["type"] == "message_done")
         .expect("message_done event missing");
     assert_eq!(final_event["content"], "final answer");
+    let (history, metadata) = runtime
+        .session_store
+        .load_snapshot("ws:stream-retry")
+        .unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[1].content, "final answer");
+    assert!(metadata.get("pending_reply").is_none());
 }
 
 #[tokio::test]
@@ -5847,6 +6017,325 @@ async fn message_task_supervisor_marks_panics_failed_and_emits_cleanup() {
 }
 
 #[tokio::test]
+async fn desktop_recovery_unconfirmed_write_survives_two_interruptions() {
+    let mut runtime = test_runtime_with_default_tools();
+    let root = runtime.paths.workspace();
+    let key = "ws:interrupted-write";
+    let user = ChatMessage::user("create a file");
+    runtime.turn.id = user.id.clone();
+    let call = tool_call(
+        "write_file",
+        serde_json::json!({"path":"note", "content":"private body"}),
+    );
+    let mut assistant = ChatMessage::assistant("");
+    assistant.tool_calls = Some(vec![call.clone()]);
+    let mut journal = recovery::Journal::default();
+    let mut metadata = serde_json::json!({});
+    journal.begin(runtime.recovery_action(&call).unwrap());
+    journal.save(&mut metadata, &root);
+    runtime
+        .checkpoint_partial_batch(
+            key,
+            &mut TurnHistory::from(vec![user.clone(), assistant]),
+            &[],
+            &metadata,
+            &Default::default(),
+        )
+        .unwrap();
+    let (history, mut saved) = runtime.session_store.load_snapshot(key).unwrap();
+    assert_eq!(history.len(), 1);
+    assert!(!saved.to_string().contains("private body"));
+    let restored = recovery::Journal::resume(&saved, &history, &root);
+    let action = runtime.recovery_action(&call).unwrap();
+    assert!(restored.denial(&action).unwrap().contains("unconfirmed"));
+    assert!(
+        recovery::Journal::resume(&saved, &history, &root.join("other"))
+            .denial(&action)
+            .is_none()
+    );
+    let mut continued = history;
+    blockcell_runtime_api::session::materialize_pending_reply(&mut continued, &mut saved);
+    let next = ChatMessage::user("继续");
+    runtime.turn.id = next.id.clone();
+    continued.push(next);
+    restored.save(&mut saved, &root);
+    runtime
+        .checkpoint_conversation(key, &continued.into(), &mut saved, &Default::default())
+        .unwrap();
+    let (history, saved) = runtime.session_store.load_snapshot(key).unwrap();
+    assert!(recovery::Journal::resume(&saved, &history, &root)
+        .denial(&action)
+        .is_some());
+    journal.finish(ToolOutcome::Failed, false);
+    assert!(journal.denial(&action).is_none());
+    assert!(runtime
+        .recovery_action(&tool_call(
+            "shell_run",
+            serde_json::json!({"command":"cargo test"})
+        ))
+        .is_none());
+}
+
+#[tokio::test]
+async fn desktop_recovery_rejects_new_id_replay_after_restart() {
+    let mut runtime = test_runtime_with_default_tools();
+    let root = runtime.paths.workspace();
+    let mut msg = test_main_session_inbound("ws", "replay");
+    let key = msg.session_key();
+    let user = ChatMessage::user("Create note.txt in the project");
+    runtime.turn.id = user.id.clone();
+    let args = serde_json::json!({"path":"note.txt", "content":"original"});
+    let mut assistant = ChatMessage::assistant("");
+    let call = tool_call("write_file", args.clone());
+    assistant.tool_calls = Some(vec![call.clone()]);
+    let mut journal = recovery::Journal::default();
+    journal.begin(runtime.recovery_action(&call).unwrap());
+    journal.finish(ToolOutcome::Succeeded, false);
+    let mut metadata = serde_json::json!({});
+    journal.save(&mut metadata, &root);
+    runtime
+        .checkpoint_partial_batch(
+            &key,
+            &mut TurnHistory::from(vec![user, assistant]),
+            &[ChatMessage::tool_result(&call.id, "saved")],
+            &metadata,
+            &Default::default(),
+        )
+        .unwrap();
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("note.txt"), "user edit").unwrap();
+    let store = runtime.session_store.clone();
+    assert_eq!(store.load(&key).unwrap().len(), 3);
+    let provider = Arc::new(HangingStreamProvider {
+        started: Arc::new(tokio::sync::Notify::new()),
+        senders: Mutex::new(Vec::new()),
+    });
+    runtime.provider_pool = blockcell_providers::ProviderPool::from_single_provider(
+        "test/mock",
+        "test",
+        provider.clone(),
+    );
+    msg.content = "继续".into();
+    let task = tokio::spawn(async move { runtime.process_message(msg).await });
+    let wait = || {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            provider.started.notified(),
+        )
+    };
+    wait().await.unwrap();
+    let sender = provider.senders.lock().unwrap()[0].clone();
+    sender
+        .send(StreamChunk::Done {
+            response: LLMResponse {
+                content: None,
+                reasoning_content: None,
+                tool_calls: vec![tool_call_with_id("retry", "write_file", args)],
+                finish_reason: "tool_calls".into(),
+                usage: serde_json::Value::Null,
+            },
+        })
+        .await
+        .unwrap();
+    wait().await.unwrap();
+    task.abort();
+    let _ = task.await;
+    let history = store.load(&key).unwrap();
+    assert!(
+        history
+            .iter()
+            .any(|row| row.tool_call_id.as_deref() == Some("retry")
+                && chat_message_text(row).contains("RECOVERY_REPLAY_BLOCKED")),
+        "{history:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("note.txt")).unwrap(),
+        "user edit"
+    );
+}
+
+#[tokio::test]
+async fn recovery_partial_batch_restores_live_history_on_storage_failure() {
+    let runtime = test_runtime_with_default_tools();
+    let key = "ws:failed-checkpoint";
+    std::fs::create_dir_all(runtime.paths.session_file(key)).unwrap();
+    let mut assistant = ChatMessage::assistant("");
+    assistant.tool_calls = Some(vec![
+        tool_call("write_file", serde_json::json!({"path":"main.rs"})),
+        tool_call("shell", serde_json::json!({"command":"cargo test"})),
+    ]);
+    let mut history = TurnHistory::from_snapshot(vec![ChatMessage::user("check")], ());
+    history.push(assistant);
+    let original = serde_json::to_value(&*history).unwrap();
+    let results = [ChatMessage::tool_result("call-write_file", "saved")];
+    for paired in [0, 1] {
+        let result = runtime.checkpoint_partial_batch(
+            key,
+            &mut history,
+            &results[..paired],
+            &serde_json::json!({}),
+            &Default::default(),
+        );
+        assert!(result.is_err());
+        assert_eq!(history.snapshot_len(), 1);
+        assert_eq!(serde_json::to_value(&*history).unwrap(), original);
+    }
+}
+
+#[tokio::test]
+async fn recovery_partial_batch_persists_only_paired_results() {
+    let mut runtime = test_runtime_with_default_tools();
+    runtime.turn.id = Some("partial-turn".into());
+    let mut assistant = ChatMessage::assistant("");
+    assistant.tool_calls = Some(vec![
+        tool_call("write_file", serde_json::json!({"path":"main.rs"})),
+        tool_call("shell", serde_json::json!({"command":"cargo test"})),
+    ]);
+    let mut history = TurnHistory::from(vec![ChatMessage::user("update and check"), assistant]);
+    let results = vec![ChatMessage::tool_result("call-write_file", "saved")];
+    let key = "ws:partial-batch";
+    runtime
+        .checkpoint_partial_batch(
+            key,
+            &mut history,
+            &results,
+            &serde_json::json!({}),
+            &Default::default(),
+        )
+        .unwrap();
+    let (mut saved, mut metadata) = runtime.session_store.load_snapshot(key).unwrap();
+    assert_eq!(saved.len(), 3);
+    assert_eq!(history[1].tool_calls.as_ref().unwrap().len(), 2);
+    let calls = saved[1].tool_calls.as_ref().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(saved[2].tool_call_id.as_ref(), Some(&calls[0].id));
+    blockcell_runtime_api::session::materialize_pending_reply(&mut saved, &mut metadata);
+    assert_eq!(saved.len(), 4);
+    assert_eq!(saved[2].content, "saved");
+}
+
+#[tokio::test]
+async fn interrupted_turn_keeps_complete_tool_round_before_second_request() {
+    let provider = Arc::new(HangingStreamProvider {
+        started: Arc::new(tokio::sync::Notify::new()),
+        senders: Mutex::new(Vec::new()),
+    });
+    let mut runtime = test_runtime_with_default_tools();
+    runtime.provider_pool = blockcell_providers::ProviderPool::from_single_provider(
+        "test/mock",
+        "test",
+        provider.clone(),
+    );
+    let store = runtime.session_store.clone();
+    let mut msg = test_main_session_inbound("ws", "tool-round");
+    msg.content = "List project files".into();
+    let key = msg.session_key();
+    let task = tokio::spawn(async move { runtime.process_message(msg).await });
+    let wait = || {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            provider.started.notified(),
+        )
+    };
+    wait().await.unwrap();
+    let sender = provider.senders.lock().unwrap()[0].clone();
+    sender
+        .send(StreamChunk::Done {
+            response: LLMResponse {
+                content: None,
+                reasoning_content: None,
+                tool_calls: vec![tool_call("list_dir", serde_json::json!({"path":"."}))],
+                finish_reason: "tool_calls".into(),
+                usage: serde_json::Value::Null,
+            },
+        })
+        .await
+        .unwrap();
+    wait().await.unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    let (mut history, mut metadata) = store.load_snapshot(&key).unwrap();
+    assert_eq!(history.len(), 3);
+    assert_eq!(
+        history[1].tool_calls.as_ref().unwrap()[0].id,
+        history[2].tool_call_id.as_deref().unwrap()
+    );
+    blockcell_runtime_api::session::materialize_pending_reply(&mut history, &mut metadata);
+    assert_eq!(history.len(), 4);
+    assert_eq!(history[3].role, "assistant");
+    assert_eq!(history[3].content, "");
+}
+
+#[tokio::test]
+async fn interrupted_turn_survives_restart_and_continuation_without_duplicates() {
+    let provider = Arc::new(HangingStreamProvider {
+        started: Arc::new(tokio::sync::Notify::new()),
+        senders: Mutex::new(Vec::new()),
+    });
+    let mut runtime = test_runtime_with_provider(provider.clone());
+    let paths = runtime.paths.clone();
+    let store = runtime.session_store.clone();
+    let (events, mut receiver) = broadcast::channel(64);
+    runtime.set_event_tx(events);
+    let mut msg = test_main_session_inbound("ws", "durable-turn");
+    msg.content = "Find the current project version".into();
+    let key = msg.session_key();
+    let input = msg.clone();
+    let task = tokio::spawn(async move { runtime.process_message(input).await });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        provider.started.notified(),
+    )
+    .await
+    .unwrap();
+    let history = store.load(&key).unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].content, msg.content);
+    let sender = provider.senders.lock().unwrap()[0].clone();
+    sender
+        .send(StreamChunk::TextDelta {
+            delta: "partial version check".into(),
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !receiver
+            .recv()
+            .await
+            .unwrap()
+            .contains("partial version check")
+        {}
+    })
+    .await
+    .unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    let capture = Arc::new(RecallCaptureProvider {
+        calls: Mutex::new(Vec::new()),
+    });
+    let mut resumed =
+        test_runtime_with_provider_and_paths(paths, capture.clone(), Config::default());
+    msg.content = "继续".into();
+    resumed.process_message(msg).await.unwrap();
+    let saved = store.load(&key).unwrap();
+    assert_eq!(saved.len(), 4);
+    assert_eq!(saved[0].id, history[0].id);
+    assert!(chat_message_text(&saved[1]).contains("partial version check"));
+    assert_eq!(saved[2].content, "继续");
+    assert!(store
+        .load_metadata(&key)
+        .unwrap()
+        .get("pending_reply")
+        .is_none());
+    assert!(capture.calls.lock().unwrap().iter().any(|messages| {
+        messages.iter().any(|row| row.content == history[0].content)
+            && messages
+                .iter()
+                .any(|row| chat_message_text(row).contains("partial version check"))
+    }));
+}
+
+#[tokio::test]
 async fn run_loop_cancels_active_message_when_inbound_closes() {
     let started = Arc::new(tokio::sync::Notify::new());
     let provider = Arc::new(HangingStreamProvider {
@@ -6336,11 +6825,13 @@ async fn ghost_learning_closes_loop_from_experience_to_file_memory_only() {
 
     assert!(!paths.user_md().exists());
     assert!(!paths.memory_md().exists());
-    let scoped_memory =
-        crate::memory_file_store::MemoryFileStore::open_for_session(&paths, "cli:ghost-closure")
-            .expect("open scoped ghost memory")
-            .load_snapshot()
-            .expect("load scoped ghost memory");
+    let scoped_memory = crate::memory_file_store::MemoryFileStore::open_shadow_for_session(
+        &paths,
+        "cli:ghost-closure",
+    )
+    .expect("open scoped ghost memory")
+    .load_snapshot()
+    .expect("load scoped ghost memory");
     let user_memory = scoped_memory.user_block.expect("scoped USER memory");
     let durable_memory = scoped_memory.memory_block.expect("scoped MEMORY memory");
     assert!(user_memory.contains("canary-first rollout"));
@@ -8209,11 +8700,11 @@ fn prefetch_test_scope() -> Vec<String> {
 }
 
 fn prefetch_test_guard() -> ToolLoopGuard {
-    ToolLoopGuard::new(200, std::collections::HashMap::new())
+    ToolLoopGuard::new(200)
 }
 
 #[tokio::test]
-async fn prefetch_stops_at_serial_boundary_and_uses_remaining_per_tool_budget() {
+async fn prefetch_stops_at_serial_boundary_and_uses_remaining_shared_budget() {
     let runtime = test_runtime_with_default_tools();
     let msg = test_main_session_inbound("cli", "prefetch-mixed");
     let calls = [
@@ -8222,7 +8713,7 @@ async fn prefetch_stops_at_serial_boundary_and_uses_remaining_per_tool_budget() 
         tool_call_with_id("next", "read_file", serde_json::json!({"path":"a.txt"})),
         tool_call_with_id("over", "read_file", serde_json::json!({"path":"a.txt"})),
     ];
-    let mut guard = ToolLoopGuard::new(10, HashMap::from([("read_file".into(), 2)]));
+    let mut guard = ToolLoopGuard::new(3);
     let names = ["read_file".into(), "write_file".into()];
     let first = runtime
         .prefetch_read_only_tools(
@@ -8254,7 +8745,7 @@ async fn prefetch_stops_at_serial_boundary_and_uses_remaining_per_tool_budget() 
     assert!(guard
         .admit("read_file")
         .unwrap_err()
-        .contains("TOOL_CALL_LIMIT_EXCEEDED"));
+        .contains("TOOL_TOTAL_CALL_LIMIT_EXCEEDED"));
 }
 
 #[tokio::test]
@@ -9279,6 +9770,42 @@ async fn workspace_auto_ignores_cd_targets_but_denies_workspace_root_deletion() 
     assert_eq!(calls.lock().unwrap().len(), 1);
 }
 
+#[tokio::test]
+async fn outline_does_not_authorize_overwrite_and_review_blocks_new_files() {
+    let mut runtime = test_runtime_with_default_tools();
+    let path = runtime.paths.workspace().join("outline.rs");
+    std::fs::write(&path, "fn original() {}").unwrap();
+    let msg = test_main_session_inbound("cli", "outline-observation");
+    let outline = runtime
+        .execute_tool_call(
+            &tool_call(
+                "read_file",
+                serde_json::json!({"path":path,"view":"outline"}),
+            ),
+            &msg,
+            None,
+        )
+        .await;
+    assert!(outline.text.contains("original"), "{}", outline.text);
+    let write = |path: &std::path::Path| {
+        tool_call(
+            "write_file",
+            serde_json::json!({"path":path,"content":"replacement"}),
+        )
+    };
+    file_observation_error(
+        &runtime.execute_tool_call(&write(&path), &msg, None).await,
+        "FS_NOT_OBSERVED",
+    );
+    runtime.turn.coding.review = true;
+    let new_path = path.with_file_name("new.rs");
+    let denied = runtime
+        .execute_tool_call(&write(&new_path), &msg, None)
+        .await;
+    assert!(denied.text.contains("Read-only review"), "{}", denied.text);
+    assert!(!new_path.exists());
+}
+
 fn file_observation_error(result: &ToolCallOutput, code: &str) {
     assert_eq!(result.outcome, ToolOutcome::Rejected);
     let value: serde_json::Value =
@@ -9287,6 +9814,7 @@ fn file_observation_error(result: &ToolCallOutput, code: &str) {
 }
 
 struct VerificationGateProvider {
+    stop_after_plan: std::sync::atomic::AtomicBool,
     calls: AtomicUsize,
     hint_calls: AtomicUsize,
     path: String,
@@ -9322,6 +9850,10 @@ impl blockcell_providers::Provider for VerificationGateProvider {
             0 => vec![tool_call(
                 "read_file",
                 serde_json::json!({"path": self.path.clone()}),
+            )],
+            1 if self.stop_after_plan.load(Ordering::SeqCst) => vec![tool_call(
+                "update_plan",
+                serde_json::json!({"plan":[{"step":"Implement change","status":"pending"}]}),
             )],
             1 => vec![tool_call(
                 "edit_file",
@@ -9399,6 +9931,7 @@ fn verification_gate_runtime(
     std::fs::create_dir_all(paths.workspace()).expect("create workspace");
     std::fs::write(&file_path, "before").expect("write fixture");
     let provider = Arc::new(VerificationGateProvider {
+        stop_after_plan: Default::default(),
         calls: AtomicUsize::new(0),
         hint_calls: AtomicUsize::new(0),
         path: file_path.display().to_string(),
@@ -9429,6 +9962,28 @@ fn verification_gate_runtime(
         .register(Arc::new(VerificationGateShell));
     runtime.set_agent_id(Some("default".to_string()));
     (runtime, provider, file_path)
+}
+
+#[tokio::test]
+async fn delivery_recheck_precedes_required_verification_once() {
+    let (mut runtime, provider, path) = verification_gate_runtime(false);
+    runtime.set_forced_interaction_mode(Some(InteractionMode::Coding));
+    provider.stop_after_plan.store(true, Ordering::SeqCst);
+    let mut msg = test_main_session_inbound("cli", "delivery-recheck");
+    msg.metadata = serde_json::json!({"task_contract":{"verification":"required"}});
+    msg.content = "Please implement the requested code change.".to_string();
+    runtime.process_message(msg).await.unwrap();
+    let messages = provider.seen_messages.lock().unwrap();
+    assert_eq!(messages.len(), 5);
+    let hint = messages[3].last().unwrap().content.as_str().unwrap();
+    assert!(hint.contains("No file edits observed"));
+    assert!(hint.contains("tool calls remaining"));
+    assert!(!messages[3].iter().any(|message| {
+        message.role == "assistant" && message.tool_calls.is_none()
+            && message.content.as_str() == Some("The requested work is done.")
+    }));
+    assert_eq!(provider.hint_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "before");
 }
 
 #[tokio::test]
@@ -9659,6 +10214,61 @@ async fn partial_read_then_edit_succeeds() {
 }
 
 #[tokio::test]
+async fn incremental_batch_digest_does_not_authorize_unseen_file() {
+    let mut runtime = test_runtime_with_default_tools();
+    let root = runtime.paths.workspace();
+    std::fs::write(root.join("a"), "abc").unwrap();
+    std::fs::write(root.join("b"), "observed").unwrap();
+    let msg = test_main_session_inbound("cli", "conditional-batch");
+    let read = tool_call(
+        "read_file",
+        serde_json::json!({"paths":["a","b"],"if_sha256":{"a":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}}),
+    );
+    let result = runtime.execute_tool_call(&read, &msg, None).await;
+    assert_eq!(result.outcome, ToolOutcome::Succeeded, "{}", result.text);
+    let write = |path| {
+        tool_call(
+            "write_file",
+            serde_json::json!({"path":path,"content":"new"}),
+        )
+    };
+    let denied = runtime.execute_tool_call(&write("a"), &msg, None).await;
+    file_observation_error(&denied, "FS_NOT_OBSERVED");
+    let allowed = runtime.execute_tool_call(&write("b"), &msg, None).await;
+    assert_eq!(allowed.outcome, ToolOutcome::Succeeded, "{}", allowed.text);
+    assert_eq!(std::fs::read_to_string(root.join("a")).unwrap(), "abc");
+}
+
+#[tokio::test]
+async fn reliability_same_metadata_editor_change_rejects_batch_overwrite() {
+    let mut runtime = test_runtime_with_default_tools();
+    let root = runtime.paths.workspace();
+    let path = root.join("concurrent.txt");
+    std::fs::write(&path, "before\n").unwrap();
+    let modified = path.metadata().unwrap().modified().unwrap();
+    let msg = test_main_session_inbound("cli", "editor-conflict");
+    let read = runtime
+        .execute_tool_call(
+            &tool_call("read_file", serde_json::json!({"paths":["concurrent.txt"]})),
+            &msg,
+            None,
+        )
+        .await;
+    assert_eq!(read.outcome, ToolOutcome::Succeeded, "{}", read.text);
+    std::fs::write(&path, "editor\n").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(modified))
+        .unwrap();
+    let write = runtime.execute_tool_call(&tool_call("write_file", serde_json::json!({"files":[{"path":"other.txt","content":"new"},{"path":"concurrent.txt","content":"agent"}]})), &msg, None).await;
+    assert!(write.text.contains("FS_STALE_VERSION"), "{}", write.text);
+    assert!(!root.join("other.txt").exists());
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "editor\n");
+}
+
+#[tokio::test]
 async fn edit_file_allows_a_stale_observation_when_old_text_still_matches() {
     let mut runtime = test_runtime_with_default_tools();
     let path = runtime.paths.workspace().join("stale.txt");
@@ -9755,6 +10365,43 @@ async fn edit_file_rejects_a_stale_observation_when_old_text_no_longer_matches()
         )
         .await;
     file_observation_error(&edit, "FS_STALE_VERSION");
+}
+
+#[tokio::test]
+async fn coding_patch_observes_every_source_and_tracks_successful_writes() {
+    let mut runtime = test_runtime_with_default_tools();
+    runtime.turn.coding.enabled = true;
+    let workspace = runtime.paths.workspace();
+    std::fs::create_dir_all(workspace.join("src")).unwrap();
+    std::fs::write(workspace.join("src/a"), "first").unwrap();
+    std::fs::write(workspace.join("src/AGENTS.md"), "nested guidance").unwrap();
+    let msg = test_main_session_inbound("cli", "patch-observations");
+    let patch = tool_call(
+        "apply_patch",
+        serde_json::json!({"files":[
+            {"path":"new","content":"second"},
+            {"path":"src/a","edits":[{"old_text":"first","new_text":"changed"}]}
+        ]}),
+    );
+    let rules = runtime.execute_tool_call(&patch, &msg, None).await;
+    assert!(rules.text.contains("nested guidance"), "{}", rules.text);
+    let rejected = runtime.execute_tool_call(&patch, &msg, None).await;
+    file_observation_error(&rejected, "FS_NOT_OBSERVED");
+    assert!(!workspace.join("new").exists());
+    let read = tool_call("read_file", serde_json::json!({"path":"src/a"}));
+    runtime.execute_tool_call(&read, &msg, None).await;
+    std::fs::write(workspace.join("src/a"), "first plus user changes").unwrap();
+    let stale = runtime.execute_tool_call(&patch, &msg, None).await;
+    file_observation_error(&stale, "FS_STALE_VERSION");
+    assert!(!workspace.join("new").exists());
+    runtime.execute_tool_call(&read, &msg, None).await;
+    let result = runtime.execute_tool_call(&patch, &msg, None).await;
+    assert_eq!(result.outcome, ToolOutcome::Succeeded, "{}", result.text);
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("src/a")).unwrap(),
+        "changed plus user changes"
+    );
+    assert_eq!(runtime.turn.coding.written.len(), 2);
 }
 
 #[tokio::test]
@@ -11244,6 +11891,18 @@ async fn single_provider_rate_limit_is_retried_with_a_cooling_probe() {
     assert!(runtime.take_last_turn_llm_failure().is_none());
 }
 
+#[tokio::test]
+async fn recovery_explicit_service_delay_gets_one_extra_attempt() {
+    assert_eq!(
+        llm_stream_calls_for("HTTP_STATUS=503 overloaded (retry_after=0)").await,
+        4
+    );
+    assert_eq!(
+        llm_stream_calls_for("HTTP_STATUS=503 overloaded (retry_after=600)").await,
+        1
+    );
+}
+
 async fn llm_stream_calls_for(error: &'static str) -> usize {
     let calls = Arc::new(AtomicUsize::new(0));
     let mut config = Config::default();
@@ -12420,7 +13079,7 @@ fn routing_exposure_budget_keeps_discovery_and_uncatalogued_schemas_reachable() 
     ];
     let mut schemas = original.clone();
     let catalog = HashSet::from(["tool_search".into(), "email".into()]);
-    let report = budget_initial_tool_schemas(&mut schemas, Some(0), &catalog);
+    let report = budget_initial_tool_schemas(&mut schemas, Some(0), &catalog, false);
     assert_eq!(report.deferred_count, 1);
     assert_eq!(schemas.len(), 2);
     assert!(schemas
@@ -12431,7 +13090,7 @@ fn routing_exposure_budget_keeps_discovery_and_uncatalogued_schemas_reachable() 
         .any(|s| s["function"]["name"] == "provider_special"));
     let mut no_discovery = original[1..].to_vec();
     let before = no_discovery.clone();
-    let report = budget_initial_tool_schemas(&mut no_discovery, Some(0), &catalog);
+    let report = budget_initial_tool_schemas(&mut no_discovery, Some(0), &catalog, false);
     assert_eq!(no_discovery, before);
     assert_eq!(report.deferred_count, 0);
 }
@@ -12451,7 +13110,7 @@ async fn routing_discovery_budget_is_shared_across_loops_and_resets_next_user_tu
         );
     }
     // Creating another skill/tool loop cannot replenish the per-turn budget.
-    let _another_loop = ToolLoopGuard::new(100, HashMap::new());
+    let _another_loop = ToolLoopGuard::new(100);
     let denied = runtime.execute_tool_call(&call, &msg, None).await;
     assert_eq!(denied.outcome, ToolOutcome::Rejected);
     assert!(denied.text.contains("DISCOVERY_BUDGET_EXHAUSTED"));

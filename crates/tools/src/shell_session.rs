@@ -396,6 +396,7 @@ impl ShellSessionManager {
     ) -> Result<String> {
         self.create_with_task_manager_and_sandbox(
             workspace,
+            workspace,
             sandbox_policy,
             owner,
             task_manager,
@@ -2074,6 +2075,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn git_discovery_stops_at_workspace_but_works_from_nested_directories() {
+        let parent = tempfile::tempdir().unwrap();
+        let project = parent.path().join("project");
+        std::fs::create_dir_all(project.join("nested")).unwrap();
+        let init = |root: &Path| {
+            assert!(std::process::Command::new("git")
+                .args(["init", "-q", "--initial-branch=main"])
+                .current_dir(root)
+                .status()
+                .unwrap()
+                .success());
+        };
+        init(parent.path());
+        let manager = ShellSessionManager::new();
+        let session = manager
+            .create(&project, SandboxPolicy::FullAccess, SessionOwner::default())
+            .await
+            .unwrap();
+        let command = "git -C nested rev-parse --show-toplevel";
+        let outside = manager
+            .run_command(&session, command, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(outside.exit_code.is_some_and(|code| code != 0));
+        init(&project);
+        let inside = manager
+            .run_command(&session, command, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(inside.exit_code, Some(0));
+        assert!(inside
+            .output
+            .contains(project.canonicalize().unwrap().to_str().unwrap()));
+        manager.close(&session).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn shell_session_preserves_working_directory_between_commands() {
         let workspace = tempfile::tempdir().expect("temp workspace");
         let manager = ShellSessionManager::new();
@@ -2444,6 +2482,7 @@ mod tests {
         let skill_root = skill.path().to_path_buf();
         let session_id = manager
             .create_with_task_manager_and_sandbox(
+                workspace.path(),
                 workspace.path(),
                 SandboxPolicy::FullAccess,
                 owner,

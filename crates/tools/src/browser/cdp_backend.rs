@@ -1161,6 +1161,33 @@ mod tests {
     use super::tool_helpers::extract_center_from_box_model;
     use super::*;
 
+    #[tokio::test]
+    async fn assertions_retry_until_all_checks_pass_and_fail_closed() {
+        let params = json!({"selector":"#result","expected_text":"done","timeout":1000});
+        let mut attempts = 0;
+        let response = |matched: bool| json!({"result":{"value":{"selector":true,"expected_text":matched,"expected_url":true}}});
+        let passed = poll_assertion("test", &params, || {
+            attempts += 1;
+            std::future::ready(Ok(response(attempts == 2)))
+        })
+        .await
+        .unwrap();
+        assert_eq!(passed["checked"], json!(["selector", "expected_text"]));
+        let denied = poll_assertion(
+            "test",
+            &json!({"expected_text":"done","timeout":20}),
+            || std::future::ready(Ok(response(false))),
+        )
+        .await
+        .unwrap_err();
+        assert!(denied.to_string().contains("unmet: expected_text"));
+        assert!(poll_assertion("test", &params, || std::future::ready(Ok(
+            json!({"exceptionDetails":{}})
+        )))
+        .await
+        .is_err());
+    }
+
     #[test]
     fn test_parse_key_spec() {
         let (key, code, mods) = parse_key_spec("Enter");

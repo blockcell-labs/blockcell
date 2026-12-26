@@ -266,3 +266,36 @@ impl AgentPool {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unfinished_member_gets_one_outcome_check_even_after_edits() {
+        let mut state = coding::CodingState::default();
+        state.observe_plan(&json!([{"step":"handle empty input", "status":"pending"}]));
+        let mut assignment = Assignment {
+            task: Claim {
+                id: "parse".into(),
+                finding: false,
+                goal: json!({"acceptance":"Distinguish empty input from zero"}),
+            },
+            context: Arc::new(coding_context::CodingContext::new(
+                &[ChatMessage::system("coding")], &[], Default::default(), "/repo".into(),
+                String::new(), Value::Null,
+            )),
+            tools: Vec::new(),
+            names: Vec::new(),
+            delivery: Delivery {
+                files: ["parser.rs".to_owned()].into(),
+                edits: 1,
+                ..Default::default()
+            },
+            resumed: false,
+        };
+        let hint = assignment.reminder(&state).unwrap();
+        assert!(hint.contains("Distinguish empty input from zero"));
+        assert!(assignment.reminder(&state).is_none());
+    }
+}

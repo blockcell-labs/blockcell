@@ -1,4 +1,7 @@
 mod archive;
+#[cfg(test)]
+mod tests;
+
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{

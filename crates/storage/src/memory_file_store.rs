@@ -956,6 +956,172 @@ mod tests {
     use super::*;
 
     #[test]
+    fn document_editor_roundtrip_preserves_markdown_and_duplicate_sources() {
+        let paths = test_paths("editor-roundtrip");
+        let store = MemoryFileStore::open(&paths).unwrap();
+        let target = MemoryFileTarget::Memory;
+        let source =
+            "## 数值\n- [id:one] [source:verified] 相同\n- [id:two] [source:inferred] 相同";
+        let draft = "## 数值\n- 相同\n- 相同\n- -20°C\n- [说明](url)\n\n-12 是下限";
+        let result = store
+            .prepare_document(target, source, draft, false)
+            .unwrap();
+        assert_eq!(crate::knowledge_index::visible_text(&result), draft);
+        assert!(result.starts_with(source));
+        let indented = "## 数值\n  - 相同  \n- 相同";
+        let formatted = store
+            .prepare_document(target, source, indented, false)
+            .unwrap();
+        assert_eq!(crate::knowledge_index::visible_text(&formatted), indented);
+        assert!(formatted.contains("[id:one] [source:verified]"));
+        let repeated = crate::knowledge_index::parse_entries("USER.md", "- 重复\n- 重复", "user");
+        assert_ne!(repeated[0].id, repeated[1].id);
+        let moved = "- 前置条目\n- 相同\n- 相同";
+        let changed = store
+            .prepare_document(target, source, moved, false)
+            .unwrap();
+        assert!(changed.contains("[id:two] [source:inferred] 相同"));
+        assert_eq!(
+            store
+                .prepare_document(target, &changed, &changed, true)
+                .unwrap(),
+            changed
+        );
+    }
+
+    #[test]
+    fn document_editor_preserves_provenance_and_rejects_stale_saves() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = Paths::with_base(directory.path().to_owned());
+        paths.ensure_dirs().unwrap();
+        let mut store = MemoryFileStore::open(&paths).unwrap();
+        let index = Arc::new(crate::KnowledgeIndex::open(&paths.knowledge_index_db()).unwrap());
+        store.set_knowledge_index(index.clone(), "USER.md", "memory/MEMORY.md");
+        let target = MemoryFileTarget::User;
+        let original = "## 偏好\n- [id:first] [source:inferred] 中文 <!-- migrated-from:memory/user.md -->\n- [id:second] [source:inferred] 简短";
+        fs::write(paths.user_md(), original).unwrap();
+        let draft = "## 偏好\n- 中文\n- 详细\n- 短句";
+        let updated = store
+            .save_document(target, Some(original), draft, false)
+            .unwrap();
+        assert!(updated
+            .contains("[id:first] [source:inferred] 中文 <!-- migrated-from:memory/user.md -->"));
+        assert_eq!(updated.matches("[source:user_statement]").count(), 2);
+        assert_eq!(crate::knowledge_index::visible_text(&updated), draft);
+        assert!(store
+            .save_document(target, Some(original), "覆盖", false)
+            .is_err());
+        assert!(store.save_document(target, None, "覆盖", false).is_err());
+        assert!(store
+            .save_document(target, Some(&updated), &"字".repeat(8001), false)
+            .is_err());
+        index.record_forgotten_content("禁止恢复", "test").unwrap();
+        assert!(store
+            .save_document(target, Some(&updated), "禁止恢复", true)
+            .is_err());
+        assert_eq!(fs::read_to_string(paths.user_md()).unwrap(), updated);
+        assert_eq!(index.center_entries().unwrap().0.len(), 3);
+        store
+            .save_document(target, Some(&updated), "", false)
+            .unwrap();
+        assert!(!index.is_forgotten_content("中文").unwrap());
+        assert!(index.center_entries().unwrap().0.is_empty());
+    }
+
+    #[test]
+    fn document_editor_allows_only_progressive_reduction_above_limit() {
+        let paths = test_paths("editor-reduction");
+        let store = MemoryFileStore::open(&paths).unwrap();
+        let target = MemoryFileTarget::User;
+        let old = "旧".repeat(1100);
+        for (size, allowed) in [(1000, true), (1099, true), (1100, false), (1101, false)] {
+            let result = store.prepare_document(target, &old, &"改".repeat(size), false);
+            assert_eq!(result.is_ok(), allowed, "{size}");
+        }
+        assert_eq!(logical_size("- [id:one] 中文\n- 😊"), 4);
+    }
+
+    #[test]
+    fn quality_projection_and_limits() {
+        let text = "## Project\n- [id:one] [source:inferred] [文档](url) <!-- migrated-from:memory/project.md -->\n- [id:two] [supersedes:one] 新版\n- [id:three] 已忘";
+        let directory = tempfile::tempdir().unwrap();
+        let paths = Paths::with_base(directory.path().to_owned());
+        paths.ensure_dirs().unwrap();
+        fs::write(paths.memory_md(), text).unwrap();
+        let index = crate::KnowledgeIndex::open(&paths.knowledge_index_db()).unwrap();
+        index.record_forgotten_content("已忘", "test").unwrap();
+        let store = MemoryFileStore::open(&paths).unwrap();
+        let prompt = store.load_snapshot().unwrap().memory_block.unwrap();
+        assert!(
+            prompt.contains("新版")
+                && !prompt.contains("[id:")
+                && !prompt.contains("已忘")
+                && !prompt.contains("文档")
+        );
+        assert_eq!(
+            crate::knowledge_index::visible_text(text),
+            "## Project\n- [文档](url)\n- 新版\n- 已忘"
+        );
+        let full = format!("- [id:one] {}", "中".repeat(USER_CHAR_LIMIT));
+        assert!(ensure_char_budget(MemoryFileTarget::User, &[full.clone()]).is_ok());
+        assert!(ensure_char_budget(MemoryFileTarget::User, &[full + "字"]).is_err());
+        assert!(ensure_char_budget(
+            MemoryFileTarget::User,
+            &[format!("- [id:{}] ok", "a".repeat(100000))]
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn quality_cross_file_prompt_prefers_confirmed_and_hides_superseded() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = Paths::with_base(directory.path().to_owned());
+        paths.ensure_dirs().unwrap();
+        fs::write(
+            paths.user_md(),
+            "- [id:one] [source:inferred] 中文\n- [id:old] 旧版",
+        )
+        .unwrap();
+        fs::write(
+            paths.memory_md(),
+            "- [id:two] [source:user_statement] [supersedes:old] 中文",
+        )
+        .unwrap();
+        let snapshot = MemoryFileStore::open(&paths)
+            .unwrap()
+            .load_snapshot()
+            .unwrap();
+        assert!(snapshot.user_block.is_none());
+        assert!(snapshot.memory_block.unwrap().contains("中文"));
+    }
+
+    #[test]
+    fn quality_merge_checks_both_previews() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = Paths::with_base(directory.path().to_owned());
+        paths.ensure_dirs().unwrap();
+        let text = "- [id:one] 中文\n- [id:two] 简洁";
+        fs::write(paths.user_md(), text).unwrap();
+        let mut store = MemoryFileStore::open(&paths).unwrap();
+        let index = Arc::new(crate::KnowledgeIndex::open(&paths.knowledge_index_db()).unwrap());
+        store.set_knowledge_index(index.clone(), "USER.md", "memory/MEMORY.md");
+        let merge = |expected| {
+            store.merge_entries(
+                MemoryFileTarget::User,
+                ("one", "中文"),
+                ("two", expected),
+                "简洁中文",
+            )
+        };
+        assert!(merge("旧值").is_err());
+        assert_eq!(fs::read_to_string(paths.user_md()).unwrap(), text);
+        merge("简洁").unwrap();
+        assert_eq!(index.center_entries().unwrap().0[0].content, "简洁中文");
+        assert!(index.is_forgotten_content("简洁").unwrap());
+        assert!(index.is_forgotten_content("中文").unwrap());
+    }
+
+    #[test]
     fn ghost_sessionless_review_requires_explicit_durable_scope() {
         for write_enabled in [true, false] {
             let dir = tempfile::tempdir().unwrap();
@@ -1116,6 +1282,36 @@ mod tests {
             !paths.memory_md().exists(),
             "shadow writes must not create canonical memory"
         );
+    }
+
+    #[test]
+    fn memory_center_edits_only_the_previewed_entry_and_prevents_relearning() {
+        let paths = test_paths("center");
+        let mut store = MemoryFileStore::open(&paths).unwrap();
+        let index = Arc::new(crate::KnowledgeIndex::open(&paths.knowledge_index_db()).unwrap());
+        store.set_knowledge_index(index.clone(), "USER.md", "memory/MEMORY.md");
+        let target = MemoryFileTarget::User;
+        store
+            .add(
+                target,
+                "## Preferences\n- [id:a] [source:inferred] use English\n- [id:b] keep me",
+            )
+            .unwrap();
+        let edit = |old: &str, new: Option<&str>| store.review_entry(target, "a", old, new);
+        assert!(edit("stale", None).is_err());
+        assert!(edit("use English", Some("changed\n- [id:c] injected")).is_err());
+        edit("use English", Some("use English")).unwrap();
+        assert_eq!(
+            index.get_by_id("a").unwrap().unwrap().source,
+            "user_statement"
+        );
+        edit("use English", Some("用中文回答")).unwrap();
+        assert!(edit("use English", None).is_err());
+        assert!(index.is_forgotten_content("use English").unwrap());
+        edit("用中文回答", None).unwrap();
+        assert!(index.is_forgotten_content("用中文回答").unwrap());
+        assert!(index.get_by_id("a").unwrap().is_none());
+        assert_eq!(index.get_by_id("b").unwrap().unwrap().content, "keep me");
     }
 
     #[test]

@@ -299,6 +299,7 @@ mod tests {
 
     fn mcp_tool(name: &str, description: &str) -> McpTool {
         McpTool {
+            annotations: json!({}),
             name: name.to_string(),
             description: Some(description.to_string()),
             input_schema: json!({

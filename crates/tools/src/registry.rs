@@ -1058,6 +1058,19 @@ mod tests {
     }
 
     #[test]
+    fn read_file_retains_path_choices_in_tiered_schema() {
+        let reg = ToolRegistry::with_defaults();
+        let schemas = reg.get_tiered_schemas(&["read_file"], &[]);
+        let params = &schemas[0]["function"]["parameters"];
+        assert_eq!(params["properties"]["path"]["type"], "string");
+        assert_eq!(params["properties"]["paths"]["type"], "array");
+        assert_eq!(
+            params["oneOf"],
+            json!([{"required":["path"]}, {"required":["paths"]}])
+        );
+    }
+
+    #[test]
     fn test_tiered_schemas_keep_required_param_tools_full() {
         let reg = ToolRegistry::with_defaults();
         let schemas = reg.get_tiered_schemas(&["write_file"], GLOBAL_CORE_TOOL_NAMES);
@@ -1202,6 +1215,22 @@ mod tests {
         reg.register_model_hidden(Arc::new(NamedTool("custom", "hidden replacement")));
         assert!(!reg.capability_grants().contains_key("custom"));
         assert!(reg.is_model_hidden("custom"));
+    }
+
+    #[tokio::test]
+    async fn mcp_turn_filter_is_local_and_covers_hidden_tools() {
+        let mut registry = ToolRegistry::new();
+        registry.register_mcp(Arc::new(NamedTool("repo__read", "read")), true);
+        registry.register_mcp(Arc::new(NamedTool("repos__read", "other")), false);
+        let restricted = blockcell_tool_api::mcp::scope_disabled(vec!["repo".into()], async {
+            tokio::task::yield_now().await;
+            assert!(registry.get("repo__read").is_none());
+            assert!(registry.presentation("repo__read").is_none());
+            assert!(!registry.capability_grants().contains_key("repo__read"));
+            assert_eq!(registry.tool_names(), vec!["repos__read"]);
+        });
+        tokio::join!(restricted, async { assert!(registry.get("repo__read").is_some()) });
+        assert!(registry.get("repo__read").is_some());
     }
 
     #[test]

@@ -2,6 +2,138 @@ use super::*;
 use crate::job::{JobPayload, JobSchedule, JobState};
 use blockcell_core::message_receipt::complete_message_receipt;
 
+#[tokio::test]
+async fn cancellation_targets_only_one_generation_and_skips_one_interval() {
+    let (_root, service, mut rx) = fixture(1).await;
+    let mut job = due_job(0);
+    job.schedule.kind = ScheduleKind::Every;
+    job.schedule.at_ms = None;
+    job.schedule.every_ms = Some(60_000);
+    service.add_job(job.clone()).await.unwrap();
+    let tick = start_due_tick(&service).await;
+    let message = receive(&mut rx).await;
+    let (run, _, _) = service.active_run(&job.id).unwrap();
+    assert!(!service.cancel_run(&job.id, "stale"));
+    assert!(service.cancel_run(&job.id, &run));
+    tick.await.unwrap().unwrap();
+    assert!(!service.cancel_run(&job.id, &run));
+    assert!(!complete_message_receipt(
+        message.metadata[MESSAGE_RECEIPT_ID].as_str().unwrap(),
+        Ok(())
+    ));
+    let saved = service.list_jobs().await.remove(0);
+    assert!(saved.enabled && saved.state.next_run_at_ms.unwrap() > 1);
+    assert_eq!(saved.state.consecutive_failures, 0);
+    assert_eq!(
+        service.history().await.unwrap()[0].status,
+        JobStatus::Cancelled
+    );
+}
+
+#[tokio::test]
+async fn claimed_cancel_quarantines_even_after_cancellation_ack() {
+    let (_root, service, mut rx) = fixture(1).await;
+    let tick = start_due_tick(&service).await;
+    let message = receive(&mut rx).await;
+    let claim = blockcell_core::message_receipt::claim_message_receipt(
+        message.metadata[MESSAGE_RECEIPT_ID].as_str().unwrap(),
+    )
+    .unwrap();
+    let (run, _, _) = service.active_run(&message.chat_id).unwrap();
+    assert!(service.cancel_run(&message.chat_id, &run));
+    tokio::time::timeout(std::time::Duration::from_secs(2), claim.cancelled())
+        .await
+        .unwrap();
+    assert!(service.is_running(&message.chat_id));
+    drop(claim);
+    tick.await.unwrap().unwrap();
+    assert!(CronService::requires_review(&service.list_jobs().await[0]));
+    assert!(service.trigger(&message.chat_id).await.is_err());
+    assert_eq!(
+        service.history().await.unwrap()[0].status,
+        JobStatus::Cancelled
+    );
+}
+
+#[tokio::test]
+async fn claimed_timeout_never_schedules_a_retry() {
+    let (_root, service, mut rx) = fixture(1).await;
+    let tick = start_due_tick(&service).await;
+    let message = receive(&mut rx).await;
+    let claim = blockcell_core::message_receipt::claim_message_receipt(
+        message.metadata[MESSAGE_RECEIPT_ID].as_str().unwrap(),
+    )
+    .unwrap();
+    tokio::time::timeout(
+        CRON_EXECUTION_TIMEOUT + std::time::Duration::from_secs(2),
+        claim.cancelled(),
+    )
+    .await
+    .unwrap();
+    drop(claim);
+    tick.await.unwrap().unwrap();
+    let saved = service.list_jobs().await.remove(0);
+    assert!(CronService::requires_review(&saved));
+    assert_eq!(saved.state.next_run_at_ms, None);
+    let record = service.history().await.unwrap().remove(0);
+    assert_eq!(record.status, JobStatus::TimedOut);
+    assert!(record.next_retry_at_ms.is_none());
+}
+
+#[tokio::test]
+async fn editing_policy_can_stop_a_pending_retry_without_changing_the_schedule() {
+    let (root, service, _) = fixture(1).await;
+    let mut job = due_job(0);
+    job.state.consecutive_failures = 1;
+    job.state.last_status = Some(JobStatus::Error);
+    service.add_job(job.clone()).await.unwrap();
+    let version = service.list_jobs().await[0].updated_at_ms;
+    let policy = blockcell_core::cron::ExecutionPolicy {
+        timeout_minutes: 3,
+        max_retries: 0,
+        fixed_delay_minutes: None,
+    };
+    service
+        .edit_with_policy(
+            &job.id,
+            version,
+            job.name,
+            job.payload.message,
+            None,
+            Some(policy.clone()),
+        )
+        .await
+        .unwrap();
+    let saved = CronRepository::read(&root.paths).unwrap().jobs.remove(0);
+    assert_eq!(saved.policy, policy);
+    assert_eq!(saved.schedule, job.schedule);
+    assert!(!saved.enabled);
+    assert_eq!(saved.state.next_run_at_ms, None);
+}
+
+#[tokio::test]
+async fn execution_policy_defaults_limits_and_retry_now() {
+    let (_root, service, _) = fixture(1).await;
+    let mut job = due_job(0);
+    assert_eq!(job.policy.timeout_minutes, 15);
+    assert_eq!(job.policy.max_retries, 4);
+    job.policy.timeout_minutes = 30;
+    assert_eq!(execution_timeout(&job).as_secs(), 1800);
+    job.policy.fixed_delay_minutes = Some(3);
+    job.policy.max_retries = 1;
+    job.state.last_status = Some(JobStatus::Error);
+    let now = chrono::Utc::now().timestamp_millis();
+    service.apply_failure_policy(&mut job, now);
+    assert_eq!(job.state.next_run_at_ms, Some(now + 180_000));
+    service.add_job(job.clone()).await.unwrap();
+    assert!(service.retry_now(&job.id, now + 180_000).await.is_ok());
+    assert!(service.retry_now(&job.id, now + 180_000).await.is_err());
+    service.apply_failure_policy(&mut job, now);
+    assert!(!job.enabled);
+    job.policy.timeout_minutes = 0;
+    assert!(job.policy.validate().is_err());
+}
+
 struct TestPaths {
     base: std::path::PathBuf,
     paths: Paths,
@@ -43,6 +175,7 @@ fn due_job(index: usize) -> CronJob {
         created_at_ms: 1,
         updated_at_ms: 1,
         delete_after_run: false,
+        policy: Default::default(),
     }
 }
 
@@ -164,6 +297,298 @@ fn complete(message: &InboundMessage) {
         message.metadata[MESSAGE_RECEIPT_ID].as_str().unwrap(),
         Ok(()),
     );
+}
+
+#[tokio::test]
+async fn cron_overdue_intervals_merge_and_keep_the_original_phase_and_output() {
+    let (_root, service, mut messages) = fixture(0).await;
+    let mut job = due_job(0);
+    let now = chrono::Utc::now().timestamp_millis();
+    let due = now - 215_000;
+    job.schedule.kind = ScheduleKind::Every;
+    job.schedule.at_ms = None;
+    job.schedule.every_ms = Some(60_000);
+    job.state.next_run_at_ms = Some(due);
+    service.add_job(job).await.unwrap();
+    let tick = start_due_tick(&service).await;
+    let message = receive(&mut messages).await;
+    let id = message.metadata[MESSAGE_RECEIPT_ID].as_str().unwrap();
+    let claim = blockcell_core::message_receipt::claim_message_receipt(id).unwrap();
+    claim.set_output(&"产".repeat(9000));
+    complete(&message);
+    drop(claim);
+    tick.await.unwrap().unwrap();
+    service.run_tick().await.unwrap();
+    assert!(messages.try_recv().is_err());
+    let job = service.list_jobs().await.remove(0);
+    assert_eq!(job.state.next_run_at_ms, Some(due + 240_000));
+    let run = service.history().await.unwrap().remove(0);
+    assert_eq!(run.scheduled_at_ms, Some(due));
+    let output = run.output.unwrap();
+    assert!(output.starts_with('产') && output.ends_with('…'));
+    assert_eq!(output.chars().count(), 8192);
+}
+
+#[tokio::test]
+async fn editing_a_live_job_is_rejected_without_cancelling_it() {
+    let (_root, service, mut messages) = fixture(1).await;
+    let tick = start_due_tick(&service).await;
+    let message = receive(&mut messages).await;
+    assert!(service
+        .edit_job(&message.chat_id, 1, "changed".into(), "text".into(), None)
+        .await
+        .is_err());
+    complete(&message);
+    tick.await.unwrap().unwrap();
+    let job = service.list_jobs().await.remove(0);
+    assert_eq!(job.name, "job 0");
+    assert_eq!(job.state.last_status, Some(JobStatus::Ok));
+}
+
+#[tokio::test]
+async fn failure_cooldown_respects_weekdays_and_intervals_then_resets() {
+    let (_root, service, _) = fixture(0).await;
+    let mut job = due_job(0);
+    let friday = "2026-12-18T08:04:30Z"
+        .parse::<chrono::DateTime<chrono::Utc>>()
+        .unwrap()
+        .timestamp_millis();
+    let monday = "2026-12-21T08:05:00Z"
+        .parse::<chrono::DateTime<chrono::Utc>>()
+        .unwrap()
+        .timestamp_millis();
+    job.schedule = blockcell_core::cron::ScheduleInput {
+        cron_expr: Some("0 5 8 * * MON,FRI".into()),
+        ..Default::default()
+    }
+    .build(friday, Some("UTC"))
+    .unwrap();
+    job.schedule.validate::<cron::Schedule>(friday).unwrap();
+    job.state.last_status = Some(JobStatus::Error);
+    service.apply_failure_policy(&mut job, friday);
+    assert_eq!(job.state.next_run_at_ms, Some(monday));
+    job.schedule = blockcell_core::cron::ScheduleInput {
+        every_seconds: Some(45),
+        ..Default::default()
+    }
+    .build(friday, None)
+    .unwrap();
+    job.state.next_run_at_ms = Some(friday + 45_000);
+    service.apply_failure_policy(&mut job, friday);
+    assert_eq!(job.state.next_run_at_ms, Some(friday + 135_000));
+    job.state.last_status = Some(JobStatus::Ok);
+    service.apply_failure_policy(&mut job, friday);
+    assert_eq!(job.state.consecutive_failures, 0);
+}
+
+#[tokio::test]
+async fn edit_keeps_route_pause_and_version_and_rejects_stale_writes() {
+    let (_root, service, _) = fixture(0).await;
+    let mut job = due_job(0);
+    job.enabled = false;
+    job.payload.channel = Some("telegram".into());
+    job.payload.account_id = Some("account".into());
+    service.add_job(job.clone()).await.unwrap();
+    let schedule = JobSchedule {
+        kind: ScheduleKind::Every,
+        every_ms: Some(60_000),
+        at_ms: None,
+        ..job.schedule.clone()
+    };
+    service
+        .edit_job(&job.id, 1, "edited".into(), "text".into(), Some(schedule))
+        .await
+        .unwrap();
+    let saved = service.list_jobs().await.remove(0);
+    assert_eq!(saved.id, job.id);
+    assert!(!saved.enabled);
+    assert_eq!(saved.payload.account_id, job.payload.account_id);
+    assert_eq!(saved.payload.channel, job.payload.channel);
+    assert_eq!(saved.payload.kind, "agent");
+    assert_eq!(saved.payload.message, "text");
+    assert_ne!(saved.state.next_run_at_ms, Some(1));
+    assert!(service
+        .edit_job(&job.id, 1, "stale".into(), "text".into(), None)
+        .await
+        .is_err());
+    assert_eq!(service.list_jobs().await[0], saved);
+}
+
+#[tokio::test]
+async fn automatic_failures_back_off_pause_and_reset_on_resume() {
+    let (root, service, mut messages) = fixture(1).await;
+    for attempt in 1..=5 {
+        let before = chrono::Utc::now().timestamp_millis();
+        let tick = start_due_tick(&service).await;
+        let message = receive(&mut messages).await;
+        assert!(complete_message_receipt(
+            message.metadata[MESSAGE_RECEIPT_ID].as_str().unwrap(),
+            Err("provider failed".into())
+        ));
+        tick.await.unwrap().unwrap();
+        let mut job = CronRepository::read(&root.paths).unwrap().jobs.remove(0);
+        assert_eq!(job.state.consecutive_failures, attempt);
+        assert_eq!(job.enabled, attempt < 5);
+        service.run_tick().await.unwrap();
+        assert!(messages.try_recv().is_err());
+        if attempt < 5 {
+            assert!(job.state.next_run_at_ms.unwrap() >= before + (60_000 << (attempt - 1)));
+            job.state.next_run_at_ms = Some(1);
+            service.add_job(job).await.unwrap();
+        }
+    }
+    service.update_job_enabled("r5-job-0", true).await.unwrap();
+    let job = service.list_jobs().await.remove(0);
+    assert_eq!(job.state.consecutive_failures, 0);
+    assert!(job.enabled);
+}
+
+#[tokio::test]
+async fn manual_execution_is_cancelled_on_shutdown_and_cannot_restart() {
+    let (_root, service, mut messages) = fixture(1).await;
+    let (shutdown, receiver) = tokio::sync::broadcast::channel(1);
+    let worker = tokio::spawn(service.clone().run_loop(receiver));
+    let id = "r5-job-0";
+    service.trigger(id).await.unwrap().unwrap();
+    let message = receive(&mut messages).await;
+    shutdown.send(()).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), worker)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!service.is_running(id));
+    assert!(!complete_message_receipt(
+        message.metadata[MESSAGE_RECEIPT_ID].as_str().unwrap(),
+        Ok(())
+    ));
+    assert!(service.trigger(id).await.is_err());
+}
+
+#[tokio::test]
+async fn damaged_history_does_not_replay_a_completed_occurrence() {
+    let (root, service, mut messages) = fixture(1).await;
+    let history = root.paths.cron_dir().join("runs.json");
+    std::fs::write(&history, "broken").unwrap();
+    let (result, ()) = tokio::join!(service.run_tick(), async {
+        complete(&receive(&mut messages).await);
+    });
+    result.unwrap();
+    service.run_tick().await.unwrap();
+    assert!(messages.try_recv().is_err());
+    assert!(service.history().await.is_err());
+    assert_eq!(std::fs::read_to_string(history).unwrap(), "broken");
+    assert_eq!(
+        service.list_jobs().await[0].state.last_status,
+        Some(JobStatus::Ok)
+    );
+}
+
+#[tokio::test]
+async fn manual_execution_refuses_unknown_outcomes_until_reenabled() {
+    let (_root, service, mut messages) = fixture(1).await;
+    let mut job = due_job(0);
+    job.enabled = false;
+    job.state.last_status = Some(JobStatus::Error);
+    job.state.last_error = Some("Previous cron execution has an unknown outcome; explicitly modify or re-enable this job before retrying".into());
+    service.add_job(job.clone()).await.unwrap();
+    assert!(service.trigger(&job.id).await.is_err());
+    assert!(messages.try_recv().is_err());
+    service.update_job_enabled(&job.id, true).await.unwrap();
+    service.trigger(&job.id).await.unwrap().unwrap();
+    complete(&receive(&mut messages).await);
+    wait_until_idle(&service, &job.id).await;
+}
+
+#[tokio::test]
+async fn manual_execution_shares_reservations_and_preserves_a_paused_schedule() {
+    let (_root, service, mut messages) = fixture(1).await;
+    let id = "r5-job-0";
+    service.update_job_enabled(id, false).await.unwrap();
+    let before = service.list_jobs().await;
+    assert!(service.trigger("missing").await.unwrap().is_none());
+    let run_id = service.trigger(id).await.unwrap().unwrap();
+    let message = receive(&mut messages).await;
+    assert_eq!(message.metadata["manual_trigger"], true);
+    assert!(service.is_running(id));
+    assert!(service.trigger(id).await.is_err());
+    service.run_tick().await.unwrap();
+    assert!(messages.try_recv().is_err());
+    assert!(complete_message_receipt(
+        message.metadata[MESSAGE_RECEIPT_ID].as_str().unwrap(),
+        Err(format!(
+            "{}offline",
+            blockcell_core::message_receipt::DELIVERY_FAILED
+        )),
+    ));
+    wait_until_idle(&service, id).await;
+    assert_eq!(service.list_jobs().await, before);
+    let runs = service.history().await.unwrap();
+    assert_eq!(runs[0].id, run_id);
+    assert!(runs[0].manual);
+    assert_eq!(runs[0].status, JobStatus::DeliveryFailed);
+}
+
+async fn wait_until_idle(service: &CronService, id: &str) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while service.is_running(id) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn manual_execution_keeps_one_shot_and_routes_all_kinds_through_receipts() {
+    for kind in ["reminder", "script", "agent"] {
+        let (root, _, _) = fixture(0).await;
+        let (sender, mut messages) = mpsc::channel(4);
+        let service = CronService::new_with_options(
+            root.paths.clone(),
+            sender,
+            Some("ops".into()),
+            None,
+            None,
+        );
+        let mut job = due_job(0);
+        job.delete_after_run = true;
+        job.payload.kind = kind.into();
+        job.payload.account_id = Some("bot-b".into());
+        job.payload.channel = Some("ws".into());
+        job.payload.to = Some("manual:test".into());
+        job.payload.deliver = true;
+        job.payload.skill_name = Some("weather".into());
+        service.add_job(job.clone()).await.unwrap();
+        service.trigger(&job.id).await.unwrap().unwrap();
+        let message = receive(&mut messages).await;
+        assert_eq!(message.account_id.as_deref(), Some("bot-b"));
+        assert_eq!(message.metadata["deliver_account_id"], "bot-b");
+        assert_eq!(message.metadata["deliver_channel"], "ws");
+        assert_eq!(message.metadata["deliver_to"], "manual:test");
+        assert_eq!(message.metadata["route_agent_id"], "ops");
+        match kind {
+            "script" => {
+                assert_eq!(message.metadata["forced_skill_name"], "weather");
+                assert_eq!(message.metadata["skill_run_mode"], "cron");
+            }
+            "agent" => assert_eq!(message.metadata["cron_agent"], true),
+            _ => assert_eq!(message.metadata["reminder"], true),
+        }
+        service.run_tick().await.unwrap();
+        complete(&message);
+        wait_until_idle(&service, &job.id).await;
+        assert_eq!(service.list_jobs().await.len(), 1);
+        let (result, ()) = tokio::join!(service.run_tick(), async {
+            let scheduled = receive(&mut messages).await;
+            assert!(service.trigger(&job.id).await.is_err());
+            complete(&scheduled);
+        });
+        result.unwrap();
+        assert!(service.list_jobs().await.is_empty());
+        let runs = service.history().await.unwrap();
+        assert_eq!(runs.len(), 2);
+        assert!(!runs[0].manual && runs[1].manual);
+    }
 }
 
 #[tokio::test]
@@ -336,6 +761,10 @@ async fn queue_timeout_is_retryable_and_never_enqueues_late() {
     let job = service.list_jobs().await.remove(0);
     assert!(job.enabled);
     assert!(job.state.last_error.unwrap().contains("enqueue timed out"));
+    assert_eq!(
+        service.history().await.unwrap()[0].status,
+        JobStatus::TimedOut
+    );
     assert!(
         read_execution_reservations(&root.paths.cron_dir().join("executions.json"))
             .unwrap()

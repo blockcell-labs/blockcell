@@ -468,6 +468,17 @@ mod tests {
     }
 
     #[test]
+    fn coding_reference_is_not_a_global_always_skill() {
+        let content = "---\nname: api\ndescription: API conventions\nmetadata:\n  blockcell:\n    coding: true\n---\nUse the project conventions.";
+        assert!(is_standard_skill(content));
+        let (meta, _) = parse_standard_skill(&test_dir(), content).unwrap();
+        assert!(meta.coding_reference);
+        assert!(!meta.always);
+        let (legacy, _) = parse_openclaw_skill(&test_dir(), content).unwrap();
+        assert!(!legacy.coding_reference);
+    }
+
+    #[test]
     fn test_parse_minimal_frontmatter() {
         let content = "---\nname: minimal\ndescription: A minimal skill\n---\n\n# Minimal Skill\n\nDo something.";
         let (meta, body) = parse_openclaw_skill(&test_dir(), content).unwrap();

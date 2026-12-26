@@ -592,6 +592,15 @@ mod tests {
         );
     }
 
+    #[test]
+    fn skill_description_edit_does_not_require_a_body() {
+        let params = json!({"action":"edit","name":"notes","description":"New title"});
+        assert!(SkillManageTool.validate(&params).is_ok());
+        assert!(SkillManageTool
+            .validate(&json!({"action":"edit","name":"notes"}))
+            .is_err());
+    }
+
     #[tokio::test]
     async fn test_skill_manage_edit_routes_to_file_store() {
         let store = Arc::new(CaptureSkillFileStore::default());

@@ -1534,6 +1534,23 @@ mod tests {
     }
 
     #[test]
+    fn skill_description_edit_restores_exact_metadata_and_body() {
+        let paths = test_paths("description-undo");
+        let store = open_store(&paths).unwrap();
+        store.create("notes", "Old", "Keep this body").unwrap();
+        let dir = paths.skills_dir().join("notes");
+        let read =
+            || ["meta.yaml", "SKILL.md"].map(|file| fs::read_to_string(dir.join(file)).unwrap());
+        let before = read();
+        store.edit_description("notes", "New: title").unwrap();
+        let changed = read();
+        assert!(changed.iter().all(|text| text.contains("New: title")));
+        assert!(changed[1].contains("Keep this body"));
+        store.restore_latest("notes").unwrap();
+        assert_eq!(read(), before);
+    }
+
+    #[test]
     fn skill_file_store_restore_latest_reverts_skill_md() {
         let paths = test_paths("restore-latest");
         let store = open_store(&paths).unwrap();

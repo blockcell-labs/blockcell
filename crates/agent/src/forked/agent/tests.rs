@@ -360,6 +360,69 @@ fn typed_agent_schemas_expose_shell_and_keep_exec_compatibility() {
 }
 
 #[tokio::test]
+async fn forked_search_recurses_and_checks_each_candidate() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    std::fs::create_dir_all(root.join("src/lib")).unwrap();
+    std::fs::create_dir_all(root.join("src/empty")).unwrap();
+    std::fs::create_dir_all(root.join("src/hidden")).unwrap();
+    std::fs::write(root.join("src/hidden/secret.txt"), "secret").unwrap();
+    for name in ["src/lib/item.rs", "src/lib/private.rs", "outside.rs"] {
+        std::fs::write(root.join(name), "fn lookup_id() {}\n").unwrap();
+    }
+    let permit: CanUseToolFn = Arc::new(|_, args| {
+        if args["path"]
+            .as_str()
+            .is_some_and(|path| path.ends_with("private.rs") || path.ends_with("/hidden"))
+        {
+            ToolPermission::Deny {
+                message: "private".into(),
+            }
+        } else {
+            ToolPermission::Allow
+        }
+    });
+    for (name, pattern, compact) in [
+        ("grep", r"lookup_\w+", false),
+        ("glob", "**/*.rs", false),
+        ("glob", "**/*", true),
+    ] {
+        let mut input = json!({"path":"src","pattern":pattern});
+        if compact {
+            input["inventory"] = json!(true);
+        }
+        let output = execute_forked_tool(
+            name,
+            &input,
+            &permit,
+            &[],
+            &None,
+            &None,
+            &None,
+            &None,
+            &[],
+            &None,
+            &Some(root.to_path_buf()),
+            &[],
+        )
+        .await
+        .unwrap();
+        assert!(output.contains("src/lib/item.rs"), "{output}");
+        assert!(!output.contains("private.rs") && !output.contains("outside.rs"));
+        if compact {
+            let result: serde_json::Value = serde_json::from_str(&output).unwrap();
+            assert_eq!(
+                result["paths"],
+                json!(["src/empty/", "src/lib/", "src/lib/item.rs"])
+            );
+            assert_eq!(result["truncated"], false);
+        } else if name == "glob" {
+            assert!(output.contains("modified_ms"));
+        }
+    }
+}
+
+#[tokio::test]
 async fn test_execute_forked_write_file_creates_relative_file_in_working_dir() {
     let tmp = tempfile::tempdir().unwrap();
     let working_dir = Some(tmp.path().to_path_buf());
@@ -575,15 +638,6 @@ fn test_forked_agent_error_variants() {
 fn test_usage_metrics_cache_hit_rate_zero() {
     let metrics = UsageMetrics::default();
     assert_eq!(metrics.cache_hit_rate(), 0.0);
-}
-
-#[test]
-fn test_simple_glob_match() {
-    assert!(simple_glob_match("*", "anything"));
-    assert!(simple_glob_match("*.rs", "main.rs"));
-    assert!(simple_glob_match("test*", "testing"));
-    assert!(!simple_glob_match("*.rs", "main.txt"));
-    assert!(simple_glob_match("exact", "exact"));
 }
 
 #[test]

@@ -159,3 +159,72 @@ pub fn report_for(paths: &Paths, agent: &str, query: &Query) -> Result<Report> {
         more,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn token_usage_filters_periods_and_pages_without_changing_summary() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::with_base(temp.path().canonicalize().unwrap());
+        let now = chrono::Utc::now().timestamp_millis();
+        for index in 0..7 {
+            let mut record = Record::begin("default", "test", "demo");
+            record.at = if index == 0 { now - 172800000 } else { now };
+            record.tokens.total = Some(index);
+            append(&paths, &record).unwrap();
+        }
+        let mut query = Query {
+            days: 1,
+            ..Default::default()
+        };
+        let first = report_for(&paths, "default", &query).unwrap();
+        assert_eq!(first.buckets[0].total, Some(21));
+        assert_eq!(first.rows[0].total, Some(6));
+        assert!(first.more);
+        query.period = Some(first.buckets[0].period.clone());
+        query.offset = 5;
+        let next = report_for(&paths, "default", &query).unwrap();
+        assert_eq!(next.rows[0].total, Some(1));
+        assert!(!next.more);
+        query.days = 7;
+        query.period = None;
+        assert_eq!(
+            report_for(&paths, "default", &query).unwrap().buckets.len(),
+            2
+        );
+    }
+
+    #[test]
+    fn token_usage_groups_turns_and_separates_agents() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::with_base(temp.path().canonicalize().unwrap());
+        let mut record = Record::begin("work", "test", "demo");
+        record.at = chrono::Utc::now().timestamp_millis();
+        for value in [Some(9), None, Some(5)] {
+            record.tokens.total = value;
+            append(&paths, &record).unwrap();
+        }
+        let query = Query::default();
+        let report = report_for(&paths, "work", &query).unwrap();
+        assert_eq!(report.buckets[0].total, Some(14));
+        assert_eq!(report.buckets[0].reported, 2);
+        assert_eq!(report.rows.len(), 1);
+        assert_eq!(report.rows[0].calls, 3);
+        assert!(report_for(&paths, "default", &query)
+            .unwrap()
+            .rows
+            .is_empty());
+        assert!(report_for(
+            &paths,
+            "work",
+            &Query {
+                model: Some("other".into()),
+                ..query
+            }
+        )
+        .unwrap()
+        .rows
+        .is_empty());
+    }
+}

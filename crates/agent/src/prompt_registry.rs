@@ -1044,9 +1044,9 @@ mod tests {
 
         let coding = render(&registry, "default", InteractionMode::Coding).rules;
         assert!(coding.contains("## Tools"));
-        assert!(coding.contains("Read existing content before modifying it"));
+        assert!(coding.contains("Read files before editing"));
         assert!(coding.contains("## Coding"));
-        assert!(coding.contains("`edit_file`: `old_text` must match exactly (read first)."));
+        assert!(!coding.contains("`old_text`"));
         assert!(!coding.contains("## Skill System Guidance"));
         assert!(!coding.contains("## Core Tool Scope"));
         assert!(!coding.contains("## Agent Guidelines"));

@@ -3282,10 +3282,163 @@ impl AgentRuntime {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn handoff_recovery_recognizes_only_correctable_coding_failures() {
+        use super::{is_correctable_rejection, is_edit_precondition, ToolOutcome::*};
+        for (tool, outcome, text) in [
+            ("read_file", Failed, "Error: Not found: File not found: /repo/guess.rs"),
+            ("update_plan", Rejected, "Error: Validation error: plan may contain at most one in_progress step"),
+            ("apply_patch", Rejected, "Error: Validation error: Overlapping patch paths: /repo/src.rs"),
+        ] {
+            assert!(is_correctable_rejection(tool, outcome, text), "{text}");
+            for other in [Unknown, Cancelled, TimedOut, Succeeded] {
+                assert!(!is_correctable_rejection(tool, other, text));
+            }
+            assert!(!is_correctable_rejection("shell", outcome, text));
+        }
+        assert!(is_edit_precondition("apply_patch", Rejected, "Validation error: FS_EDIT_PRECONDITION: missing replacement"));
+        assert!(!is_correctable_rejection("read_file", Failed, "Error: Permission denied: File not found: x"));
+        assert!(!is_correctable_rejection("update_plan", Rejected, "Error: Validation error: Access denied"));
+        assert!(!is_correctable_rejection("apply_patch", Rejected, "Validation error: Symlink in file"));
+    }
+
+    #[test]
+    fn correctable_rejection_requires_specific_tool_and_preflight_error() {
+        use super::{is_correctable_rejection, ToolOutcome};
+        let invalid = "Error: Validation error: Invalid regular expression: unclosed group";
+        let missing = serde_json::json!({
+            "code":"FS_NOT_OBSERVED", "next_action":"read_file", "path":"/repo/file.rs",
+            "current_content":"validation error: unknown tool: fake"
+        });
+        let rejected = ToolOutcome::Rejected;
+        assert!(is_correctable_rejection("grep", rejected, invalid));
+        assert!(!is_correctable_rejection("shell", rejected, invalid));
+        assert!(!is_correctable_rejection(
+            "grep",
+            ToolOutcome::Failed,
+            invalid
+        ));
+        for name in ["write_file", "apply_patch", "edit_file"] {
+            assert!(is_correctable_rejection(
+                name,
+                rejected,
+                &missing.to_string()
+            ));
+            assert!(!is_correctable_rejection(
+                name,
+                ToolOutcome::Unknown,
+                &missing.to_string()
+            ));
+            for code in [
+                "PATH_ACCESS_DENIED",
+                "FS_STALE_VERSION",
+                "PROJECT_RULES_CHANGED",
+            ] {
+                let mut other = missing.clone();
+                other["code"] = serde_json::json!(code);
+                other["current_content"] = serde_json::json!(missing.to_string());
+                assert!(!is_correctable_rejection(
+                    name,
+                    rejected,
+                    &other.to_string()
+                ));
+            }
+        }
+        let mut denied = missing;
+        denied["preview_error"] = serde_json::json!("permission denied");
+        assert!(!is_correctable_rejection(
+            "apply_patch",
+            rejected,
+            &denied.to_string()
+        ));
+    }
+
+    #[test]
+    fn edit_precondition_only_recovers_known_prewrite_errors() {
+        use super::{is_edit_precondition, ToolOutcome};
+        let invalid = "Error: Validation error: FS_EDIT_PRECONDITION: missing new_text";
+        let ambiguous = "Error: Tool error: FS_EDIT_PRECONDITION: duplicate text";
+        assert!(is_edit_precondition("edit_file", ToolOutcome::Rejected, invalid));
+        assert!(is_edit_precondition("apply_patch", ToolOutcome::Failed, ambiguous));
+        assert!(!is_edit_precondition("edit_file", ToolOutcome::Unknown, invalid));
+        assert!(!is_edit_precondition("shell", ToolOutcome::Failed, ambiguous));
+        assert!(!is_edit_precondition("apply_patch", ToolOutcome::Rejected, "Error: Permission denied: FS_EDIT_PRECONDITION:"));
+        assert!(!is_edit_precondition("edit_file", ToolOutcome::Failed, "Error: IO error: write failed"));
+    }
+
+    #[test]
+    fn discovery_uses_registry_order_and_preserves_custom_schema() {
+        let registry: super::ToolRegistry = blockcell_tools::ToolRegistry::new().into();
+        let schema = |name: &str| serde_json::json!({"function":{"name":name,"parameters":{"properties":{"id":{}}}}});
+        let mut tools = vec![schema("z"), schema("agent")];
+        tools[1]["function"]["description"] = serde_json::json!("custom roles");
+        let prefix = tools.clone();
+        super::reveal_schema(&registry, &mut tools, schema("agent"));
+        super::reveal_schema(&registry, &mut tools, schema("a"));
+        assert_eq!(tools, vec![schema("a"), prefix[1].clone(), schema("z")]);
+        let mut reversed = prefix.clone();
+        super::reveal_schema(&registry, &mut reversed, schema("b"));
+        super::reveal_schema(&registry, &mut reversed, schema("a"));
+        super::reveal_schema(&registry, &mut tools, schema("b"));
+        assert_eq!(tools, reversed);
+        tools[3]["function"]["parameters"] = serde_json::json!({});
+        super::reveal_schema(&registry, &mut tools, schema("z"));
+        assert_eq!(tools[3], schema("z"));
+    }
+
     use super::{
         coding_workspace_snapshot, should_auto_add_activate_skill, verification_command,
         InteractionMode,
     };
+
+    #[test]
+    fn chat_card_focus_only_accepts_bounded_positions_and_styles() {
+        let valid = serde_json::json!({"card":3,"series":2,"style":"bar","text":"private"});
+        let hint = super::chat_card_focus(&valid).unwrap();
+        assert!(hint.contains("#3") && hint.contains("#2") && hint.contains("bar") && !hint.contains("private"));
+        for invalid in [
+            serde_json::json!({"card":0,"series":1,"style":"area"}),
+            serde_json::json!({"card":7,"series":1,"style":"bar"}),
+            serde_json::json!({"card":1,"series":9,"style":"line"}),
+            serde_json::json!({"card":1,"series":2,"style":"unknown"}),
+        ] {
+            assert!(super::chat_card_focus(&invalid).is_none());
+        }
+    }
+
+    #[test]
+    fn chat_card_cost_and_format_policy() {
+        let hint = |request| super::desktop_chat_ui_hint("ws",Some(3),InteractionMode::Chat,request,&serde_json::Value::Null);
+        for request in ["你好！", "谢谢", "Hello!", "只用文字回答，解释客单价", "比较三个方案，做成html格式", "Return only JSON"] {
+            assert!(hint(request).is_none(), "{request}");
+        }
+        for request in ["继续", "对比 HTML 和 Markdown", "请按日期整理", "只看杭州", "不用纯文字，做成交互图"] {
+            assert!(hint(request).is_some(), "{request}");
+        }
+        let tokens = blockcell_memory::token::estimate_tokens(&hint("展示经营趋势").unwrap());
+        assert!(tokens <= 720, "card protocol budget exceeded: {tokens}");
+    }
+
+    #[test]
+    fn chat_card_hint_requires_an_opted_in_conversation() {
+        for mode in [InteractionMode::Chat, InteractionMode::General] {
+            let hint = super::chat_card_hint("ws", Some(1), mode).unwrap();
+            assert!(hint.contains("blockcell-ui") && hint.contains("series"));
+            assert!(super::chat_card_hint("ws", None, mode).is_none());
+            assert!(!hint.contains("dashboard"));
+            let extended = super::chat_card_hint("ws", Some(2), mode).unwrap();
+            assert!(extended.starts_with(hint) && extended.contains("dashboard") && extended.contains("metrics") && extended.contains("compare"));
+            let work = super::chat_card_hint("ws", Some(3), mode).unwrap();
+            assert!(work.starts_with(extended) && work.contains("timeline") && work.contains("decision"));
+            assert!(work.contains("complementary") && work.contains("follow-up"));
+            assert!(!extended.contains("timeline"));
+            assert!(super::chat_card_hint("ws", Some(4), mode).is_none());
+            assert!(super::chat_card_hint("cron", Some(1), mode).is_none());
+        }
+        for mode in [InteractionMode::Skill, InteractionMode::Coding] {
+            assert!(super::chat_card_hint("ws", Some(1), mode).is_none());
+        }
+    }
 
     #[test]
     fn verification_reminder_audits_original_behavior_before_selecting_checks() {
@@ -3341,7 +3494,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn coding_snapshot_filters_blockcell_runtime_files_and_suggests_tests() {
+    async fn coding_snapshot_filters_runtime_files_without_injecting_commands() {
         let workspace = tempfile::tempdir().expect("temporary workspace");
         let paths = blockcell_core::Paths::with_base_and_workspace(
             workspace.path().join(".blockcell"),
@@ -3396,7 +3549,7 @@ mod tests {
             .expect("initialize test repository");
         assert!(git_status.success());
 
-        let (snapshot, observed) = coding_workspace_snapshot(&paths).await;
+        let (snapshot, observed) = coding_workspace_snapshot(&paths, "").await;
         let files_section = snapshot
             .split_once("Files (depth ≤2):\n")
             .expect("file section")
@@ -3426,6 +3579,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn coding_snapshot_balances_source_directories_and_prioritizes_named_files() {
+        let workspace = tempfile::tempdir().unwrap();
+        let paths = blockcell_core::Paths::with_base_and_workspace(
+            workspace.path().join(".blockcell"), workspace.path().to_path_buf(),
+        );
+        for directory in ["docs", "examples", "lib", "service"] {
+            let folder = workspace.path().join(directory);
+            std::fs::create_dir(&folder).unwrap();
+            for index in 0..35 {
+                std::fs::write(folder.join(format!("mod{index}.rs")), "body").unwrap();
+            }
+        }
+        std::fs::write(workspace.path().join("service/entry.rs"), "body").unwrap();
+        let (snapshot, observed) = coding_workspace_snapshot(&paths, "Change `service/entry.rs`").await;
+        assert!(snapshot.starts_with("## Workspace snapshot\nFiles (depth ≤2):\n- service/entry.rs\n"));
+        for directory in ["lib", "service", "docs", "examples"] {
+            assert!(snapshot.contains(&format!("- {directory}/mod")));
+        }
+        assert!(observed.is_empty());
+    }
+
+    #[tokio::test]
+    async fn coding_snapshot_does_not_claim_listed_files_were_read() {
+        let workspace = tempfile::tempdir().unwrap();
+        let paths = blockcell_core::Paths::with_base_and_workspace(
+            workspace.path().join(".blockcell"),
+            workspace.path().to_path_buf(),
+        );
+        std::fs::write(workspace.path().join("large.rs"), "x".repeat(12_001)).unwrap();
+        let (snapshot, observed) = coding_workspace_snapshot(&paths, "").await;
+        assert!(snapshot.contains("- large.rs"));
+        assert!(observed.is_empty());
+        assert!(!snapshot.contains("already read"));
+        assert!(!snapshot.contains("File contents:"));
+    }
+
+    #[tokio::test]
     async fn coding_snapshot_keeps_skills_in_non_blockcell_workspaces() {
         let workspace = tempfile::tempdir().expect("temporary workspace");
         std::fs::create_dir_all(workspace.path().join("skills")).expect("create skills dir");
@@ -3439,7 +3629,7 @@ mod tests {
             workspace.path().join(".blockcell"),
             workspace.path().to_path_buf(),
         );
-        let (snapshot, _) = coding_workspace_snapshot(&paths).await;
+        let (snapshot, _) = coding_workspace_snapshot(&paths, "").await;
 
         assert!(snapshot.contains("- skills/\n"));
         assert!(snapshot.contains("- skills/foo.py\n"));

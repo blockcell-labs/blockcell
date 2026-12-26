@@ -367,7 +367,7 @@ async fn mixed_prefetch_waits_for_serial_calls_and_never_executes_over_budget() 
         call("over", "read_file", json!({"path": target})),
     ];
     let names = ["write_file".into(), "read_file".into()];
-    let mut guard = ToolLoopGuard::new(2, HashMap::new());
+    let mut guard = ToolLoopGuard::new(2);
     let msg = message();
     let mut batch = prefetch::PrefetchBatch::default();
     for (index, request) in calls.iter().enumerate() {
@@ -433,7 +433,7 @@ async fn read_only_prefetch_uses_the_same_executor_as_the_tool_pipeline() {
             &calls,
             &message(),
             &["read_file".into()],
-            &ToolLoopGuard::new(200, HashMap::new()),
+            &ToolLoopGuard::new(200),
             &HashSet::new(),
             &HashSet::new(),
         )

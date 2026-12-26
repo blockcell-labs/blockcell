@@ -374,6 +374,17 @@ async fn camera_info() -> Result<Value> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stalled_camera_command_is_terminated() {
+        let mut command = tokio::process::Command::new("/bin/sleep");
+        command.arg("5");
+        let error = camera_output(&mut command, std::time::Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    }
+
     #[test]
     fn test_camera_tool_schema() {
         let tool = CameraCaptureTool;

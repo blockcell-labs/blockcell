@@ -2566,6 +2566,21 @@ impl DelegationGroup {
     }
 }
 
+#[test]
+fn task_wait_targets_are_local_bounded_and_opt_in() {
+    let group = DelegationGroup::default();
+    group.insert("child");
+    assert!(group.wait_targets(&serde_json::json!({})).is_none());
+    assert!(group
+        .wait_targets(&serde_json::json!({"wait_ms":50,"task_id":"other"}))
+        .is_none());
+    let (ids, timeout) = group
+        .wait_targets(&serde_json::json!({"wait_ms":120000}))
+        .unwrap();
+    assert_eq!(ids, HashSet::from(["child".into()]));
+    assert_eq!(timeout.as_secs(), 90);
+}
+
 #[derive(Default)]
 struct TurnState {
     plan_queue: Option<plan_queue::SharedPlan>,

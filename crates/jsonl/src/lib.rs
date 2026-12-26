@@ -8,6 +8,9 @@ use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
+#[cfg(test)]
+mod tests;
+
 pub const MAX_LINE: usize = 64 * 1024 * 1024;
 const MAX_PAGE: u64 = 128 * 1024 * 1024;
 

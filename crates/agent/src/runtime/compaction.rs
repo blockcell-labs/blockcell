@@ -633,6 +633,105 @@ mod tests {
     use super::*;
     use blockcell_core::types::ToolCallRequest;
 
+    fn read_group(id: &str, body: &str) -> Vec<ChatMessage> {
+        let mut assistant = ChatMessage::assistant("");
+        assistant.tool_calls = Some(vec![ToolCallRequest {
+            id: id.into(),
+            name: "read_file".into(),
+            arguments: serde_json::json!({"path":"src/main.rs"}),
+            thought_signature: None,
+        }]);
+        let mut result = ChatMessage::tool_result(id, body);
+        result.name = Some("read_file".into());
+        vec![assistant, result]
+    }
+
+    #[test]
+    fn compact_window_shortens_old_reads_without_splitting_recent_tools() {
+        let old = serde_json::json!({"files":[{"path":"src/main.rs","content":"old ".repeat(9000), "start_line":1,"end_line":100}]}).to_string();
+        let mut messages = vec![ChatMessage::user("keep the original constraints")];
+        messages.extend(read_group("old", &old));
+        messages.extend(read_group("new", "fresh result"));
+        let window = CompactWindow::prepare(&messages, 1, 12000);
+        assert!(window.local);
+        assert_eq!(window.prefix[0].content, messages[0].content);
+        assert_eq!(window.prefix[2].tool_call_id.as_deref(), Some("old"));
+        let shortened = chat_message_text(&window.prefix[2]);
+        assert!(shortened.contains("src/main.rs") && !shortened.contains("old old"));
+        assert_eq!(window.recent.len(), 2);
+        assert_eq!(window.recent[0].role, "assistant");
+        assert_eq!(window.recent[1].content, "fresh result");
+        assert_eq!(messages[2].content, old);
+    }
+
+    #[test]
+    fn compact_window_borrows_prefix_budget_for_latest_large_read() {
+        let mut messages = vec![ChatMessage::user("original constraint")];
+        let read =
+            serde_json::json!({"path":"api.rs","content":"value ".repeat(15000)}).to_string();
+        messages.extend(read_group("last", &read));
+        let window = CompactWindow::prepare(&messages, 2, 100000);
+        assert_eq!(window.recent.len(), 2);
+        assert_eq!(window.recent[1].content, read);
+        assert!(estimate_messages_tokens(&window.recent) > 12500);
+        assert!(
+            estimate_messages_tokens(&window.prefix) + estimate_messages_tokens(&window.recent)
+                <= 36500
+        );
+    }
+
+    #[test]
+    fn compact_window_keeps_ids_and_rules_when_a_batch_exceeds_the_whole_window() {
+        let large =
+            serde_json::json!({"path":"api.rs","content":"value ".repeat(9000)}).to_string();
+        let mut messages = vec![ChatMessage::user("original constraint")];
+        let mut group = read_group("large", &large);
+        let mut rules = read_group(
+            "rules",
+            &serde_json::json!({
+                "path":"rules.rs", "content":"rule ".repeat(300), "project_rules":"keep these rules"
+            })
+            .to_string(),
+        );
+        group[0]
+            .tool_calls
+            .as_mut()
+            .unwrap()
+            .extend(rules[0].tool_calls.take().unwrap());
+        group.push(rules.pop().unwrap());
+        messages.extend(group);
+        let window = CompactWindow::prepare(&messages, 2, 12000);
+        assert!(window.local);
+        assert_eq!(window.recent.len(), 4);
+        assert_eq!(window.recent[0].content, messages[0].content);
+        assert_eq!(window.recent[1].tool_calls.as_ref().unwrap().len(), 2);
+        assert_eq!(window.recent[2].tool_call_id.as_deref(), Some("large"));
+        assert_eq!(window.recent[3].content, messages[3].content);
+        assert!(estimate_messages_tokens(&window.recent) <= 1500);
+    }
+
+    #[test]
+    fn compact_window_limits_model_input_and_never_orphans_results() {
+        let mut messages = vec![ChatMessage::user("original constraint")];
+        for index in 0..60 {
+            messages.extend(read_group(&index.to_string(), &"result ".repeat(160)));
+        }
+        let window = CompactWindow::prepare(&messages, 2, 8000);
+        assert!(!window.local);
+        assert!(estimate_messages_tokens(&window.prefix) <= 2000);
+        assert!(estimate_messages_tokens(&window.recent) <= 1000);
+        assert_eq!(window.prefix[0].content, messages[0].content);
+        assert!(window.recent.len() > 2);
+        for group in window.prefix[1..].chunks(2).chain(window.recent.chunks(2)) {
+            let call = &group[0].tool_calls.as_ref().unwrap()[0];
+            assert_eq!(group[1].tool_call_id.as_deref(), Some(call.id.as_str()));
+        }
+        assert_eq!(
+            window.recent.last().unwrap().tool_call_id.as_deref(),
+            Some("59")
+        );
+    }
+
     #[test]
     fn compact_recent_messages_preserve_complete_tool_group() {
         let tool_calls: Vec<ToolCallRequest> = (1..=3)

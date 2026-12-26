@@ -82,3 +82,44 @@ pub async fn list_models(config: &Config, name: &str) -> anyhow::Result<Vec<Stri
     }
     anyhow::bail!("模型列表分页超出限制")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn catalog_protocols_preserve_prefixes_and_deduplicate_model_ids() {
+        for protocol in [
+            ApiType::OpenAI,
+            ApiType::OpenAIResponses,
+            ApiType::Anthropic,
+        ] {
+            assert_eq!(
+                catalog_url("https://example.test/gateway/v1", protocol),
+                "https://example.test/gateway/v1/models"
+            );
+            let list = json!({"data":[{"id":"a"},{"id":"a"},{"id":""},{"id":"b"}]});
+            assert_eq!(
+                model_ids(&list, protocol)
+                    .unwrap()
+                    .into_iter()
+                    .collect::<Vec<_>>(),
+                ["a", "b"]
+            );
+        }
+        assert_eq!(
+            catalog_url("https://example.test", ApiType::Anthropic),
+            "https://example.test/v1/models"
+        );
+        assert_eq!(
+            catalog_url("http://localhost:11434", ApiType::Ollama),
+            "http://localhost:11434/api/tags"
+        );
+        assert!(
+            model_ids(&json!({"models":[{"name":"local:7b"}]}), ApiType::Ollama)
+                .unwrap()
+                .contains("local:7b")
+        );
+    }
+}

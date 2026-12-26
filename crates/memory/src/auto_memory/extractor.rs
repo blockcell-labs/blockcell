@@ -800,6 +800,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn memory_center_extraction_uses_only_user_evidence() {
+        let evidence = extraction_evidence(vec![
+            ChatMessage::system("internal"),
+            ChatMessage::user("Ghost routine. Execute steps in order:"),
+            ChatMessage::assistant("I assume the user likes Rust"),
+            ChatMessage::tool_result("id", "build log"),
+            ChatMessage::user("请记住，以后用中文回答"),
+        ]);
+        assert_eq!(evidence.len(), 1);
+        assert_eq!(evidence[0].content, "请记住，以后用中文回答");
+    }
+
+    #[test]
     fn test_build_extraction_prompt() {
         let prompt = build_extraction_prompt(
             MemoryType::User,

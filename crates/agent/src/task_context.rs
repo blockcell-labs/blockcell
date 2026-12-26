@@ -200,7 +200,9 @@ mod tests {
         let mut context = TaskContext::default();
         context.observe_user("读取配置并把 retries 改成 3");
         context.record_tool("read_file", "succeeded");
-        context.observe_user("好的！");
+        for request in ["下一步", "继续刚才的任务", "好的！"] {
+            assert!(context.observe_user(request));
+        }
         let metadata = stored(&context);
         let state = &metadata[TASK_CONTEXT_METADATA_KEY];
         assert_eq!(state["objective"], "读取配置并把 retries 改成 3");

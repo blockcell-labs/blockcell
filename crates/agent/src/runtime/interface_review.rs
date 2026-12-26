@@ -549,3 +549,156 @@ impl<'source> Facts<'source> {
         findings
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handoff_recovery_checks_parallel_signatures_without_normalizing_literals() {
+        let root = Path::new("/repo");
+        let mut review = Review::default();
+        let files = BTreeSet::from(["api.py".into(), "router.py".into()]);
+        review.read(Path::new("api.py"), &json!({"content":"def register(\n    self,\n    mode: Annotated[bool, Label(\"strict mode\")] = False,\n):"}));
+        review.read(Path::new("router.py"), &json!({"content":"def register(self, mode: Annotated[bool, Label(\"strictmode\")] = False):"}));
+        let hint = review.hint(root, &files);
+        assert!(
+            hint.contains("register")
+                && hint.contains("mode")
+                && hint.contains("router.py")
+                && hint.contains("api.py"),
+            "{hint}"
+        );
+        assert!(review
+            .hint(root, &BTreeSet::from(["router.py".into()]))
+            .is_empty());
+        review.read(Path::new("router.py"), &json!({"content":"def register(self, mode: Annotated[bool,Label(\"strict mode\")] = False):"}));
+        assert!(review.hint(root, &files).is_empty());
+    }
+
+    #[test]
+    fn concrete_assignment_does_not_prove_the_static_type_of_an_unseen_slot() {
+        let root = Path::new("/repo");
+        let mut review = Review::default();
+        let written = BTreeSet::from(["logic/create.go".into()]);
+        review.read(
+            Path::new("objects/item.go"),
+            &json!({"content":"package objects\ntype Item interface { Read() int }"}),
+        );
+        review.wrote(root, &json!({"path":"logic/create.go","content":"out.data = &objects.Record{}\nif enabled {\n out.data.Name = name\n}"}));
+        let hint = review.hint(root, &written);
+        assert!(
+            hint.contains("out.data.Name")
+                && hint.contains("objects.Record")
+                && hint.contains("unresolved"),
+            "{hint}"
+        );
+        assert!(!hint.contains("objects.Item"));
+        review.read(
+            Path::new("logic/fields.go"),
+            &json!({"content":"type Result struct {\n data objects.Record\n}"}),
+        );
+        assert!(review.hint(root, &written).is_empty());
+    }
+
+    #[test]
+    fn skips_default_arguments_unrelated_namespaces_and_ambiguous_declarations() {
+        let root = Path::new("/repo");
+        let written = BTreeSet::from(["main.py".into()]);
+        let mut review = Review::default();
+        review.read(
+            Path::new("api.py"),
+            &json!({"content":"def parse(text, flag=False):"}),
+        );
+        review.read(
+            Path::new("main.py"),
+            &json!({"content":"api.parse(text)\nother.parse(text)"}),
+        );
+        assert!(review.hint(root, &written).is_empty());
+        review.read(
+            Path::new("api.py"),
+            &json!({"content":"def parse(text, flag):"}),
+        );
+        let hint = review.hint(root, &written);
+        assert!(hint.contains("main.py:1") && !hint.contains("main.py:2"));
+        review.read(
+            Path::new("legacy/api.py"),
+            &json!({"content":"def parse(text):"}),
+        );
+        assert!(review.hint(root, &written).is_empty());
+    }
+
+    #[test]
+    fn checks_changed_qualified_calls_and_forgets_stale_signatures() {
+        let root = Path::new("/repo");
+        let mut review = Review::default();
+        let written = BTreeSet::from(["main.rs".into()]);
+        review.read(
+            Path::new("api.rs"),
+            &json!({"content":"pub fn parse(input: Text, flag: bool) {}"}),
+        );
+        review.wrote(
+            root,
+            &json!({"path":"main.rs","content":"let value = api::parse(input);"}),
+        );
+        assert!(review
+            .hint(root, &BTreeSet::from(["unrelated.rs".into()]))
+            .is_empty());
+        let hint = review.hint(root, &written);
+        assert!(
+            hint.contains("api.rs:1") && hint.contains("main.rs:1"),
+            "{hint}"
+        );
+        review.wrote(root, &json!({"files":[{"path":"/repo/main.rs","edits":[{"old_text":"parse(input)","new_text":"parse(input, true)"}]}]}));
+        assert!(review.hint(root, &written).is_empty());
+        review.wrote(
+            root,
+            &json!({"path":"main.rs","old_string":"input, true","new_string":"input"}),
+        );
+        assert!(!review.hint(root, &written).is_empty());
+        review.invalidate(root, "api.rs");
+        assert!(review.hint(root, &written).is_empty());
+    }
+
+    #[test]
+    fn partial_reads_reject_ambiguous_bindings_and_non_writes() {
+        let root = Path::new("/repo");
+        let written = BTreeSet::from(["engine/use.go".into()]);
+        let mut review = Review::default();
+        review.read(
+            Path::new("model/types.go"),
+            &json!({"content":"type Item interface { Read() int }", "start_line":12}),
+        );
+        review.read(
+            Path::new("engine/data.go"),
+            &json!({"content":"type State struct {\n item model.Item\n}"}),
+        );
+        review.read(
+            Path::new("engine/data.go"),
+            &json!({"content":"}","start_line":3,"end_line":3,"total_lines":3}),
+        );
+        review.read(
+            Path::new("engine/use.go"),
+            &json!({"content":"// obj.item.Kind = 1\nobj.item.Read()\nobj.item.Kind == 1"}),
+        );
+        assert!(review.hint(root, &written).is_empty());
+        review.wrote(root, &json!({"path":"engine/use.go","edits":[{"old_text":"missing context","new_text":"obj.item.Kind = 2"}]}));
+        assert!(review.hint(root, &written).contains("model/types.go:12"));
+        review.read(
+            Path::new("engine/source.y"),
+            &json!({"content":"item model.Item"}),
+        );
+        assert!(review.hint(root, &written).contains("model/types.go:12"));
+        review.read(
+            Path::new("engine/other.go"),
+            &json!({"content":"type Other struct {\n item model.Record\n}"}),
+        );
+        assert!(review.hint(root, &written).is_empty());
+        review.invalidate(root, "engine/other.go");
+        review.wrote(
+            root,
+            &json!({"files":[{"path":"model/types.go","delete":true}]}),
+        );
+        assert!(review.hint(root, &written).is_empty());
+    }
+}

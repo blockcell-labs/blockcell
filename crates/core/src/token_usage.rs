@@ -114,3 +114,43 @@ impl Record {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn caches_are_included_once() {
+        let open = Tokens::parse(
+            &json!({"prompt_tokens":100,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":40}}),
+            false,
+        );
+        assert_eq!((open.total, open.cache_read), (Some(120), Some(40)));
+        let anthropic = Tokens::parse(
+            &json!({"prompt_tokens":50,"completion_tokens":20,"cache_read_input_tokens":40,"cache_creation_input_tokens":10}),
+            true,
+        );
+        assert_eq!((anthropic.input, anthropic.total), (Some(100), Some(120)));
+    }
+
+    #[test]
+    fn missing_is_not_zero() {
+        assert_eq!(
+            Tokens::parse(&json!({"input_tokens":null}), false).total,
+            None
+        );
+        assert_eq!(
+            Tokens::parse(&json!({"total_tokens":0}), false).total,
+            Some(0)
+        );
+        assert_eq!(
+            Tokens::parse(
+                &json!({"input_tokens":"12","output_tokens":4,"total_tokens":18}),
+                false
+            )
+            .total,
+            Some(18)
+        );
+    }
+}

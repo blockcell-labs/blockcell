@@ -325,9 +325,12 @@ async fn each_review_owns_factory_instance_and_never_closes_main_manager() {
             vec![("user".into(), "add".into(), CONTENT.into())]
         );
     }
-    assert!(std::fs::read_to_string(fixture.paths.user_md())
-        .unwrap()
-        .contains(CONTENT));
+    assert!(!fixture.paths.user_md().exists());
+    assert!(
+        std::fs::read_to_string(fixture.paths.memory_dir().join("shadow/USER.md"))
+            .unwrap()
+            .contains(CONTENT)
+    );
     main.shutdown_all();
     assert_eq!(lifecycles[0].shutdowns.load(Ordering::SeqCst), 1);
 }
@@ -344,9 +347,11 @@ async fn none_selection_reaches_real_tool_context_without_local_manager_fallback
         *fixture.trace.calls.lock().unwrap(),
         vec![("memory_manage".into(), "cli:batch35-review".into(), false)]
     );
-    assert!(std::fs::read_to_string(fixture.paths.user_md())
-        .unwrap()
-        .contains(CONTENT));
+    assert!(
+        std::fs::read_to_string(fixture.paths.memory_dir().join("shadow/USER.md"))
+            .unwrap()
+            .contains(CONTENT)
+    );
 }
 
 #[tokio::test]
@@ -391,9 +396,11 @@ async fn spawned_reviewer_passes_real_registry_operation_through_host_executor()
         ledger.latest_review_run_status().unwrap().as_deref(),
         Some("completed")
     );
-    assert!(std::fs::read_to_string(fixture.paths.user_md())
-        .unwrap()
-        .contains(CONTENT));
+    assert!(
+        std::fs::read_to_string(fixture.paths.memory_dir().join("shadow/USER.md"))
+            .unwrap()
+            .contains(CONTENT)
+    );
     assert_closed(&fixture.trace.lifecycles.lock().unwrap()[0]);
 }
 
@@ -564,9 +571,11 @@ async fn runtime_learning_schedule_inherits_services_and_keeps_main_manager_aliv
         vec![("memory_manage".into(), "cli:batch35-review".into(), true)]
     );
     assert_eq!(fixture.trace.results.lock().unwrap()[0]["success"], true);
-    assert!(std::fs::read_to_string(fixture.paths.user_md())
-        .unwrap()
-        .contains(CONTENT));
+    assert!(
+        std::fs::read_to_string(fixture.paths.memory_dir().join("shadow/USER.md"))
+            .unwrap()
+            .contains(CONTENT)
+    );
     let lifecycles = fixture.trace.lifecycles.lock().unwrap();
     assert_eq!(lifecycles.len(), 2);
     assert_eq!(lifecycles[0].shutdowns.load(Ordering::SeqCst), 0);

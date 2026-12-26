@@ -843,6 +843,325 @@ mod tests {
     }
 
     #[test]
+    fn checkpoints_append_and_recover_latest_metadata_without_sidecars() {
+        use blockcell_runtime_api::session::SessionStoreOps;
+        let (store, _dir) = test_store();
+        let key = "ws:checkpoints";
+        let path = store.paths.session_file(key);
+        let mut rows = vec![ChatMessage::user("hello")];
+        store.save_with_metadata(key, &rows, &json!({})).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let generation = store.history_page(key, None, 1, false).unwrap().generation;
+        rows.push(ChatMessage::assistant("done"));
+        rows.push(ChatMessage::user("next"));
+        let pending = json!({"pending_reply":{"turn_id":"t","after_id":rows[2].id}});
+        store.save_with_metadata(key, &rows, &pending).unwrap();
+        let checkpoint = std::fs::read(&path).unwrap();
+        assert!(checkpoint.starts_with(&original));
+        store.update_reply_draft(key, "t", "partial").unwrap();
+        let page = store.history_page(key, None, 1, true).unwrap();
+        assert_eq!(page.generation, generation);
+        assert_eq!(page.messages[1].content, "partial");
+        assert_eq!(page.offset, 2);
+        rows.push(ChatMessage::assistant("final"));
+        let complete = json!({"phase":"complete"});
+        store.save_with_metadata(key, &rows, &complete).unwrap();
+        assert!(std::fs::read(&path).unwrap().starts_with(&checkpoint));
+        let page = store.history_page(key, None, 1, true).unwrap();
+        assert_eq!(page.generation, generation);
+        assert_eq!(page.messages.len(), 2);
+        assert_eq!(page.messages[1].content, "final");
+        let updated = store.load_timestamps(key).unwrap();
+        std::fs::remove_file(path.with_extension("meta")).unwrap();
+        assert_eq!(store.load_timestamps(key).unwrap(), updated);
+        assert_eq!(SessionStore::message_count(&path).unwrap(), 4);
+        store.append(key, &ChatMessage::user("third")).unwrap();
+        for extension in ["meta", "turns.idx", "outline"] {
+            std::fs::remove_file(path.with_extension(extension)).unwrap();
+        }
+        assert_eq!(store.load_metadata(key).unwrap(), complete);
+        assert_eq!(store.load_snapshot(key).unwrap().1, complete);
+        assert_eq!(SessionStore::message_count(&path).unwrap(), 5);
+        assert_eq!(store.load_metadata(key).unwrap(), complete);
+        assert_eq!(
+            store
+                .history_page(key, None, 3, false)
+                .unwrap()
+                .messages
+                .len(),
+            5
+        );
+        let before = std::fs::read(&path).unwrap();
+        let mut recovered = store.load(key).unwrap();
+        recovered.push(ChatMessage::assistant("third reply"));
+        store
+            .save_with_metadata(key, &recovered, &complete)
+            .unwrap();
+        assert!(std::fs::read(path).unwrap().starts_with(&before));
+    }
+
+    #[test]
+    fn turn_snapshot_reuses_only_an_unchanged_prefix() {
+        use blockcell_runtime_api::session::SessionStoreOps;
+        let (store, _dir) = test_store();
+        let key = "ws:prefix";
+        store.save(key, &[ChatMessage::user("original")]).unwrap();
+        let (mut history, meta) = store.load_turn(key).unwrap();
+        assert_eq!(history.snapshot_len(), 1);
+        history.push(ChatMessage::assistant("first"));
+        store.save_turn(key, &history, &meta).unwrap();
+        let mut edited = history.pop().unwrap();
+        assert_eq!(history.snapshot_len(), 1);
+        edited.content = json!("changed");
+        history.push(edited);
+        store.save_turn(key, &history, &meta).unwrap();
+        assert_eq!(store.load(key).unwrap().last().unwrap().content, "changed");
+        history[0].content = json!("same id edit");
+        assert_eq!(history.snapshot_len(), 0);
+        store.save_turn(key, &history, &meta).unwrap();
+        assert_eq!(store.load(key).unwrap()[0].content, "same id edit");
+        let (mut history, meta) = store.load_turn(key).unwrap();
+        store
+            .append(key, &ChatMessage::assistant("background"))
+            .unwrap();
+        history.push(ChatMessage::assistant("final"));
+        store.save_turn(key, &history, &meta).unwrap();
+        let saved = store.load(key).unwrap();
+        assert_eq!(saved.len(), 4);
+        assert_eq!(saved[2].content, "final");
+        assert_eq!(saved[3].content, "background");
+        history.truncate(1);
+        assert_eq!(history.snapshot_len(), 0);
+    }
+
+    #[test]
+    #[ignore]
+    fn incremental_save_benchmark() {
+        use blockcell_runtime_api::session::SessionStoreOps;
+        let (store, _dir) = test_store();
+        let key = "ws:write-bench";
+        let path = store.paths.session_file(key);
+        let payload = "x".repeat(16 * 1024);
+        let mut rows = Vec::new();
+        for number in 0..4096 {
+            rows.push(ChatMessage::user(&format!("question {number}")));
+            rows.push(ChatMessage::assistant(&payload));
+        }
+        store.save(key, &rows).unwrap();
+        rows.push(ChatMessage::user("next"));
+        let begin = std::time::Instant::now();
+        store.save(key, &rows).unwrap();
+        let full = begin.elapsed();
+        let size = path.metadata().unwrap().len();
+        drop(rows);
+        let (mut rows, _) = store.load_turn(key).unwrap();
+        assert_eq!(rows.snapshot_len(), rows.len());
+        let initial = store.history_page(key, None, 1, false).unwrap();
+        let mut timings = Vec::new();
+        for step in 0..10 {
+            rows.push(ChatMessage::assistant("answer"));
+            let begin = std::time::Instant::now();
+            store.save_turn(key, &rows, &json!({"step":step})).unwrap();
+            timings.push(begin.elapsed());
+        }
+        timings.sort();
+        let page = store.history_page(key, None, 1, false).unwrap();
+        assert_eq!(initial.generation, page.generation);
+        assert_eq!(page.messages.len(), 11);
+        let delta = path.metadata().unwrap().len() - size;
+        assert!(delta < 16 * 1024);
+        println!(
+            "bytes={size} full={full:?} incremental_median={:?} ten_saves_added={delta}",
+            timings[5]
+        );
+    }
+
+    #[test]
+    fn same_id_edits_replace_history_and_metadata_only_saves_keep_the_prefix() {
+        let (store, _dir) = test_store();
+        let key = "ws:changed";
+        let path = store.paths.session_file(key);
+        let mut rows = vec![ChatMessage::user("before"), ChatMessage::assistant("ok")];
+        store.save(key, &rows).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        store
+            .save_with_metadata(key, &rows, &json!({"phase":1}))
+            .unwrap();
+        assert!(std::fs::read(&path).unwrap().starts_with(&original));
+        rows[0].content = json!("after");
+        store
+            .save_with_metadata(key, &rows, &json!({"phase":2}))
+            .unwrap();
+        assert_eq!(store.load(key).unwrap()[0].content, "after");
+        assert_eq!(store.load_metadata(key).unwrap()["phase"], 2);
+    }
+
+    #[test]
+    fn count_legacy_messages_without_header_and_reuse_cache() {
+        let (store, _dir) = test_store();
+        let path = store.paths.session_file("ws:legacy-count");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let row = serde_json::to_string(&ChatMessage::user("hello")).unwrap();
+        std::fs::write(&path, format!("{row}\nnot-json\n\n{row}")).unwrap();
+        assert_eq!(SessionStore::message_count(&path).unwrap(), 2);
+        assert_eq!(SessionStore::cached_count(&path), Some(2));
+        std::fs::write(&path, row).unwrap();
+        assert_eq!(SessionStore::message_count(&path).unwrap(), 1);
+    }
+
+    #[test]
+    fn reply_drafts_preserve_concurrent_appends_and_ignore_stale_turns() {
+        use blockcell_runtime_api::session::SessionStoreOps;
+        let (store, _dir) = test_store();
+        let key = "ws:draft";
+        let user = ChatMessage::user("hello");
+        let meta = json!({"pending_reply":{"turn_id":"new","after_id":user.id}});
+        store.save_with_metadata(key, &[user], &meta).unwrap();
+        store
+            .append(key, &ChatMessage::assistant("background"))
+            .unwrap();
+        store.update_reply_draft(key, "new", "draft").unwrap();
+        store.update_reply_draft(key, "old", "stale").unwrap();
+        let mut history = store.load(key).unwrap();
+        let mut metadata = store.load_metadata(key).unwrap();
+        for _ in 0..2 {
+            blockcell_runtime_api::session::materialize_pending_reply(&mut history, &mut metadata);
+        }
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[1].content, "draft");
+        assert_eq!(history[2].content, "background");
+        let draft = store.paths.session_file(key).with_extension("draft");
+        std::fs::write(&draft, b"{").unwrap();
+        assert_eq!(store.load_snapshot(key).unwrap().1, meta);
+        assert_eq!(std::fs::read(draft).unwrap(), b"{");
+        store.clear(key).unwrap();
+        store.update_reply_draft(key, "new", "late").unwrap();
+        assert!(store.load(key).unwrap().is_empty());
+    }
+
+    #[test]
+    #[ignore]
+    fn indexed_history_benchmark() {
+        let (store, _dir) = test_store();
+        let key = "ws:bench";
+        let path = store.paths.session_file(key);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mib = std::env::var("JSONL_MIB")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(100);
+        let mut writer = BufWriter::new(File::create(&path).unwrap());
+        writeln!(
+            writer,
+            "{}",
+            json!({"_type":"metadata","created_at":"then","updated_at":"now","metadata":{}})
+        )
+        .unwrap();
+        let payload = "x".repeat(16 * 1024);
+        for index in 0..mib * 64 {
+            writeln!(
+                writer,
+                "{{\"role\":\"user\",\"id\":\"q{index}\",\"content\":\"question {index}\"}}"
+            )
+            .unwrap();
+            writeln!(
+                writer,
+                "{{\"role\":\"assistant\",\"id\":\"a{index}\",\"content\":\"{payload}\"}}"
+            )
+            .unwrap();
+        }
+        drop(writer);
+        let begin = std::time::Instant::now();
+        if mib >= 4 {
+            assert_eq!(
+                store
+                    .history_preview(key, 30)
+                    .unwrap()
+                    .unwrap()
+                    .messages
+                    .len(),
+                60
+            );
+        }
+        let preview = begin.elapsed();
+        let begin = std::time::Instant::now();
+        let page = store.history_page(key, None, 30, false).unwrap();
+        assert_eq!(page.total as usize, mib * 64);
+        let build = begin.elapsed();
+        let mut durations = Vec::new();
+        for index in 0..100 {
+            let end = 30 + (index * 7919) % (mib * 64 - 29);
+            let start = std::time::Instant::now();
+            let page = store.history_page(key, Some(end), 30, false).unwrap();
+            durations.push(start.elapsed());
+            assert_eq!(page.messages.len(), 60);
+            assert_eq!(page.messages[0].content, format!("question {}", end - 30));
+        }
+        durations.sort();
+        println!(
+            "bytes={} preview={preview:?} cold={build:?} warm_p95={:?}",
+            path.metadata().unwrap().len(),
+            durations[94]
+        );
+    }
+
+    #[test]
+    fn indexed_history_tracks_append_draft_and_rewrite() {
+        use blockcell_runtime_api::session::SessionStoreOps;
+        let (store, _dir) = test_store();
+        let key = "ws:paging";
+        let path = store.paths.session_file(key);
+        let first = ChatMessage::user("第一轮");
+        let metadata = json!({"pending_reply":{"turn_id":"active","after_id":first.id}});
+        store.save_with_metadata(key, &[first], &metadata).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        store.update_reply_draft(key, "active", "typing").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        let original = store.history_page(key, None, 1, true).unwrap();
+        assert_eq!(original.messages[1].content, "typing");
+        store.append(key, &ChatMessage::user("第二轮")).unwrap();
+        assert!(std::fs::read(&path).unwrap().starts_with(&bytes));
+        let latest = store.history_page(key, None, 1, true).unwrap();
+        assert_eq!(latest.generation, original.generation);
+        assert_eq!(latest.offset, 2);
+        assert_eq!(latest.index[0]["question"], "第一轮");
+        assert_eq!(latest.messages[0].content, "第二轮");
+        assert_eq!(SessionStore::cached_count(&path), Some(2));
+        assert_eq!(
+            store.history_outline(key, Some(1), 1).unwrap().index,
+            latest.index
+        );
+        std::fs::write(path.with_extension("outline"), "bad").unwrap();
+        assert_eq!(
+            store.history_outline(key, Some(1), 1).unwrap().index,
+            latest.index
+        );
+        assert_eq!(
+            store
+                .history_page(key, Some(1), 1, false)
+                .unwrap()
+                .messages
+                .len(),
+            2
+        );
+        std::fs::write(path.with_extension("turns.idx"), "bad").unwrap();
+        assert_eq!(store.history_page(key, None, 1, true).unwrap().offset, 2);
+        store
+            .save_with_metadata(key, &[ChatMessage::user("new")], &json!({}))
+            .unwrap();
+        assert_eq!(
+            store
+                .history_page(key, None, 2, true)
+                .unwrap()
+                .messages
+                .len(),
+            1
+        );
+        store.clear(key).unwrap();
+        assert!(!path.with_extension("outline").exists());
+    }
+
+    #[test]
     fn failed_append_preserves_invalid_history() {
         let (store, _dir) = test_store();
         store.save("key", &[]).unwrap();
@@ -866,7 +1185,11 @@ mod tests {
         let header: Value = serde_json::from_str(raw.lines().next().unwrap()).unwrap();
         assert_eq!(header["extra"], 42);
         assert_eq!(header["created_at"], "start");
-        assert_ne!(header["updated_at"], "old");
+        assert_eq!(header["updated_at"], "old");
+        assert_ne!(
+            store.load_timestamps("key").unwrap().1.as_deref(),
+            Some("old")
+        );
     }
 
     #[test]

@@ -935,6 +935,92 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn read_file_accepts_redundant_single_target_and_keeps_range() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("build.sh"), "first\nsecond\nthird").unwrap();
+        let tool = ReadFileTool::default();
+        let params = json!({"path":"build.sh", "paths":["build.sh"], "offset":2, "limit":1});
+        tool.validate(&params).unwrap();
+        let result = tool
+            .execute(tool_context(dir.path()), params)
+            .await
+            .unwrap();
+        assert_eq!(result["content"], "second");
+        assert!(result.get("files").is_none());
+    }
+
+    #[tokio::test]
+    async fn read_file_rejects_missing_or_ambiguous_targets_before_io() {
+        let dir = tempdir().unwrap();
+        let tool = ReadFileTool::default();
+        let error = tool.validate(&json!({})).unwrap_err().to_string();
+        assert!(error.contains(r#"{"path":"src/main.rs"}"#));
+        for params in [
+            json!({}),
+            json!({"path":"  "}),
+            json!({"paths":[""]}),
+            json!({"path":"a", "paths":["a","b"]}),
+            json!({"path":"a", "paths":"a"}),
+        ] {
+            assert!(tool.validate(&params).is_err());
+            assert!(matches!(
+                tool.execute(tool_context(dir.path()), params).await,
+                Err(Error::Validation(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn conditional_read_returns_changed_text_and_outline_is_not_content() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("lib.rs");
+        std::fs::write(&path, "fn start() {}").unwrap();
+        let tool = ReadFileTool::default();
+        let read = |args| tool.execute(tool_context(dir.path()), args);
+        let first = read(json!({"path":"lib.rs"})).await.unwrap();
+        let args = json!({"path":"lib.rs","if_sha256":first["sha256"]});
+        let unchanged = read(args.clone()).await.unwrap();
+        assert_eq!(unchanged["unchanged"], true);
+        assert!(unchanged.get("content").is_none());
+        std::fs::write(&path, "fn changed() {}").unwrap();
+        assert_eq!(read(args).await.unwrap()["content"], "fn changed() {}");
+        let outline = read(json!({"path":"lib.rs","view":"outline"}))
+            .await
+            .unwrap();
+        assert_eq!(outline["symbols"][0]["name"], "changed");
+        assert!(outline.get("content").is_none());
+    }
+
+    #[tokio::test]
+    async fn incremental_batch_matches_by_path_and_keeps_changed_content() {
+        let dir = tempdir().unwrap();
+        let tool = ReadFileTool::default();
+        let read = |args| tool.execute(tool_context(dir.path()), args);
+        std::fs::write(dir.path().join("a"), "first").unwrap();
+        std::fs::write(dir.path().join("b"), "second").unwrap();
+        std::fs::write(dir.path().join("c"), "last").unwrap();
+        let initial = read(json!({"paths":["a","b"]})).await.unwrap();
+        let hashes = json!({"a":initial["files"][0]["sha256"],"b":initial["files"][1]["sha256"]});
+        std::fs::write(dir.path().join("b"), "edited").unwrap();
+        let result = read(json!({"paths":["b","a","c"],"if_sha256":hashes}))
+            .await
+            .unwrap();
+        assert_eq!(result["files"][0]["content"], "edited");
+        assert_eq!(result["files"][1]["unchanged"], true);
+        assert!(result["files"][1].get("content").is_none());
+        assert_eq!(result["files"][2]["content"], "last");
+        for invalid in [
+            json!({"paths":["a"],"if_sha256":hashes}),
+            json!({"paths":["a"],"if_sha256":{"a":"invalid"}}),
+            json!({"paths":["a","b"],"if_sha256":hashes,"offset":1}),
+            json!({"paths":["a","b"],"if_sha256":hashes,"view":"outline"}),
+            json!({"path":"a","if_sha256":hashes}),
+        ] {
+            assert!(tool.validate(&invalid).is_err());
+        }
+    }
+
+    #[tokio::test]
     async fn read_file_batches_multiple_paths() {
         let dir = tempdir().unwrap();
         std::fs::write(dir.path().join("one.txt"), "first").unwrap();
@@ -951,6 +1037,32 @@ mod tests {
         assert_eq!(result["files"].as_array().unwrap().len(), 2);
         assert_eq!(result["files"][0]["content"], "first");
         assert_eq!(result["files"][1]["content"], "second");
+    }
+
+    #[tokio::test]
+    async fn review_tracks_write_edit_and_patch_after_install() {
+        use blockcell_tool_api::write_observer;
+        let temp = tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let receipts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let output = receipts.clone();
+        let tracker: write_observer::Tracker = Arc::new(move |files| {
+            let output = output.clone();
+            let path = files[0].0.to_owned();
+            let next = files[0].1.unwrap().to_owned();
+            let old = std::fs::read_to_string(&path).unwrap_or_default();
+            Ok(Box::new(move || {
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), next);
+                output.lock().unwrap().push(old);
+                Ok(())
+            }))
+        });
+        write_observer::tracked(tracker, async {
+            write_file_result(&LocalFilesystem, &root, "a", "one").await.unwrap();
+            EditFileTool::default().execute(tool_context(&root), json!({"path":"a","old_text":"one","new_text":"two"})).await.unwrap();
+            crate::patch::ApplyPatch.execute(tool_context(&root), json!({"files":[{"path":"a","edits":[{"old_text":"two","new_text":"three"}]}]})).await.unwrap();
+        }).await;
+        assert_eq!(*receipts.lock().unwrap(), ["", "one", "two"]);
     }
 
     #[tokio::test]
@@ -1286,6 +1398,97 @@ mod tests {
         let tool = EditFileTool::default();
         let schema = tool.schema();
         assert_eq!(schema.name, "edit_file");
+    }
+
+    #[test]
+    fn malformed_replacement_explains_how_to_repair_without_guessing() {
+        let args = json!({"path":"a", "edits":[
+            {"old_text":"first","new_text":"ok"},
+            {"old_text":"second","replacement code":"unused"}
+        ]});
+        let message = EditFileTool::default().validate(&args).unwrap_err().to_string();
+        assert!(message.contains("edit 2"));
+        assert!(message.contains("new_text") && message.contains("JSON key"));
+        assert!(message.contains("No changes") && !message.contains("replacement code"));
+    }
+
+    #[tokio::test]
+    async fn repeated_edit_reports_locations_and_preserves_atomicity() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("a");
+        let original = "first\n左:old\n右:old\n";
+        std::fs::write(&path, original).unwrap();
+        let mut args = json!({"files":[{"path":"a","edits":[
+            {"old_text":"first","new_text":"changed"},
+            {"old_text":"old","new_text":"new"}
+        ]}]});
+        let tool = crate::patch::ApplyPatch;
+        let message = tool.execute(tool_context(dir.path()), args.clone()).await.unwrap_err().to_string();
+        assert!(message.contains("edit 2") && message.contains("2:3, 3:3"));
+        assert!(message.contains("replace_all") && message.contains("No changes"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        args["files"][0]["edits"][1]["replace_all"] = json!(true);
+        tool.execute(tool_context(dir.path()), args).await.unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "changed\n左:new\n右:new\n");
+    }
+
+    #[tokio::test]
+    async fn replace_all_is_explicit_and_scoped_to_one_edit() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("a");
+        std::fs::write(&path, "abc abc").unwrap();
+        let tool = EditFileTool::default();
+        let mut args = json!({"path":"a","old_string":"abc","new_string":"","replace_all":true});
+        tool.execute(tool_context(dir.path()), args.clone()).await.unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), " ");
+        args["replace_all"] = json!("true");
+        assert!(tool.validate(&args).is_err());
+        assert!(tool.validate(&json!({"path":"a","replace_all":true,"edits":[{"old_text":"a","new_text":"b"}]})).is_err());
+    }
+
+    #[test]
+    fn edit_forms_are_exclusive_and_complete() {
+        let tool = EditFileTool::default();
+        assert!(tool
+            .validate(&json!({"path":" ","old_text":"a","new_text":"b"}))
+            .is_err());
+        assert!(tool.validate(&json!({"path":"a","old_text":"a","new_text":"b","edits":[{"old_text":"b","new_text":"c"}]})).is_err());
+        assert_eq!(
+            tool.schema().parameters["properties"]["edits"]["items"]["required"],
+            json!(["old_text", "new_text"])
+        );
+    }
+
+    #[tokio::test]
+    async fn patch_preflights_every_path_and_preserves_originals() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("a"), "first").unwrap();
+        std::fs::write(root.join("b"), "second").unwrap();
+        let tool = crate::patch::ApplyPatch;
+        for bad in [
+            json!({"path":"b","edits":[{"old_text":"missing","new_text":"x"}]}),
+            json!({"path":"../escape","content":"bad"}),
+            json!({"path":"a","delete":true}),
+            json!({"path":"b","move_to":"a"}),
+        ] {
+            let args = json!({"files":[{"path":"a","edits":[{"old_text":"first","new_text":"changed"}]},bad]});
+            assert!(tool.execute(tool_context(root), args).await.is_err());
+            assert_eq!(std::fs::read_to_string(root.join("a")).unwrap(), "first");
+        }
+        tool.execute(tool_context(root),json!({"files":[{"path":"a","move_to":"c"},{"path":"b","delete":true},{"path":"d","content":"created"}]})).await.unwrap();
+        assert!(!root.join("a").exists() && !root.join("b").exists());
+        assert_eq!(std::fs::read_to_string(root.join("c")).unwrap(), "first");
+        assert_eq!(std::fs::read_to_string(root.join("d")).unwrap(), "created");
+    }
+
+    #[tokio::test]
+    async fn batch_failure_leaves_first_file_unchanged() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("a"), "old").unwrap();
+        std::fs::create_dir(dir.path().join("b")).unwrap();
+        assert!(WriteFileTool::default().execute(tool_context(dir.path()),json!({"files":[{"path":"a","content":"new"},{"path":"b","content":"bad"}]})).await.is_err());
+        assert_eq!(std::fs::read_to_string(dir.path().join("a")).unwrap(),"old");
     }
 
     #[test]

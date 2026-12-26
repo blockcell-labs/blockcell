@@ -11,6 +11,20 @@ pub(super) fn allows_memory_extraction(message: &InboundMessage) -> bool {
         != Some(true)
 }
 
+#[test]
+fn session_summary_requires_an_interactive_turn() {
+    let mut message = InboundMessage::cli("hello");
+    assert!(allows_memory_extraction(&message));
+    for channel in ["ghost", "cron", "heartbeat", "system"] {
+        message.channel = channel.into();
+        assert!(!allows_memory_extraction(&message));
+    }
+    message.channel = "ws".into();
+    assert!(allows_memory_extraction(&message));
+    message.metadata = serde_json::json!({"ghost": true});
+    assert!(!allows_memory_extraction(&message));
+}
+
 impl AgentRuntime {
     pub(crate) async fn audit_provider_attempt(
         &self,

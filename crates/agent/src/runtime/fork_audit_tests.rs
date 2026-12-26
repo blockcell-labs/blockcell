@@ -27,6 +27,7 @@ const MARKER: &str = "fork audit real file content";
 const COMPLETE: &str = "fork audit model completed";
 
 struct ScriptedProvider {
+    unavailable_once: std::sync::atomic::AtomicBool,
     tool: &'static str,
     arguments: Value,
     calls: Mutex<Vec<Vec<ChatMessage>>>,
@@ -42,6 +43,14 @@ impl Provider for ScriptedProvider {
         // Let two spawned calls overlap without keeping any mutex across await.
         tokio::task::yield_now().await;
         self.calls.lock().unwrap().push(messages.to_vec());
+        if self
+            .unavailable_once
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(blockcell_core::Error::Provider(
+                "HTTP_STATUS=503 overloaded (retry_after=0)".into(),
+            ));
+        }
         let finished = messages.iter().any(|message| {
             message.role == "tool" && message.tool_call_id.as_deref() == Some(CALL_ID)
         });
@@ -97,6 +106,7 @@ impl Fixture {
             std::fs::write(&target, MARKER).unwrap();
         }
         let model = Arc::new(ScriptedProvider {
+            unavailable_once: false.into(),
             tool: if deny_write {
                 "write_file"
             } else {
@@ -253,6 +263,25 @@ fn assert_identity(record: &AuditRecord, key: &str) {
     );
     let event = serde_json::to_value(&record.event).unwrap();
     assert_eq!(event["session_key"], key);
+}
+
+#[tokio::test]
+async fn recovery_typed_retry_keeps_one_tool_execution() {
+    let fixture = Fixture::new(false, 200);
+    fixture
+        .model
+        .unavailable_once
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (provider, _) = fixture.provider("retry-503");
+    let handle = provider.spawn(request(true)).await.unwrap();
+    let result = timeout(Duration::from_secs(10), handle.result())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(result.contains(COMPLETE));
+    let calls = fixture.model.calls.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[2].iter().filter(|row| row.role == "tool").count(), 1);
 }
 
 async fn successful_call(typed: bool, denied: bool) {

@@ -1076,3 +1076,825 @@ pub(super) fn clear(metadata: &mut Value) {
         object.remove(KEY);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn external_tests_require_an_explicit_handoff_not_just_missing_shell() {
+        for request in [
+            "Use file tools only; the runner will execute tests separately.",
+            "Tests will be run externally by the harness.",
+            "完成修改。测试由外部评测器另行执行。",
+        ] {
+            assert!(external_verification(request), "{request}");
+        }
+        for request in [
+            "Shell execution is unavailable. Use file tools only.",
+            "CI will run tests separately. Also run the tests locally.",
+            "The runner will not run tests separately.",
+            "Explain whether the runner will execute tests separately.",
+            "> The runner will execute tests separately.",
+            "```text\nThe runner will execute tests separately.\n```",
+            "测试不由外部执行。",
+        ] {
+            assert!(!external_verification(request), "{request}");
+        }
+    }
+
+    #[test]
+    fn batch_preview_preserves_line_boundaries_and_budget() {
+        let root = Path::new("/repo");
+        let mut data = json!({"files":[
+            {"path":"/repo/a.rs", "start_line":2, "total_lines":4, "content":"中文\n\"quoted\"\n"},
+            {"path":"/repo/b.rs", "start_line":1, "total_lines":1, "content":"done"}
+        ]});
+        let preview = batch_read_preview(&data.to_string(), root, 350).unwrap();
+        assert!(preview.chars().count() <= 350);
+        let parsed: Value = serde_json::from_str(&preview).unwrap();
+        assert_eq!(parsed["files"][0]["path"], "a.rs");
+        assert_eq!(parsed["files"][0]["content"], "中文\n\"quoted\"\n");
+        assert_eq!(parsed["files"][0]["next_offset"], 4);
+        assert!(parsed["files"][1].get("next_offset").is_none());
+        assert!(batch_read_preview(&data.to_string(), root, 40).is_none());
+        data["project_rules"] = json!(["scope"]);
+        assert!(batch_read_preview(&data.to_string(), root, 350).is_none());
+    }
+
+    #[test]
+    fn personal_review_is_revision_bound_and_retry_count_is_finite() {
+        let root = Path::new("/repo");
+        let mut state = CodingState::default();
+        state.enabled = true;
+        state.written.insert("api.rs".into());
+        let plan = json!({"plan":[{"step":"return zero", "status":"completed"},
+            {"step":"reject empty input", "status":"completed", "review":{
+                "evidence":"zero is returned", "compatibility":"numbers unaffected", "counterexample":"null is not zero"
+            }}]});
+        state.observe_plan(&plan["plan"]);
+        let mut queue = WorkQueue::default();
+        queue.personal_plan(&state, &plan, 1);
+        assert!(!queue.missing_review(&state, 1));
+        assert!(queue.delivery_hint(&state, root, true, 1).is_none());
+        assert!(queue.missing_review(&state, 2));
+        for revision in 2..=4 {
+            assert!(queue.delivery_hint(&state, root, true, revision).is_some());
+            assert!(queue.delivery_hint(&state, root, true, revision).is_none());
+        }
+        assert!(queue.delivery_hint(&state, root, true, 5).is_none());
+        assert!(queue.missing_review(&state, 5));
+    }
+
+    #[test]
+    fn contracted_single_file_work_gets_one_independent_review() {
+        use super::super::{coding_context::CodingContext, coding_contract::CodingContract};
+        let mut state = CodingState::default();
+        state.enabled = true;
+        let context = CodingContext::new(
+            &[ChatMessage::system("coding")], &[], Default::default(), "/repo".into(),
+            String::new(), Value::Null,
+        );
+        let contract = CodingContract::prepare(&state, &json!({"coding_contract":{
+            "requirements":"parse zero", "acceptance":"retain zero on round trip"
+        }}), false).unwrap().unwrap();
+        context.freeze_contract(contract);
+        state.context = Some(std::sync::Arc::new(context));
+        state.inspected.insert("parser.rs".into());
+        state.written.insert("parser.rs".into());
+        let mut queue = WorkQueue::default();
+        let root = Path::new("/repo");
+        let hint = queue.delivery_hint(&state, root, true, 1).unwrap();
+        assert!(hint.contains("another correct implementation"));
+        assert!(queue.delivery_hint(&state, root, true, 1).is_none());
+    }
+
+    #[test]
+    fn identical_search_results_shorten_only_the_older_context() {
+        let body = json!({"matches":[{"line":"a".repeat(2300)}],"search_path":"src"}).to_string();
+        let mut latest = ChatMessage::tool_result("second", &body);
+        latest.name = Some("grep".into());
+        let mut context = vec![latest.clone()];
+        context[0].tool_call_id = Some("first".into());
+        assert!(collapse_read(&mut context, &latest));
+        assert_eq!(context[0].tool_call_id.as_deref(), Some("first"));
+        assert_eq!(latest.content, body);
+        assert!(!collapse_read(&mut context, &latest));
+    }
+
+    #[test]
+    fn incremental_context_retains_changed_files_and_rules() {
+        let shared =
+            json!({"path":"common.rs","sha256":"a".repeat(64),"content":"common".repeat(400)});
+        let batch = |id: &str, body: Value| {
+            let mut message = ChatMessage::tool_result(id, &body.to_string());
+            message.name = Some("read_file".into());
+            message
+        };
+        let old = json!({"files":[shared,{"path":"main.rs","content":"original"}]});
+        let latest = batch(
+            "new",
+            json!({"files":[{"path":"main.rs","content":"changed"},shared]}),
+        );
+        let history = [batch("first", old.clone()), latest.clone()];
+        let context = visible_file_reads(&history);
+        assert_eq!(context[0].content, history[0].content);
+        let compact: Value = serde_json::from_str(context[1].content.as_str().unwrap()).unwrap();
+        assert!(compact["files"][1].get("content").is_none());
+        assert_eq!(compact["files"][1]["path"], "common.rs");
+        assert_eq!(compact["files"][0]["content"], "changed");
+        assert_eq!(visible_file_reads(&history[1..])[0].content, latest.content);
+        let mut rules = old.clone();
+        rules["project_rules"] = json!(["retain"]);
+        assert_eq!(
+            visible_file_reads(&[batch("first", rules), latest.clone()])[1].content,
+            latest.content
+        );
+        let mut edited = old.clone();
+        edited["files"][0]["content"] = json!("different".repeat(400));
+        assert_eq!(
+            visible_file_reads(&[batch("first", edited), latest.clone()])[1].content,
+            latest.content
+        );
+    }
+
+    #[test]
+    fn efficiency_batch_reads_require_identical_successful_results() {
+        let batch = json!({"files":[{"path":"one.py","content":"first".repeat(130)},
+            {"path":"two.py","content":"second".repeat(80)}]});
+        let read = |id: &str, data: &Value| {
+            let mut message = ChatMessage::tool_result(id, &data.to_string());
+            message.name = Some("read_file".into());
+            message
+        };
+        let history = vec![read("old", &batch)];
+        let mut context = history.clone();
+        let latest = read("new", &batch);
+        assert!(collapse_read(&mut context, &latest));
+        assert_eq!(context[0].tool_call_id.as_deref(), Some("old"));
+        assert!(context[0].content.as_str().unwrap().len() < 256);
+        assert_eq!(history[0].content, latest.content);
+        for field in ["error", "project_rules", "truncated"] {
+            let mut changed = batch.clone();
+            changed["files"][1][field] = json!(true);
+            assert!(!collapse_read(
+                &mut [read("old", &changed)],
+                &read("new", &changed)
+            ));
+        }
+        let mut changed = batch.clone();
+        changed["files"][0]["content"] = json!("external edit".repeat(80));
+        assert!(!collapse_read(&mut history.clone(), &read("new", &changed)));
+    }
+
+    #[test]
+    fn duplicate_reads_only_shorten_identical_model_context() {
+        let body =
+            json!({"path":"src/main.rs","content":"长内容".repeat(1500),"sha256":"a".repeat(64)})
+                .to_string();
+        let read = |id: &str, text: &str| {
+            let mut message = ChatMessage::tool_result(id, text);
+            message.name = Some("read_file".into());
+            message
+        };
+        let history = vec![
+            read("first", &body),
+            read("changed", &body.replace("长内容", "新内容")),
+            read("other", &body.replace("main.rs", "lib.rs")),
+        ];
+        let mut request = history.clone();
+        request.push(read("last", &body));
+        request.push(read("again", &body));
+        let context = visible_file_reads(&request);
+        assert_eq!(context[0].content, body);
+        assert_eq!(context[3].content, body);
+        assert!(context[4].content.as_str().unwrap().len() < 512);
+        assert_eq!(context[4].tool_call_id.as_deref(), Some("again"));
+        assert_eq!(context[0].tool_call_id.as_deref(), Some("first"));
+        assert_eq!(context[1].content, history[1].content);
+        assert_eq!(context[2].content, history[2].content);
+        assert_eq!(history[0].content, body);
+        assert_eq!(request[4].content, body);
+        for field in ["project_rules", "error", "truncated", "unchanged"] {
+            let mut first: Value = serde_json::from_str(&body).unwrap();
+            first[field] = json!(true);
+            let messages = [read("rules", &first.to_string()), read("again", &body)];
+            assert_eq!(visible_file_reads(&messages)[1].content, body);
+        }
+        let mut compacted = request[3..].to_vec();
+        compacted[0].content = json!("[persisted result; use session_recall]");
+        assert_eq!(visible_file_reads(&compacted)[1].content, body);
+        compacted[0].content = json!(body);
+        compacted[0].role = "user".into();
+        assert_eq!(visible_file_reads(&compacted)[1].content, body);
+    }
+
+    #[test]
+    fn project_analysis_plan_progress_is_scoped_and_replaceable() {
+        let mut state = CodingState::default();
+        state.enabled = true;
+        state.observe_plan(&json!([{"step":"inspect","status":"completed"},{"step":"edit","status":"in_progress"},{"step":"report","status":"pending"}]));
+        let mut metadata = json!({});
+        let root = Path::new("/repo");
+        state.save(&mut metadata, root, "unverified");
+        assert_eq!(
+            metadata[KEY]["plan_progress"],
+            json!({"total":3,"completed":1})
+        );
+        assert!(resume(&metadata, Path::new("/different")).is_none());
+        let mut next = CodingState::default();
+        next.enabled = true;
+        next.prior = resume(&metadata, root).unwrap();
+        let reminder = next.plan_reminder().unwrap();
+        assert!(reminder.contains("edit") && reminder.contains("report"));
+        assert!(!reminder.contains("inspect"));
+        next.save(&mut metadata, root, "unverified");
+        assert_eq!(metadata[KEY]["plan_progress"]["completed"], 1);
+        next.observe_plan(&json!([]));
+        assert!(next.plan_reminder().is_none());
+        next.save(&mut metadata, root, "unverified");
+        assert_eq!(metadata[KEY]["plan_progress"]["total"], 0);
+        assert_eq!(metadata[KEY]["remaining_steps"], json!([]));
+    }
+
+    #[test]
+    fn work_queue_projects_old_reads_but_keeps_rules_and_fresh_reads() {
+        let mut state = CodingState::default();
+        state.enabled = true;
+        let root = Path::new("/repo");
+        state.observe_plan(&json!([{"step":"change API","status":"pending","target":"api.rs"}]));
+        let mut queue = WorkQueue::default();
+        let read = |id: &str, path: &str| {
+            let body = json!({"path":path,"content":"source".repeat(300)});
+            let mut message = ChatMessage::tool_result(id, &body.to_string());
+            message.name = Some("read_file".into());
+            message
+        };
+        let mut messages = vec![
+            read("1", "/repo/api.rs"),
+            read("2", "other.rs"),
+            read("3", "rules.rs"),
+        ];
+        messages[2].content = json!(
+            json!({"path":"rules.rs","project_rules":["rule"],"content":"a".repeat(2048)})
+                .to_string()
+        );
+        queue.resume(&state, root).unwrap();
+        queue.checkpoint(&messages);
+        messages.push(read("4", "other.rs"));
+        let mut view = std::borrow::Cow::Borrowed(messages.as_slice());
+        queue.focus_reads(&state, root, &mut view);
+        assert_ne!(view[1].content, messages[1].content);
+        for index in [0, 2, 3] {
+            assert_eq!(view[index].content, messages[index].content);
+        }
+        state.written.insert("/repo/api.rs".into());
+        let mut view = std::borrow::Cow::Borrowed(messages.as_slice());
+        queue.focus_reads(&state, root, &mut view);
+        assert!(matches!(view, std::borrow::Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn stage_handoff_keeps_cross_file_contracts_and_finishes_with_one_lead_review() {
+        let root = Path::new("/repo");
+        let mut state = CodingState::default();
+        state.enabled = true;
+        state.inspected.insert("consumer.rs".into());
+        state.observe_plan(&json!([
+            {"step":"define","target":"api.rs","status":"pending"},
+            {"step":"consume","target":"consumer.rs","status":"pending"}
+        ]));
+        let mut queue = WorkQueue::default();
+        let stage = queue.delivery_hint(&state, root, true, 0).unwrap();
+        assert!(stage.contains("Implementation stage") && stage.contains("api.rs"));
+        let mut read = ChatMessage::tool_result("first", &json!({"path":"consumer.rs", "content":"data".repeat(500)}).to_string());
+        read.name = Some("read_file".into());
+        let messages = [read];
+        queue.checkpoint(&messages);
+        let mut view = std::borrow::Cow::Borrowed(messages.as_slice());
+        queue.focus_reads(&state, root, &mut view);
+        assert_eq!(view[0].content, messages[0].content);
+        assert!(queue.delivery_hint(&state, root, true, 0).is_none());
+        state.written.insert("api.rs".into());
+        assert!(queue.delivery_hint(&state, root, true, 1).unwrap().contains("consumer.rs"));
+        state.written.insert("consumer.rs".into());
+        state.observe_plan(&json!([{"step":"integrate","status":"completed"}]));
+        let review = queue.delivery_hint(&state, root, true, 2).unwrap();
+        assert!(review.contains("Final acceptance") && review.contains("consumer.rs") && review.contains("api.rs"));
+        assert_eq!(queue.prompted_revision, Some(2));
+        assert_eq!(queue.accepted_revision, None);
+        assert!(!queue.focusing());
+        assert!(queue.delivery_hint(&state, root, true, 2).is_none());
+        assert!(queue.delivery_hint(&state, root, true, 3).is_some());
+    }
+
+    #[test]
+    fn partial_handoff_with_open_file_targets_still_gets_one_final_acceptance() {
+        let root = Path::new("/repo");
+        let mut state = CodingState::default();
+        state.enabled = true;
+        state.inspected.insert("middleware.rs".into());
+        state.observe_plan(&json!([
+            {"step":"wire routing","target":"routing.rs","status":"pending"},
+            {"step":"expose configuration","target":"app.rs","status":"pending"},
+            {"step":"review behavior","status":"pending"}
+        ]));
+        let mut queue = WorkQueue::default();
+        for (index, target) in ["routing.rs", "app.rs"].iter().enumerate() {
+            let stage = queue.delivery_hint(&state, root, true, index).unwrap();
+            assert!(stage.contains("Implementation stage") && stage.contains(target));
+            state.written.insert((*target).into());
+        }
+        let partial = queue.delivery_hint(&state, root, true, 2).unwrap();
+        assert!(partial.contains("inspected_only") && partial.contains("middleware.rs"));
+        state.written.insert("middleware.rs".into());
+        let review = queue.delivery_hint(&state, root, true, 3).unwrap();
+        assert!(review.contains("Final acceptance") && review.contains("routing.rs"));
+        assert_eq!(queue.prompted_revision, Some(3));
+        assert!(queue.delivery_hint(&state, root, true, 3).is_none());
+    }
+
+    #[test]
+    fn final_review_links_interface_declarations_and_field_writes() {
+        let root = Path::new("/repo");
+        let mut state = CodingState::default();
+        state.enabled = true;
+        state.inspected.insert("syntax/node.go".into());
+        state.written.extend(["syntax/node.go".into(), "engine/action.go".into()]);
+        state.accept_reads(&json!({"files":[
+            {"path":"syntax/node.go", "content":"package syntax\ntype Node interface { Position() int }"},
+            {"path":"engine/data.go", "content":"package engine\ntype Value struct {\n item syntax.Node\n}"},
+            {"path":"engine/action.go", "content":"package engine\nfunc update(v Value) {\n v.item.Kind = 1\n}"}
+        ]}), root);
+        let hint = WorkQueue::default().delivery_hint(&state, root, true, 2).unwrap();
+        assert!(hint.contains("syntax.Node") && hint.contains("v.item.Kind") && hint.contains("engine/data.go"), "{hint}");
+    }
+
+    #[test]
+    fn completed_plan_cannot_skip_acceptance_or_trigger_it_for_read_only_work() {
+        let mut state = CodingState::default();
+        state.enabled = true;
+        state.inspected.insert("first.rs".into());
+        state.observe_plan(&json!([{"step":"done","status":"completed"}]));
+        let root = Path::new("/repo");
+        let mut queue = WorkQueue::default();
+        assert!(queue.delivery_hint(&state, root, true, 0).is_none());
+        state.written.insert("first.rs".into());
+        assert!(queue.delivery_hint(&state, root, true, 1).is_none());
+        state.written.insert("second.rs".into());
+        state.review = true;
+        assert!(queue.delivery_hint(&state, root, true, 2).is_none());
+        state.review = false;
+        assert!(queue.delivery_hint(&state, root, false, 2).is_none());
+        assert!(queue.delivery_hint(&state, root, true, 2).unwrap().contains("Final acceptance"));
+        assert!(queue.delivery_hint(&state, root, true, 2).is_none());
+    }
+
+    #[test]
+    fn work_queue_requires_receipts_and_stops_without_progress() {
+        let mut state = CodingState::default();
+        state.enabled = true;
+        let root = Path::new("/repo");
+        let steps = json!([
+            {"status":"in_progress","step":"inspect","target":""},
+            {"status":"pending","step":"core","target":"src/core.rs"},
+            {"status":"pending","step":"api","target":"src/api.rs"},
+            {"status":"pending","step":"outside","target":"../other"}
+        ]);
+        state.prior = json!({"remaining_steps":steps});
+        let mut queue = WorkQueue::default();
+        assert!(queue.resume(&state, root).is_none());
+        state.observe_plan(&steps);
+        assert_eq!(queue.resume(&state, root).unwrap()["target"], "src/core.rs");
+        state.written.insert("unrelated.rs".into());
+        assert!(queue.resume(&state, root).is_none());
+        state.written.insert("/repo/src/core.rs".into());
+        assert_eq!(queue.resume(&state, root).unwrap()["target"], "src/api.rs");
+        state.written.insert("./src/api.rs".into());
+        assert!(queue.resume(&state, root).is_none());
+    }
+
+    #[test]
+    fn unplanned_inspection_has_one_headless_delivery_check() {
+        let mut state = CodingState::default();
+        let mut queue = WorkQueue::default();
+        state.enabled = true;
+        state.inspected.insert("one.rs".into());
+        assert!(queue.no_write_review(&state, true).is_none());
+        state.inspected.insert("two.rs".into());
+        state.review = true;
+        assert!(queue.no_write_review(&state, true).is_none());
+        state.review = false;
+        assert!(queue.no_write_review(&state, false).is_none());
+        assert!(queue.no_write_review(&state, true).is_some());
+        assert!(queue.no_write_review(&state, true).is_none());
+        state.written.insert("one.rs".into());
+        assert!(WorkQueue::default().no_write_review(&state, true).is_none());
+        state.written.clear();
+        state.observe_plan(&json!([{"step":"done","status":"completed"}]));
+        assert!(WorkQueue::default().no_write_review(&state, true).is_none());
+    }
+
+    #[test]
+    fn plan_only_handoff_requires_a_real_frontier_change_and_is_bounded() {
+        let mut state = CodingState::default();
+        state.enabled = true;
+        state.inspected.insert("core.rs".into());
+        let mut queue = WorkQueue::default();
+        let mut steps = json!([{"step":"inspect","status":"in_progress"},
+            {"step":"implement","status":"pending"}, {"step":"integrate","status":"pending"},
+            {"step":"review","status":"pending"}]);
+        state.observe_plan(&steps);
+        assert!(queue.no_write_review(&state, true).is_some());
+        assert!(queue.no_write_review(&state, true).is_none());
+        steps[0]["status"] = json!("completed");
+        state.observe_plan(&steps);
+        assert!(queue.no_write_review(&state, false).is_none());
+        assert!(queue.no_write_review(&state, true).is_some());
+        let mut read = ChatMessage::tool_result("core", &json!({
+            "path":"core.rs", "content":"source".repeat(300)
+        }).to_string());
+        read.name = Some("read_file".into());
+        let messages = [read];
+        queue.checkpoint(&messages);
+        let mut view = std::borrow::Cow::Borrowed(messages.as_slice());
+        queue.focus_reads(&state, Path::new("/repo"), &mut view);
+        assert!(matches!(view, std::borrow::Cow::Borrowed(_)));
+        assert!(!queue.focusing());
+        steps[1]["status"] = json!("completed");
+        state.observe_plan(&steps);
+        assert!(queue.no_write_review(&state, true).is_none());
+    }
+
+    #[test]
+    fn plan_cursor_and_queue_share_the_same_unwritten_target() {
+        let root = Path::new("/repo");
+        let mut state = CodingState::default();
+        state.enabled = true;
+        state.written.insert("/repo/one.rs".into());
+        let mut plan = json!([
+            {"status":"pending", "step":"one", "target":"one.rs"},
+            {"status":"pending", "step":"two", "target":"two.rs"},
+            {"status":"in_progress", "step":"three", "target":"three.rs"}
+        ]);
+        state.align_cursor(&mut plan, root);
+        state.observe_plan(&plan);
+        let next = WorkQueue::default().lead_step(&state, root).unwrap();
+        assert_eq!(next["target"], "two.rs");
+        assert_eq!(plan[0]["status"], "pending");
+        assert_eq!(plan[1]["status"], "in_progress");
+        assert_eq!(plan[2]["status"], "pending");
+        plan[0]["status"] = json!("in_progress");
+        let invalid = plan.clone();
+        state.align_cursor(&mut plan, root);
+        assert_eq!(plan, invalid);
+    }
+
+    #[test]
+    fn work_queue_preserves_serial_order_and_advances_on_ten_real_writes() {
+        let root = Path::new("/repo");
+        let mut state = CodingState::default();
+        state.enabled = true;
+        let mut queue = WorkQueue::default();
+        let steps: Vec<_> = (0..10).map(|index| json!({
+            "step":format!("implement {index}"),"target":format!("{index}.rs"),
+            "status":if index == 1 { "in_progress" } else { "pending" }
+        })).collect();
+        state.observe_plan(&json!(steps));
+        let mut next = queue.lead_step(&state, root);
+        for index in 0..10 {
+            let file = format!("{index}.rs");
+            assert_eq!(next.as_ref().unwrap()["target"], file);
+            assert_eq!(next.as_ref().unwrap()["execution"], "serial");
+            assert!(queue.advance(&state, root).is_none());
+            assert_eq!(queue.resume(&state, root).unwrap()["target"], file);
+            assert!(queue.resume(&state, root).is_none());
+            state.written.insert(file);
+            next = queue.advance(&state, root);
+        }
+        assert!(next.is_none());
+        assert!(queue.lead_step(&state, root).is_none());
+        assert!(queue.resume(&state, root).is_none());
+    }
+
+    #[test]
+    fn delivery_handoff_keeps_denials_and_unknown_effects_terminal() {
+        let mut state = CodingState::default();
+        state.enabled = true;
+        state.required_reads.insert("main.rs".into());
+        for (outcome, recoverable) in [
+            (ToolOutcome::Rejected, false),
+            (ToolOutcome::Failed, false),
+            (ToolOutcome::Unknown, true),
+            (ToolOutcome::Cancelled, true),
+            (ToolOutcome::TimedOut, true),
+        ] {
+            let mut queue = WorkQueue::default();
+            queue.observe_outcome(outcome, recoverable);
+            queue.observe_outcome(ToolOutcome::Succeeded, false);
+            assert!(queue.delivery_hint(&state, Path::new("/repo"), true, 1).is_none());
+        }
+    }
+
+    #[test]
+    fn unplanned_partial_review_requires_a_previous_handoff_and_new_evidence() {
+        let root = Path::new("/repo");
+        let mut state = CodingState::default();
+        state.enabled = true;
+        state.inspected.extend(["core.rs".into(), "api.rs".into()]);
+        let mut queue = WorkQueue::default();
+        assert!(queue.delivery_hint(&state, root, true, 0).is_some());
+        assert!(queue.delivery_hint(&state, root, true, 0).is_none());
+        state.written.insert("sample.rs".into());
+        assert!(queue.delivery_hint(&state, root, true, 1).is_none());
+        for start in [1, 50] {
+            state.accept_reads(&json!({"path":"core.rs","start_line":start,"content":"code"}), root);
+        }
+        assert!(WorkQueue::default().delivery_hint(&state, root, true, 1).is_none());
+        assert!(queue.delivery_hint(&state, root, false, 1).is_none());
+        let hint = queue.delivery_hint(&state, root, true, 1).unwrap();
+        assert!(hint.contains(r#""review_first":"core.rs""#));
+        assert!(state.remaining_steps.is_none());
+        state.written.insert("another.rs".into());
+        assert!(queue.delivery_hint(&state, root, true, 2).is_none());
+    }
+
+    #[test]
+    fn partial_handoff_catches_a_skipped_step_but_not_a_pending_tail() {
+        let root = Path::new("/repo");
+        let mut state = CodingState::default();
+        state.enabled = true;
+        state.inspected.insert("core.rs".into());
+        state.written.insert("tests.rs".into());
+        let mut queue = WorkQueue::default();
+        let mut steps = json!([
+            {"status":"completed","step":"one"},
+            {"status":"pending","step":"two"},
+            {"status":"completed","step":"three"}
+        ]);
+        state.observe_plan(&steps);
+        assert!(queue.delivery_hint(&state, root, false, 1).is_none());
+        let hint = queue.delivery_hint(&state, root, true, 1).unwrap();
+        assert!(hint.contains("two") && hint.contains("core.rs"));
+        assert!(queue.delivery_hint(&state, root, true, 1).is_none());
+        steps[1]["status"] = json!("completed");
+        steps[2]["status"] = json!("pending");
+        state.observe_plan(&steps);
+        state.written.insert("extra.rs".into());
+        assert!(queue.delivery_hint(&state, root, true, 2).is_none());
+    }
+
+    #[test]
+    fn partial_handoff_projects_distinct_read_regions_without_assigning_writes() {
+        let root = Path::new("/repo");
+        let mut state = CodingState::default();
+        state.enabled = true;
+        state.written.insert("helper.rs".into());
+        state.observe_plan(&json!([
+            {"status":"pending","step":"implement"}, {"status":"pending","step":"integrate"}
+        ]));
+        let mut messages = Vec::new();
+        for (path, start) in [
+            ("lib.rs", 1),
+            ("other.rs", 1),
+            ("other.rs", 1),
+            ("helper.rs", 1),
+            ("helper.rs", 40),
+        ] {
+            let file =
+                json!({"path":root.join(path),"start_line":start,"content":"data".repeat(300)});
+            state.inspected.insert(path.into());
+            state.accept_reads(&file, root);
+            let mut message =
+                ChatMessage::tool_result(&format!("read-{}", messages.len()), &file.to_string());
+            message.name = Some("read_file".into());
+            messages.push(message);
+        }
+        let mut no_focus = WorkQueue::default();
+        assert!(no_focus.delivery_hint(&state, root, true, 1).is_some());
+        assert!(!no_focus.focusing());
+        state.accept_reads(
+            &json!({"path":"lib.rs","start_line":50,"content":"more"}),
+            root,
+        );
+        let mut queue = WorkQueue::default();
+        let hint = queue.delivery_hint(&state, root, true, 1).unwrap();
+        assert!(hint.contains(r#""review_first":"lib.rs""#), "{hint}");
+        assert!(queue.active.is_none());
+        assert!(queue.focusing());
+        queue.checkpoint(&messages);
+        let mut view = std::borrow::Cow::Borrowed(messages.as_slice());
+        queue.focus_reads(&state, root, &mut view);
+        assert!(!view[0].content.to_string().contains("omitted"));
+        assert!(view[1].content.to_string().contains("omitted"));
+        state.written.insert("other.rs".into());
+        let mut view = std::borrow::Cow::Borrowed(messages.as_slice());
+        queue.focus_reads(&state, root, &mut view);
+        assert!(matches!(view, std::borrow::Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn partial_plan_rechecks_mixed_steps_after_target_receipt() {
+        let root = Path::new("/repo");
+        let mut state = CodingState::default();
+        state.enabled = true;
+        state.inspected.insert("core.rs".into());
+        state.written.insert("other.rs".into());
+        state.observe_plan(&json!([
+            {"status":"pending","step":"implement"},
+            {"status":"in_progress","step":"add tests","target":"test.rs"}
+        ]));
+        let mut queue = WorkQueue::default();
+        assert!(queue.partial_handoff(&state, root).is_none());
+        state.written.insert("/repo/test.rs".into());
+        assert!(queue.partial_handoff(&state, root).is_some());
+        assert!(queue.partial_handoff(&state, root).is_none());
+    }
+
+    #[test]
+    fn partial_plan_rechecks_only_after_an_unresolved_handoff() {
+        let root = Path::new("/repo");
+        let mut state = CodingState::default();
+        state.enabled = true;
+        let steps = json!([{"status":"pending","step":"inspect","target":""},
+            {"status":"pending","step":"implement","target":""}]);
+        state.prior = json!({"remaining_steps":steps});
+        state.inspected.insert("core.rs".into());
+        state.written.insert("/repo/helper.rs".into());
+        let mut queue = WorkQueue::default();
+        assert!(queue.partial_handoff(&state, root).is_none());
+        state.observe_plan(&steps);
+        state.review = true;
+        assert!(queue.partial_handoff(&state, root).is_none());
+        state.review = false;
+        assert!(queue.partial_handoff(&state, root).unwrap().contains("core.rs"));
+        assert!(queue.partial_handoff(&state, root).is_none());
+        state.written.insert("/repo/core.rs".into());
+        assert!(queue.partial_handoff(&state, root).is_none());
+        state.inspected.insert("api.rs".into());
+        state.observe_plan(&json!([{"status":"pending","step":"verify"}]));
+        assert!(queue.partial_handoff(&state, root).is_none());
+    }
+
+    #[test]
+    fn delivery_recheck_requires_current_unfinished_plan_and_inspection() {
+        let mut state = CodingState::default();
+        state.enabled = true;
+        let steps = json!([{"step":"Implement change","status":"pending"}]);
+        state.prior = json!({"remaining_steps":steps});
+        state.inspected.insert("src/lib.rs".into());
+        assert!(state.delivery_recheck(true).is_none());
+        state.observe_plan(&steps);
+        assert!(state.delivery_recheck(true).is_some());
+        state.review = true;
+        assert!(state.delivery_recheck(true).is_none());
+        state.review = false;
+        state.inspected.clear();
+        assert!(state.delivery_recheck(true).is_none());
+        state.inspected.insert("src/lib.rs".into());
+        state.written.insert("src/lib.rs".into());
+        assert!(state.delivery_recheck(true).is_none());
+        state.written.clear();
+        state.observe_plan(&json!([{"step":"Implement change","status":"completed"}]));
+        assert!(state.delivery_recheck(true).is_none());
+    }
+
+    #[test]
+    fn pending_plan_survives_continuation_until_cleared() {
+        let root = Path::new("/repo");
+        let mut metadata = json!({});
+        let mut state = CodingState::default();
+        state.enabled = true;
+        state.observe_plan(
+            &json!([{"step":"done","status":"completed"},{"step":"fix","status":"in_progress"}]),
+        );
+        state.save(&mut metadata, root, "unverified");
+        let mut next = CodingState::default();
+        next.enabled = true;
+        next.prior = resume(&metadata, root).unwrap();
+        next.save(&mut metadata, root, "unverified");
+        assert_eq!(
+            metadata[KEY]["remaining_steps"],
+            json!([{"step":"fix","status":"in_progress"}])
+        );
+        next.observe_plan(&json!([]));
+        next.save(&mut metadata, root, "unverified");
+        assert_eq!(metadata[KEY]["remaining_steps"], json!([]));
+    }
+
+    #[test]
+    fn reliability_compact_progress_is_scoped_and_data_only() {
+        let mut state = CodingState::default();
+        state.enabled = true;
+        state.interfaces.insert("load_config".into());
+        state.written.insert("src/<config>.rs".into());
+        state.observe_plan(&json!([{"step":"inspect","status":"pending"}]));
+        let mut metadata = json!({});
+        state.save(&mut metadata, Path::new("/repo"), "deferred");
+        assert!(resume(&metadata, Path::new("/other")).is_none());
+        state.prior = resume(&metadata, Path::new("/repo")).unwrap();
+        state.interfaces.clear();
+        let text = state.compact_progress("deferred");
+        assert!(
+            text.contains("load_config") && text.contains("inspect") && text.contains("deferred")
+        );
+        assert!(!text.contains("<config>"));
+        state.enabled = false;
+        assert!(state.compact_progress("none").is_empty());
+    }
+
+    #[test]
+    fn continuation_keeps_unresolved_locations_until_new_evidence() {
+        let mut metadata = json!({});
+        let root = Path::new("/repo");
+        let mut state = CodingState::default();
+        state.enabled = true;
+        state.diagnostics =
+            vec![json!({"file":"src/lib.rs","line":8,"code":"E0308","message":"not persisted"})];
+        state.save(&mut metadata, root, "failed");
+        state.prior = resume(&metadata, root).unwrap();
+        state.diagnostics.clear();
+        state.save(&mut metadata, root, "no checks");
+        assert_eq!(metadata[KEY]["locations"][0]["line"], 8);
+        assert!(!metadata.to_string().contains("not persisted"));
+        state.invalidate_diagnostics();
+        state.save(&mut metadata, root, "edited");
+        assert_eq!(metadata[KEY]["locations"], json!([]));
+    }
+
+    #[test]
+    fn reliability_python_trace_and_test_locations_are_scoped() {
+        let mut data = json!({"stderr":"  File \"/repo/service.py\", line 18, in compute\n  File \"/outside/driver.py\", line 2\ntests/test_api.py:12: AssertionError\n"});
+        let entries = diagnostics(&mut data, Path::new("/repo"));
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        assert_eq!(entries[0]["file"], "service.py");
+        assert_eq!(entries[1]["line"], 12);
+    }
+
+    #[test]
+    fn diagnostics_are_bounded_and_keep_original_output() {
+        let output = "error[E0308]: mismatched types\n  --> src/lib.rs:10:4\nsrc/ui.ts(11,7): error TS2322: bad type\nmain.go:4:2: undefined: value";
+        let mut data = json!({"output":output,"exit_code":1});
+        let errors = diagnostics(&mut data, Path::new("/repo"));
+        assert_eq!(errors.len(), 3);
+        assert_eq!(errors[0]["code"], "E0308");
+        assert_eq!(errors[1]["line"], 11);
+        assert_eq!(errors[2]["file"], "main.go");
+        assert_eq!(data["output"], output);
+        assert!(
+            diagnostics(&mut json!({"output":output.repeat(60)}), Path::new("/repo")).len() <= 16
+        );
+        assert_eq!(
+            diagnostics(
+                &mut json!({"stderr":"/repo/src/main.go:4:2: error"}),
+                Path::new("/repo")
+            )[0]["file"],
+            "src/main.go"
+        );
+    }
+
+    #[test]
+    fn verification_selects_fixed_commands_only() {
+        let baseline =
+            json!({"commands":["cargo test","cargo build","npm run bad; echo injected"]});
+        let plan = checks(&baseline, &BTreeSet::new(), Path::new("."));
+        assert!(plan.contains(&"cargo check".to_owned()));
+        assert!(!plan.iter().any(|command| command.contains("injected")));
+        assert!(review_request("/review src/lib.rs"));
+        assert!(!review_request("/reviewer"));
+        assert!(!review_allows(
+            "shell",
+            &json!({"action":"run","command":"cargo test"})
+        ));
+        assert!(!review_allows("apply_patch", &json!({})));
+        let mut args = json!({"action":"run","command":git_command(&json!({"operation":"diff"}))});
+        assert!(!review_allows("shell", &args));
+        args["sandbox_policy"] = json!("read-only");
+        assert!(review_allows("shell", &args));
+        args["session_id"] = json!("existing");
+        assert!(!review_allows("shell", &args));
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("crates/demo")).unwrap();
+        std::fs::write(root.path().join("crates/demo/Cargo.toml"), "").unwrap();
+        let paths = BTreeSet::from(["crates/demo/src/lib.rs".to_owned()]);
+        assert_eq!(
+            checks(&baseline, &paths, root.path())[0],
+            "cargo check --manifest-path crates/demo/Cargo.toml"
+        );
+    }
+
+    #[test]
+    fn progress_is_scoped_and_never_restores_authority() {
+        let mut state = CodingState::default();
+        state.enabled = true;
+        state.written.insert("src/a.rs".into());
+        let mut metadata = json!({"unrelated":1});
+        state.save(&mut metadata, Path::new("/one"), "unverified");
+        assert_eq!(metadata["unrelated"], 1);
+        assert!(resume(&metadata, Path::new("/two")).is_none());
+        assert_eq!(
+            resume(&metadata, Path::new("/one")).unwrap()["written"][0],
+            "src/a.rs"
+        );
+    }
+}

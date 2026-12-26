@@ -668,6 +668,7 @@ mod tests {
             "spawn",
             "write_file",
             "edit_file",
+            "apply_patch",
             "exec",
             "read_file",
             "grep",

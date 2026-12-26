@@ -401,6 +401,22 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn memory_center_changes_invalidate_loaded_profile() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = Paths::with_base(directory.path().to_owned());
+        paths.ensure_dirs().unwrap();
+        std::fs::write(paths.user_md(), "original").unwrap();
+        let mut injector =
+            MemoryInjector::default_injector().with_file_memory_access(local_test_access(&paths));
+        injector.load_canonical(&paths).await.unwrap();
+        assert!(!injector.canonical_changed());
+        std::fs::write(paths.user_md(), "corrected preference").unwrap();
+        assert!(injector.canonical_changed());
+        injector.load_canonical(&paths).await.unwrap();
+        assert!(!injector.build_injection_content().contains("original"));
+    }
+
+    #[tokio::test]
     async fn canonical_reload_never_injects_changed_legacy_files() {
         let fixture = tempfile::tempdir().unwrap();
         let paths = Paths::with_base(fixture.path().to_path_buf());

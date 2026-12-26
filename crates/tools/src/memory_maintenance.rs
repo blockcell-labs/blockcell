@@ -711,13 +711,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_memory_maintenance_garden_routes_durable_writes_to_canonical_files() {
+    async fn ghost_maintenance_cannot_override_dry_run() {
+        for action in ["garden", "cleanup", "compact"] {
+            let result = MemoryMaintenanceTool
+                .execute(
+                    test_context(Arc::new(CaptureMemoryStore::new())),
+                    json!({"action":action,"dry_run":false}),
+                )
+                .await
+                .unwrap();
+            assert_eq!(result["dry_run"], true);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_memory_maintenance_garden_only_suggests_durable_changes() {
         let store = Arc::new(CaptureMemoryStore::new());
         let tool = MemoryMaintenanceTool;
+        let mut context = test_context(store);
+        context.channel = "cli".into();
 
         let result = tool
             .execute(
-                test_context(store),
+                context,
                 json!({
                     "action": "garden",
                     "days": 7,
@@ -731,9 +747,9 @@ mod tests {
         assert!(result.get("long_term_memories").is_some());
         assert_eq!(result.get("existing_long_term"), Some(&json!(0)));
         let rendered = serde_json::to_string(&result).expect("render garden result");
-        assert!(rendered.contains("memory_manage"));
+        assert!(rendered.contains("human review only"));
         assert!(rendered.contains("canonical"));
         assert!(!rendered.contains(&format!("memory_{}", "upsert")));
-        assert!(rendered.contains("memory_forget"));
+        assert!(!rendered.contains("memory_forget"));
     }
 }

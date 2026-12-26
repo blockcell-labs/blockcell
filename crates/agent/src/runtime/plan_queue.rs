@@ -561,3 +561,226 @@ impl PlanQueue {
             .collect()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parallel_claims_see_peer_objectives_but_not_later_phases() {
+        let mut queue = PlanQueue::default();
+        queue.revise(&json!([
+            {"id":"impl","step":"Change parser","acceptance":"valid","execution":"parallel"},
+            {"id":"coverage","step":"Add public tests","acceptance":"invalid","execution":"parallel"},
+            {"id":"later","step":"Change docs","acceptance":"published"}
+        ]), true).unwrap();
+        let first = queue.claim().unwrap();
+        let second = queue.claim().unwrap();
+        assert!(first.goal.get("later_work").is_none());
+        assert!(second.goal.get("later_work").is_none());
+        assert_eq!(
+            first.goal["parallel_work"],
+            json!([{"id":"coverage","objective":"Add public tests"}])
+        );
+        assert_eq!(
+            second.goal["parallel_work"],
+            json!([{"id":"impl","objective":"Change parser"}])
+        );
+    }
+
+    #[test]
+    fn plan_revision_errors_identify_missing_fields_and_original_dependencies() {
+        let mut queue = PlanQueue::default();
+        let plan = json!([
+            {"id":"query","step":"Match","acceptance":"match groups","execution":"parallel"},
+            {"id":"events","step":"Track","acceptance":"emit once","depends_on":["query"]}
+        ]);
+        queue.revise(&plan, true).unwrap();
+        queue.claim().unwrap();
+        let mut changed = plan.clone();
+        changed[0].as_object_mut().unwrap().remove("acceptance");
+        let reason = queue.revise(&changed, false).unwrap_err();
+        assert!(
+            reason.contains("query") && reason.contains("acceptance"),
+            "{reason}"
+        );
+        changed = plan.clone();
+        changed[0]["execution"] = json!("serial");
+        let reason = queue.revise(&changed, false).unwrap_err();
+        assert!(
+            reason.contains("execution") && reason.contains("parallel"),
+            "{reason}"
+        );
+        changed = plan;
+        changed[1]["depends_on"] = json!([]);
+        let reason = queue.revise(&changed, false).unwrap_err();
+        assert!(
+            reason.contains("events") && reason.contains("query"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn no_delivery_cannot_unlock_dependencies_or_disappear() {
+        let mut queue = PlanQueue::default();
+        let mut plan = json!([{"id":"base","step":"parser","acceptance":"parse"},{"id":"next","step":"render","acceptance":"span","depends_on":["base"],"execution":"parallel"}]);
+        queue.revise(&plan, true).unwrap();
+        assert_eq!(queue.claim().unwrap().id, "base");
+        assert!(queue.claim().is_none());
+        queue.submit(
+            "base",
+            Delivery {
+                summary: "finished".into(),
+                ..Default::default()
+            },
+        );
+        assert!(queue.revise(&json!([]), true).is_err());
+        plan[0]["status"] = json!("completed");
+        assert!(queue.revise(&plan, true).is_err());
+        plan[0]["status"] = json!("pending");
+        plan[0]["decision"] = json!("rework");
+        plan[0]["feedback"] = json!("Distinguish empty input from zero");
+        let mut weakened = plan.clone();
+        weakened[0]["acceptance"] = json!("any edit");
+        assert!(queue.revise(&weakened, true).is_err());
+        let mut reclassified = plan.clone();
+        reclassified[0]["finding"] = json!(true);
+        assert!(queue.revise(&reclassified, true).is_err());
+        queue.revise(&plan, true).unwrap();
+        let retry = queue.claim().unwrap();
+        assert_eq!(retry.id, "base");
+        assert_eq!(
+            retry.goal["objective"],
+            "Distinguish empty input from zero"
+        );
+        assert_eq!(retry.goal["acceptance"], "parse");
+        assert!(retry.goal.get("later_work").is_none());
+        assert!(queue.claim().is_none());
+    }
+
+    #[test]
+    fn editing_accepted_tests_or_integrating_code_requires_fresh_review_without_redispatch() {
+        let mut queue = PlanQueue::default();
+        let mut plan = json!([{"id":"api","step":"add API","acceptance":"handles empty input"}]);
+        queue.revise(&plan, true).unwrap();
+        queue.claim().unwrap();
+        queue.submit(
+            "api",
+            Delivery {
+                files: BTreeSet::from(["api.ts".into(), "api.test.ts".into()]),
+                ..Default::default()
+            },
+        );
+        let mut progress = super::super::task_progress::TaskProgress::default();
+        queue.report(&mut progress);
+        queue.record_read("api.ts");
+        queue.record_read("api.test.ts");
+        plan[0]["status"] = json!("completed");
+        plan[0]["review"] = json!({
+            "evidence":"empty input returns zero", "counterexample":"rejecting empty input",
+            "compatibility":"other inputs unchanged", "test_basis":{"source":null,"check":"no prior suite"}
+        });
+        queue.revise(&plan, true).unwrap();
+        queue.record_change("other.test.ts", true, false, false);
+        queue.record_change("api.ts", false, false, false);
+        assert!(!queue.unfinished());
+        for (path, lead) in [("api.test.ts", true), ("api.test.ts", false), ("api.ts", true)] {
+            queue.record_change(path, lead, false, false);
+            assert!(queue.has_delivery());
+            assert!(queue.claim().is_none());
+            let report = queue.report(&mut progress);
+            assert_eq!(
+                report["tasks"][0]["read_before_acceptance"],
+                json!([path])
+            );
+            assert!(queue.revise(&plan, true).is_err());
+            queue.record_read(path);
+            let mut missing = plan.clone();
+            missing[0].as_object_mut().unwrap().remove("review");
+            assert!(queue.revise(&missing, true).is_err());
+            queue.revise(&plan, true).unwrap();
+            assert!(!queue.unfinished());
+        }
+    }
+
+    #[test]
+    fn incomplete_review_preserves_submitted_state_and_blocks_dependents() {
+        let mut queue = PlanQueue::default();
+        let mut plan = json!([
+            {"id":"first","step":"export","acceptance":"consumers can import"},
+            {"id":"next","step":"display","acceptance":"renders output","depends_on":["first"]}
+        ]);
+        queue.revise(&plan, true).unwrap();
+        queue.claim().unwrap();
+        queue.submit(
+            "first",
+            Delivery {
+                files: BTreeSet::from(["api.rs".into()]),
+                ..Default::default()
+            },
+        );
+        let mut progress = super::super::task_progress::TaskProgress::default();
+        queue.report(&mut progress);
+        queue.record_read("api.rs");
+        let mut blocked = plan.clone();
+        blocked[0]["decision"] = json!("blocked");
+        assert!(queue.revise(&blocked, false).is_err());
+        blocked[0]["feedback"] = json!("The required API version is missing from the workspace");
+        assert!(queue.revise(&blocked, false).is_err());
+        blocked[0]["blocked_by"] = json!("external_dependency");
+        queue.revise(&blocked, false).unwrap();
+        plan[0]["status"] = json!("completed");
+        plan[0]["review"] = json!({
+            "evidence":"new public import", "compatibility":"old import remains", "counterexample":"  "
+        });
+        assert!(queue.revise(&plan, true).is_err());
+        assert!(queue.claim().is_none());
+        assert_eq!(
+            queue.report(&mut progress)["tasks"][0]["state"],
+            "submitted"
+        );
+        plan[0]["review"]["counterexample"] = json!("private symbols fail external import");
+        queue.revise(&plan, false).unwrap();
+        assert!(queue.claim().is_none());
+        queue.revise(&plan, true).unwrap();
+        assert_eq!(queue.claim().unwrap().id, "next");
+    }
+
+    #[test]
+    fn serial_barrier_waits_for_acceptance_and_rework_needs_fresh_evidence() {
+        let mut queue = PlanQueue::default();
+        let mut plan = json!([{"id":"base","step":"parse","acceptance":"accept zero","execution":"parallel"},{"id":"next","step":"render","acceptance":"show zero"}]);
+        queue.revise(&plan, true).unwrap();
+        let mut progress = super::super::task_progress::TaskProgress::default();
+        assert_eq!(queue.claim().unwrap().id, "base");
+        queue.submit(
+            "base",
+            Delivery {
+                files: BTreeSet::from(["array.rs".into()]),
+                ..Default::default()
+            },
+        );
+        assert!(queue.claim().is_none());
+        queue.report(&mut progress);
+        plan[0]["decision"] = json!("rework");
+        queue.revise(&plan, true).unwrap();
+        assert_eq!(queue.claim().unwrap().id, "base");
+        queue.submit("base", Delivery::default());
+        assert_eq!(queue.report(&mut progress)["tasks"][0]["state"], "rework");
+        plan[0]["decision"] = json!("takeover");
+        queue.revise(&plan, true).unwrap();
+        queue.record_read("array.rs");
+        queue.record_change("array.rs", true, false, false);
+        plan[0].as_object_mut().unwrap().remove("decision");
+        plan[0]["status"] = json!("completed");
+        plan[0]["review"] = json!({
+            "evidence":"zero survives parsing",
+            "counterexample":"dropping zero breaks the round trip",
+            "compatibility":"nonzero values remain unchanged"
+        });
+        assert!(queue.revise(&plan, true).is_err());
+        queue.record_read("array.rs");
+        queue.revise(&plan, true).unwrap();
+        assert_eq!(queue.claim().unwrap().id, "next");
+    }
+}

@@ -1609,6 +1609,7 @@ mod tests {
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
             delete_after_run: false,
+            policy: Default::default(),
         }
     }
 
@@ -1640,6 +1641,7 @@ mod tests {
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
             delete_after_run: false,
+            policy: Default::default(),
         }
     }
 
@@ -1671,6 +1673,7 @@ mod tests {
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
             delete_after_run: true,
+            policy: Default::default(),
         }
     }
 
@@ -2035,6 +2038,7 @@ mod tests {
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
             delete_after_run: false,
+            policy: Default::default(),
         }
     }
 

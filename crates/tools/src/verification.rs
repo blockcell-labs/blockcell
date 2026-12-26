@@ -528,6 +528,19 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn deferred_checks_only_allow_fixed_read_only_git_inspection() {
+        let command = blockcell_tool_api::evidence::git_inspection("diff").unwrap();
+        let mut args = json!({"command":command,"sandbox_policy":"read-only"});
+        assert!(allowed_without_verification(&args));
+        args["command"] = json!(format!("{command} && cargo test"));
+        assert!(!allowed_without_verification(&args));
+        args["command"] = json!(command);
+        args["session_id"] = json!("existing");
+        assert!(!allowed_without_verification(&args));
+        assert!(!allowed_without_verification(&json!({"command":command})));
+    }
+
+    #[test]
     fn trusted_commands_and_pipefail_filters() {
         use blockcell_core::config::{VerificationCommand, VerificationConfig};
         let mut policy = VerificationConfig::default();

@@ -79,6 +79,7 @@ fn selected_filesystem_does_not_restore_execution_learning_or_data_on_nested_bui
         .unwrap()
         .build();
     let expected = vec![
+        "apply_patch",
         "edit_file",
         "glob",
         "grep",

@@ -522,6 +522,62 @@ mod tests {
     }
 
     #[test]
+    fn project_analysis_symbols_refresh_and_recheck_permissions() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("api.rs");
+        std::fs::write(&path, "// fn save() {}\npub fn save() { private_body(); }").unwrap();
+        let query = json!({"pattern":"^save$", "view":"symbols"});
+        let search = |admission| grep_sync(dir.path().into(), query.clone(), admission).unwrap();
+        let first = search(Arc::new(|_, _| Ok(())));
+        assert_eq!(first["matches"][0]["name"], "save");
+        assert_eq!(first["matches"][0]["line_number"], 2);
+        assert!(!first.to_string().contains("private_body"));
+        let denied = search(Arc::new(|_, args| {
+            if args["path"].as_str().unwrap().ends_with("api.rs") {
+                return Err(Error::PermissionDenied("blocked".into()));
+            }
+            Ok(())
+        }));
+        assert_eq!(denied["count"], 0);
+        std::fs::write(&path, "// fn save() {}\npub fn load() { private_body(); }").unwrap();
+        assert_eq!(search(Arc::new(|_, _| Ok(())))["count"], 0);
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(search(Arc::new(|_, _| Ok(())))["count"], 0);
+        assert!(GrepTool
+            .validate(&json!({"pattern":"save","view":"bad"}))
+            .is_err());
+    }
+
+    #[test]
+    fn project_analysis_impact_preserves_rare_roles_under_limits() {
+        let dir = tempdir().unwrap();
+        for (path, text) in [
+            ("calls.ts", "save();\n".repeat(60)),
+            ("api.ts", "export function save() {}".into()),
+            ("api.test.ts", "save();".into()),
+            ("lib.ts", "import { save } from './api';".into()),
+            ("ignored.ts", "save();".into()),
+            (".gitignore", "ignored.ts".into()),
+        ] {
+            std::fs::write(dir.path().join(path), text).unwrap();
+        }
+        let result = grep_sync(
+            dir.path().into(),
+            json!({"pattern":r"\bsave\b", "view":"impact", "glob":"*.ts", "max_results":4}),
+            Arc::new(|_, _| Ok(())),
+        )
+        .unwrap();
+        let hits = result["matches"].as_array().unwrap();
+        assert_eq!(hits.len(), 4);
+        for role in ["definition", "test", "import", "call"] {
+            assert!(hits.iter().any(|hit| hit["role"] == role), "{result}");
+        }
+        assert_eq!(result["truncated"], true);
+        assert!(!result.to_string().contains("ignored.ts"));
+        assert!(result.to_string().chars().count() <= MAX_OUTPUT_CHARS);
+    }
+
+    #[test]
     fn grep_bounds_escaped_path_metadata_without_matches() {
         let search_path = "\u{1}".repeat(MAX_OUTPUT_CHARS / 5);
         let error = capped_grep_result(Vec::new(), 0, &search_path).unwrap_err();
@@ -582,13 +638,16 @@ mod tests {
             assert_eq!(result["matches"][0]["path"], "src/main.rs");
             assert!(result.get("search_path").is_some());
         }
-        assert!(GrepTool
+        let missing = GrepTool
             .execute(
                 context(dir.path()),
                 json!({"pattern":"needle","path":"missing"})
             )
             .await
-            .is_err());
+            .unwrap_err()
+            .to_string();
+        assert!(missing.contains("GREP_PATH_NOT_FOUND") && missing.contains("list_dir"));
+        assert!(!missing.contains("notes.txt"));
         let outside = tempdir().unwrap();
         assert!(GrepTool
             .execute(
@@ -725,6 +784,22 @@ mod tests {
             files[0]["modified_ms"].as_u64().unwrap()
                 >= SystemTime::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64 - 60_000
         );
+    }
+
+    #[test]
+    fn fork_inventory_respects_ignore_rules_and_reports_truncation() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "a.txt\n").unwrap();
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(dir.path().join(name), "data").unwrap();
+        }
+        let result = glob_sync(
+            dir.path().to_path_buf(),
+            json!({"pattern":"**/*.txt", "inventory": true, "max_results": 1}),
+            Some(Arc::new(|_, _| Ok(()))),
+        )
+        .unwrap();
+        assert_eq!(result, json!({"paths":["b.txt"], "count":1, "truncated":true}));
     }
 
     #[test]

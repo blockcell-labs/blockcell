@@ -1,4 +1,5 @@
 use super::*;
+use std::time::Duration;
 
 const SERVER: &str = r#"
 import json, sys
@@ -10,7 +11,7 @@ for line in sys.stdin:
         continue
     result = {}
     if req['method'] == 'tools/list':
-        result['tools'] = [{'name': name, 'inputSchema': {'type': 'object',
+        result['tools'] = [{'name': name, 'annotations': {'readOnlyHint': name == 'echo'}, 'inputSchema': {'type': 'object',
             'properties': {'exit': {'type': 'boolean'}}, 'additionalProperties': False}}
             for name in ['echo', 'other']]
     elif req['method'] == 'tools/call':
@@ -30,6 +31,86 @@ async fn fixture() -> (tempfile::TempDir, McpManager) {
     let config = serde_json::json!({"servers":{"probe":server,"denied":server}});
     std::fs::write(paths.mcp_config_file(), config.to_string()).unwrap();
     (temp, McpManager::load(&paths).await.unwrap())
+}
+
+#[tokio::test]
+async fn desktop_live_discovery_and_revocation_reach_existing_clones() {
+    let (temp, manager) = fixture().await;
+    let live = crate::mcp::live::LiveMcp::default();
+    let mut registry = ToolRegistry::new();
+    live.bind(&mut registry, "ops", true, vec!["probe".into()], vec![]);
+    let copy = registry.clone();
+    let definition = manager.resolved_config().servers["probe"].clone();
+    live.replace("probe", Some(definition.clone()), false);
+    assert_eq!(live.status("probe").0, "idle");
+    assert!(!temp.path().join("starts").exists());
+    live.replace("probe", Some(definition.clone()), true);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while copy.get("probe__echo").is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(copy.capability_grants().contains_key("probe__echo"));
+    let (epoch, read) = live.readonly_binding("ops", "probe", "echo", &definition).unwrap();
+    assert!(live.readonly_binding("ops", "probe", "other", &definition).is_none());
+    assert_eq!(read.invoke(serde_json::json!({})).await.unwrap(), "ok");
+    assert!(read.invoke(serde_json::json!({"unexpected":true})).await.is_err());
+    let runtime: blockcell_tool_api::ToolRegistry = copy.clone().into();
+    use blockcell_tool_api::ToolRegistryOps;
+    assert_eq!(runtime.live_mcp_grant("probe__echo"), Some(true));
+    blockcell_tool_api::mcp::scope_disabled(vec!["probe".into()], async {
+        assert_eq!(runtime.live_mcp_grant("probe__echo"), Some(false));
+        assert!(copy.get("probe__echo").is_none());
+    })
+    .await;
+    assert!(copy.get("probe__echo").is_some());
+    let mut blocked = ToolRegistry::new();
+    live.bind(&mut blocked, "blocked", false, vec!["probe".into()], vec![]);
+    assert!(blocked.get("probe__echo").is_none());
+    assert!(live.readonly_binding("blocked", "probe", "echo", &definition).is_none());
+    assert!(live.session_readonly_binding("blocked", "probe", "echo", &definition).is_none());
+    let mut preview = ToolRegistry::new();
+    live.bind(&mut preview, "preview", true, vec![], vec![]);
+    assert!(live.session_readonly_binding("preview", "probe", "other", &definition).is_none());
+    let (_, temporary) = live.session_readonly_binding("preview", "probe", "echo", &definition).unwrap();
+    assert_eq!(temporary.invoke(serde_json::json!({})).await.unwrap(), "ok");
+    assert!(preview.get("probe__echo").is_none());
+    assert!(live.readonly_binding("preview", "probe", "echo", &definition).is_none());
+    assert_eq!(live.readonly_binding("ops", "probe", "echo", &definition).unwrap().0, epoch);
+    live.grant("ops", vec![], vec!["probe__other".into()]);
+    assert!(temporary.invoke(serde_json::json!({})).await.is_err());
+    assert_eq!(runtime.live_mcp_grant("probe__echo"), Some(false));
+    assert!(copy.get("probe__echo").is_none());
+    assert!(copy.get("probe__other").is_some());
+    assert!(read.invoke(serde_json::json!({})).await.is_err());
+    live.grant("ops", vec!["probe".into()], vec![]);
+    assert_ne!(live.readonly_binding("ops", "probe", "echo", &definition).unwrap().0, epoch);
+    live.replace("probe", None, false);
+    assert!(copy.get("probe__other").is_none());
+}
+
+#[tokio::test]
+async fn desktop_stale_wrapper_cannot_invoke_after_permit_expires() {
+    let (temp, manager) = fixture().await;
+    let client = manager.client_for("probe").await.unwrap();
+    let permit = Arc::new(());
+    let wrapper = McpToolWrapper::live(
+        "probe",
+        client.list_tools().await.remove(0),
+        &client,
+        &permit,
+    );
+    let denied = blockcell_tool_api::mcp::scope_disabled(
+        vec!["probe".into()],
+        wrapper.invoke(serde_json::json!({})),
+    )
+    .await;
+    assert!(denied.unwrap_err().to_string().contains("disabled for this turn"));
+    drop(permit);
+    assert!(wrapper.invoke(serde_json::json!({})).await.is_err());
+    assert!(!temp.path().join("calls").exists());
 }
 
 #[tokio::test]

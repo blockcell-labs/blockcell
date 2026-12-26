@@ -1765,7 +1765,70 @@ fn test_brief_query_reuses_hybrid_retrieval() {
     );
 }
 
-fn p3_params() -> UpsertParams {
+#[test]
+fn session_summary_is_not_user_memory() {
+    let (store, _dir) = test_store();
+    for key in ["ghost:job", "ws:chat"] {
+        store
+            .upsert(UpsertParams {
+                item_type: "session_summary".into(),
+                source: "ghost".into(),
+                content: "needle routine".into(),
+                importance: 0.9,
+                session_key: Some(key.into()),
+                dedup_key: Some(format!("session_summary:{key}")),
+                ..p3_params()
+            })
+            .unwrap();
+    }
+    store
+        .upsert(UpsertParams {
+            content: "needle fact".into(),
+            ..p3_params()
+        })
+        .unwrap();
+    for query in [None, Some("needle".into())] {
+        let rows = store
+            .query(&QueryParams {
+                query,
+                top_k: 1,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(rows[0].item.content, "needle fact");
+    }
+    assert_eq!(store.stats().unwrap()["total_active"], 1);
+    assert_eq!(store.stats_in_session("ws:chat").unwrap()["short_term"], 1);
+    assert!(!store.generate_brief(5, 5).unwrap().contains("routine"));
+    assert_eq!(
+        store.get_session_summary("ws:chat").unwrap().as_deref(),
+        Some("needle routine")
+    );
+    store.upsert_session_summary("ws:chat", "updated").unwrap();
+    store.upsert_session_summary("ws:chat", "latest").unwrap();
+    assert_eq!(
+        store.get_session_summary("ws:chat").unwrap().as_deref(),
+        Some("latest")
+    );
+    assert_eq!(store.get_session_summary("ws:other").unwrap(), None);
+    assert_eq!(store.query(&QueryParams::default()).unwrap().len(), 1);
+    assert_eq!(
+        store
+            .batch_soft_delete(Some("short_term"), None, None, None)
+            .unwrap(),
+        1
+    );
+    assert!(store.get_session_summary("ghost:job").unwrap().is_some());
+}
+
+#[test]
+fn session_summary_keeps_the_content_limit() {
+    let (store, _dir) = test_store();
+    let oversized = "a".repeat(MAX_MEMORY_CONTENT_CHARS + 1);
+    assert!(store.upsert_session_summary("ws:chat", &oversized).is_err());
+}
+
+pub(super) fn p3_params() -> UpsertParams {
     UpsertParams {
         scope: "short_term".into(),
         item_type: "fact".into(),

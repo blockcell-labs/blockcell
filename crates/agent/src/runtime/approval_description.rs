@@ -42,3 +42,17 @@ pub(super) fn describe(tool: &str, args: &Value, environment: &str) -> Value {
     }
     description
 }
+
+#[test]
+fn approval_description_separates_declared_target_from_execution_scope() {
+    let description = describe(
+        "shell",
+        &json!({"command":"node -e 'check()'", "content":"private",
+        "verification":{"kind":"test","target":"page.html"},"sandbox_policy":"full-access"}),
+        "native",
+    );
+    assert_eq!(description["program"], "Node.js");
+    assert_eq!(description["test_target"], "page.html");
+    assert_eq!(description["sandbox_policy"], "full-access");
+    assert!(description.get("content").is_none());
+}

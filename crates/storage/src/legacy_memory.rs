@@ -218,6 +218,33 @@ mod tests {
     use blockcell_core::Paths;
 
     #[test]
+    fn memory_center_full_file_keeps_pending_evidence_and_writes_what_fits() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = Paths::with_base(directory.path().to_owned());
+        paths.ensure_dirs().unwrap();
+        std::fs::write(paths.memory_md(), "a".repeat(2_620)).unwrap();
+        let staging = get_memory_file_path(&paths.base, MemoryType::Project);
+        std::fs::create_dir_all(staging.parent().unwrap()).unwrap();
+        let evidence = format!("{}\nshort fact", "b".repeat(200));
+        std::fs::write(&staging, &evidence).unwrap();
+        consolidate_legacy_layer5(&paths).unwrap();
+        assert_eq!(std::fs::read_to_string(&staging).unwrap(), evidence);
+        assert!(std::fs::read_to_string(paths.memory_md())
+            .unwrap()
+            .contains("short fact"));
+        assert_eq!(consolidate_legacy_layer5(&paths).unwrap().migrated, 0);
+    }
+
+    #[test]
+    fn memory_center_filters_operational_noise_without_losing_short_facts() {
+        let content = "- Ghost routine. Execute steps in order:\n- memory_maintenance(action=\"garden\")\n- {\"memory\":{\"gardened\":0}}\n- 用中文回答\n- Project uses Rust";
+        assert_eq!(
+            legacy_content_chunks(MemoryType::Project, content),
+            vec!["用中文回答", "Project uses Rust"]
+        );
+    }
+
+    #[test]
     fn grouped_legacy_migration_respects_selected_index_tombstones() {
         let paths = Paths::with_base(std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()));
         paths.ensure_dirs().unwrap();

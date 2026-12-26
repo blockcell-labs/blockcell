@@ -70,3 +70,52 @@ impl Provider for Metered {
         Ok(receiver)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Fake;
+    #[async_trait::async_trait]
+    impl Provider for Fake {
+        async fn chat(&self, _: &[ChatMessage], _: &[Value]) -> Result<LLMResponse> {
+            Ok(LLMResponse {
+                usage: serde_json::json!({"total_tokens":17}),
+                ..Default::default()
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn token_usage_records_once_per_response() {
+        let (sender, mut records) = mpsc::unbounded_channel();
+        blockcell_core::token_usage::install(move |record| {
+            if record.agent == "usage-test" {
+                let _ = sender.send(record);
+            }
+        });
+        let provider = Metered {
+            inner: Box::new(Fake),
+            agent: "usage-test".into(),
+            provider: "test".into(),
+            model: "test".into(),
+            separate_cache: false,
+        };
+        blockcell_core::token_usage::scope("project", None, async {
+            provider.chat(&[], &[]).await.unwrap();
+            let mut stream = provider.chat_stream(&[], &[]).await.unwrap();
+            assert!(matches!(
+                stream.recv().await,
+                Some(StreamChunk::Done { .. })
+            ));
+            assert!(stream.recv().await.is_none());
+        })
+        .await;
+        let first = records.try_recv().unwrap();
+        let second = records.try_recv().unwrap();
+        assert_eq!(first.turn, second.turn);
+        assert_eq!(second.source, "project");
+        assert_eq!(second.tokens.total, Some(17));
+        assert!(records.try_recv().is_err());
+    }
+}

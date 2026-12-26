@@ -124,13 +124,13 @@ fn budget_ledger_context_inspection_and_compaction_do_not_reset_spend() {
     }
 
     for key in keys {
-        let before = blockcell_tools::RuntimeHandle::context_window_snapshot(&handle, &key);
+        let before = blockcell_runtime_api::RuntimeHandle::context_window_snapshot(&handle, &key);
         assert_eq!(
             before.tokens_used, 900,
             "runtime handle read a replacement tracker for {key}"
         );
         runtime.record_context_window_estimate(&key, 100, 1_000, 0.8);
-        let after = blockcell_tools::RuntimeHandle::context_window_snapshot(&handle, &key);
+        let after = blockcell_runtime_api::RuntimeHandle::context_window_snapshot(&handle, &key);
         assert_eq!(after.tokens_used, 100);
         let tracker = runtime.budget_tracker_for_session(&key);
         assert_eq!(tracker.snapshot().total_tokens_used, 110);

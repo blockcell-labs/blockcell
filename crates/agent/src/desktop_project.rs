@@ -9,6 +9,9 @@ use std::{
     sync::{Arc, LazyLock, Mutex},
     time::{Duration, Instant},
 };
+
+#[cfg(test)]
+mod tests;
 mod web_files;
 
 #[derive(Clone, Deserialize)]

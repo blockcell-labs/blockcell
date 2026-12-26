@@ -552,3 +552,187 @@ impl Drop for Activities<'_> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn public_summary_is_scoped_bounded_and_cleared() {
+        let (tx, mut rx) = broadcast::channel(8);
+        let mut stream = Activities {
+            route: Some((&tx, "owner")),
+            agent: "default",
+            chat: "chat",
+            calls: HashMap::new(),
+            summary: String::new(),
+            summary_sent: None,
+        };
+        stream.summary(&format!(
+            "{}\napi_key=never-send\n检查文件。",
+            "中".repeat(2000)
+        ));
+        let frame: serde_json::Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(frame["ws_connection_id"], "owner");
+        let text = frame["summary"].as_str().unwrap();
+        assert!(text.len() <= 4096 && text.ends_with("检查文件。"));
+        assert!(!text.contains("never-send"));
+        drop(stream);
+        let end: serde_json::Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(end["summary"], "");
+    }
+
+    #[test]
+    fn path_first_stream_publishes_lines_and_binds_final_call() {
+        let (tx, mut rx) = broadcast::channel(32);
+        let mut stream = Activities {
+            route: Some((&tx, "owner")),
+            agent: "default",
+            chat: "chat",
+            calls: HashMap::new(),
+            summary: String::new(),
+            summary_sent: None,
+        };
+        stream.update(4, "write_file", r#"{"path":"a.md","content":"first\nsec"#);
+        let mut frames = std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
+        assert!(frames
+            .iter()
+            .any(|raw| raw.contains("artifact_delta") && raw.contains("first")));
+        assert!(!frames.iter().any(|raw| raw.contains("sec")));
+        stream.update(4, "write_file", r#"ond"}"#);
+        stream.finish(&[ToolCallRequest {
+            id: "actual-call".into(),
+            name: "write_file".into(),
+            arguments: serde_json::json!({"path":"a.md","content":"first\nsecond"}),
+            thought_signature: None,
+        }]);
+        drop(stream);
+        frames.extend(std::iter::from_fn(|| rx.try_recv().ok()));
+        assert!(frames
+            .iter()
+            .any(|raw| raw.contains("artifact_ready") && raw.contains("actual-call")));
+        assert!(!frames.iter().any(|raw| raw.contains("artifact_cancelled")));
+    }
+
+    #[test]
+    #[ignore = "requires a local session event log"]
+    fn replay_document_stream() {
+        let log = std::fs::read_to_string(std::env::var("BLOCKCELL_REPLAY_LOG").unwrap()).unwrap();
+        let mut count = 0;
+        for line in log.lines() {
+            let event: serde_json::Value = serde_json::from_str(line).unwrap();
+            if event["kind"] != "tool/call" || event["payload"]["tool"] != "write_file" {
+                continue;
+            }
+            let raw = event["payload"]["arguments"].to_string();
+            let (tx, mut rx) = broadcast::channel(128);
+            let mut stream = Activities {
+                route: Some((&tx, "owner")),
+                agent: "default",
+                chat: "chat",
+                calls: HashMap::new(),
+                summary: String::new(),
+                summary_sent: None,
+            };
+            let mut first = None;
+            for (position, ch) in raw.chars().enumerate() {
+                stream.update(0, "write_file", &ch.to_string());
+                while let Ok(frame) = rx.try_recv() {
+                    if frame.contains("artifact_delta") {
+                        first.get_or_insert(position + 1);
+                    }
+                    if frame.contains("artifact_ready") {
+                        count += 1;
+                    }
+                }
+            }
+            println!(
+                "first readable at {}/{} characters; cumulative documents: {count}",
+                first.unwrap(),
+                raw.chars().count()
+            );
+        }
+        assert!(count > 0);
+    }
+
+    #[test]
+    fn streamed_batch_is_readable_before_done_and_cancelled_on_retry() {
+        let (tx, mut rx) = broadcast::channel(128);
+        let mut stream = Activities {
+            route: Some((&tx, "owner")),
+            agent: "default",
+            chat: "chat",
+            calls: HashMap::new(),
+            summary: String::new(),
+            summary_sent: None,
+        };
+        let first = r##"{"files":[{"content":"# 第一份\nhello \uD83D\uDE00\napi_key=never-send","path":"报告/01.md"},"##;
+        for ch in first.chars() {
+            stream.update(0, "write_file", &ch.to_string());
+        }
+        let mut frames = Vec::new();
+        while let Ok(raw) = rx.try_recv() {
+            let frame: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(frame["ws_connection_id"], "owner");
+            assert!(!raw.contains("never-send"));
+            frames.push(frame);
+        }
+        assert!(frames.iter().any(|frame| frame["type"] == "artifact_ready"));
+        let text: String = frames
+            .iter()
+            .filter_map(|frame| frame["delta"].as_str())
+            .collect();
+        assert_eq!(text, "# 第一份\nhello 😀\n[已隐藏敏感内容]");
+        stream.update(
+            0,
+            "write_file",
+            r#"{"path":".env","content":"private-value"},{"path":"two.md","content":"two"}]}"#,
+        );
+        drop(stream);
+        let mut cancelled = 0;
+        while let Ok(raw) = rx.try_recv() {
+            assert!(!raw.contains("private-value"));
+            if raw.contains("artifact_cancelled") {
+                cancelled += 1;
+            }
+        }
+        assert_eq!(cancelled, 2);
+    }
+
+    #[test]
+    fn activity_accepts_split_escapes_and_ignores_nested_values() {
+        let mut preview = Preview::default();
+        let raw = r#"{"meta":{"content":"not code"},"content":"a\n\"b\"\n\uD83D\uDE00","path":"ui/page.html"}"#;
+        for ch in raw.chars() {
+            preview.push(&ch.to_string());
+        }
+        assert_eq!(preview.path, "ui/page.html");
+        assert_eq!(preview.lines(), vec!["a", "\"b\"", "😀"]);
+        assert_eq!(preview.count, 7);
+    }
+
+    #[test]
+    fn activity_previews_html_before_path_and_resets_files() {
+        let mut preview = Preview::default();
+        preview.push(r#"{"files":[{"content":"<!DOCTYPE html>\n<body>"#);
+        assert_eq!(preview.lines(), vec!["<!DOCTYPE html>", "<body>"]);
+        preview.push(r#"","path":"ui.html"},{"content":"hidden"#);
+        assert!(preview.lines().is_empty());
+    }
+
+    #[test]
+    fn activity_bounds_and_redacts_long_lines_and_edits() {
+        let mut preview = Preview::default();
+        preview.push(
+            r#"{"path":"app.js","old_text":"before","new_text":"after\napi_key=never-display"}"#,
+        );
+        assert_eq!(
+            preview.lines(),
+            vec!["− before", "+ after", "+ [已隐藏敏感内容]"]
+        );
+        let mut large = Preview::default();
+        large.push(&serde_json::json!({"content":"x".repeat(50000),"path":"test.js"}).to_string());
+        assert!(large.lines()[0].len() < 600);
+        assert_eq!(large.count, 50000);
+    }
+}

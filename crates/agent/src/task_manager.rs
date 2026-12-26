@@ -118,6 +118,9 @@ mod ops;
 mod persistence;
 
 #[cfg(test)]
+mod acceptance_lifecycle_tests;
+
+#[cfg(test)]
 mod workspace_scope_tests {
     use super::*;
 

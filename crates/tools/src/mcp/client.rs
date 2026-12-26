@@ -627,6 +627,9 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    #[cfg(unix)]
+    mod lifecycle;
+
     const PAGED: &str = r#"
 import json, sys, time
 for line in sys.stdin:

@@ -1244,6 +1244,18 @@ mod tests {
             .expect("model-b should be available");
         assert_eq!(idx, 1);
         assert!(pool.acquire_by_model("missing-model").is_none());
+        assert!(pool
+            .acquire_matching(Some("other"), "model-b", &[])
+            .is_none());
+        assert!(pool
+            .acquire_matching(Some("test"), "model-b", &[1])
+            .is_none());
+        assert_eq!(
+            pool.acquire_matching(Some("test"), "model-b", &[])
+                .unwrap()
+                .0,
+            1
+        );
     }
 
     #[test]

@@ -330,6 +330,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn local_chrome_click_assert_and_timeout() {
+        if std::env::var_os("BLOCKCELL_CODING_SMOKE").is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let tool = BrowseTool::default();
+        let run = |mut params: Value| {
+            let mut context = tool_context();
+            context.workspace = dir.path().to_owned();
+            params["session"] = json!("coding-smoke");
+            tool.execute(context, params)
+        };
+        let result=async {
+            run(json!({"action":"navigate","url":"data:text/html,<button id='run' onclick=\"this.innerText='done'\">start</button>"})).await?;
+            run(json!({"action":"click","selector":"#run"})).await?;
+            let passed=run(json!({"action":"assert","selector":"#run","expected_text":"done"})).await?;
+            let failure=run(json!({"action":"assert","selector":"#run","expected_text":"start","timeout":300})).await;
+            Ok::<_,blockcell_core::Error>((passed,failure))
+        }.await;
+        let _ = run(json!({"action":"session_close"})).await;
+        let (passed, failure) = result.unwrap();
+        assert_eq!(passed["passed"], true);
+        assert!(failure
+            .unwrap_err()
+            .to_string()
+            .contains("unmet: expected_text"));
+    }
+
+    #[tokio::test]
     async fn browse_tool_routes_actions_through_backend() {
         let backend = Arc::new(FakeBackend::default());
         let tool = BrowseTool::new(backend.clone());
@@ -366,6 +395,21 @@ mod tests {
             *backend.0.lock().unwrap(),
             vec!["navigate:s1:edge:true".to_string(), "close:s1".to_string()]
         );
+    }
+
+    #[test]
+    fn browser_assertions_require_bounded_nonempty_expectations() {
+        let tool = BrowseTool::default();
+        for params in [
+            json!({"action":"assert"}),
+            json!({"action":"assert","selector":"   "}),
+            json!({"action":"assert","expected_text":"ok","timeout":999999}),
+        ] {
+            assert!(tool.validate(&params).is_err());
+        }
+        assert!(tool
+            .validate(&json!({"action":"assert","selector":"#result","expected_text":"完成"}))
+            .is_ok());
     }
 
     #[test]

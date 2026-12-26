@@ -46,3 +46,28 @@ pub(crate) fn outline(path: &Path, text: &str, query: Option<&str>) -> Value {
     }
     json!({"path":path,"symbols":symbols,"truncated":truncated,"source":"lexical","total_lines":text.lines().count()})
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn declarations_are_numbered_and_filtered_without_returning_bodies() {
+        let text = "// fn fake() {}\npub(crate) async fn save() { secret(); }\nstruct Store;";
+        let output = outline(Path::new("src/lib.rs"), text, Some("save"));
+        assert_eq!(output["symbols"].as_array().unwrap().len(), 1);
+        assert_eq!(output["symbols"][0]["line"], 2);
+        assert!(!output.to_string().contains("secret"));
+        for (path, code, name) in [
+            ("a.rs", "pub const fn parse() {}", "parse"),
+            ("a.ts", "export async function render() {}", "render"),
+            ("a.py", "    async def run(self):", "run"),
+            ("a.go", "func (s *Store) Get() {}", "Get"),
+        ] {
+            assert_eq!(
+                outline(Path::new(path), code, None)["symbols"][0]["name"],
+                name
+            );
+        }
+    }
+}

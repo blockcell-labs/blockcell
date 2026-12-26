@@ -36,6 +36,30 @@ async fn apply_cannot_consume_metadata_while_another_download_is_publishing() {
 }
 
 #[tokio::test]
+async fn downgrade_preserves_cron_execution_controls() {
+    for fields in [
+        json!({"policy":{"timeoutMinutes":3,"maxRetries":0}}),
+        json!({"state":{"lastStatus":"timedOut"}}),
+        json!({"state":{"lastStatus":"cancelled"}}),
+    ] {
+        let (_temp, manager) = fixture(Config::default());
+        let path = manager.paths.cron_jobs_file();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut job = json!({"id":"job","name":"job","enabled":true,"schedule":{"kind":"every","everyMs":60000},
+            "payload":{"message":"hello"},"createdAtMs":1,"updatedAtMs":2});
+        job.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        std::fs::write(
+            path,
+            serde_json::to_vec(&json!({"version":1,"jobs":[job]})).unwrap(),
+        )
+        .unwrap();
+        assert_unsafe(manager.rollback(None).await.unwrap_err());
+    }
+}
+
+#[tokio::test]
 async fn downgrade_preserves_delivery_failure_records_in_all_agent_stores() {
     for relative in ["cron/jobs.json", "agents/unlisted/cron/jobs.json"] {
         let (_temp, manager) = fixture(Config::default());

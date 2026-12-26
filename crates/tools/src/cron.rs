@@ -381,6 +381,65 @@ impl Tool for CronTool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn chat_reminder_accepts_model_placeholders_and_persists_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_base(dir.path().to_path_buf());
+        let params = json!({
+            "action":"add", "name":"休息提醒", "message":"休息一下吧。", "mode":"reminder",
+            "every_seconds":60, "at_ms":0, "delay_seconds":0, "cron_expr":"", "tz":"",
+            "skill_name":"", "job_id":"", "run_immediately":false, "delete_after_run":false
+        });
+        CronTool.validate(&params).unwrap();
+        let result = execute_cron_action_with_paths(
+            &paths,
+            "add",
+            &params,
+            "ws",
+            "test",
+            Some("Asia/Shanghai"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(result["schedule"], "每60秒执行");
+        let store = CronRepository::read(&paths).unwrap();
+        assert_eq!(store.jobs.len(), 1);
+        let job = &store.jobs[0];
+        assert_eq!(job.schedule.every_ms, Some(60_000));
+        assert!(!job.schedule.run_immediately);
+        assert!(job.schedule.tz.is_none());
+        assert_eq!(job.payload.kind, "reminder");
+        assert!(job.payload.skill_name.is_none());
+    }
+
+    #[test]
+    fn chat_schedule_preserves_real_fields_and_rejects_conflicts() {
+        let now = Utc::now().timestamp_millis();
+        let mut fields =
+            json!({"every_seconds":0,"delay_seconds":0,"at_ms":0,"cron_expr":"  ","tz":" "});
+        assert!(parse_schedule(&fields, now, None).is_err());
+        fields["delay_seconds"] = json!(300);
+        assert_eq!(
+            parse_schedule(&fields, now, None).unwrap().at_ms,
+            Some(now + 300_000)
+        );
+        fields["every_seconds"] = json!(60);
+        assert!(parse_schedule(&fields, now, None).is_err());
+        fields["delay_seconds"] = json!(-1);
+        assert!(parse_schedule(&fields, now, None).is_err());
+        for expr in ["0 0 9 * * *", "0 0 9 * * MON,WED,FRI"] {
+            let params =
+                json!({"every_seconds":0,"delay_seconds":0,"at_ms":0,"cron_expr":expr,"tz":""});
+            let schedule = parse_schedule(&params, now, Some("Asia/Shanghai")).unwrap();
+            assert_eq!(schedule.expr.as_deref(), Some(expr));
+            assert_eq!(schedule.tz.as_deref(), Some("Asia/Shanghai"));
+        }
+        assert!(CronTool
+            .validate(&json!({"action":"add","name":"test","message":"hi",
+            "mode":"script","skill_name":"  ","every_seconds":60}))
+            .is_err());
+    }
+
     #[tokio::test]
     async fn r2_cron_tool_persists_source_account_for_same_chat() {
         let dir = tempfile::tempdir().unwrap();

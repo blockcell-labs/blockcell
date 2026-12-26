@@ -505,12 +505,12 @@ mod tests {
         assert!(run.result["output"].is_object());
         assert_eq!(
             run.result["learningFeedback"],
-            serde_json::json!(["User profile updated"])
+            serde_json::json!(["User profile suggestion saved"])
         );
     }
 
     #[tokio::test]
-    async fn user_scoped_review_is_recalled_by_a_new_session() {
+    async fn user_scoped_review_stays_in_shadow_even_with_legacy_writes_enabled() {
         let paths = temp_paths("user-scope-recall");
         let episode_id = insert_sample_episode(&paths);
         let provider = Arc::new(ToolLoopReviewProvider::new(ToolLoopMode::WriteFiles));
@@ -532,11 +532,13 @@ mod tests {
         .await
         .expect("run user scoped review");
 
-        let durable_user = std::fs::read_to_string(paths.user_md()).expect("global USER.md");
+        assert!(!paths.user_md().exists());
+        let durable_user = std::fs::read_to_string(paths.memory_dir().join("shadow/USER.md"))
+            .expect("shadow USER.md");
         assert!(durable_user.contains("canary-first rollout"));
         let index = blockcell_storage::KnowledgeIndex::open(&paths.knowledge_index_db())
             .expect("open knowledge index");
-        assert_eq!(index.search("canary-first", 10).unwrap().len(), 1);
+        assert!(index.search("canary-first", 10).unwrap().is_empty());
         let old_session = MemoryFileStore::open_for_session(&paths, "cli:ghost-review")
             .expect("open original session store")
             .load_snapshot()
@@ -562,7 +564,7 @@ mod tests {
             .content
             .as_str()
             .expect("runtime context");
-        assert!(runtime_context.contains("canary-first rollout"));
+        assert!(!runtime_context.contains("canary-first rollout"));
     }
 
     #[tokio::test]
@@ -641,7 +643,7 @@ mod tests {
         assert_eq!(run.result["actionCount"], serde_json::json!(2));
         assert_eq!(
             run.result["learningFeedback"],
-            serde_json::json!(["Memory updated"])
+            serde_json::json!(["Memory suggestion saved"])
         );
         assert_eq!(
             run.result["actions"][0]["tool"],

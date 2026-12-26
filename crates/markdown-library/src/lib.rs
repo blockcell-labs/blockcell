@@ -17,6 +17,9 @@ mod recycle;
 mod versions;
 pub use conversations::record_answer;
 pub use question::{create_draft, draft_schema, Question};
+#[cfg(test)]
+mod tests;
+
 const MAX_BYTES: usize = 1024 * 1024;
 type Library = Arc<Mutex<index::Index>>;
 static LIBRARIES: LazyLock<Mutex<std::collections::HashMap<PathBuf, Library>>> =

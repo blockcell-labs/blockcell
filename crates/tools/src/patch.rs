@@ -346,3 +346,79 @@ pub(crate) async fn apply(root: &Path, files: &[Value], batch: bool) -> Result<V
     .await
     .map_err(|error| Error::Tool(error.to_string()))?
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn incremental_permission_change_blocks_install_and_rollback() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let path = root.join("script");
+        fs::write(&path, "original").unwrap();
+        fs::set_permissions(&path, Permissions::from_mode(0o600)).unwrap();
+        let changes = prepare(root, &[json!({"path":"script","content":"new"})], true).unwrap();
+        fs::set_permissions(&path, Permissions::from_mode(0o700)).unwrap();
+        assert!(commit(root, &changes)
+            .unwrap_err()
+            .to_string()
+            .contains("FS_STALE_VERSION"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "original");
+        fs::set_permissions(&path, Permissions::from_mode(0o600)).unwrap();
+        install(root, &changes[0], false).unwrap();
+        fs::set_permissions(&path, Permissions::from_mode(0o700)).unwrap();
+        assert!(install(root, &changes[0], true).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+
+    #[test]
+    fn reliability_conflict_does_not_replace_an_earlier_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("a"), "first").unwrap();
+        let changes = prepare(
+            root,
+            &[
+                json!({"path":"a","content":"changed"}),
+                json!({"path":"b","content":"new"}),
+            ],
+            true,
+        )
+        .unwrap();
+        fs::write(root.join("b"), "editor").unwrap();
+        let error = commit(root, &changes).unwrap_err().to_string();
+        assert!(
+            error.contains("FS_STALE_VERSION") && error.contains("no files installed"),
+            "{error}"
+        );
+        assert_eq!(fs::read_to_string(root.join("a")).unwrap(), "first");
+        assert_eq!(fs::read_to_string(root.join("b")).unwrap(), "editor");
+    }
+
+    #[test]
+    fn conflict_after_preflight_rolls_back_without_overwriting_external_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("a"), "original").unwrap();
+        let changes = prepare(
+            root,
+            &[
+                json!({"path":"a","content":"first"}),
+                json!({"path":"b","content":"second"}),
+            ],
+            true,
+        )
+        .unwrap();
+        fs::write(root.join("b"), "external").unwrap();
+        assert!(commit(root, &changes).is_err());
+        assert_eq!(fs::read_to_string(root.join("a")).unwrap(), "original");
+        assert_eq!(fs::read_to_string(root.join("b")).unwrap(), "external");
+    }
+}

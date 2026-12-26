@@ -93,3 +93,61 @@ impl MemoryStore {
         Ok(json!({"entries": entries, "stats": stats, "next_offset": next_offset}))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_center_unifies_without_recalling_hidden_or_duplicate_items() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = Paths::with_base(directory.path().to_owned());
+        paths.ensure_dirs().unwrap();
+        let store = MemoryStore::open(&paths.memory_dir().join("memory.db")).unwrap();
+        std::fs::write(
+            paths.user_md(),
+            "- [id:one] [source:inferred] 中文回答\n- [id:old] obsolete\n- [id:gone] forgotten\n",
+        )
+        .unwrap();
+        std::fs::write(paths.memory_md(), "- [id:new] [supersedes:old] Project Rust\n- [id:two] [source:inferred] Project   Rust\n").unwrap();
+        let index = KnowledgeIndex::open(&paths.knowledge_index_db()).unwrap();
+        index.record_forgotten_content("forgotten", "test").unwrap();
+        for (kind, content) in [
+            ("fact", "Project Rust"),
+            ("note", "next step"),
+            ("session_summary", "routine"),
+        ] {
+            store
+                .upsert(UpsertParams {
+                    item_type: kind.into(),
+                    content: content.into(),
+                    ..super::super::tests::p3_params()
+                })
+                .unwrap();
+        }
+        let all = store.memory_center(&paths, "", 0, 200).unwrap();
+        assert_eq!(all["stats"]["total_active"], 3);
+        assert_eq!(all["stats"]["profile"], 1);
+        assert_eq!(all["stats"]["long_term"], 1);
+        assert_eq!(all["stats"]["short_term"], 1);
+        assert_eq!(all["stats"]["capacity"]["profile"]["limit"], 1000);
+        assert_eq!(all["stats"]["capacity"]["memory"]["limit"], 3000);
+        assert_eq!(all["entries"].as_array().unwrap().len(), 3);
+        let first = store.memory_center(&paths, "", 0, 2).unwrap();
+        assert_eq!(first["next_offset"], 2);
+        let last = store.memory_center(&paths, "", 2, 2).unwrap();
+        assert_eq!(last["entries"][0], all["entries"][2]);
+        assert!(last["next_offset"].is_null());
+        let found = store.memory_center(&paths, "中文", 0, 10).unwrap();
+        assert_eq!(found["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(found["entries"][0]["item"]["file_id"], "one");
+        assert_eq!(found["stats"], all["stats"]);
+        let other = paths.for_agent("ops");
+        other.ensure_dirs().unwrap();
+        let isolated = MemoryStore::open(&other.memory_dir().join("memory.db")).unwrap();
+        assert_eq!(
+            isolated.memory_center(&other, "", 0, 10).unwrap()["stats"]["total_active"],
+            0
+        );
+    }
+}

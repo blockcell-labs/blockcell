@@ -466,9 +466,15 @@ async fn runtime_pending_review_uses_its_held_write_guard_through_lease_and_tool
     while let Some(handle) = runtime.background_task_handles.pop() {
         handle.await.unwrap();
     }
-    assert!(std::fs::read_to_string(runtime.paths.user_md())
-        .unwrap()
-        .contains("canary-first rollout"));
+    assert_eq!(
+        std::fs::read_to_string(runtime.paths.user_md()).unwrap(),
+        "Baseline user preference."
+    );
+    assert!(
+        std::fs::read_to_string(runtime.paths.memory_dir().join("shadow/USER.md"))
+            .unwrap()
+            .contains("canary-first rollout")
+    );
     assert_eq!(ledger.get_episode(&id).unwrap().unwrap().status, "reviewed");
     assert_eq!(ledger.review_run_count().unwrap(), 2);
 }

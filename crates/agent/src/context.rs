@@ -1694,12 +1694,11 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
-    fn coding_guidance_uses_direct_checks_instead_of_output_pipelines() {
-        assert!(CODING_MODE_PROMPT.contains("Prefer direct test/build/lint commands"));
-        assert!(CODING_MODE_PROMPT.contains("executor-confirmed pipefail"));
+    fn coding_guidance_respects_check_limits_without_assuming_shell_access() {
+        assert!(!CODING_MODE_PROMPT.contains("pipefail"));
         assert!(CODING_MODE_PROMPT.contains("unresolved failed check"));
         assert!(
-            CODING_MODE_PROMPT.contains("explicit prohibitions on tests/builds take precedence")
+            CODING_TEAM_SKILL.contains("explicit prohibitions on tests/builds take precedence")
         );
     }
 
@@ -2428,6 +2427,21 @@ description: deploy demo
     }
 
     #[test]
+    fn project_environment_switches_roots_in_one_session() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        std::fs::write(first.path().join("Cargo.toml"), "").unwrap();
+        std::fs::write(second.path().join("Makefile"), "test:\n").unwrap();
+        let cache = Arc::new(Mutex::new(SessionContextCache::new(4)));
+        let detect =
+            |root| ContextBuilder::detect_project_environment(&cache, root, "ws:one").unwrap();
+        assert!(detect(first.path()).contains("cargo test"));
+        let next = detect(second.path());
+        assert!(next.contains("make test"));
+        assert!(!next.contains("cargo test"));
+    }
+
+    #[test]
     fn project_environment_context_is_incremental_and_commands_are_session_cached() {
         let base = std::env::temp_dir().join(format!(
             "blockcell-project-environment-test-{}",
@@ -2957,6 +2971,28 @@ description: deploy demo
     }
 
     #[test]
+    fn coding_prompt_skips_oversized_optional_rules_without_cutting_the_next() {
+        let workspace = tempfile::tempdir().unwrap();
+        let builder = ContextBuilder::new(
+            Paths::with_base(workspace.path().to_path_buf()),
+            Config::default(),
+        );
+        let prompt = builder.build_system_prompt_for_mode_with_channel(
+            InteractionMode::Coding,
+            None,
+            &HashSet::new(),
+            &HashSet::new(),
+            "cli",
+            "",
+            &["read_file".into(), "edit_file".into()],
+            &["oversized rule ".repeat(3000), "short complete rule".into()],
+        );
+        assert!(prompt.contains(CODING_MODE_PROMPT.trim()));
+        assert!(!prompt.contains("oversized rule"));
+        assert!(prompt.contains("short complete rule"));
+    }
+
+    #[test]
     fn coding_mode_prompt_contains_concise_safety_and_verification_guidance() {
         let builder = ContextBuilder::new(
             Paths::with_base(std::env::temp_dir().join(format!(
@@ -2973,27 +3009,28 @@ description: deploy demo
             &HashSet::new(),
             "cli",
             "fix src/lib.rs",
-            &[],
+            &["read_file".into(), "tool_search".into()],
             &[],
         );
 
         assert!(prompt.contains("safety and approval policies"));
         assert!(prompt.contains("Read files before editing"));
-        assert!(prompt.contains("minimal, focused diffs"));
-        assert!(prompt.contains("each requested behavior"));
+        assert!(prompt.contains("Refactor internal structures as needed"));
+        assert!(prompt.contains("avoid unrelated changes"));
+        assert!(prompt.contains("Compare the result against the request"));
         assert!(prompt
             .contains("A passing check for one entry point does not cover sibling entry points"));
-        assert!(prompt.contains("nonzero exit code"));
-        assert!(prompt.contains("filtered tests"));
+        assert!(prompt.contains("A passing subset cannot clear an unresolved failed check"));
         assert!(prompt.contains("read_file(paths)"));
-        assert!(prompt.contains("`edit_file`: `old_text` must match exactly (read first)."));
-        assert!(prompt.contains("cwd and environment persist"));
-        assert!(prompt.contains("Run relevant checks only when the user permits them"));
-        assert!(prompt.contains("After permitted checks pass, stop with a brief summary"));
-        assert!(prompt.contains(
-            "Keep public function signatures, return types and error types unchanged unless the task asks; match how existing callers and tests use them."
-        ));
-        assert!(prompt.contains("unverified"));
+        assert!(prompt.contains("repair gaps and check unaffected cases"));
+        assert!(!prompt.contains("prefer delegating") && !prompt.contains("start the queue"));
+        assert!(prompt.contains("For analysis or review only, leave files unchanged"));
+        assert!(prompt.contains("Run relevant checks only when permitted by the user and session policy"));
+        assert!(prompt.contains("Report changes, evidence and unverified checks separately"));
+        assert!(prompt.contains("Preserve public signatures, return types and error types"));
+        assert!(prompt.contains("Never claim an unrun check passed"));
+        assert!(prompt.contains("implement with authorized file tools"));
+        assert!(prompt.contains("do not invoke shell"));
         assert!(prompt.contains("A rejected path affects that invocation only"));
         assert!(prompt.contains("never infer that all project files are inaccessible"));
         assert!(prompt.contains("tool_search"));

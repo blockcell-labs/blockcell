@@ -7,6 +7,31 @@ use std::collections::HashMap;
 
 use super::{GhostConfig, ModelEntry, PluginSelection, RoutingStrategy};
 
+#[test]
+fn team_selection_is_closed_and_routes_are_paired() {
+    let mut team = TeamConfig::default();
+    assert_eq!(team.max_parallel, 3);
+    assert!(team.members.iter().all(|role| !role.prompt.is_empty()));
+    let restored: TeamConfig =
+        serde_json::from_value(serde_json::json!({"defaultMode":"solo","strategy":"parallel"}))
+            .unwrap();
+    assert_eq!(restored.default_mode, "solo");
+    assert!(restored.validate().is_ok());
+    assert!(team.validate().is_ok());
+    assert!(team
+        .select(serde_json::json!({"mode":"selected","ids":["missing"]}))
+        .is_err());
+    assert!(team
+        .select(serde_json::json!({"mode":"auto","writable":true}))
+        .is_err());
+    team.members[0].enabled = false;
+    assert!(team
+        .select(serde_json::json!({"mode":"selected","ids":[team.members[0].id]}))
+        .is_err());
+    team.members[0].provider = "test".into();
+    assert!(team.validate().is_err());
+}
+
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum VerificationMode {
@@ -533,8 +558,27 @@ mod tests {
     }
 
     #[test]
-    fn default_tool_iteration_budget_supports_long_coding_tasks() {
-        assert_eq!(AgentDefaults::default().max_tool_iterations, 200);
+    fn coding_workers_default_to_two_and_respect_the_session_limit() {
+        let legacy: AgentDefaults = serde_json::from_str("{}").unwrap();
+        for defaults in [AgentDefaults::default(), legacy] {
+            assert_eq!(defaults.coding_worker_count(), 2);
+            assert_eq!(serde_json::to_value(defaults).unwrap()["codingWorkers"], 2);
+        }
+        for (requested, expected) in [(0, 1), (1, 1), (2, 2), (3, 3), (4, 4), (5, 4)] {
+            let defaults: AgentDefaults = serde_json::from_value(serde_json::json!({
+                "codingWorkers": requested
+            })).unwrap();
+            assert_eq!(defaults.coding_worker_count(), expected);
+        }
+    }
+
+    #[test]
+    fn default_tool_iteration_budget_is_256_unless_configured() {
+        assert_eq!(AgentDefaults::default().max_tool_iterations, 256);
+        let defaults: AgentDefaults = serde_json::from_str("{}").unwrap();
+        assert_eq!(defaults.max_tool_iterations, 256);
+        let custom: AgentDefaults = serde_json::from_str(r#"{"maxToolIterations":12}"#).unwrap();
+        assert_eq!(custom.max_tool_iterations, 12);
     }
 
     #[test]

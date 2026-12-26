@@ -28,6 +28,7 @@ async fn observed_fork_requires_explicit_audit_without_creating_local_files() {
         CacheSafeParams::default(),
     );
     params.observation = Some(super::ForkObservation {
+        remaining_tools: None,
         paths: paths.clone(),
         session_key: "cli:explicit-backends".into(),
         budget: Arc::new(blockcell_core::BudgetTracker::new(
@@ -60,6 +61,7 @@ async fn observed_fork_requires_explicit_event_log_without_local_fallback() {
         CacheSafeParams::default(),
     );
     params.observation = Some(super::ForkObservation {
+        remaining_tools: None,
         paths: paths.clone(),
         session_key: "cli:explicit-backends".into(),
         budget: Arc::new(blockcell_core::BudgetTracker::new(

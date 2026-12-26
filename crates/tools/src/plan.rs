@@ -315,6 +315,43 @@ mod tests {
     use crate::{Tool, ToolContext};
     use serde_json::json;
 
+    #[test]
+    fn compact_plan_recovery_keeps_snapshot_fields_not_transient_decisions() {
+        let session = format!("recovery-{}", uuid::Uuid::new_v4());
+        let args = json!({"plan":[
+            {"id":"aspect","step":"Group traits","status":"completed","acceptance":"retain values"},
+            {"id":"query","step":"Match groups","status":"pending","acceptance":"match all",
+             "depends_on":["aspect"],"execution":"parallel","decision":"takeover"}
+        ]});
+        replace_plan_for_session(&session, &args).unwrap();
+        let recovery = render_plan_for_recovery(&session).unwrap();
+        assert!(recovery.contains("retain values") && recovery.contains("match all"));
+        assert!(recovery.contains(r#""depends_on":["aspect"]"#));
+        assert!(recovery.contains("parallel") && !recovery.contains("takeover"));
+    }
+
+    #[test]
+    fn team_plan_roundtrips_dependencies_and_rejects_ambiguous_jobs() {
+        let plan = json!({"plan":[
+            {"id":"first","step":"Parse","acceptance":"accept valid input","execution":"serial"},
+            {"id":"second","step":"Render","acceptance":"render output","execution":"parallel","depends_on":["first"]}
+        ]});
+        let parsed = json!(parse_plan(&plan).unwrap());
+        assert_eq!(parsed[1]["depends_on"], json!(["first"]));
+        assert_eq!(parsed[1]["acceptance"], "render output");
+        for (field, invalid) in [
+            ("id", json!("first")),
+            ("depends_on", json!(["second"])),
+            ("depends_on", json!(["unknown"])),
+            ("acceptance", json!("")),
+            ("target", json!("one.rs")),
+        ] {
+            let mut bad = plan.clone();
+            bad["plan"][1][field] = invalid;
+            assert!(parse_plan(&bad).is_err(), "{bad}");
+        }
+    }
+
     fn context(session_key: &str) -> ToolContext {
         let workspace = std::env::temp_dir();
         ToolContext {
@@ -362,14 +399,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn functional_module_plan_preserves_scope_and_acceptance() {
+        let item = json!({"step":"Reject invalid spans", "module":"parser", "execution":"parallel",
+            "files":["src/parser.ts", "test/parser.ts"], "acceptance":"Zero spans throw ParseError"});
+        let result = UpdatePlanTool
+            .execute(context("module-plan"), json!({"plan":[item]}))
+            .await
+            .unwrap();
+        let mut expected = item.clone();
+        expected["status"] = json!("pending");
+        assert_eq!(result["steps"][0], expected);
+        assert!(parse_plan(&json!({"plan":[item,item]})).is_err());
+        for invalid in [
+            json!({"files":["../escape"]}),
+            json!({"files":["src", "src/lib.rs"]}),
+            json!({"files":[]}),
+            json!({"acceptance":" "}),
+            json!({"target":"extra.rs"}),
+        ] {
+            let mut bad = item.clone();
+            bad.as_object_mut()
+                .unwrap()
+                .extend(invalid.as_object().unwrap().clone());
+            assert!(parse_plan(&json!({"plan":[bad]})).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn update_plan_round_trips_execution_and_accepts_legacy_independence() {
+        let session = format!("execution-{}", uuid::Uuid::new_v4());
+        let items = json!([
+            {"step":"design","status":"completed","execution":"serial"},
+            {"step":"add fixture","target":"one.txt","execution":"parallel"},
+            {"step":"add example","target":"two.txt","independent":true},
+            {"step":"integrate","status":"pending","execution":"serial","independent":true},
+            {"step":"dependent","target":"three.txt","independent":false},
+            {"step":"unspecified","target":"four.txt"}
+        ]);
+        let output = UpdatePlanTool
+            .execute(context(&session), json!({"plan":items}))
+            .await
+            .unwrap();
+        assert_eq!(output["steps"][0]["execution"], "serial");
+        assert_eq!(output["steps"][1]["execution"], "parallel");
+        assert_eq!(output["steps"][2]["execution"], "parallel");
+        assert_eq!(output["steps"][3]["execution"], "serial");
+        assert_eq!(output["steps"][4]["execution"], "serial");
+        assert!(output["steps"][5].get("execution").is_none());
+        assert!(UpdatePlanTool
+            .validate(&json!({"plan":[
+                {"step":"unknown","target":"one.txt","execution":"auto"}
+            ]}))
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn update_plan_round_trips_optional_file_targets() {
+        let session = format!("targets-{}", uuid::Uuid::new_v4());
+        let items = json!([{"step":"change API","status":"pending","target":"src/api.rs"}]);
+        let output = UpdatePlanTool
+            .execute(context(&session), json!({"plan":items}))
+            .await
+            .unwrap();
+        assert_eq!(output["steps"], items);
+    }
+
+    #[tokio::test]
     async fn update_plan_stores_plan_per_session() {
         let session_a = format!("plan-a-{}", uuid::Uuid::new_v4());
         let session_b = format!("plan-b-{}", uuid::Uuid::new_v4());
-
-        UpdatePlanTool
+        let output = UpdatePlanTool
             .execute(context(&session_a), json!({"plan": steps()}))
             .await
             .unwrap();
+        assert_eq!(output["steps"], steps());
 
         assert!(render_plan_for_recovery(&session_a)
             .unwrap()
@@ -392,6 +495,20 @@ mod tests {
         assert!(render_plan_for_recovery(&session)
             .unwrap()
             .contains("[completed] inspect code"));
+    }
+
+    #[test]
+    fn file_units_without_status_are_pending_not_completed() {
+        let items = parse_plan(&json!({"plan":[
+            {"step":"inspect","target":""}, {"step":"implement","target":"src/api.rs"}
+        ]}))
+        .unwrap();
+        assert!(items.iter().all(|item| item.status == PlanStatus::Pending));
+        assert!(parse_plan(&json!({"plan":[{"step":"implement"}]})).is_err());
+        assert!(parse_plan(&json!({"plan":[
+            {"step":"implement","target":"src/api.rs","status":"wrong"}
+        ]}))
+        .is_err());
     }
 
     #[test]

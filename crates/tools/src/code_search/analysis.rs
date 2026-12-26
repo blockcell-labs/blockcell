@@ -172,3 +172,17 @@ impl Analysis {
         (rows, self.total)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_analysis_cache_separates_language_modes() {
+        let text = "let active = true;";
+        let js = symbols(text, true);
+        assert_eq!(js.len(), 1);
+        assert!(Arc::ptr_eq(&js, &symbols(text, true)));
+        assert!(symbols(text, false).is_empty());
+    }
+}

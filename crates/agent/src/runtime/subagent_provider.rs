@@ -1187,6 +1187,23 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[tokio::test]
+    async fn child_turn_cannot_clear_parent_mcp_exclusions() {
+        use blockcell_tool_api::mcp::{disabled_for_turn, scope_disabled};
+        let child = scope_disabled(vec!["repo".into()], async {
+            spawn_with_mcp_scope(async {
+                scope_disabled(vec!["docs".into()], async {
+                    assert!(disabled_for_turn("repo__read"));
+                    assert!(disabled_for_turn("docs__read"));
+                })
+                .await;
+            })
+        })
+        .await;
+        child.await.unwrap();
+        assert!(!disabled_for_turn("repo__read"));
+    }
+
+    #[tokio::test]
     async fn empty_parent_registry_cannot_be_widened_by_typed_or_fork_grants() {
         let root = tempfile::tempdir().unwrap();
         let paths = Paths::with_base(root.path().to_path_buf());
@@ -1211,6 +1228,39 @@ mod tests {
             assert!(child.tool_schemas.is_empty());
             assert!(matches!(
                 (child.can_use_tool)("read_file", &serde_json::Value::Null),
+                crate::forked::ToolPermission::Deny { .. }
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn typed_shell_run_requires_parent_grant_and_respects_read_only() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::with_base(root.path().to_path_buf());
+        paths.ensure_dirs().unwrap();
+        let runtime = AgentRuntime::new(
+            Config::default(),
+            paths,
+            ProviderPool::from_entries(vec![]),
+            blockcell_tools::ToolRegistry::new(),
+        )
+        .unwrap();
+        let mut provider = InProcessSubagentProvider::from_runtime(&runtime);
+        provider.parent_tools.insert("shell_run".into());
+        assert!(provider.child_builder(vec![]).build().unwrap().tool_schemas.is_empty());
+        provider.sandboxed_shell_run = true;
+        let child = provider.child_builder(vec![]).build().unwrap();
+        assert_eq!(child.tool_schemas.len(), 1);
+        assert_eq!(child.tool_schemas[0]["function"]["name"], "shell_run");
+        for denied in [
+            vec!["shell_run".into()],
+            vec!["exec".into()],
+            crate::forked::default_read_only_fork_disallowed_tools(),
+        ] {
+            let restricted = provider.child_builder(denied).build().unwrap();
+            assert!(restricted.tool_schemas.is_empty());
+            assert!(matches!(
+                (restricted.can_use_tool)("shell_run", &serde_json::Value::Null),
                 crate::forked::ToolPermission::Deny { .. }
             ));
         }

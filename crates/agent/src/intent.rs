@@ -1192,6 +1192,7 @@ mod tests {
         servers.insert(
             "github".to_string(),
             blockcell_core::mcp_config::McpServerConfig {
+                endpoint: Default::default(),
                 command: "npx".to_string(),
                 args: vec![
                     "-y".to_string(),

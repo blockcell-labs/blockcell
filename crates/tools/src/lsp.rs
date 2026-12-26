@@ -349,3 +349,75 @@ async fn query(root: &Path, args: &Value) -> Result<Value> {
     }
     Ok(output)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reliability_implementation_requires_valid_position_and_confirmation() {
+        let mut args = json!({"path":"lib.rs","action":"implementation"});
+        assert!(LspTool.validate(&args).is_err());
+        args["line"] = json!(1);
+        args["column"] = json!(8);
+        LspTool.validate(&args).unwrap();
+        assert!(LspTool.requires_confirmation(&args));
+    }
+
+    #[test]
+    fn positions_are_one_based_utf16_and_reject_split_surrogates() {
+        assert_eq!(
+            position("中😀foo", 1, 4).unwrap(),
+            json!({"line":0,"character":3})
+        );
+        assert!(position("中😀foo", 1, 3).is_err());
+        assert!(position("a", 0, 1).is_err());
+        assert!(position("a", 1, 3).is_err());
+    }
+
+    #[test]
+    fn locations_are_scoped_to_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = root.join("a b.cpp");
+        std::fs::write(&file, "int value;").unwrap();
+        let mut item = json!({"uri":Url::from_file_path(file).unwrap().to_string(),"range":{"start":{"line":1,"character":3}}});
+        assert_eq!(location(&root, &item).unwrap()["column"], 4);
+        item["uri"] = json!("file:///etc/hosts");
+        assert!(location(&root, &item).is_none());
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_or_missing_frames() {
+        for bytes in [
+            "Content-Length: 999999999\r\n\r\n",
+            "\r\n",
+            "Content-Length: 40\r\n\r\n{}",
+        ] {
+            assert!(receive(&mut BufReader::new(bytes.as_bytes()))
+                .await
+                .is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn clangd_local_definition_when_available() {
+        if std::env::var_os("BLOCKCELL_CODING_SMOKE").is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(
+            root.join("demo.cpp"),
+            "int value;\nint main(){return value;}\n",
+        )
+        .unwrap();
+        let result = query(
+            &root,
+            &json!({"path":"demo.cpp","action":"definition","line":2,"column":20}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["locations"][0]["line"], 1, "{result}");
+    }
+}

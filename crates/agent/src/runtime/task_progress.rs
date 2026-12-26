@@ -842,6 +842,75 @@ mod tests {
     }
 
     #[test]
+    fn restored_files_do_not_override_required_failed_or_uncertain_checks() {
+        let mut progress = TaskProgress::default();
+        mark_edit(&mut progress);
+        assert!(progress.needs_delivery_verification(false));
+        assert!(!progress.needs_delivery_verification(true));
+        progress.contract.verification = VerificationPolicy::Required;
+        assert!(progress.needs_delivery_verification(true));
+        progress.contract.verification = VerificationPolicy::Allowed;
+        let mut failure = check("cargo test", 1);
+        failure.effect = WorkspaceEffect::None;
+        progress.observe(&failure, true);
+        assert!(progress.needs_delivery_verification(true));
+        let mut unknown = TaskProgress::default();
+        unknown.observe(
+            &ToolEvidence {
+                effect: WorkspaceEffect::Unknown,
+                ..Default::default()
+            },
+            true,
+        );
+        assert!(unknown.needs_delivery_verification(true));
+    }
+
+    #[test]
+    fn reliability_build_baseline_and_original_recheck_are_preserved() {
+        let mut progress = TaskProgress::default();
+        progress.observe(&check("cargo check", 0), true);
+        mark_edit(&mut progress);
+        let mut failure = check("cargo check", 1);
+        failure.diagnostics = vec![json!({"file":"lib.rs","line":8,"code":"E0308"})];
+        progress.observe(&failure, true);
+        assert!(progress
+            .take_failure_feedback()
+            .unwrap()
+            .contains("passed before"));
+        assert!(progress.take_repair_hint().unwrap().contains("E0308"));
+        mark_edit(&mut progress);
+        assert!(progress
+            .take_recheck_hint()
+            .unwrap()
+            .contains("cargo check"));
+    }
+
+    #[test]
+    fn repair_hints_require_current_failed_evidence_and_respect_deferral() {
+        let mut progress = TaskProgress::default();
+        mark_edit(&mut progress);
+        let mut failure = check("cargo check", 1);
+        failure.diagnostics =
+            vec![json!({"file":"src/lib.rs","line":8,"column":4,"message":"untrusted text"})];
+        progress.observe(&failure, true);
+        let hint = progress.take_repair_hint().unwrap();
+        assert!(hint.contains("src/lib.rs") && !hint.contains("untrusted text"));
+        assert!(progress.take_repair_hint().is_none());
+        assert!(progress.take_recheck_hint().is_none());
+        mark_edit(&mut progress);
+        assert!(progress.take_recheck_hint().is_some());
+        assert!(progress.take_recheck_hint().is_none());
+        progress.observe(&check("cargo check", 0), true);
+        assert!(progress.take_repair_hint().is_none());
+        progress.observe(&check("cargo check", 1), true);
+        assert!(progress.take_repair_hint().is_none());
+        progress.observe(&check("cargo check", 0), true);
+        progress.contract.verification = VerificationPolicy::Deferred;
+        progress.observe(&failure, true);
+        assert!(progress.take_repair_hint().is_none());
+    }
+
+    #[test]
     fn shell_exploration_does_not_prevent_a_baseline() {
         for command in ["pwd", "git status", "python3 custom.py"] {
             let mut progress = TaskProgress::default();
@@ -1298,6 +1367,7 @@ mod tests {
             .take_failure_feedback()
             .expect("repeated failure feedback");
         assert!(!feedback.contains("passed before"));
+        assert!(feedback.contains("already failed before"));
         assert!(progress.needs_verification());
     }
 
