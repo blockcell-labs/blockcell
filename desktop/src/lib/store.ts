@@ -21,7 +21,8 @@ import { isTauri } from './tauri';
 import { checkAttachments, uploadWorkspaceFile, validPath } from './attachments';
 import { WsGateway, hasGatewayTarget, probeGateway, resolveGatewayTarget } from './ws-gateway';
 import type { BootStage, GatewayHealth } from './ws-gateway';
-import { API, ApiError, apiReady, configureApi, resetApi } from './api';
+import { observedTurn, type ConversationEvent, type RemoteTurn } from './web-run-state';
+import { API, ApiError, apiReady, configureApi, desktopWeb, resetApi } from './api';
 import type {
   ConfigDocument,
   CronReminder,
@@ -128,6 +129,7 @@ export interface ConfirmState {
 }
 
 export interface AppState {
+  remoteTurn?: RemoteTurn;
   view: ViewId;
   plugins: PluginState;
   localPackages: InstalledPackage[];
@@ -548,10 +550,14 @@ class Store {
     return active === project;
   }
 
+  private boundProjects = new Map<string,string|null>();
+
   projectId(session: SessionSummary) {
     const agent = this.state.agentId;
     if (session.demo || !desktopSession(session) || (session.agent && session.agent !== agent)) return;
     const active = this.outputs.get(runKey(agent, session.id))?.project;
+    const key = runKey(agent,session.chatId ?? session.id);
+    if (this.boundProjects.has(key)) return this.boundProjects.get(key);
     return active ? active.info.recentId ?? null : association(session.chatId ?? session.id, agent) ?? undefined;
   }
 
@@ -831,6 +837,9 @@ class Store {
   }
 
   private wire(gw: Gateway): void {
+    if (gw instanceof WsGateway) gw.conversation = frame => {
+      if (this.gateway === gw && !this.disposed) this.observeConversation(frame);
+    };
     let revision = 0;
     this.offEvent?.();
     this.offState?.();
@@ -842,12 +851,13 @@ class Store {
       }
       const reconnecting = gw instanceof WsGateway && gw.retrying;
       const connectionError = gw instanceof WsGateway ? gw.lastError : '';
-      this.set({ conn, connectionError, reconnecting,
+      this.set({ conn, connectionError, reconnecting, remoteTurn:undefined,
         bootError: this.state.bootStage && conn === 'error' && !reconnecting ? connectionError : '' });
       if (conn === 'ready') {
         if (this.state.bootStage) this.set({ bootStage: 'prepare' });
         else this.toast('已重新连接到网关');
-        const initial = Promise.all([this.load('sessions'), this.load('config')]);
+        const recover = current > 1 && this.state.health?.conversation_watch === 1;
+        const initial = Promise.all([recover ? this.reconcileConversation() : this.load('sessions'), this.load('config')]);
         void this.ensureLoaded(this.state.view);
         void initial.then(() => {
           if (!this.disposed && this.gateway === gw && current === revision && this.state.bootStage) {
@@ -1216,7 +1226,13 @@ class Store {
       if (pending) void cancelPluginOpen(pending).catch(() => {});
       this.closePlugin(workspace.ticket);
     }
+    const changed = (patch.activeId !== undefined && patch.activeId !== this.state.activeId) ||
+      (patch.agentId !== undefined && patch.agentId !== this.state.agentId);
+    if (changed) patch.remoteTurn = undefined;
     this.state = { ...this.state, ...patch };
+    if ((changed || patch.conn === 'ready') && this.state.health?.conversation_watch === 1 && this.gateway instanceof WsGateway && this.gateway.canSend) {
+      this.gateway.watch(this.state.agentId,this.observedChat());
+    }
     if (patch.activeId !== undefined || patch.agentId !== undefined) {
       const output = this.outputs.get(runKey(this.state.agentId, this.state.activeId));
       if (output?.project) this.activateProject(output);
@@ -1413,7 +1429,20 @@ class Store {
     switch (key) {
       case 'sessions': {
         const res = await API.sessions(100, agent);
-        if (current()) this.mergeSessions(res.sessions.filter(entry => (entry.agent_id || 'default') === agent));
+        if (isTauri() && current()) {
+          const legacy = Object.fromEntries(res.sessions.filter(entry => entry.channel === 'ws' && !entry.account_id)
+            .map(entry => [entry.chat_id,association(entry.chat_id,agent)]).filter(([,recent]) => !!recent));
+          const remote = await desktopWeb<{bindings:Record<string,string|null>}>('bindings',{agent,legacy}).catch(() => undefined);
+          if (current() && remote?.bindings) {
+            for (const [chat,recent] of Object.entries(remote.bindings)) {
+              this.boundProjects.set(runKey(agent,chat),recent);
+              if (recent) association(chat,agent,recent);
+            }
+          }
+        }
+        const active = this.state.health?.conversation_watch === 1 && current()
+          ? await API.webRuns(agent,new AbortController().signal).catch(() => undefined) : undefined;
+        if (current()) this.mergeSessions(res.sessions.filter(entry => (entry.agent_id || 'default') === agent),active?.runs?.filter(item => item.status === 'accepted' || item.status === 'waiting').map(item => item.chat));
         return;
       }
       case 'tasks': {
@@ -1489,7 +1518,7 @@ class Store {
    * 服务端会话与本地会话合并。
    * 本地刚发出第一条消息、服务端还没落库时不能把它挤掉，否则对话窗口会突然清空。
    */
-  private mergeSessions(entries: SessionEntry[]): void {
+  private mergeSessions(entries: SessionEntry[], active?:string[]): void {
     const mapped = entries.map(toSessionSummary);
     const byChat = new Map(mapped.map(item => [item.id, item]));
     const merged: SessionSummary[] = [];
@@ -1502,12 +1531,17 @@ class Store {
         // 保留本地 id：消息表按它做键，换了键对话窗口会突然清空
         merged.push({ ...hit, id: local.id, state: local.state, notice: local.notice });
         byChat.delete(key);
-      } else if (!local.serverId || local.state !== 'done') {
+      } else if (local.remoteOnly ? !active || active.includes(local.chatId ?? local.id) : !local.serverId || local.state !== 'done') {
         // 本地新建、还没落库的会话：留在列表顶部
         merged.push(local);
       }
     }
     for (const rest of byChat.values()) merged.push(rest);
+    for (const chatId of active ?? []) {
+      const id = sessionKey('ws',undefined,chatId);
+      if (!merged.some(item => item.id === id)) merged.unshift({id,chatId,agent:this.state.agentId,channel:'ws',remoteOnly:true,
+        title:'其他设备的会话',preview:'正在处理',state:'done',updatedAt:Date.now(),time:'刚刚'});
+    }
 
     // 兜底去重：会话 id 是列表的 React key，重复会让同一行被画两遍。
     // 正常情况下 newChatId() 已经保证唯一，这里防的是历史遗留的 chat_id 撞车。
@@ -1991,6 +2025,11 @@ class Store {
       tray: false,
     });
     if (this.state.live && (!this.state.messages[id] || this.state.messages[id][0]?.preview)) void this.loadThread(id);
+    const recent = this.projectId(session);
+    if (isTauri() && recent && !this.output.project) {
+      const agent = this.state.agentId;
+      void resumeProject(recent, () => this.state.agentId === agent && this.state.activeId === id && !this.output.project);
+    }
   }
 
   /** 打开真实会话：从 /v1/sessions/:id 拉历史消息 */
@@ -2036,6 +2075,73 @@ class Store {
         this.threadRequest = undefined;
         this.setPending(key, false);
       }
+    }
+  }
+
+  private observedChat() {
+    const session = this.state.sessions.find(item => item.id === this.state.activeId);
+    return session && desktopSession(session) ? session.chatId ?? session.id : '';
+  }
+
+  async reconcileConversation() {
+    if (this.state.health?.conversation_watch !== 1 || !(this.gateway instanceof WsGateway) || !this.gateway.canSend) return;
+    const {agentId,activeId,sessions} = this.state;
+    const previous = sessions.find(item => item.id === activeId);
+    this.gateway.watch(agentId,this.observedChat());
+    await this.load('sessions');
+    if (!previous || this.state.agentId !== agentId || this.state.activeId !== activeId) return;
+    const current = this.state.sessions.find(item => item.id === activeId);
+    if (current && (current.updatedAt !== previous.updatedAt || current.count !== previous.count)) await this.refreshObservedHistory();
+  }
+
+  controlRemote(action:'stop'|'allow'|'deny', request?:string) {
+    const {agentId,remoteTurn} = this.state;
+    if (!remoteTurn || !(this.gateway instanceof WsGateway) || !this.gateway.canSend) return;
+    this.gateway.control(agentId,this.observedChat(),remoteTurn.id,action,request);
+  }
+
+  private observeConversation(frame:ConversationEvent) {
+    const {agentId,activeId,remoteTurn} = this.state;
+    if (frame.agent_id && frame.agent_id !== agentId) return;
+    const current = frame.chat_id === this.observedChat() && !!frame.chat_id;
+    if (frame.type === 'conversation_changed') {
+      const id = sessionKey('ws',undefined,frame.chat_id);
+      if (this.runs.has(runKey(agentId,id)) && (frame.reason === 'started' || frame.reason === 'finished')) return;
+      const finished = frame.reason === 'finished';
+      if (finished && current && remoteTurn) this.set({remoteTurn:undefined});
+      if ((finished || frame.reason === 'deleted') && !current && this.state.messages[id]) {
+        const messages = {...this.state.messages};
+        delete messages[id];
+        this.set({messages});
+      }
+      void this.load('sessions').then(() => {
+        if (finished && current && this.state.agentId === agentId && this.state.activeId === activeId) void this.refreshObservedHistory();
+      });
+      return;
+    }
+    if (!current || frame.agent_id !== agentId || this.state.running) return;
+    if (frame.type === 'conversation_result') {
+      if (!frame.ok && frame.run_id === remoteTurn?.id) this.toast('任务已变化或操作已处理');
+      return;
+    }
+    const next = observedTurn(remoteTurn,frame.run);
+    if (remoteTurn !== next) this.set({remoteTurn:next});
+    if (remoteTurn && !next) void this.refreshObservedHistory();
+  }
+
+  private async refreshObservedHistory() {
+    const {agentId,activeId,messages,sessions} = this.state;
+    const session = sessions.find(item => item.id === activeId);
+    if (!session?.serverId || this.state.running || this.disposed) return;
+    const before = messages[activeId];
+    try {
+      const detail = await API.session(session.serverId,agentId,{limit:30});
+      if (this.disposed || this.state.agentId !== agentId || this.state.activeId !== activeId ||
+          this.state.running || this.state.messages[activeId] !== before) return;
+      checkHistory(detail,session);
+      this.cacheThread(activeId,indexedHistory(activeId,detail),true);
+    } catch {
+      if (this.state.agentId === agentId && this.state.activeId === activeId) this.set({threadError:'同步会话失败，请重新打开会话'});
     }
   }
 
@@ -2157,6 +2263,7 @@ class Store {
       this.toast('正在读取历史，请稍后发送'); return false;
     }
     if (this.historyOnly) return false;
+    if (this.state.remoteTurn) { this.toast('其他设备正在处理此会话，请等待完成后再发送'); return false; }
     if (this.permissionChange?.agent === this.state.agentId && this.permissionChange.chat === this.permissionChat) {
       this.toast('请等待权限更新完成');
       return false;
@@ -2180,6 +2287,12 @@ class Store {
 
     const { agentId, activeId, sessions, messages } = this.state;
     const local = this.output.project;
+    const session = sessions.find(item => item.id === activeId);
+    const bound = session && this.boundProjects.get(runKey(agentId,session.chatId ?? activeId));
+    if (bound !== undefined && (!bound || !local?.info.trusted || local.info.recentId !== bound)) {
+      this.toast('请先恢复原项目的访问权限，或新建普通会话');
+      return false;
+    }
     if (local?.busy) { this.toast('请等待项目操作完成'); return false; }
     const suggestion = local?.suggestion;
     const proposing = suggestion?.phase === 'draft' && content.includes(suggestion.tag);
@@ -2318,19 +2431,23 @@ class Store {
   }
 
   stop(): void {
-    const { agentId, activeId, sessions } = this.state;
+    const { agentId, activeId } = this.state;
     const run = this.runs.get(runKey(agentId, activeId));
     if (!run) return;
-    this.runs.delete(runKey(agentId, activeId));
     this.gateway.cancel(run.chatId, agentId);
+    this.finishStopped(run);
+    this.toast(run.queue.length ? '已停止本次生成，排队的消息未发送' : '已停止本次生成');
+  }
+
+  private finishStopped(run:Run) {
+    this.runs.delete(runKey(run.agentId, run.id));
     this.finishProject(run);
     this.patchStreaming(run, msg => ({
       ...msg, streaming: false, stopped: true, meta: '已停止', text: msg.text || '已停止，没有产生结论。',
     }));
     this.retainQueue(run);
-    this.set({ sessions: sessions.map(item => item.id === activeId
+    this.updateChat(run.agentId,{ sessions: this.chat(run.agentId).sessions.map(item => item.id === run.id
       ? { ...item, state: 'done', preview: '已停止', time: '刚刚' } : item) });
-    this.toast(run.queue.length ? '已停止本次生成，排队的消息未发送' : '已停止本次生成');
   }
 
   resume(): void {
@@ -3404,7 +3521,7 @@ class Store {
         const last = chat.messages[id].at(-1);
         if (!last || !approvalsOf(last).some(entry => entry.requestId === event.requestId && !entry.resolution)) return;
         this.patchStreaming(run, msg => withApprovals(msg, approvalsOf(msg).map(entry =>
-          entry.requestId === event.requestId ? { ...entry, resolution: 'expired' } : entry)));
+          entry.requestId === event.requestId ? { ...entry, resolution: event.approved === undefined ? 'expired' : event.approved ? 'allow' : 'deny' } : entry)));
         this.updateChat(agentId, { approvals: Math.max(0, chat.approvals - 1) });
         break;
       }
@@ -3450,6 +3567,9 @@ class Store {
         }
         break;
       }
+      case 'turn_stopped':
+        this.finishStopped(run);
+        break;
       case 'error':
         this.failRun(run, event.message);
         break;

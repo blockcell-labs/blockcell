@@ -37,7 +37,7 @@ export function ActivityPanel({workspace,select,groups,unread}:{workspace:Worksp
         <span className="grow cut">{unread.has(item.id) && <i className="unread" aria-label="未读"/>}{chat?.title || '会话不可用'}
           <small>{label} · {date} 提交</small>
           {chat?.project && <small>{workspace.projectName(chat) || '未授权项目'}</small>}
-          {active && <small>{live ? chat?.run?.stage !== label && chat?.run?.stage : '请在发起任务的浏览器中处理'}</small>}
+          {active && <small>{live ? chat?.run?.stage !== label && chat?.run?.stage : chat?.remote?.stage || (workspace.health?.conversation_watch ? '打开会话查看进度' : item.id.startsWith('desktop:') ? '请在 Desktop 中处理' : '请在发起任务的浏览器中处理')}</small>}
         </span>
       </button>
       {retryable && <button className="outline" disabled={preparing || !chat || !!chat.run} onClick={() => void retry(item)}>准备重试</button>}

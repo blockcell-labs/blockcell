@@ -73,6 +73,9 @@ header b { font-size: 14px; font-weight: 550 }
 .jump { position:absolute; bottom:10px; left:50%; transform:translateX(-50%); max-width:85%; min-height:40px; padding:8px 15px; border-radius:24px; background:var(--paper); border:1px solid var(--line); box-shadow:var(--shadow); font-size:13px; color:var(--rust) }
 .jump:hover { background:var(--wash) }
 .pendingFiles { display:flex; gap:4px; overflow-x:auto }
+.turnQueue { max-height:min(20dvh,152px); overflow:auto; background:var(--soft); border-radius:12px; padding:6px 10px; margin-bottom:6px; font-size:13px }
+.turnQueue button { min-height:32px; flex:none }
+.bar #send { white-space:nowrap; font-size:12px }
 .pendingFiles button { flex:none; max-width:75%; background:var(--soft) }
 #stream { overflow: auto; min-height: 0; flex: 1; scrollbar-width: thin; overscroll-behavior: contain }
 .column { width: min(800px,calc(100% - 72px)); margin: auto }

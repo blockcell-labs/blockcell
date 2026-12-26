@@ -78,7 +78,7 @@ const HistoryRows = memo(function HistoryRows({messages,prompt,prepare,openFile,
 })
 
 function Thread({workspace, openFile, prepare, locate}: MessageActions & {workspace:Workspace; locate?:{term:string}}) {
-  const chat = workspace.current, run = chat.run
+  const chat = workspace.current, run = chat.displayRun
   const stream = useRef<HTMLDivElement>(null)
   const pinned = useRef(true)
   const viewport = useRef({width:0,height:0})
@@ -139,17 +139,18 @@ function Thread({workspace, openFile, prepare, locate}: MessageActions & {worksp
       <div className="welcome"><Mark/><h1>{chat.project ? '从项目的哪一步开始？' : '今天想完成什么？'}</h1><p className="muted">{chat.project ? '智能体将在远程项目目录中工作，可直接引用项目内的文件。' : '给智能体交代任务，稍后可在最近会话查看结果。'}</p></div>)}
     <HistoryRows messages={messages} prompt={prompt} openFile={openFile} prepare={prepare} status={workspace.receipts.find(item => item.chat === chat.id)?.status}/>
     {run && <div className="message">
-      {run.question && <div className="user">{run.question}</div>}
+      {run.question && !(chat.remote && messages.at(-1)?.role === 'user' && messages.at(-1)?.content === run.question) && <div className="user">{run.question}</div>}
       <div className="author row"><Mark/><b>BlockCell</b><span className="muted row"><LoaderCircle className="busy"/>{run.stage}</span></div>
       <div className="answer">
         <Steps steps={run.steps}/>
+        {run.resolution && run.stage !== run.resolution && <small className="muted">{run.resolution}</small>}
         {run.answer && !run.detached && <div className="streaming"><Reply text={run.answer} streaming/></div>}
         {run.detached && !run.ticket && <div className="muted">正在从会话历史核对结果。停止跟踪不会取消服务端任务。<button onClick={() => workspace.untrack()}>停止跟踪</button></div>}
         {run.ticket && workspace.online && !workspace.supportsRuns && <div className="muted">当前版本仅支持查看历史记录，请更新 BlockCell 后再管理任务。</div>}
         {run.approvals.map(request => <div className="approval" key={request.request_id}>
           <h3 className="row rust"><ShieldCheck/>请求使用 {request.tool_name}</h3>
           <pre>{approvalText(request.description, request.paths)}</pre>
-          <small>{run.ticket ? '仅授权本次操作。可在同一浏览器重新登录处理，超时后自动失效。' : '仅限本次操作。离开页面可能使授权失效。'}</small>
+          <small>{chat.remote ? '仅授权本次操作，处理结果会同步到发起设备。' : run.ticket ? '仅授权本次操作。可在同一浏览器重新登录处理，超时后自动失效。' : '仅限本次操作。离开页面可能使授权失效。'}</small>
           <div className="row"><button className="outline" onClick={() => workspace.approve(request,false)}>拒绝</button>
             <button className="primary" onClick={() => workspace.approve(request,true)}>允许本次</button></div>
         </div>)}
@@ -204,7 +205,7 @@ function Workbench({agent, drafts, preferences, changeAgent}:{agent:string; draf
     },
     focus(value?:Chat['chartFocus']) { if (!chat.run) chat.chartFocus = value },
   }),[chat])
-  const sessions = [...workspace.chats.values()].filter(item => item.entry || item.run || item.name || item.draft || item.error)
+  const sessions = [...workspace.chats.values()].filter(item => item.entry || item.run || item.remoteStarted || item.name || item.draft || item.error || item.queue.length)
     .sort((first, second) => second.time-first.time)
   const groups = workspace.groups
   useTaskAlerts(workspace,groups,show)
@@ -213,14 +214,15 @@ function Workbench({agent, drafts, preferences, changeAgent}:{agent:string; draf
     return watch && !watch.read
   }).map(item => item.id))
   const attention = groups.waiting.length + unread.size
-  const pendingElsewhere = groups.waiting.filter(item => item.chat !== chat.id || !chat.run?.approvals.length).length
+  const pendingElsewhere = groups.waiting.filter(item => item.chat !== chat.id || !chat.displayRun?.approvals.length).length
   const unreadChats = new Set(groups.ended.filter(item => unread.has(item.id)).map(item => item.chat))
   const archived = sessions.filter(item => workspace.flags.get(item.id) === 'archived')
   const active = sessions.filter(item => workspace.flags.get(item.id) !== 'archived')
   const ordinary = groupSessions(active.filter(item => !item.project),workspace.flags)
   const recent = projectSessions(active)
   const flag = workspace.flags.get(chat.id)
-  const running = !!chat.run || [...groups.waiting,...groups.running].some(item => item.chat === chat.id)
+  const running = !!chat.run || !!chat.remote || [...groups.waiting,...groups.running].some(item => item.chat === chat.id)
+  const queuing = running || !!chat.queue.length
   const projectName = (id:string) => workspace.projects.find(item => item.id === id)?.name || '未授权项目'
   const unavailable = !!chat.project && workspace.online && !workspace.projectName(chat)
   const canBrowse = workspace.supportsWorkbench && (chat.bound || workspace.browseBeforeSend) && !!workspace.projectName(chat)
@@ -375,6 +377,17 @@ function Workbench({agent, drafts, preferences, changeAgent}:{agent:string; draf
         <Thread key={chat.id} workspace={workspace} locate={locate} openFile={openFile} prepare={prepare}/>
       </CardActions.Provider>
       <footer><div className="column"><div className="composer">
+        {running && !chat.run && <small className="muted">其他设备正在处理此会话，后续消息可排队。</small>}
+        {!!chat.queue.length && <div className="turnQueue">
+          <div className="row"><small className="grow">{chat.paused ? '排队已暂停' : `已排队 ${chat.queue.length} 条`} · 仅当前页面保留</small>
+            {chat.paused && <button className="rust" disabled={running || !workspace.online || chat.uploading} onClick={() => workspace.advance(chat,true)}>继续发送</button>}</div>
+          {chat.queue.map((turn,index) => <div className="row" key={index}>
+            <span className="grow cut" title={turn.question}>{index+1}. {turn.question}</span>
+            {!!turn.files.length && <small>{turn.files.length} 个附件</small>}
+            <button disabled={chat.uploading || !!chat.draft || !!chat.files.length} onClick={() => {workspace.editQueued(chat,index);input.current?.focus()}}>编辑</button>
+            <button title="取消排队" disabled={chat.uploading} onClick={() => workspace.removeQueued(chat,index)}><X/></button>
+          </div>)}
+        </div>}
         {unavailable && <div className="negative">该项目已不可用，仍可查看历史消息。请在电脑端检查共享设置。</div>}
         {route.missing && !chat.run && <div className="negative">{workspace.refreshing ? '正在核对已选模型…' : <>无法使用已选模型。<button onClick={() => show('选择模型')}>重新选择</button></>}</div>}
         <input hidden ref={upload} type="file" multiple onChange={event => {
@@ -400,14 +413,15 @@ function Workbench({agent, drafts, preferences, changeAgent}:{agent:string; draf
         }}><Maximize2/></button></div>
         <div className="row bar">
           {!chat.project && <button className="icon" title="添加附件" disabled={chat.uploading} onClick={() => upload.current?.click()}><Paperclip/></button>}
-          {workspace.supportsProjects && <button className={`icon ${chat.project ? 'rust' : ''}`} title={chat.files.length ? '请先移除附件' : '选择项目'} disabled={!!chat.run || chat.uploading || !!chat.files.length} onClick={() => show('选择项目')}><FolderOpen/></button>}
+          {workspace.supportsProjects && <button className={`icon ${chat.project ? 'rust' : ''}`} title={chat.files.length ? '请先移除附件' : '选择项目'} disabled={queuing || chat.uploading || !!chat.files.length} onClick={() => show('选择项目')}><FolderOpen/></button>}
           <button title="切换智能体" className="drop" onClick={() => show('选择智能体')}><Bot/><span className="cut">{workspace.agentName}</span><ChevronDown/></button>
           <span className="grow"/>
           <button title="选择模型" className="drop model" disabled={chat.uploading} onClick={() => show('选择模型')}><span className="cut">{route.missing ? '待选择' : route.model?.model || '自动选择'}</span><ChevronDown/></button>
-          {chat.run ? <button id="send" className="primary" title="停止执行" disabled={!workspace.online || chat.run.stopping || (!!chat.run.ticket && !workspace.supportsRuns)} onClick={() => workspace.stop()}><Square/></button> :
-            <button id="send" className="primary" title="发送消息" disabled={route.missing || unavailable || !workspace.online || !workspace.ready || !chat.draft.trim() || chat.uploading || chat.loading || !!chat.entry && !chat.loaded} onClick={() => workspace.send()}>{chat.uploading ? <LoaderCircle className="busy"/> : <ArrowUp/>}</button>}
+          {chat.remote && !chat.run && <button className="icon" title="停止其他设备上的任务" disabled={!workspace.online} onClick={() => workspace.stop()}><Square/></button>}
+          {chat.run && !chat.run.completed && <button className="icon" title="停止执行" disabled={!workspace.online || chat.run.stopping || (!!chat.run.ticket && !workspace.supportsRuns)} onClick={() => workspace.stop()}><Square/></button>}
+          {(!chat.run || !!chat.draft.trim()) && <button id="send" className="primary" title={queuing ? '排队发送' : '发送消息'} disabled={route.missing || unavailable || !workspace.online || !workspace.ready || !chat.draft.trim() || chat.uploading || chat.loading || !!chat.entry && !chat.loaded} onClick={() => workspace.send()}>{chat.uploading ? <LoaderCircle className="busy"/> : queuing ? '排队' : <ArrowUp/>}</button>}
         </div>
-      </div><div className="caption" role="status" data-hint={workspace.online && !chat.run ? '' : undefined}>{!workspace.online ? <>{workspace.connectionLabel} · 不会自动发送草稿{!workspace.connecting && <button className="rust" onClick={() => workspace.reconnect()}>立即重连</button>}</> : !chat.run ? (touch ? '回车换行 · 点箭头发送' : modifier ? '⌘ / Ctrl + Enter 发送 · Enter 换行' : 'Enter 发送 · Shift + Enter 换行') : !chat.run.ticket ? '当前任务不支持恢复授权，请保持在线。' : chat.run.accepted ? '任务已接收，可以关闭页面，稍后回来查看结果。' : '正在发送，请暂时保持页面打开。'}</div></div></footer>
+      </div><div className="caption" role="status" data-hint={workspace.online && !chat.run ? '' : undefined}>{!workspace.online ? <>{workspace.connectionLabel} · 不会自动发送草稿{!workspace.connecting && <button className="rust" onClick={() => workspace.reconnect()}>立即重连</button>}</> : chat.queue.length ? '关闭页面后，尚未发送的排队消息将丢失。' : !chat.run ? (touch ? '回车换行 · 点箭头发送' : modifier ? '⌘ / Ctrl + Enter 发送 · Enter 换行' : 'Enter 发送 · Shift + Enter 换行') : !chat.run.ticket ? '当前任务不支持恢复授权，请保持在线。' : chat.run.accepted ? '任务已接收，可以关闭页面，稍后回来查看结果。' : '正在发送，请暂时保持页面打开。'}</div></div></footer>
     </main>
     {dialog && <Dialog key={dialog} title={dialog === '项目会话' ? projectName(folder) : dialog} close={close}>
       {dialog === '编辑草稿' && <>

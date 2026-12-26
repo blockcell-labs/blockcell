@@ -2686,12 +2686,7 @@ table.map td:first-child {
   padding: 5px 12px;
   color: var(--fg-2);
 }
-#set-usage .shortcut-row { gap: 12px; overflow-wrap: anywhere; }
-#set-usage summary, .task-failures summary { cursor: pointer; }
-#set-usage summary::before { content: '▸'; }
-#set-usage details[open] summary::before { content: '▾'; }
-#set-usage summary.shortcut-row { justify-content: flex-start; }
-#set-usage .field { margin-top: 16px; }
+.task-failures summary { cursor: pointer; }
 .shortcut-row kbd {
   color: var(--fg);
   font-family: var(--mono);

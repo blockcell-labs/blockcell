@@ -66,6 +66,11 @@ export function App() {
   }), []);
 
   useEffect(() => {
+    if (!app.live || app.conn !== 'ready' || app.health?.conversation_watch !== 1) return;
+    return visibleInterval(() => { void store.reconcileConversation(); }, 60000);
+  }, [app.live,app.conn,app.health?.conversation_watch]);
+
+  useEffect(() => {
     const markRead = () => store.markActiveSessionRead();
     markRead();
     document.addEventListener('visibilitychange', markRead);

@@ -4,6 +4,10 @@ import { MessageComposer } from '../components/composer';
 import { CopyButton, IconButton } from '../components/CopyButton';
 import { Icon } from '../components/icons';
 import { MessageRow } from '../components/message';
+import { ApprovalCard } from '../components/approval-card';
+import { decodeApproval } from '../lib/approval';
+import { store } from '../lib/store';
+import type { RemoteTurn } from '../lib/web-run-state';
 import { CardMemory, type CardState } from '../components/chat-card';
 import type { ChatMessage, SessionSummary } from '../lib/types';
 import { decodePage, decodeRange, expandReply, readOutline } from '../lib/history';
@@ -128,9 +132,18 @@ function ArchivedReply({msg, compact, projectRoot}: {msg:ChatMessage; compact?:b
     : <div className="history-placeholder">{failed?'无法读取回复':'正在加载历史…'}</div>;
 }
 
-export const ChatView = memo(function ChatView({ messages, session, compact, projectRoot }: {
-  messages: ChatMessage[]; session?: SessionSummary; compact?: boolean; projectRoot?: string;
+export const ChatView = memo(function ChatView({ messages: saved, session, compact, projectRoot, remote }: {
+  messages: ChatMessage[]; session?: SessionSummary; compact?: boolean; projectRoot?: string; remote?:RemoteTurn;
 }) {
+  const messages = useMemo(() => {
+    if (!remote) return saved;
+    const rows = saved.at(-1)?.incomplete ? saved.slice(0,-1) : saved.slice();
+    if (rows.at(-1)?.role !== 'user' || rows.at(-1)?.text !== remote.question) {
+      rows.push({id:`${remote.id}-question`,role:'user',text:remote.question,time:''});
+    }
+    rows.push({id:remote.id,role:'assistant',text:remote.answer,time:'',streaming:true});
+    return rows;
+  },[saved,remote]);
   const rootRef = useRef<HTMLDivElement>(null);
   const cardMemory = useMemo(() => new Map<string, CardState>(), [session?.id, session?.agent]);
   const marker = messages[0]?.history?.count ? messages[0] : undefined;
@@ -166,6 +179,13 @@ export const ChatView = memo(function ChatView({ messages, session, compact, pro
         <CardMemory.Provider value={cardMemory}>
           {window.render(index => index < older || turns[index-older][0].history ? page(index,rows) : rows(turns[index-older]))}
         </CardMemory.Provider>
+        {remote && <div className="turn-activity">
+          <div className="stopped" role="status">其他设备 · {remote.stage}
+            <button className="btn" onClick={() => store.controlRemote('stop')}>停止执行</button>
+          </div>
+          {!!remote.steps.length && <details><summary>工具调用 · {remote.steps.length}</summary>{remote.steps.join(' → ')}</details>}
+          {remote.approvals.map(request => <ApprovalCard key={request.request_id} remote approval={decodeApproval(request)} />)}
+        </div>}
       </div>
       {window.paused && <div className="jump-latest">
         <button className="icon-btn" aria-label="回到最新消息" title="回到最新消息" onClick={() => window.jump(-1)}><Icon name="i-chev-d" /></button>

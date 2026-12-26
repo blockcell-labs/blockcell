@@ -1,6 +1,6 @@
 export type Model = {provider:string; model:string}
 export type Agent = {id:string; name?:string; enabled?:boolean}
-export type Health = {version?:string; web_runs?:number; web_projects?:number; web_workbench?:number; web_activity?:number; web_push?:number}
+export type Health = {version?:string; conversation_watch?:number; web_runs?:number; web_projects?:number; web_workbench?:number; web_activity?:number; web_push?:number}
 
 export function agentOptions(list:Agent[]) {
   const agents = new Map([['default','默认助手']])

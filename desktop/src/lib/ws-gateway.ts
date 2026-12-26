@@ -1,4 +1,5 @@
 import type { ChatRequest, ConnState, Gateway, GatewayEvent } from './types';
+import type { ConversationEvent } from './web-run-state';
 
 import { isTauri } from './tauri';
 import { decodeTool } from './tool-events';
@@ -90,6 +91,7 @@ export async function probeGateway(
 
 /** GET /v1/health 的字段（bin/blockcell/src/commands/gateway.rs::handle_health） */
 export interface GatewayHealth {
+  conversation_watch?: number;
   status?: string;
   model?: string;
   uptime_secs?: number;
@@ -99,10 +101,12 @@ export interface GatewayHealth {
 type Listener<T> = (value: T) => void;
 
 export class WsGateway implements Gateway {
+  conversation?: (frame: ConversationEvent) => void;
   readonly kind = 'ws' as const;
   state: ConnState = 'connecting';
 
   private socket: WebSocket | null = null;
+  private readonly turns = new Map<string,string>();
   private handshake: number | null = null;
   private readonly eventListeners = new Set<Listener<GatewayEvent>>();
   private readonly stateListeners = new Set<Listener<ConnState>>();
@@ -154,13 +158,14 @@ export class WsGateway implements Gateway {
     });
     socket.addEventListener('message', (ev) => {
       if (socket !== this.socket || typeof ev.data !== 'string') return;
-      const parsed = parseEvent(ev.data);
+      const parsed = parseEvent(ev.data,this.turns,this.conversation);
       if (parsed) this.eventListeners.forEach((cb) => cb(parsed));
     });
     socket.addEventListener('close', (ev) => {
       if (socket !== this.socket) return;
       this.clearHandshake();
       this.socket = null;
+      this.turns.clear();
       if (this.closedByUser) return;
       if (openedAt !== undefined && Date.now() - openedAt >= 10000) this.attempt = 0;
       // 4401 = token 不对。重连没有意义，直接停在错误态让人看到。
@@ -216,11 +221,22 @@ export class WsGateway implements Gateway {
     this.socket.send(JSON.stringify(payload));
   }
 
+  watch(agent_id:string, chat_id:string) {
+    this.send({type:'conversation_watch',agent_id,chat_id});
+  }
+
+  control(agent_id:string, chat_id:string, run_id:string, action:'stop'|'allow'|'deny', request_id?:string) {
+    this.send({type:'conversation_control',agent_id,chat_id,run_id,action,request_id});
+  }
+
   chat(req: ChatRequest): void {
+    const turn = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2,'0')).join('');
+    this.turns.set(JSON.stringify([req.agentId || 'default',req.chatId]),turn);
     const knowledge = req.refs?.flatMap(ref => ref.kind === 'knowledge' ? [{kind: ref.scope, path: ref.path}] : []);
     const media = req.refs?.flatMap(ref => ref.kind === 'file' && ref.path ? [ref.path] : []);
     this.send({
       type: 'chat',
+      desktop_run: turn,
       chat_id: req.chatId,
       agent_id: req.agentId,
       content: composeContent(req),
@@ -282,7 +298,7 @@ function composeContent(req: ChatRequest): string {
 }
 
 /** 宽容解析：字段名在网关演进中变过，读多个候选而不是直接丢弃。 */
-function parseEvent(raw: string): GatewayEvent | null {
+function parseEvent(raw: string, turns:Map<string,string>, conversation?: (frame:ConversationEvent)=>void): GatewayEvent | null {
   let data: Record<string, unknown>;
   try {
     data = JSON.parse(raw) as Record<string, unknown>;
@@ -290,6 +306,13 @@ function parseEvent(raw: string): GatewayEvent | null {
     return null;
   }
   if (!data || typeof data !== 'object') return null;
+  if (data.type === 'conversation_changed' || data.type === 'conversation_snapshot' || data.type === 'conversation_result') {
+    conversation?.(data as ConversationEvent);
+    return null;
+  }
+  const key = JSON.stringify([data.agent_id || 'default',data.chat_id]);
+  if (data.desktop_run && turns.get(key) !== data.desktop_run) return null;
+  if (data.type === 'error' || data.type === 'turn_stopped' || (data.type === 'message_done' && !data.background_delivery)) turns.delete(key);
   const event = decodeEvent(data);
   return event && { ...event, agentId: str(data.agent_id) };
 }
@@ -328,12 +351,14 @@ function decodeEvent(data: Record<string, unknown>): GatewayEvent | null {
       }
       if (data.background_delivery === true) return null;
       return { type: 'message_done', chatId, meta: str(data.meta), content: str(data.content) };
+    case 'turn_stopped':
+      return {type,chatId};
     case 'error':
       return { type: 'error', chatId, message: str(data.message) ?? '未知错误' };
     case 'confirm_request':
       return { type: 'confirm_request', chatId, ...decodeApproval(data) };
     case 'confirm_expired':
-      return { type: 'confirm_expired', chatId, requestId: str(data.request_id) ?? '' };
+      return { type: 'confirm_expired', chatId, requestId: str(data.request_id) ?? '', approved:typeof data.approved === 'boolean' ? data.approved : undefined };
     case 'artifact_start':
     case 'artifact_delta':
     case 'artifact_ready':

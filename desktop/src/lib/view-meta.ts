@@ -219,7 +219,7 @@ export function listModel(view: ViewId, app: AppState): ListModel | null {
         filters: true,
         rows: [
           { id: 'model', icon: 'i-cpu', name: '模型', meta: app.config ? '已读取 config' : '未连接' },
-          { id: 'usage', icon: 'i-dash', name: '使用统计', meta: '任务用量 / 费用估算' },
+          { id: 'usage', icon: 'i-dash', name: 'Token 用量', meta: '消耗趋势 / 模型分布' },
           { id: 'team', icon: 'i-spark', name: '智能体', meta: '协作角色 / 模型 / 并发' },
           { id: 'perm', icon: 'i-shield', name: '权限与沙箱', meta: '路径访问 / 代理' },
           { id: 'memory', icon: 'i-mem', name: '进化与记忆', meta: '自动改进开关' },

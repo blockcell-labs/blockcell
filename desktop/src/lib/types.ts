@@ -126,6 +126,7 @@ export interface ChatMessage {
 }
 
 export interface SessionSummary {
+  remoteOnly?: boolean;
   id: string;
   notice?: 'unread' | 'failed';
   updatedAt?: number;
@@ -189,8 +190,9 @@ export type GatewayEvent = { agentId?: string } & (
   /** content 是网关给的整段最终文本（斜杠命令只有这个，没有 token 流） */
   | { type: 'message_done'; chatId: string; meta?: string; content?: string }
   | { type: 'error'; chatId: string; message: string }
+  | { type: 'turn_stopped'; chatId: string }
   | ({ type: 'confirm_request'; chatId: string } & Approval)
-  | { type: 'confirm_expired'; chatId: string; requestId: string }
+  | { type: 'confirm_expired'; chatId: string; requestId: string; approved?:boolean }
   | { type: 'activity_start' | 'activity_update'; chatId: string; activity: WorkActivity }
   | { type: 'activity_end'; chatId: string; id: string }
   | { type: 'session_bound'; clientChatId: string; chatId: string }

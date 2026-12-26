@@ -39,10 +39,10 @@ function finalAnswer(message: Message) {
   return message.role === 'assistant' && !message.tool_calls?.length
 }
 
-export function completed(messages: Message[], previous: number) {
+export function completed(messages: Message[], previous: number, confirmed = false) {
   const fresh = messages.slice(previous)
   const last = fresh.at(-1)
-  return !!last && finalAnswer(last) && last.outcome !== 'incomplete' && fresh.some(message => message.role === 'user')
+  return !!last && finalAnswer(last) && last.outcome !== 'incomplete' && (confirmed || fresh.some(message => message.role === 'user'))
 }
 
 export function toolsUsed(messages: Message[]) {

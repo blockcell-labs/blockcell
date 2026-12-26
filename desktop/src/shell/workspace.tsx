@@ -79,19 +79,19 @@ function Body({ onTemplate }: { onTemplate: (text: string) => void }) {
   if (plugin) return <BuiltinView key={plugin.id} plugin={plugin} />;
   switch (app.view) {
     case 'chat': {
-      const messages = app.messages[app.activeId];
+      const messages = app.messages[app.activeId] ?? (app.remoteTurn ? [] : undefined);
       if (app.activeId === 'new') return <EmptyView onTemplate={onTemplate} />;
       if (!messages) {
         return app.threadError ? (
           <LoadError message={app.threadError} retryLabel="重新读取历史" onRetry={() => store.selectSession(app.activeId)} />
         ) : <div className="p-empty"><Busy label="正在读取会话历史…" /></div>;
       }
-      if (!messages.length) return <Empty icon="i-cell" title="这条会话还没有消息" hint="在下方输入内容开始对话" />;
+      if (!messages.length && !app.remoteTurn) return <Empty icon="i-cell" title="这条会话还没有消息" hint="在下方输入内容开始对话" />;
       return <>
-        {messages[0].preview && (app.threadError
+        {messages[0]?.preview && (app.threadError
           ? <button className="btn" onClick={()=>store.selectSession(app.activeId)}>较早记录加载失败，点击重试</button>
           : <Busy label="正在建立历史索引，可继续发送…" />)}
-        <ChatView key={JSON.stringify([app.agentId,app.activeId,!!messages[0]?.preview])} messages={messages} session={app.sessions.find(item=>item.id===app.activeId)} projectRoot={store.output.project?.root} compact={!!store.output.project && app.inspector && app.inspTab === 'project'} />
+        <ChatView key={JSON.stringify([app.agentId,app.activeId,!!messages[0]?.preview])} messages={messages} remote={app.remoteTurn} session={app.sessions.find(item=>item.id===app.activeId)} projectRoot={store.output.project?.root} compact={!!store.output.project && app.inspector && app.inspTab === 'project'} />
       </>;
     }
     case 'tasks':

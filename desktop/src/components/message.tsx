@@ -159,7 +159,7 @@ export const MessageRow = memo(function MessageRow({ msg, compact, latest, proje
   const mcpCalls = !msg.streaming ? msg.tools?.filter(tool => tool.name.includes('__')) : undefined;
   if (!mcpCalls?.length && !msg.reviewTurn && !msg.text.trim() && !msg.streaming && !msg.failed && !msg.stopped && !msg.incomplete && !waiting && !files.length && !delegated && !changed && !msg.knowledgeDrafts?.length) return null;
   const active = msg.tools?.find(tool => tool.status === 'run');
-  const webReply = latest && msg.incomplete && store.getSnapshot().activeId.startsWith('s-web2-');
+  const webReply = latest && msg.incomplete && store.getSnapshot().sessions.some(session => session.id === store.getSnapshot().activeId && session.serverId);
   const working = msg.streaming && !waiting;
   const typing = working && !!msg.text.trim() && !active && !msg.activities?.length && !msg.drafts?.length;
   return (

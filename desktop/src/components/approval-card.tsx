@@ -4,8 +4,9 @@ import { store } from '../lib/store';
 import type { Approval } from '../lib/types';
 import { Icon } from './icons';
 
-export function ApprovalCard({ approval }: { approval: Approval }) {
+export function ApprovalCard({ approval, remote }: { approval: Approval; remote?: boolean }) {
   const [permissions, showPermissions] = useState(false);
+  const decide = (action:'allow'|'deny') => remote ? store.controlRemote(action,approval.requestId) : store.resolveApproval(approval.requestId,action);
   const title = approval.title ?? approval.tool;
   if (approval.resolution) return <div className="approval-receipt">{title} · {decision(approval)}</div>;
   const details = [approval.command, ...(approval.details ?? [])].filter(Boolean).join('\n\n');
@@ -30,9 +31,9 @@ export function ApprovalCard({ approval }: { approval: Approval }) {
       </details>}
     </div>
     <div className="approve-foot">
-      {store.isLive && <button className="btn ghost" aria-expanded={permissions} onClick={() => showPermissions(!permissions)}>调整权限</button>}
-      <button className="btn danger" disabled={store.permissionBusy} onClick={() => store.resolveApproval(approval.requestId, 'deny')}>拒绝</button>
-      <button className="btn primary" title={approval.hint} disabled={store.permissionBusy} onClick={() => store.resolveApproval(approval.requestId, 'allow')}>允许一次</button>
+      {store.isLive && !remote && <button className="btn ghost" aria-expanded={permissions} onClick={() => showPermissions(!permissions)}>调整权限</button>}
+      <button className="btn danger" disabled={store.permissionBusy} onClick={() => decide('deny')}>拒绝</button>
+      <button className="btn primary" title={approval.hint} disabled={store.permissionBusy} onClick={() => decide('allow')}>允许一次</button>
     </div>
     {permissions && <div className="approve-foot">本会话后续操作将无需逐项确认。
       <button className="btn danger" disabled={store.permissionBusy} onClick={() => store.resolveApproval(approval.requestId, 'full_access')}>开启完全访问</button>

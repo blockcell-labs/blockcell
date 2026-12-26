@@ -35,13 +35,14 @@ export function projectSessions<Item extends {project?:string}>(items:Item[]) {
   return projects
 }
 
-export function syncDelay(hidden:boolean, chats:Iterable<{run?:{detached?:boolean}}>, receipts:{status:string}[]) {
+export function syncDelay(hidden:boolean, chats:Iterable<{run?:{detached?:boolean};queue?:unknown[];paused?:boolean}>, receipts:{status:string}[], subscribed=false) {
   let busy = false
   for (const chat of chats) {
-    if (chat.run?.detached) return 2500
+    if (chat.run?.detached || (chat.queue?.length && !chat.paused && !chat.run)) return 2500
     if (chat.run) busy = true
   }
-  return hidden && !busy && !receipts.some(item => item.status === 'accepted' || item.status === 'waiting') ? 60000 : 15000
+  if (busy || receipts.some(item => item.status === 'accepted' || item.status === 'waiting')) return 15000
+  return hidden ? 60000 : subscribed ? 45000 : 15000
 }
 
 function day(date:Date) {
