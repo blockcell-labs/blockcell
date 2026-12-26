@@ -5,7 +5,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 const MICRO_USD_PER_CENT: u64 = 10_000;
 const MICRO_USD_PER_USD: u64 = 1_000_000;
-const MAX_ACTIVE_SUBAGENTS: usize = 4;
+pub(crate) const MAX_ACTIVE_SUBAGENTS: usize = 4;
 const TEAM_RESERVED_SLOTS: usize = 1;
 
 #[derive(Debug)]

@@ -757,6 +757,17 @@ impl AgentRuntime {
             .unwrap_or_else(|| "default".to_string());
         let identity = AgentIdentity::lead(agent_id, "lead".to_string());
         let agent_loop = Arc::clone(&self.agent_loop);
+        let session = (msg.channel == "ws").then(|| {
+            use blockcell_core::session_key::{session_file_stem, session_id_from_file_stem};
+            session_id_from_file_stem(&session_file_stem(&persist_session_key_for(&msg)))
+        });
+        let source = match msg.channel.as_str() {
+            "cron" => "cron",
+            "system" | "heartbeat" | "ghost" => "background",
+            "subagent" => "subagent",
+            _ if crate::desktop_project::current_grant().is_some() => "project",
+            _ => "chat",
+        };
         scope_agent_context(identity, async move {
             let turn_msg = msg.clone();
             let disabled = msg.metadata["disabled_mcp_servers"]
@@ -769,7 +780,11 @@ impl AgentRuntime {
                 abort_token,
                 blockcell_tool_api::mcp::scope_disabled(
                     disabled,
-                    agent_loop.run(agent_loop::TurnContext::new(self, msg)),
+                    blockcell_core::token_usage::scope(
+                        source,
+                        session,
+                        agent_loop.run(agent_loop::TurnContext::new(self, msg)),
+                    ),
                 ),
             )
             .await;

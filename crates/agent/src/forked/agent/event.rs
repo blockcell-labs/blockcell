@@ -210,6 +210,7 @@ pub fn build_forked_tool_schemas(disallowed_tools: &[String]) -> Vec<serde_json:
                             "description": "The glob pattern to match (e.g. '*.rs', 'src*')."
                         },
                         "max_results": {"type":"integer","minimum":1,"maximum":100},
+                        "inventory": {"type":"boolean","description":"Compact file and directory paths (trailing / for directories), without metadata."},
                         "path": {
                             "type": "string",
                             "description": "The directory path to search in. Prefer a relative path resolved from the agent working directory, such as '.'. Do not prefix paths with 'memory/'. Absolute paths are allowed only when they remain within the allowed directory."

@@ -20,6 +20,7 @@ use super::tool_exec::{
 use super::*;
 use blockcell_core::config::ApprovalPolicy;
 use blockcell_core::path_policy::{resolve_for_policy, PathOp, PolicyAction};
+use blockcell_core::task_contract::VerificationPolicy;
 use blockcell_tool_api::file_observation::ToolFileObservationOps;
 use serde_json::{json, Value};
 
@@ -107,6 +108,11 @@ mod shell_wrapper_tests {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum InvocationPolicy {
+    Direct(VerificationPolicy),
+}
+
 /// 单次工具调用在管线中流动的状态。
 pub(crate) struct ToolInvocation<'a> {
     pub(crate) call: &'a ToolCallRequest,
@@ -121,7 +127,7 @@ pub(crate) struct ToolInvocation<'a> {
     /// 后续确认弹窗，但不能把 Confirm 级路径写入会话级授权缓存。
     pub(crate) dangerous_confirmed: bool,
     active_skill_dir: Option<PathBuf>,
-    verification_policy: Option<blockcell_core::task_contract::VerificationPolicy>,
+    policy: Option<InvocationPolicy>,
 }
 
 /// 工具实际执行后的返回内容。
@@ -311,10 +317,16 @@ impl AgentRuntime {
         msg: &InboundMessage,
         active_skill_dir: Option<PathBuf>,
         prefetched: Option<super::prefetch::PrefetchedToolResult>,
-        policy: blockcell_core::task_contract::VerificationPolicy,
+        policy: VerificationPolicy,
     ) -> ToolCallOutput {
-        Box::pin(self.run_tool_pipeline(tool_call, msg, active_skill_dir, prefetched, Some(policy)))
-            .await
+        Box::pin(self.run_tool_pipeline(
+            tool_call,
+            msg,
+            active_skill_dir,
+            prefetched,
+            Some(InvocationPolicy::Direct(policy)),
+        ))
+        .await
     }
 
     pub(super) async fn run_tool_pipeline(
@@ -323,7 +335,7 @@ impl AgentRuntime {
         msg: &InboundMessage,
         active_skill_dir: Option<PathBuf>,
         prefetched: Option<super::prefetch::PrefetchedToolResult>,
-        verification_policy: Option<blockcell_core::task_contract::VerificationPolicy>,
+        policy: Option<InvocationPolicy>,
     ) -> ToolCallOutput {
         let original_name = tool_call.name.clone();
         if !self.tool_within_capability(&original_name, &tool_call.arguments) {
@@ -395,11 +407,57 @@ impl AgentRuntime {
             policy_confirmed: false,
             dangerous_confirmed: false,
             active_skill_dir: active_skill_dir.clone(),
-            verification_policy,
+            policy,
+        };
+        let workspace = self.turn.workspace.clone();
+        let _lease = match &workspace {
+            Some(shared) => shared.enter(&inv.call.name).await,
+            None => None,
         };
         if let Err(denied) = self.admit_tool_call(&mut inv, pre_execute_done).await {
             self.record_rejected_tool_call(&inv, &denied).await;
             return ToolCallOutput::rejected(denied);
+        }
+        let plan_update = self.turn.plan_queue.clone().filter(|_|inv.call.name == "update_plan");
+        if self.one_shot_cli_auto_coding && self.turn.coding.enabled && !self.turn.coding.review
+            && self.turn.assignment.is_none() && inv.call.name == "update_plan"
+        {
+            if let Err(reason) = coding_contract::validate_personal_review(&self.turn.coding, &inv.args["plan"]) {
+                self.record_rejected_tool_call(&inv, &reason).await;
+                return ToolCallOutput::rejected(reason);
+            }
+        }
+        let contract = if self.one_shot_cli_auto_coding && self.turn.coding.context.is_some()
+            && inv.call.name == "update_plan" && !self.turn.coding.review
+        {
+            match coding_contract::CodingContract::prepare(
+                &self.turn.coding, &inv.args, self.turn.assignment.is_some(),
+            ) {
+                Ok(contract) => contract,
+                Err(reason) => {
+                    self.record_rejected_tool_call(&inv, &reason).await;
+                    return ToolCallOutput::rejected(reason);
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(queue) = &plan_update {
+            let result = {
+                let mut queue=queue.lock().unwrap();
+                let result=queue.revise(&inv.args["plan"],false);
+                if result.is_ok() {queue.paused=true;}
+                result
+            };
+            if let Err(denied)=result {
+                self.record_rejected_tool_call(&inv,&denied).await;
+                return ToolCallOutput::rejected(denied);
+            }
+        }
+        if self.one_shot_cli_auto_coding && self.turn.coding.enabled && inv.call.name == "update_plan" && !inv.args["plan"][0]["id"].is_string() {
+            if let Some(plan) = inv.args.get_mut("plan") {
+                self.turn.coding.align_cursor(plan, &crate::desktop_project::workspace(&self.paths));
+            }
         }
         self.record_tool_attempt(tool_call, &inv.args, msg, true)
             .await;
@@ -417,9 +475,19 @@ impl AgentRuntime {
             }
         }
 
-        if inv.call.name == "agent" && crate::desktop_project::active() {
-            if let Some(team) = &self.turn.team {
-                team.parent.get_or_init(|| {
+        if matches!(inv.call.name.as_str(), "agent" | "spawn") {
+            let parent = self.turn.team.as_ref()
+                .filter(|_|crate::desktop_project::active())
+                .map(|team| &team.parent)
+                .or_else(|| {
+                    self.turn
+                        .coding
+                        .context
+                        .as_ref()
+                        .map(|context| &context.parent)
+                });
+            if let Some(parent) = parent {
+                parent.get_or_init(|| {
                     let (steering, sender) = SteeringChannel::new(1);
                     tokio::sync::Mutex::new(self.fork_for_message_task(
                         steering,
@@ -446,13 +514,41 @@ impl AgentRuntime {
                 }
             }
         }
+        let before = if workspace.is_some() || self.turn.coding.enabled {
+            workspace_coordinator::WorkspaceCoordinator::snapshots(self, &inv.call.name, &inv.args)
+        } else {
+            Vec::new()
+        };
         let mut outcome = self.execute_guarded_tool(&mut inv, ctx, prefetched).await;
+        let tracked_write = !before.is_empty() && !outcome.is_error();
+        if !before.is_empty() {
+            workspace_coordinator::WorkspaceCoordinator::reconcile(self, before, tracked_write);
+        }
+        if let Some(queue)=&plan_update {
+            let mut state=queue.lock().unwrap();
+            if !outcome.is_error() {
+                if let Err(error)=state.revise(&inv.args["plan"],true){
+                    state.paused=false;
+                    return ToolCallOutput::rejected(error);
+                }
+                if state.active() && self.turn.workspace.is_none() {
+                    self.turn.workspace=Some(workspace_coordinator::WorkspaceCoordinator::new(queue.clone()));
+                }
+            }
+            state.paused=!outcome.is_error() && inv.args["read_before_edit"].is_array();
+        }
         let mut current_diagnostics = Vec::new();
         if self.turn.coding.enabled
             && inv.call.name == "update_plan"
             && outcome.outcome == ToolOutcome::Succeeded
         {
+            if let (Some(context), Some(contract)) = (&self.turn.coding.context, contract) {
+                context.freeze_contract(contract);
+            }
             self.turn.coding.observe_plan(&outcome.result_json["steps"]);
+            if self.one_shot_cli_auto_coding && !self.turn.coding.review {
+                self.turn.coding.require_reads(&inv.args["read_before_edit"]);
+            }
         }
         if self.turn.coding.enabled
             && !self.turn.coding.review
@@ -497,6 +593,11 @@ impl AgentRuntime {
             let rules = self.coding_rules(&targets, &msg.channel);
             if inv.call.name == "read_file" {
                 let root = crate::desktop_project::workspace(&self.paths);
+                if self.one_shot_cli_auto_coding && !self.turn.coding.review && inv.args["view"] != "outline"
+                    && outcome.result_str.chars().count() <= self.response_cache.max_result_size_chars()
+                {
+                    self.turn.coding.accept_reads(&outcome.result_json, &root);
+                }
                 for target in &targets {
                     if let Ok(path) = target.strip_prefix(&root) {
                         self.turn
@@ -509,6 +610,21 @@ impl AgentRuntime {
             if !rules.is_empty() && outcome.result_json.is_object() {
                 outcome.result_json["project_rules"] = json!(rules);
                 outcome.result_str = outcome.result_json.to_string();
+            }
+        }
+        if self.turn.coding.enabled && !outcome.is_error() && outcome.result_json.is_object() {
+            if let Some(check) = coding_contract::browser_test_check(&inv.call.name, &inv.args) {
+                outcome.result_json["test_runtime_check"] = json!(check);
+                outcome.result_str = outcome.result_json.to_string();
+            }
+        }
+        if let Some(queue) = &self.turn.plan_queue {
+            if !outcome.is_error() && matches!(inv.call.name.as_str(), "read_file" | "grep")
+                && inv.args["view"] != "outline"
+                && outcome.result_str.chars().count() <= self.response_cache.max_result_size_chars()
+            {
+                let root = crate::desktop_project::workspace(&self.paths);
+                queue.lock().unwrap().observe(&root, &inv.call.name, &outcome.result_json);
             }
         }
         let mut evidence = self
@@ -526,6 +642,22 @@ impl AgentRuntime {
             .unwrap_or_default();
 
         evidence.diagnostics = current_diagnostics;
+        if tracked_write && evidence.effect == blockcell_tool_api::evidence::WorkspaceEffect::Changed {
+            self.turn.coding.tracked_writes += 1;
+        }
+        if self.one_shot_cli_auto_coding && self.turn.coding.enabled && !self.turn.coding.review {
+            use blockcell_tool_api::evidence::WorkspaceEffect;
+            match inv.call.name.as_str() {
+                "write_file" | "edit_file" | "apply_patch" if !outcome.is_error() => {
+                    let root = crate::desktop_project::workspace(&self.paths);
+                    self.turn.coding.interface_review.wrote(&root, &inv.args);
+                }
+                "shell" | "exec" | "job_output" if matches!(evidence.effect, WorkspaceEffect::Changed | WorkspaceEffect::Unknown) => {
+                    self.turn.coding.interface_review = Default::default();
+                }
+                _ => {}
+            }
+        }
         if self.turn.coding.enabled
             && evidence.failed
             && evidence.check_candidate
@@ -580,20 +712,41 @@ impl AgentRuntime {
     }
 
     fn guard_execution_contract(&self, inv: &ToolInvocation<'_>) -> GuardResult {
+        if (self.turn.plan_queue.is_some() || self.turn.workspace.is_some()) && matches!(inv.call.name.as_str(), "agent"|"spawn") {
+            return Err(
+                "Direct delegation is disabled. Continue as lead using the work queue.".into(),
+            );
+        }
         if let Some(scope) = &self.turn.child_scope {
-            if matches!(inv.call.name.as_str(), "edit_file" | "write_file") {
-                let path = inv.args["path"]
-                    .as_str()
-                    .ok_or("Missing child write path")?;
-                if inv.args.get("files").is_some()
-                    || !scope
-                        .iter()
-                        .any(|entry| entry.allows(&self.resolve_path(path)))
-                {
-                    return Err("Write outside delegated scope".into());
+            if matches!(
+                inv.call.name.as_str(),
+                "edit_file" | "write_file" | "apply_patch"
+            ) {
+                let files =
+                    team::write_targets(&inv.call.name, &inv.args).map_err(str::to_owned)?;
+                let root = crate::desktop_project::workspace(&self.paths);
+                let canonical_root = resolve_for_policy(&root);
+                for file in files {
+                    let path = file["path"].as_str().ok_or("Missing child write path")?;
+                    let requested = self.resolve_path(path);
+                    let relative = requested
+                        .strip_prefix(&root)
+                        .or_else(|_| requested.strip_prefix(&canonical_root))
+                        .map_err(|_| "Write outside delegated workspace")?;
+                    let target = resolve_for_policy(&requested);
+                    if file.get("delete").is_some()
+                        || file.get("move_to").is_some()
+                        || relative
+                            .components()
+                            .any(|part| matches!(part, std::path::Component::ParentDir))
+                        || canonical_root.join(relative) != target
+                        || !scope.iter().any(|entry| entry.allows(&target))
+                    {
+                        return Err("Write outside delegated scope".into());
+                    }
                 }
             }
-        } else if crate::desktop_project::active()
+        } else if (crate::desktop_project::active() || self.turn.plan_queue.is_some() || self.turn.workspace.is_some())
             && self
                 .task_manager
                 .workspace_busy(&crate::desktop_project::workspace(&self.paths))
@@ -624,9 +777,7 @@ impl AgentRuntime {
         };
         // Run immediately after PreExecute, before approvals or any file reads.
         // A listener may strengthen a contract but cannot erase a turn policy.
-        let forbidden = inv
-            .verification_policy
-            .is_some_and(|policy| !policy.permits_execution())
+        let forbidden = matches!(inv.policy, Some(InvocationPolicy::Direct(policy)) if !policy.permits_execution())
             || annotations
                 .task_contract
                 .as_ref()
@@ -679,7 +830,19 @@ impl AgentRuntime {
             .ok()
             .filter(serde_json::Value::is_object)
             .unwrap_or_else(|| serde_json::json!({ "error": result_text }));
-        self.audit_tool_call(call, args, result.clone(), msg, outcome, 0)
+        self.finish_tool_event(call, args, msg, outcome, result, 0).await;
+    }
+
+    pub(super) async fn finish_tool_event(
+        &mut self,
+        call: &ToolCallRequest,
+        args: &serde_json::Value,
+        msg: &InboundMessage,
+        outcome: ToolOutcome,
+        result: serde_json::Value,
+        duration_ms: u64,
+    ) {
+        self.audit_tool_call(call, args, result.clone(), msg, outcome, duration_ms)
             .await;
         self.dispatch_event(
             msg,
@@ -688,7 +851,7 @@ impl AgentRuntime {
                 tool_name: call.name.clone(),
                 call_id: call.id.clone(),
                 result,
-                duration_ms: 0,
+                duration_ms,
                 outcome,
                 idempotency: self.tool_registry.idempotency(&call.name, args),
             },
@@ -697,7 +860,7 @@ impl AgentRuntime {
     }
 
     /// A tool/call event records an attempt, including calls denied before execution.
-    async fn record_tool_attempt(
+    pub(super) async fn record_tool_attempt(
         &mut self,
         call: &ToolCallRequest,
         args: &serde_json::Value,
@@ -1857,7 +2020,6 @@ impl AgentRuntime {
             for path_str in changed_paths {
                 if self.turn.coding.enabled && tool_call.name != "skill_manage" {
                     self.turn.coding.invalidate_diagnostics();
-                    self.turn.coding.written.insert(path_str.to_owned());
                 }
                 let resolved = self.resolve_path(path_str);
                 let skills_dir = self.paths.skills_dir();

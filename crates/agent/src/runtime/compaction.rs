@@ -1,5 +1,14 @@
 use super::*;
 
+mod window;
+use window::CompactWindow;
+
+#[derive(Default)]
+struct CompactRoute {
+    local: Option<&'static str>,
+    model_requested: bool,
+}
+
 fn select_recent_messages(
     messages: &[ChatMessage],
     keep_recent_messages: usize,
@@ -93,14 +102,32 @@ impl AgentRuntime {
         {
             warn!(error = %e, session_key = %persist_session_key, "Ghost learning pre-compress capture failed");
         }
+        let coding = self
+            .turn
+            .coding
+            .context
+            .clone()
+            .filter(|context| context.owns(current_messages));
+        let compactable = coding
+            .as_ref()
+            .map(|context| context.compactable(current_messages));
         let compact_result = self
-            .execute_layer4_compact(current_messages, msg, persist_session_key, phase, true)
+            .execute_layer4_compact(
+                compactable.as_deref().unwrap_or(current_messages),
+                msg,
+                persist_session_key,
+                phase,
+                true,
+            )
             .await;
         if !compact_result.success {
             warn!(error = ?compact_result.error, phase, "[layer4] Compact failed, continuing without compression");
             return false;
         }
         Self::rebuild_messages_after_compact(current_messages, &compact_result);
+        if let Some(context) = coding {
+            context.restore(current_messages, self.turn.assignment.is_some());
+        }
         info!(
             phase,
             post_compact_tokens = estimate_messages_tokens(current_messages),
@@ -155,17 +182,13 @@ impl AgentRuntime {
         )
         .await;
 
-        let compact_ctx = CompactContext {
-            channel: &msg.channel,
-            chat_id: &msg.chat_id,
-            account_id: msg.account_id.as_deref(),
-        };
+        let mut route = CompactRoute::default();
         let result = self
-            .run_layer4_compact(messages, session_key, Some(compact_ctx), is_auto)
+            .run_layer4_compact(messages, session_key, msg, is_auto, &mut route)
             .await;
 
         let retained_messages = if result.success {
-            result.recent_messages.len()
+            result.recent_messages.len().min(messages.len())
         } else {
             messages.len()
         };
@@ -174,10 +197,9 @@ impl AgentRuntime {
             session_key,
             &mut AgentEvent::CompactionEnd {
                 phase: phase.to_string(),
-                compactor,
-                model: self
-                    .context_compactor
-                    .uses_model()
+                compactor: route.local.map(str::to_owned).unwrap_or(compactor),
+                model: route
+                    .model_requested
                     .then(|| self.config.agents.defaults.model.clone()),
                 tokens_before,
                 tokens_after: if result.success {
@@ -199,20 +221,25 @@ impl AgentRuntime {
         &self,
         messages: &[ChatMessage],
         _session_key: &str,
-        compact_ctx: Option<CompactContext<'_>>,
+        msg: &InboundMessage,
         is_auto: bool,
+        route: &mut CompactRoute,
     ) -> blockcell_memory::compact::CompactResult {
         use crate::compact::CompactionRequest;
         use blockcell_memory::circuit_breaker::get_compact_circuit_breaker;
         use blockcell_memory::compact::CompactResult;
 
+        let compact_ctx = CompactContext {
+            channel: &msg.channel,
+            chat_id: &msg.chat_id,
+            account_id: msg.account_id.as_deref(),
+        };
         let pre_compact_tokens = estimate_messages_tokens(messages);
         let keep_recent_messages = self
             .memory_system
             .as_ref()
             .map(|m| m.config().layer4.keep_recent_messages)
             .unwrap_or(2);
-        let recent_messages = select_recent_messages(messages, keep_recent_messages);
 
         // ========== 0. Pre-Compact Hooks ==========
         // 允许注册的 hooks 在压缩前执行自定义逻辑（取消、延迟等）
@@ -242,24 +269,41 @@ impl AgentRuntime {
             }
         }
 
-        // ========== 1. 熔断器检查 ==========
+        let capacity = self
+            .memory_system
+            .as_ref()
+            .map_or(100_000, |memory| memory.config().token_budget.min(100_000));
+        let budget = capacity.min(pre_compact_tokens.saturating_mul(2));
+        let uses_model = self.context_compactor.uses_model();
+        let window = (is_auto && uses_model && pre_compact_tokens >= 8192.min(capacity / 2))
+            .then(|| CompactWindow::prepare(messages, keep_recent_messages, budget));
+        let (prefix, mut recent_messages) = match &window {
+            Some(window) => (window.prefix.as_slice(), window.recent.clone()),
+            None => (
+                messages,
+                select_recent_messages(messages, keep_recent_messages),
+            ),
+        };
         let circuit_breaker = get_compact_circuit_breaker();
-        if !circuit_breaker.allow() {
-            warn!(
-                target: "blockcell.session_metrics.layer4",
-                "[layer4] Compact skipped - circuit breaker OPEN"
-            );
-            return CompactResult::failed("Circuit breaker open - too many recent failures");
+        if window.as_ref().is_some_and(|window| window.local) {
+            route.local = Some("local_read_pruning");
+        } else if prefix.is_empty() && window.is_some() {
+            route.local = Some("local_window");
+        } else if uses_model && !circuit_breaker.allow() {
+            if window.is_none() {
+                return CompactResult::failed("Circuit breaker open - too many recent failures");
+            }
+            route.local = Some("local_circuit_open");
         }
 
         // ========== 2. 发送压缩开始通知 ==========
-        if let (Some(ref tx), Some(ref ctx)) = (&self.outbound_tx, &compact_ctx) {
+        if let Some(tx) = &self.outbound_tx {
             let mut notification = OutboundMessage::new(
-                ctx.channel,
-                ctx.chat_id,
+                compact_ctx.channel,
+                compact_ctx.chat_id,
                 "🔄 对话历史较长，正在压缩以保持性能...",
             );
-            if let Some(aid) = ctx.account_id {
+            if let Some(aid) = compact_ctx.account_id {
                 notification.account_id = Some(aid.to_string());
             }
             let _ = tx.send(notification).await;
@@ -279,7 +323,13 @@ impl AgentRuntime {
             is_auto
         );
 
-        info!(pre_compact_tokens, "[layer4] Starting full compact");
+        info!(
+            pre_compact_tokens,
+            history_tokens = estimate_messages_tokens(prefix),
+            tail_tokens = estimate_messages_tokens(&recent_messages),
+            strategy = route.local.unwrap_or(self.context_compactor.name()),
+            "[layer4] Starting full compact"
+        );
 
         // ========== 4-6. 由压缩策略生成摘要 ==========
         let max_output_tokens = self
@@ -287,52 +337,101 @@ impl AgentRuntime {
             .as_ref()
             .map(|m| m.config().layer4.max_output_tokens as u32)
             .unwrap_or(12_000);
-        let summary_result = self
-            .context_compactor
-            .summarize(CompactionRequest {
-                messages,
-                provider_pool: &self.provider_pool,
-                model: &self.config.agents.defaults.model,
-                max_output_tokens,
-            })
-            .await;
-
-        let (summary_message, cache_read_tokens, cache_creation_tokens) = match summary_result {
-            Ok(result) => (
+        let mut summary = None;
+        if route.local.is_none() {
+            route.model_requested = uses_model;
+            let result = self
+                .context_compactor
+                .summarize(CompactionRequest {
+                    messages: prefix,
+                    provider_pool: &self.provider_pool,
+                    model: &self.config.agents.defaults.model,
+                    max_output_tokens: if window.is_some() {
+                        max_output_tokens.min((budget / 16) as u32)
+                    } else {
+                        max_output_tokens
+                    },
+                })
+                .await;
+            match result {
+                Ok(result)
+                    if !result.summary_markdown.trim().is_empty()
+                        && (window.is_none()
+                            || blockcell_memory::token::estimate_tokens(
+                                &result.summary_markdown,
+                            ) <= budget / 8) =>
+                {
+                    if uses_model {
+                        circuit_breaker.record_success();
+                    }
+                    summary = Some(result);
+                }
+                result => {
+                    if uses_model {
+                        circuit_breaker.record_failure();
+                    }
+                    let error = match result {
+                        Err(error) => error.to_string(),
+                        Ok(summary) if summary.summary_markdown.trim().is_empty() => {
+                            "Empty summary".to_owned()
+                        }
+                        Ok(_) => "Summary exceeds the recovery budget".to_owned(),
+                    };
+                    if window.is_none() {
+                        let reason = format!("Compact summary generation failed: {error}");
+                        blockcell_memory::memory_event!(
+                            layer4,
+                            compact_failed,
+                            &reason,
+                            pre_compact_tokens,
+                            1
+                        );
+                        if let Some(tx) = &self.outbound_tx {
+                            let mut notification = OutboundMessage::new(
+                                compact_ctx.channel,
+                                compact_ctx.chat_id,
+                                "⚠️ 压缩失败，继续使用当前历史。",
+                            );
+                            notification.account_id = msg.account_id.clone();
+                            let _ = tx.send(notification).await;
+                        }
+                        return CompactResult::failed(&reason);
+                    }
+                    warn!(%error, "[layer4] Summary unavailable; keeping bounded local history");
+                    route.local = Some("local_summary_fallback");
+                }
+            }
+        }
+        let (summary_message, cache_read_tokens, cache_creation_tokens) = if let Some(result) =
+            summary
+        {
+            (
                 result.summary_markdown,
                 result.cache_read_tokens,
                 result.cache_creation_tokens,
-            ),
-            Err(e) => {
-                let error_msg = format!("LLM compact summary generation failed: {}", e);
-                warn!(error = %e, "[layer4] Failed to generate compact summary");
-
-                // 记录失败事件和熔断器状态
-                blockcell_memory::memory_event!(
-                    layer4,
-                    compact_failed,
-                    &error_msg,
-                    pre_compact_tokens,
-                    1
-                );
-                circuit_breaker.record_failure();
-
-                // 发送失败通知
-                if let (Some(ref tx), Some(ref ctx)) = (&self.outbound_tx, &compact_ctx) {
-                    let mut notification = OutboundMessage::new(
-                        ctx.channel,
-                        ctx.chat_id,
-                        "⚠️ 压缩失败，继续使用当前历史。",
-                    );
-                    if let Some(aid) = ctx.account_id {
-                        notification.account_id = Some(aid.to_string());
-                    }
-                    let _ = tx.send(notification).await;
-                }
-
-                return CompactResult::failed(&error_msg);
+            )
+        } else {
+            if prefix.is_empty() && recent_messages.is_empty() {
+                return CompactResult::failed("No complete message group fits the compact window");
             }
+            recent_messages.splice(0..0, prefix.iter().cloned());
+            info!(strategy = ?route.local, retained = recent_messages.len(), "[layer4] Local compaction");
+            ("Older context was reduced locally. Re-read files for exact contents; keep working from the current objective and plan.".to_owned(), 0, 0)
         };
+
+        if window.is_some() && self.turn.coding.context.is_some() {
+            let objective = self.turn.assignment.as_ref().map_or_else(
+                || ChatMessage::user(&msg.content),
+                |assignment| assignment.objective(),
+            );
+            if !chat_message_text(&objective).trim().is_empty()
+                && !recent_messages
+                    .iter()
+                    .any(|message| message.role == "user" && message.content == objective.content)
+            {
+                recent_messages.insert(0, objective);
+            }
+        }
 
         // ========== 7. 收集恢复信息 ==========
         let mut recovery_message = if let Some(memory_system) = self.memory_system.as_ref() {
@@ -373,7 +472,23 @@ impl AgentRuntime {
             .ok()
             .and_then(|result| result.ok())
             .flatten();
-            memory_system.generate_compact_recovery(content.as_deref())
+            if window.is_some() {
+                let mut limits =
+                    blockcell_memory::compact::RecoveryBudget::from(&memory_system.config().layer4);
+                limits.max_file_recovery_tokens = limits.max_file_recovery_tokens.min(budget / 16);
+                limits.max_skill_recovery_tokens =
+                    limits.max_skill_recovery_tokens.min(budget / 32);
+                limits.max_session_memory_recovery_tokens =
+                    limits.max_session_memory_recovery_tokens.min(budget / 32);
+                blockcell_memory::compact::build_recovery_message(
+                    memory_system.file_tracker(),
+                    memory_system.skill_tracker(),
+                    content.as_deref(),
+                    &limits,
+                )
+            } else {
+                memory_system.generate_compact_recovery(content.as_deref())
+            }
         } else {
             String::new()
         };
@@ -393,16 +508,6 @@ impl AgentRuntime {
             );
         }
 
-        // ========== 8. 构建 CompactResult（初始 token 估算） ==========
-        let mut post_compact_tokens = estimate_messages_tokens(&[
-            ChatMessage::system(&summary_message),
-            ChatMessage::user(&recovery_message),
-        ]);
-
-        // ========== 9. Post-Compact Hooks ==========
-        // 允许注册的 hooks 在压缩完成后执行恢复/清理逻辑
-        // 注意：post-hooks 可能追加 recovery 内容并更新 post_compact_tokens，
-        // 因此指标记录必须在 post-hooks 之后，确保 token 指标准确
         if let Some(ms) = self.memory_system.as_ref() {
             if ms.compact_hooks().has_post_hooks() {
                 let memory_io = ms.memory_io();
@@ -435,11 +540,6 @@ impl AgentRuntime {
                                 recovery_message.push_str("\n\n");
                             }
                             recovery_message.push_str(&hook_recovery);
-                            // hook 注入后重新计算 token 数
-                            post_compact_tokens = estimate_messages_tokens(&[
-                                ChatMessage::system(&summary_message),
-                                ChatMessage::user(&recovery_message),
-                            ]);
                         }
                     }
                     blockcell_memory::compact::PostCompactResult::Success => {}
@@ -447,8 +547,23 @@ impl AgentRuntime {
             }
         }
 
-        // ========== 10. 记录成功事件（post-hooks 之后，token 指标准确） ==========
-        // 使用来自 LLM API 响应的真实 cache usage 数据
+        let mut result = CompactResult::success(
+            summary_message,
+            recovery_message,
+            pre_compact_tokens,
+            0,
+            cache_read_tokens,
+            cache_creation_tokens,
+            recent_messages,
+        );
+        let post_compact_tokens = estimate_messages_tokens(&[
+            ChatMessage::system(&result.to_compact_message()),
+            ChatMessage::user("请继续当前任务。"),
+        ]) + estimate_messages_tokens(&result.recent_messages);
+        result.post_compact_tokens = post_compact_tokens;
+        if window.is_some() && post_compact_tokens >= pre_compact_tokens {
+            return CompactResult::failed("Compaction would not reduce context size");
+        }
         blockcell_memory::memory_event!(
             layer4,
             compact_completed,
@@ -458,18 +573,12 @@ impl AgentRuntime {
             cache_creation_tokens,
             is_auto
         );
-        circuit_breaker.record_success();
-
-        // 注意：如果 compact 路径中包含重试逻辑，应在重试时记录：
-        //   blockcell_memory::memory_event!(layer4, ptl_retry, retry_count);
-        // 如果 token 预算从缓存中失效（需要重建缓存），应记录：
-        //   blockcell_memory::memory_event!(layer4, cache_break);
-
         info!(
             pre_compact_tokens,
             post_compact_tokens,
             compression_ratio = if pre_compact_tokens > 0 {
-                (pre_compact_tokens - post_compact_tokens) as f64 / pre_compact_tokens as f64
+                pre_compact_tokens.saturating_sub(post_compact_tokens) as f64
+                    / pre_compact_tokens as f64
             } else {
                 0.0
             },
@@ -477,9 +586,10 @@ impl AgentRuntime {
         );
 
         // ========== 10. 发送压缩成功通知 ==========
-        if let (Some(ref tx), Some(ref ctx)) = (&self.outbound_tx, &compact_ctx) {
+        if let Some(tx) = &self.outbound_tx {
             let notification_content = if pre_compact_tokens > 0 {
-                let compression_ratio = (pre_compact_tokens - post_compact_tokens) as f64
+                let compression_ratio = pre_compact_tokens.saturating_sub(post_compact_tokens)
+                    as f64
                     / pre_compact_tokens as f64
                     * 100.0;
                 format!(
@@ -489,25 +599,18 @@ impl AgentRuntime {
             } else {
                 "✅ 压缩完成（无历史内容需要压缩）".to_string()
             };
-            let mut notification =
-                OutboundMessage::new(ctx.channel, ctx.chat_id, &notification_content);
-            if let Some(aid) = ctx.account_id {
+            let mut notification = OutboundMessage::new(
+                compact_ctx.channel,
+                compact_ctx.chat_id,
+                &notification_content,
+            );
+            if let Some(aid) = compact_ctx.account_id {
                 notification.account_id = Some(aid.to_string());
             }
             let _ = tx.send(notification).await;
         }
 
-        CompactResult {
-            summary_message,
-            recovery_message,
-            pre_compact_tokens,
-            post_compact_tokens,
-            cache_read_tokens,
-            cache_creation_tokens,
-            success: true,
-            error: None,
-            recent_messages,
-        }
+        result
     }
 }
 

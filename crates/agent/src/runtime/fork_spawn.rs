@@ -18,7 +18,20 @@ pub(crate) fn resolve_typed_workspace_scope(
 }
 
 pub(crate) fn normalize_typed_agent_result(agent_type: &str, content: &str) -> String {
-    const MAX_SUMMARY_CHARS: usize = 2_000;
+    let mut result = typed_result(agent_type, content);
+    if let Some(summary) = result["summary"]
+        .as_str()
+        .filter(|text| text.chars().count() > 2_000)
+    {
+        result["summary"] = serde_json::json!(format!(
+            "{}... [truncated typed-agent summary]",
+            summary.chars().take(2_000).collect::<String>()
+        ));
+    }
+    result.to_string()
+}
+
+pub(super) fn typed_result(agent_type: &str, content: &str) -> serde_json::Value {
     let trimmed = content.trim();
     let json_text = trimmed
         .strip_prefix("```json")
@@ -53,12 +66,6 @@ pub(crate) fn normalize_typed_agent_result(agent_type: &str, content: &str) -> S
         summary.push_str("\nfindings: ");
         summary.push_str(&findings.to_string());
     }
-    if summary.chars().count() > MAX_SUMMARY_CHARS {
-        summary = format!(
-            "{}... [truncated typed-agent summary]",
-            summary.chars().take(MAX_SUMMARY_CHARS).collect::<String>()
-        );
-    }
     let status = parsed
         .as_ref()
         .and_then(|value| value.get("status"))
@@ -72,7 +79,6 @@ pub(crate) fn normalize_typed_agent_result(agent_type: &str, content: &str) -> S
         "status": status,
         "agent_type": agent_type,
     })
-    .to_string()
 }
 
 // Additional AgentRuntime methods for typed agent support

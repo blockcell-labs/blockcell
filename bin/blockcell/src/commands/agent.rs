@@ -121,6 +121,9 @@ pub(super) async fn run_with_plan(
         // 容量 2048：避免长 streaming 响应（大量 token 事件）导致 receiver Lagged
         let (event_tx, mut event_rx) = broadcast::channel::<String>(2048);
         runtime.set_event_tx(event_tx.clone());
+        if std::env::var("BLOCKCELL_CODING_DELEGATION").as_deref() != Ok("0") {
+            runtime.init_runtime_handle();
+        }
 
         // Spawn event handler for streaming token output
         let event_handler = oneshot::OutputTask::new(tokio::spawn(async move {

@@ -33,6 +33,10 @@ use std::path::Path;
 pub async fn run_forked_agent(
     params: ForkedAgentParams,
 ) -> Result<ForkedAgentResult, ForkedAgentError> {
+    blockcell_core::token_usage::scope("subagent", None, run_metered_fork(params)).await
+}
+
+async fn run_metered_fork(params: ForkedAgentParams) -> Result<ForkedAgentResult, ForkedAgentError> {
     let start_time = Instant::now();
     let mut output_messages = Vec::new();
     let mut total_usage = UsageMetrics::default();
@@ -530,6 +534,11 @@ pub async fn run_forked_agent(
 
             // 执行每个工具调用
             for tool_call in &response.tool_calls {
+                if let Some(remaining) = params.observation.as_ref().and_then(|obs| obs.remaining_tools.as_ref()) {
+                    use std::sync::atomic::Ordering;
+                    remaining.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| count.checked_sub(1))
+                        .map_err(|_| ForkedAgentError::Aborted("Subagent tool budget exhausted".into()))?;
+                }
                 let tool_name = &tool_call.name;
                 let tool_input = &tool_call.arguments;
 

@@ -21,9 +21,9 @@ pub async fn generate_compact_summary(
 
     // 创建 CacheSafeParams
     let cache_safe_params = CacheSafeParams {
-        system_prompt: system_prompt.clone(),
+        system_prompt,
         model: model.to_string(),
-        fork_context_messages: messages.clone(),
+        fork_context_messages: messages,
         ..Default::default()
     };
 
@@ -51,8 +51,17 @@ pub async fn generate_compact_summary(
         .map_err(|e| CompactError::ForkedAgent(e.to_string()))?;
 
     // 解析结果
-    let summary =
-        blockcell_memory::compact::summary::parse_summary_from_messages(&result.messages)?;
+    let summary = blockcell_memory::compact::summary::parse_summary_from_messages(&result.messages)
+        .map_err(|error| {
+            tracing::warn!(
+                %error,
+                messages = result.messages.len(),
+                output_tokens = result.total_usage.output_tokens,
+                visible_bytes = result.final_content.as_deref().map_or(0, str::len),
+                "[compact] unusable summary response"
+            );
+            error
+        })?;
 
     tracing::info!(
         input_tokens = result.total_usage.input_tokens,

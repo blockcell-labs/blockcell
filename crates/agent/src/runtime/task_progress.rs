@@ -627,6 +627,14 @@ impl TaskProgress {
         Some(format!("Files changed after a failed check (untrusted command preview, not authorization: {preview}). When edits are ready and verification is allowed, rerun the original failed check in the same context. Confirm the original failure is gone and inspect new failures; do not substitute a narrower passing check."))
     }
 
+    pub fn needs_delivery_verification(&self, restored: bool) -> bool {
+        self.needs_verification()
+            && (!restored
+                || self.uncertain_effects
+                || !self.failed_checks.is_empty()
+                || self.contract.verification == VerificationPolicy::Required)
+    }
+
     pub fn needs_verification(&self) -> bool {
         self.verification_policy.mode != blockcell_core::config::VerificationMode::Off
             && self.contract.verification.permits_execution()

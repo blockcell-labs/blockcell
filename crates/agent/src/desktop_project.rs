@@ -9,7 +9,6 @@ use std::{
     sync::{Arc, LazyLock, Mutex},
     time::{Duration, Instant},
 };
-
 mod web_files;
 
 #[derive(Clone, Deserialize)]
@@ -121,6 +120,17 @@ fn enqueue(token: String, grant: Grant) -> Result<()> {
 }
 
 pub(crate) async fn claim(token: &str, agent: &str, chat: &str) -> Result<Grant> {
+    pending_grant(token, agent, chat, true).await
+}
+
+pub async fn ticket_project_id(token: &str, agent: &str, chat: &str) -> Result<String> {
+    let grant = pending_grant(token, agent, chat, false).await?;
+    let project = WebProject::open(&grant.root, agent)?;
+    if (grant.dev, grant.ino) != (project.0.dev, project.0.ino) { return Err(denied()); }
+    Ok(project.0.id)
+}
+
+async fn pending_grant(token: &str, agent: &str, chat: &str, consume: bool) -> Result<Grant> {
     for attempt in 0..=20 {
         if attempt != 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -134,6 +144,7 @@ pub(crate) async fn claim(token: &str, agent: &str, chat: &str) -> Result<Grant>
             {
                 return Err(denied());
             }
+            if !consume { return Ok(grant.clone()); }
             return pending
                 .remove(token)
                 .map(|(_, grant)| grant)
@@ -400,13 +411,35 @@ impl Grant {
     }
 
     fn allows_child_read(&self, name: &str, args: &serde_json::Value) -> bool {
+        if ["path", "file_path", "dir_path", "paths"]
+            .iter()
+            .filter(|key| args.get(**key).is_some())
+            .count()
+            > 1
+        {
+            return false;
+        }
+        if name == "read_file" && args.get("paths").is_some() {
+            return self.valid_root().unwrap_or(false)
+                && args["paths"].as_array().is_some_and(|paths| {
+                    (1..=10).contains(&paths.len())
+                        && paths.iter().all(|path| {
+                            path.as_str()
+                                .is_some_and(|path| self.relative(&self.root.join(path)).is_ok())
+                        })
+                });
+        }
         let path = match name {
-            "read_file" => args.get("file_path"),
+            "read_file" => args.get("path").or_else(|| args.get("file_path")),
             "list_dir" => args.get("path").or_else(|| args.get("dir_path")),
             "glob" | "grep" => args.get("path"),
             _ => return false,
         };
-        let path = path.and_then(serde_json::Value::as_str).unwrap_or(".");
+        let path = match path {
+            Some(serde_json::Value::String(path)) => path.as_str(),
+            None if name != "read_file" => ".",
+            _ => return false,
+        };
         self.valid_root().unwrap_or(false) && self.relative(&self.root.join(path)).is_ok()
     }
 

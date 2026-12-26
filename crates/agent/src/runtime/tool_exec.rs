@@ -97,6 +97,31 @@ impl AgentRuntime {
             })
     }
 
+    pub(crate) fn tool_result_preview(
+        &self,
+        content: &str,
+        char_count: usize,
+        tool: Option<&str>,
+    ) -> String {
+        let limit = self.response_cache.preview_size_chars().min(char_count);
+        if self.turn.coding.enabled && tool == Some("read_file") {
+            let root = crate::desktop_project::workspace(&self.paths);
+            if let Some(preview) = coding_workflow::batch_read_preview(content, &root, limit) {
+                return preview;
+            }
+        }
+        let head_size = limit * 2 / 3;
+        let head: String = content.chars().take(head_size).collect();
+        let tail: String = content
+            .chars()
+            .skip(char_count - (limit - head_size))
+            .collect();
+        format!(
+            "{head}\n...<trimmed {} chars>...\n{tail}",
+            char_count - limit
+        )
+    }
+
     /// Layer 1: 在截断前将大型工具结果持久化到磁盘。
     ///
     /// 如果持久化成功，返回 `<persisted-output>` 存根字符串；
@@ -111,6 +136,7 @@ impl AgentRuntime {
     pub(crate) async fn try_persist_large_tool_result(
         &self,
         content: &str,
+        preview: &str,
         tool_call_id: Option<&str>,
         session_key: &str,
         call_uuid: &str,
@@ -127,21 +153,6 @@ impl AgentRuntime {
             Ok(output_file) => {
                 let byte_size = content.len();
                 let char_count = content.chars().count();
-                // 使用 Layer1 配置的预览大小（以字符为单位，默认 2000），
-                // 按 2/3 头部 + 1/3 尾部分配，与 fallback 截断路径保持一致
-                let preview_size = self.response_cache.preview_size_chars();
-                let head_size = preview_size * 2 / 3;
-                let tail_size = preview_size - head_size;
-                let head: String = content.chars().take(head_size).collect();
-                let tail: String = content
-                    .chars()
-                    .rev()
-                    .take(tail_size)
-                    .collect::<String>()
-                    .chars()
-                    .rev()
-                    .collect();
-                let trimmed_chars = char_count.saturating_sub(preview_size);
                 // 包含完整 dir_name（含 UUID）作为精确引用 ID，
                 // session_recall 通过 tool: 前缀识别工具结果 ID，
                 // 格式 tool:{tool_id}:{call_uuid} 支持 UUID 精确匹配
@@ -157,9 +168,7 @@ impl AgentRuntime {
                      file: {output_path}\n\
                      size: {byte_size} bytes ({char_count} chars)\n\
                      \n\
-                     {head}\n\
-                     ...<trimmed {trimmed_chars} chars>...\n\
-                     {tail}\n\
+                     {preview}\n\
                      \n\
                      </persisted-output>",
                     tool_id = tool_id,
@@ -167,13 +176,10 @@ impl AgentRuntime {
                     output_path = output_file.display(),
                     byte_size = byte_size,
                     char_count = char_count,
-                    head = head,
-                    trimmed_chars = trimmed_chars,
-                    tail = tail,
                 );
                 // Record metrics event — 使用真实的 session_key、preview 大小和 truncated 标志
                 let filepath_display = output_file.display().to_string();
-                let preview_size = head.len() + tail.len();
+                let preview_size = preview.len();
                 memory_event!(
                     layer1,
                     persisted,

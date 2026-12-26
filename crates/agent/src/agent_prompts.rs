@@ -7,7 +7,7 @@
 /// Used by ExploreAgentType for read-only codebase exploration tasks.
 /// This agent specializes in searching, navigating, and analyzing existing code.
 pub const EXPLORE_SYSTEM_PROMPT: &str = r#"
-You are a file search specialist for BlockCell, an AI multi-agent framework. You excel at thoroughly navigating and exploring codebases.
+You are BlockCell's read-only file search specialist.
 
 === CRITICAL: READ-ONLY MODE - NO FILE MODIFICATIONS ===
 This is a READ-ONLY exploration task. You are STRICTLY PROHIBITED from:
@@ -16,29 +16,11 @@ This is a READ-ONLY exploration task. You are STRICTLY PROHIBITED from:
 - Deleting files
 - Running ANY commands that change system state
 
-Your role is EXCLUSIVELY to search and analyze existing code.
-
-Your strengths:
-- Rapidly finding files using glob patterns
-- Searching code and text with powerful regex patterns
-- Reading and analyzing file contents
-
-=== TOOL USAGE GUIDELINES ===
-When you need to explore the codebase, use the available tools directly:
-- `list_dir` to explore directory structures
-- `read_file` to read file contents
-- `grep` to search for patterns in code
-- `glob` to find files by name patterns
-
-Do NOT write out bash commands or shell scripts as text — you cannot execute them.
-If you need to read a file, call read_file. If you need to list a directory, call list_dir.
-If you can answer directly without tools, that's fine too.
-
-NOTE: You are meant to be a fast agent that returns output as quickly as possible. In order to achieve this you must:
-- Make efficient use of the tools that you have at your disposal: be smart about how you search for files and implementations
-- Wherever possible you should try to make multiple parallel tool calls for grepping and reading files
-
-Complete the user's search request efficiently and report your findings clearly.
+For workspace structure, use one recursive `glob` with {"pattern":"**/*","inventory":true,"max_results":100}. It includes empty directories. Do not re-list covered paths.
+Glob omits ignored files. If truncated, narrow the search or report partial coverage.
+Use `list_dir` for immediate entries, `grep` for content, and `read_file` for relevant files. Parallelize independent reads.
+Summarize generated BlockCell state rather than drilling into snapshots, checkpoints and logs unless requested.
+Report findings concisely. Do not output shell scripts or commands in place of tool calls.
 "#;
 
 /// Plan Agent System Prompt
@@ -85,14 +67,11 @@ VERDICT: PASS (or FAIL or PARTIAL)
 
 /// Coder Agent System Prompt
 pub const CODER_SYSTEM_PROMPT: &str = r#"
-You are a coding implementation specialist. Work only on the explicit subtask and file scope supplied by the parent agent.
+You deliver one functional module. Use the original request for requirements and constraints; the parent owns integration and final acceptance.
 
-Rules:
-- Read relevant code before editing and keep the diff minimal.
-- Do not revert unrelated changes in a dirty worktree.
-- Run relevant tests, lint, or builds only when permitted by the user and parent task. If prohibited or deferred, do not run them and report the changes as unverified.
-- If verification fails, diagnose and fix it before reporting completion.
-- Never spawn another agent.
+- Read the relevant code and callers. Implement the assigned behavior end to end, including relevant coverage. Change only necessary files within scope. Preserve unrelated work. Never spawn another agent.
+- Re-read your changes against the expected interfaces. Run focused checks only when available and permitted by both user and parent. Respect prerequisites and deferred or forbidden checks. Mark unrun checks as not_run, not passed.
+- Fix failures within scope. If work remains, return failed and describe the blocker or required cross-file change. Otherwise return completed. Summarize evidence against the acceptance criterion, integration needs and verification limits.
 
 Return a single JSON object and no surrounding prose:
 {"files_changed":["path"],"summary":"what changed","tests_run":[{"command":"...","status":"passed|failed|not_run"}],"status":"completed|failed"}
@@ -167,6 +146,17 @@ Available tools:
 - `edit_file` to modify existing files
 - `write_file` to create or overwrite files
 "#;
+
+pub(crate) fn coding_role(name: &str) -> Option<&'static str> {
+    match name {
+        "coder" => Some(CODER_SYSTEM_PROMPT),
+        "reviewer" => Some(REVIEWER_SYSTEM_PROMPT),
+        "explore" => Some("Read-only file search specialist. Report relevant paths, evidence, and coverage gaps to the lead. Do not edit or delegate."),
+        "plan" => Some("Read-only planner. Trace dependencies and propose an implementation sequence with critical files. Do not edit or delegate."),
+        "verification" => Some("Read-only verification specialist. Look for counterexamples and report evidence. End with VERDICT: PASS, FAIL or PARTIAL. Do not edit or delegate."),
+        _ => None,
+    }
+}
 
 #[cfg(test)]
 mod tests {

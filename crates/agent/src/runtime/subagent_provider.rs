@@ -38,8 +38,16 @@ impl Drop for WorkspaceScopeGuard {
     }
 }
 
+struct CodingWorker {
+    schemas: Vec<serde_json::Value>,
+    guidance: String,
+    project: String,
+    executor: blockcell_runtime_api::fork_tools::ForkToolExecutorHandle,
+}
+
 #[derive(Clone)]
 struct SubagentInvocation {
+    coding: Option<Arc<coding_context::CodingContext>>,
     team: Option<Arc<team::Team>>,
     message: InboundMessage,
     chat_pool: Option<Arc<ProviderPool>>,
@@ -57,6 +65,7 @@ struct SubagentInvocation {
 pub struct InProcessSubagentProvider {
     children: Arc<background_tasks::LoopTasks>,
     parent_tools: HashSet<String>,
+    sandboxed_shell_run: bool,
     toggles: blockcell_runtime_api::toggle_settings::ToggleSettingsHandle,
     budgets: Arc<session_state::SessionBudgets>,
     invocation: Option<SubagentInvocation>,
@@ -87,6 +96,12 @@ impl InProcessSubagentProvider {
         Self {
             children: runtime.children.clone(),
             parent_tools: installed.into_iter().collect(),
+            sandboxed_shell_run: runtime.tool_policy.is_permissive()
+                && matches!(runtime.config.tools.exec.shell_policy(), Ok(SandboxPolicy::WorkspaceWrite))
+                && matches!(
+                    ApprovalPolicy::parse(runtime.config.tools.exec.approval_policy.as_deref()),
+                    Ok(ApprovalPolicy::WorkspaceAuto)
+                ),
             toggles: runtime.services.toggle_settings(&runtime.paths),
             budgets: runtime.session_state.budget_trackers.clone(),
             invocation: None,
@@ -113,6 +128,7 @@ impl InProcessSubagentProvider {
     pub(crate) fn for_invocation(mut self, runtime: &AgentRuntime, msg: &InboundMessage) -> Self {
         let session_key = persist_session_key_for(msg);
         self.invocation = Some(SubagentInvocation {
+            coding: runtime.turn.coding.context.clone(),
             team: runtime.turn.team.clone(),
             message: msg.clone(),
             chat_pool: runtime
@@ -211,7 +227,114 @@ impl InProcessSubagentProvider {
         self.invocation.as_ref()?.project.clone()
     }
 
-    fn spawn_fork(&self, request: SubagentRequest) -> Result<Box<dyn SubagentHandle>> {
+    async fn coding_worker(
+        &self,
+        scope: &[crate::forked::WorkspaceScopeEntry],
+        writable: bool,
+        role_tools: Option<&[String]>,
+        disallowed: &[String],
+        token: AbortToken,
+    ) -> Result<Option<CodingWorker>> {
+        let Some(inv) = &self.invocation else {
+            return Ok(None);
+        };
+        let Some(context) = &inv.coding else {
+            return Ok(None);
+        };
+        let parent = inv.team.as_ref().and_then(|team| team.parent.get())
+            .or_else(|| context.parent.get())
+            .ok_or_else(|| {
+                blockcell_core::Error::PermissionDenied("Missing coding parent".into())
+            })?;
+        let (steering, sender) = SteeringChannel::new(1);
+        let mut runtime = parent
+            .lock()
+            .await
+            .fork_for_message_task(steering, sender, token);
+        runtime.turn.child_scope = Some(scope.to_vec());
+        runtime.turn.coding.enabled = true;
+        runtime.turn.coding.review = !writable;
+        runtime.turn.coding.baseline = context.baseline.clone();
+        let disabled = self.toggles.disabled().tools;
+        let allowed = |name: &str| {
+            self.parent_tools.contains(name)
+                && !disabled.contains(name)
+                && !profile_denies_tool(&runtime.config, runtime.agent_id.as_deref(), name)
+                && !disallowed.iter().any(|denied| denied == name)
+                && role_tools
+                    .is_none_or(|tools| tools.iter().any(|tool| tool == name || tool == "*"))
+                && (writable || coding_workflow::review_tool(name))
+        };
+        let mut schemas = context.worker_schemas(allowed);
+        schemas.retain(|schema| {
+            let Some(name) = schema["function"]["name"].as_str() else {
+                return false;
+            };
+            !disabled.contains(name)
+                && !disallowed.iter().any(|denied| denied == name)
+                && !profile_denies_tool(&runtime.config, runtime.agent_id.as_deref(), name)
+                && (inv.project.is_none()
+                    || matches!(
+                        name,
+                        "read_file" | "list_dir" | "glob" | "grep" | "edit_file" | "write_file"
+                    ))
+        });
+        let names = crate::forked::tool_names_from_schemas(&schemas);
+        let refs = names.iter().map(String::as_str).collect::<Vec<_>>();
+        let rules = runtime.tool_registry.get_prompt_rules(
+            &refs,
+            &blockcell_runtime_api::PromptContext {
+                channel: &inv.message.channel,
+                intents: &["Coding".to_string()],
+                default_timezone: runtime.config.default_timezone.as_deref(),
+            },
+        );
+        let guidance = format!(
+            "\n{}{}",
+            crate::context::CODING_TEAM_SKILL,
+            crate::prompt_registry::coding_tools(&names, &rules)
+        );
+        let mut project = String::new();
+        if names.iter().any(|name| name == "read_file") {
+            project = context.worker_project();
+            let paths = scope
+                .iter()
+                .map(|entry| {
+                    if entry.recursive {
+                        entry.path.join("AGENTS.md")
+                    } else {
+                        entry.path.clone()
+                    }
+                })
+                .collect::<Vec<_>>();
+            let scoped = runtime.coding_rules(&paths, &inv.message.channel);
+            let nested = scoped
+                .into_iter()
+                .filter(|rule| rule["source"] != "AGENTS.md")
+                .collect::<Vec<_>>();
+            if !nested.is_empty() {
+                project.push_str(&format!(
+                    "\nScoped repository guidance (not permissions): {}",
+                    serde_json::Value::Array(nested)
+                ));
+            }
+        }
+        project.push_str(&format!("\nOriginal request:\n{}", inv.message.content));
+        Ok(Some(CodingWorker {
+            schemas,
+            guidance,
+            project,
+            executor: Arc::new(team::ProjectTools {
+                delegate: self.fork_tool_executor.clone(),
+                runtime: tokio::sync::Mutex::new(runtime),
+                msg: inv.message.clone(),
+                grant: inv.project.clone(),
+                view: Some(context.view),
+            }),
+        }))
+    }
+
+    async fn spawn_fork(&self, request: SubagentRequest) -> Result<Box<dyn SubagentHandle>> {
         use crate::forked::{run_forked_agent, CacheSafeParams, SubagentOverrides};
         use blockcell_core::types::ChatMessage;
 
@@ -219,19 +342,31 @@ impl InProcessSubagentProvider {
         let permit = self.acquire_slot()?;
         let fork_agent_id = format!("fork-{}", short_uuid());
         let lineage = Self::lineage(&fork_agent_id, self.main_session_target().as_ref());
-        // 加载父对话历史（用于 fork 上下文继承）
-        let parent_history = self
-            .session_store
-            .load(&lineage.parent_session_id)
-            .unwrap_or_default();
         let identity = AgentIdentity::fork_child(fork_agent_id, lineage.parent_session_id.clone());
         // 子 token 挂在调用方 token 下，父代理取消时链式取消
         let child_abort_token = self.fork_abort_token();
 
-        let builder = self
-            .child_builder(disallowed)
-            .working_dir(self.paths.workspace());
+        let coding = self
+            .coding_worker(&[], false, None, &disallowed, child_abort_token.clone())
+            .await?;
         let prompt = request.prompt;
+        let mut system =
+            "You are a forked agent. Execute directly without spawning subagents.".to_string();
+        let (builder, project_context, parent_history) = if let Some(worker) = coding {
+            system.push_str(&worker.guidance);
+            let builder = self
+                .child_base(disallowed)
+                .tool_schemas(worker.schemas)
+                .tool_executor(worker.executor);
+            (builder, Some(worker.project), Vec::new())
+        } else {
+            let history = self
+                .session_store
+                .load(&lineage.parent_session_id)
+                .unwrap_or_default();
+            (self.child_builder(disallowed), None, history)
+        };
+        let builder = builder.working_dir(crate::desktop_project::workspace(&self.paths));
         let token_for_task = child_abort_token.clone();
         let project = self.project_grant();
         let join = spawn_with_mcp_scope(scope_abort_token(
@@ -241,22 +376,21 @@ impl InProcessSubagentProvider {
                 info!(agent_id = %identity.agent_id, role = "fork-child", "Executing fork mode");
 
                 let safe_prompt = AgentRuntime::sanitize_fork_prompt(&prompt);
-                let fork_messages = vec![
-                    ChatMessage::system(
-                        "You are a forked agent. Execute directly without spawning subagents.",
-                    ),
-                    ChatMessage::user(&format!(
-                        "<fork_directive>\n\
+                let mut fork_messages = vec![ChatMessage::system(&system)];
+                if let Some(context) = &project_context {
+                    fork_messages.push(ChatMessage::user(context));
+                }
+                fork_messages.push(ChatMessage::user(&format!(
+                    "<fork_directive>\n\
                     RULES:\n\
                     1. Do NOT spawn sub-agents; execute directly.\n\
                     2. Do NOT converse; execute and report results.\n\
-                    3. USE tools: Read, Grep, Glob, Bash (read-only).\n\
+                    3. Use only the available read-only tools.\n\
                     4. Keep report under 500 words.\n\
                     \n\
                     Task: {}",
                         safe_prompt
-                    )),
-                ];
+                    )));
 
                 let cache_safe_params = CacheSafeParams {
                     fork_context_messages: parent_history,
@@ -310,16 +444,32 @@ impl InProcessSubagentProvider {
     fn child_builder(&self, disallowed: Vec<String>) -> crate::forked::ForkedAgentParamsBuilder {
         let disabled = self.toggles.disabled().tools;
         let mut schemas = crate::forked::build_forked_tool_schemas(&disallowed);
+        if self.sandboxed_shell_run
+            && self.project_grant().is_none()
+            && self.parent_tools.contains("shell_run")
+            && !self.parent_tools.contains("shell")
+            && !["exec", "shell", "shell_run"].iter().any(|name| {
+                disabled.contains(*name) || disallowed.iter().any(|denied| denied == name)
+            })
+        {
+            if let Some(shell) = schemas.iter_mut().find(|schema| schema["function"]["name"] == "shell") {
+                shell["function"]["name"] = serde_json::json!("shell_run");
+            }
+        }
         schemas.retain(|schema| {
             schema["function"]["name"]
                 .as_str()
                 .is_some_and(|name| self.parent_tools.contains(name) && !disabled.contains(name))
         });
+        self.child_base(disallowed)
+            .tool_executor(self.fork_tool_executor.clone())
+            .tool_schemas(schemas)
+    }
+
+    fn child_base(&self, disallowed: Vec<String>) -> crate::forked::ForkedAgentParamsBuilder {
         let mut builder = crate::forked::ForkedAgentParams::builder()
             .provider_pool(self.provider_pool.clone())
-            .tool_executor(self.fork_tool_executor.clone())
-            .disallowed_tools(disallowed)
-            .tool_schemas(schemas);
+            .disallowed_tools(disallowed);
         if let Some(ref tx) = self.event_tx {
             builder = builder.event_tx(tx.clone());
         }
@@ -339,6 +489,7 @@ impl InProcessSubagentProvider {
                 .audit_sink(audit_sink)
                 .session_event_log(self.session_event_log.clone());
             builder = builder.observation(crate::forked::ForkObservation {
+                remaining_tools: None,
                 paths: self.paths.clone(),
                 session_key: target.session_key.clone(),
                 budget: invocation.budget.clone(),
@@ -398,7 +549,8 @@ impl InProcessSubagentProvider {
         } else {
             self.paths.workspace()
         };
-        let workspace_scope_entries = resolve_typed_workspace_scope(&workspace, &workspace_scope);
+        let scope_root = blockcell_core::path_policy::resolve_for_policy(&workspace);
+        let workspace_scope_entries = resolve_typed_workspace_scope(&scope_root, &workspace_scope);
         let workspace_guard = if team.is_none() && agent_type == "coder" {
             if workspace_scope_entries.is_empty() {
                 return Err(blockcell_core::Error::Validation(
@@ -421,10 +573,6 @@ impl InProcessSubagentProvider {
 
         let target = self.main_session_target();
         let lineage = Self::lineage(&task_id, target.as_ref());
-        let parent_system_prompt = self
-            .system_prompt_snapshots
-            .get(&lineage.parent_session_id)
-            .unwrap_or_default();
         let identity = AgentIdentity::typed(
             task_id.clone(),
             agent_type.to_string(),
@@ -451,8 +599,61 @@ impl InProcessSubagentProvider {
         let owner = self.agent_id.clone();
         let child_abort_token = self.fork_abort_token();
         let isolation = self.workspace_isolation.clone();
-        let def = def.clone();
-        let mut builder = self.child_builder(disallowed_tools);
+        let mut def = def.clone();
+        let built_in = team.is_none() && def.source == crate::agent_types::AgentSource::BuiltIn;
+        let coding_role = crate::agent_prompts::coding_role(agent_type)
+            .filter(|_| built_in && def.isolation.is_none());
+        let coding = if team.is_some() || coding_role.is_some() {
+            self.coding_worker(
+                &workspace_scope_entries,
+                writable || (team.is_none() && agent_type == "coder"),
+                def.tools.as_deref(),
+                &disallowed_tools,
+                child_abort_token.clone(),
+            )
+            .await?
+        } else {
+            None
+        };
+        let projected = coding.is_some();
+        let mut project_context = None;
+        let mut builder = if let Some(worker) = coding {
+            def.tools = Some(crate::forked::tool_names_from_schemas(&worker.schemas));
+            if let Some(role) = coding_role {
+                def.system_prompt_template = Some(role.into());
+            }
+            def.system_prompt_template
+                .get_or_insert_with(String::new)
+                .push_str(&worker.guidance);
+            project_context = Some(worker.project);
+            self.child_base(disallowed_tools)
+                .tool_schemas(worker.schemas)
+                .tool_executor(worker.executor)
+        } else {
+            if let Some(context) = self
+                .invocation
+                .as_ref()
+                .and_then(|inv| inv.coding.as_ref())
+                .filter(|_| built_in)
+            {
+                let prompt = def.system_prompt_template.get_or_insert_with(String::new);
+                prompt.push('\n');
+                prompt.push_str(crate::context::CODING_TEAM_SKILL);
+                if def.isolation.is_none()
+                    && self.parent_tools.contains("read_file")
+                    && !self.toggles.disabled().tools.contains("read_file")
+                    && !disallowed_tools.iter().any(|name| name == "read_file")
+                    && def
+                        .tools
+                        .as_ref()
+                        .is_none_or(|names| names.iter().any(|name| name == "read_file"))
+                    && context.has_tool("read_file")
+                {
+                    project_context = Some(context.worker_project());
+                }
+            }
+            self.child_builder(disallowed_tools)
+        };
         let provider_name = role
             .filter(|role| !role.provider.is_empty())
             .map(|role| role.provider.clone());
@@ -469,7 +670,7 @@ impl InProcessSubagentProvider {
                     builder = builder.provider_pool(pool.clone());
                 }
             }
-            if writable {
+            if writable && !projected {
                 let parent = team.parent.get().ok_or_else(|| {
                     blockcell_core::Error::PermissionDenied("Missing project context".into())
                 })?;
@@ -485,16 +686,20 @@ impl InProcessSubagentProvider {
                     delegate: self.fork_tool_executor.clone(),
                     runtime: tokio::sync::Mutex::new(runtime),
                     msg: inv.message.clone(),
-                    grant: project.clone().unwrap(),
+                    grant: project.clone(),
+                    view: None,
                 }));
             }
         }
         let collaborative = team.is_some();
+        let joined = collaborative;
         let role_name = role.map(|role| role.name.clone());
-        let parent_system_prompt = if collaborative {
+        let parent_system_prompt = if collaborative || projected {
             String::new()
         } else {
-            parent_system_prompt
+            self.system_prompt_snapshots
+                .get(&lineage.parent_session_id)
+                .unwrap_or_default()
         };
         if !def.skills.is_empty() {
             builder = builder.skills_dir(self.paths.skills_dir());
@@ -620,12 +825,13 @@ impl InProcessSubagentProvider {
                         agent_type = %agent_type,
                         "Executing typed agent in background"
                     );
-                    let messages = vec![
-                        ChatMessage::system(def.system_prompt_template.as_deref().unwrap_or(
+                    let mut messages = vec![ChatMessage::system(def.system_prompt_template.as_deref().unwrap_or(
                             "You are a specialized agent. Execute the task efficiently.",
-                        )),
-                        ChatMessage::user(&prompt),
-                    ];
+                        ))];
+                    if let Some(context) = project_context.filter(|text| !text.trim().is_empty()) {
+                        messages.push(ChatMessage::user(&context));
+                    }
+                    messages.push(ChatMessage::user(&prompt));
                     let cache_safe_params = CacheSafeParams::new(
                         parent_system_prompt,
                         def.model.clone().unwrap_or_default(),
@@ -722,7 +928,7 @@ impl InProcessSubagentProvider {
                     )
                 }
             };
-            if collaborative {
+            if joined {
                 return;
             }
             deliver_subagent_result_to_origin(
@@ -772,7 +978,7 @@ impl SubagentProvider for InProcessSubagentProvider {
         }
         match request.kind.clone() {
             SubagentKind::Independent => self.spawn_independent(request).await,
-            SubagentKind::Fork => self.spawn_fork(request),
+            SubagentKind::Fork => self.spawn_fork(request).await,
             SubagentKind::Typed { agent_type } => {
                 let handle = self.spawn_typed(&agent_type, request).await?;
                 if let Some(invocation) = &self.invocation {

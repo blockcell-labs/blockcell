@@ -393,6 +393,7 @@ pub struct ForkedAgentParamsBuilder {
 
 #[derive(Clone)]
 pub struct ForkObservation {
+    pub remaining_tools: Option<Arc<std::sync::atomic::AtomicU32>>,
     pub paths: blockcell_core::Paths,
     pub session_key: String,
     pub budget: blockcell_core::BudgetTrackerHandle,

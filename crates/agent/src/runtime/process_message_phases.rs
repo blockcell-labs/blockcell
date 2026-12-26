@@ -404,7 +404,7 @@ impl AgentRuntime {
                 if let Some(ref event_tx) = self.event_tx {
                     let notification_content = if result.pre_compact_tokens > 0 {
                         let compression_ratio =
-                            (result.pre_compact_tokens - result.post_compact_tokens) as f64
+                            result.pre_compact_tokens.saturating_sub(result.post_compact_tokens) as f64
                                 / result.pre_compact_tokens as f64
                                 * 100.0;
                         format!(

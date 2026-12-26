@@ -168,9 +168,19 @@ impl AgentRuntime {
             .tool_runtime()
             .take_changed_plan_context(&msg.session_key())
         {
-            messages.push(ChatMessage::user(&format!(
-                "<runtime-context>\n{plan}\n</runtime-context>"
-            )));
+            let visible = self.turn.coding.enabled && messages.iter().rev()
+                .take_while(|message| message.role != "assistant")
+                .any(|message| {
+                    message.role == "tool" && message.name.as_deref() == Some("update_plan")
+                        && message.content.as_str()
+                            .and_then(|body| serde_json::from_str::<serde_json::Value>(body).ok())
+                            .is_some_and(|result| result["plan"] == plan)
+                });
+            if !visible {
+                messages.push(ChatMessage::user(&format!(
+                    "<runtime-context>\n{plan}\n</runtime-context>"
+                )));
+            }
         }
         if let Some(environment) = self
             .context_builder

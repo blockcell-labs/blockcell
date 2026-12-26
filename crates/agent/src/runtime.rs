@@ -82,9 +82,13 @@ pub mod path_security;
 
 // --- submodules extracted from the original monolithic runtime.rs ---
 pub mod agent_loop;
+mod agent_pool;
 mod background_tasks;
 mod coding;
+mod coding_context;
+mod coding_contract;
 mod coding_workflow;
+mod interface_review;
 pub(crate) use coding_workflow::{collapse_read, visible_file_reads};
 mod compaction;
 #[cfg(test)]
@@ -129,6 +133,9 @@ mod session_state;
 mod skill_session;
 mod subagent;
 mod subagent_provider;
+mod work_dispatch;
+mod plan_queue;
+mod workspace_coordinator;
 mod team;
 mod task_progress;
 mod tool_exec;
@@ -917,6 +924,21 @@ fn summarize_tool_args(args: &serde_json::Value) -> String {
     truncate_str(&text, 500)
 }
 
+fn append_skill_reply(
+    history: &mut Vec<ChatMessage>,
+    current_messages: &mut Vec<ChatMessage>,
+    activation_call_id: &str,
+    result: serde_json::Value,
+) {
+    let mut activation_result = ChatMessage::tool_result(activation_call_id, &result.to_string());
+    activation_result.name = Some(ACTIVATE_SKILL_TOOL_NAME.to_string());
+    history.push(activation_result.clone());
+    // Deferred review snapshots are built from `current_messages`; without the
+    // activation tool_result here the assistant message's activate_skill
+    // tool_use stays unpaired and fails provider-side validation.
+    current_messages.push(activation_result);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn append_activated_skill_history(
     history: &mut Vec<ChatMessage>,
@@ -925,24 +947,23 @@ fn append_activated_skill_history(
     skill_name: &str,
     goal: &str,
     allowed_tools: &[String],
-    trace_messages: &[ChatMessage],
-    final_response: &str,
+    skill_result: &SkillExecutionResult,
+    resume_coding: bool,
 ) {
-    let mut activation_result = ChatMessage::tool_result(
-        activation_call_id,
-        &serde_json::json!({
-            "skill_name": skill_name,
-            "goal": goal,
-            "status": "completed"
-        })
-        .to_string(),
-    );
-    activation_result.name = Some(ACTIVATE_SKILL_TOOL_NAME.to_string());
-    history.push(activation_result.clone());
-    // Deferred review snapshots are built from `current_messages`; without the
-    // activation tool_result here the assistant message's activate_skill
-    // tool_use stays unpaired and fails provider-side validation.
-    current_messages.push(activation_result);
+    let mut result = serde_json::json!({
+        "skill_name": skill_name,
+        "goal": goal,
+        "status": "completed"
+    });
+    if resume_coding {
+        let report = blockcell_memory::prompt::truncate_to_token_budget(
+            &skill_result.final_response,
+            crate::context::MAX_ACTIVE_SKILL_TOKENS,
+        );
+        result["truncated"] = (report.len() < skill_result.final_response.len()).into();
+        result["skill_result"] = report.into();
+    }
+    append_skill_reply(history, current_messages, activation_call_id, result);
 
     push_internal_skill_trace(
         history,
@@ -960,8 +981,10 @@ fn append_activated_skill_history(
         })
         .to_string(),
     );
-    history.extend(trace_messages.iter().cloned());
-    history.push(ChatMessage::assistant(final_response));
+    history.extend(skill_result.trace_messages.iter().cloned());
+    if !resume_coding {
+        history.push(ChatMessage::assistant(&skill_result.final_response));
+    }
 }
 
 /// Compact JSON value for presentation.
@@ -1614,12 +1637,21 @@ fn budget_initial_tool_schemas(
     schemas: &mut Vec<serde_json::Value>,
     budget: Option<usize>,
     catalog: &HashSet<String>,
+    coding: bool,
 ) -> crate::tool_exposure::ExposureReport {
     let names: HashSet<String> = schemas
         .iter()
         .filter_map(|s| s["function"]["name"].as_str().map(str::to_string))
         .collect();
     let mut protected: HashSet<String> = global_core_tool_names().into_iter().collect();
+    if coding {
+        protected.extend(
+            names
+                .iter()
+                .filter(|name| coding_context::resident_tool(name))
+                .cloned(),
+        );
+    }
     protected.insert("tool_search".into());
     protected.insert("plugin_project".into());
     protected.insert(ACTIVATE_SKILL_TOOL_NAME.into());
@@ -2536,6 +2568,9 @@ impl DelegationGroup {
 
 #[derive(Default)]
 struct TurnState {
+    plan_queue: Option<plan_queue::SharedPlan>,
+    assignment: Option<agent_pool::Assignment>,
+    workspace: Option<workspace_coordinator::SharedWorkspace>,
     team: Option<Arc<team::Team>>,
     child_scope: Option<Vec<crate::forked::WorkspaceScopeEntry>>,
     coding: coding::CodingState,

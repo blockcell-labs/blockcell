@@ -5,22 +5,36 @@ use std::path::{Component, Path, PathBuf};
 
 #[derive(Default)]
 pub(super) struct CodingState {
+    pub(super) context: Option<std::sync::Arc<super::coding_context::CodingContext>>,
     pub(super) enabled: bool,
     pub(super) review: bool,
     pub(super) prior: Value,
     pub(super) inspected: BTreeSet<String>,
+    pub(super) read_starts: HashMap<PathBuf, BTreeSet<u64>>,
     pub(super) interfaces: BTreeSet<String>,
+    pub(super) interface_review: super::interface_review::Review,
     pub(super) session_key: Option<String>,
     pub(super) diagnostics: Vec<Value>,
     pub(super) checks: Vec<String>,
     pub(super) remaining_steps: Option<Vec<Value>>,
     pub(super) plan_progress: Option<Value>,
+    pub(super) skipped_step: bool,
     rules_seen: HashMap<PathBuf, String>,
     pub(super) written: BTreeSet<String>,
+    pub(super) unread_changes: BTreeSet<String>,
+    pub(super) write_baselines: HashMap<String, Option<super::workspace_coordinator::Revision>>,
+    pub(super) tracked_writes: usize,
+    pub(super) required_reads: BTreeSet<PathBuf>,
     pub(super) baseline: Value,
 }
 
 impl CodingState {
+    pub(super) fn restored(&self, revision: usize) -> bool {
+        !self.write_baselines.is_empty()
+            && self.written.is_empty()
+            && self.tracked_writes == revision
+    }
+
     fn rules(
         &mut self,
         root: &Path,
@@ -113,7 +127,7 @@ impl AgentRuntime {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct View {
     shell: bool,
     input: bool,
@@ -128,22 +142,20 @@ fn schema(name: &str, description: &str, properties: Value, required: &[&str]) -
     json!({"type":"function","function":{"name":name,"description":description,"parameters":{"type":"object","properties":properties,"required":required,"additionalProperties":false}}})
 }
 
+pub(super) const PROJECTED_NAMES: &[&str] = &[
+    "exec_command",
+    "stop_command",
+    "write_stdin",
+    "project_context",
+    "git_inspect",
+    "code_intelligence",
+    "find_references",
+    "verify",
+];
+
 pub(super) fn project(tools: &mut Vec<Value>, names: &[String], enabled: bool) -> View {
     let has = |name: &str| names.iter().any(|allowed| allowed == name);
-    if !enabled
-        || [
-            "exec_command",
-            "stop_command",
-            "write_stdin",
-            "project_context",
-            "git_inspect",
-            "code_intelligence",
-            "find_references",
-            "verify",
-        ]
-        .iter()
-        .any(|name| has(name))
-    {
+    if !enabled || PROJECTED_NAMES.iter().any(|name| has(name)) {
         return View::default();
     }
     let visible = |name: &str| {
@@ -187,7 +199,10 @@ pub(super) fn project(tools: &mut Vec<Value>, names: &[String], enabled: bool) -
             .filter(|schema| schema["function"]["name"] == "shell_run")
         {
             tool["function"]["name"] = json!("exec_command");
-            tool["function"]["description"] = json!("Execute a command in the project shell. cwd and environment persist. yield_time_ms limits waiting, not command lifetime. If running=true, use write_stdin with the returned session_id. Run checks directly.");
+            tool["function"]["description"] = json!(concat!(
+                "Run a permitted project command. Shell cwd and environment persist. yield_time_ms limits waiting, not command lifetime. If running=true, poll with write_stdin and the returned session_id. ",
+                "Prefer direct test/build/lint commands. Investigate a nonzero exit code. Numeric head/tail filters preserve verification evidence only with executor-confirmed pipefail."
+            ));
             tool["function"]["parameters"]["properties"]["yield_time_ms"] =
                 json!({"type":"integer","minimum":0,"maximum":3600000});
         }
@@ -284,17 +299,52 @@ pub(super) fn git_command(args: &Value) -> Option<String> {
 }
 
 impl View {
-    pub(super) fn refresh_checks(&self, tools: &mut Vec<Value>, state: &CodingState) {
+    pub(super) fn refresh_checks(
+        &self,
+        tools: &mut Vec<Value>,
+        state: &CodingState,
+        policy: blockcell_core::task_contract::VerificationPolicy,
+    ) {
         if !self.shell || state.review {
             return;
         }
         tools.retain(|schema| schema["function"]["name"] != "verify");
+        if !policy.permits_execution() {
+            for schema in tools {
+                let function = &mut schema["function"];
+                match function["name"].as_str() {
+                    Some("exec_command") => {
+                        function["description"] = json!("Verification is deferred or prohibited. Prefer file tools. Only simple read-only inspection is permitted if the user allows shell access.");
+                    }
+                    Some("write_stdin") => {
+                        function["description"] = json!("Poll a running command by session_id without sending input.");
+                        if let Some(properties) = function["parameters"]["properties"].as_object_mut() {
+                            properties.remove("chars");
+                        }
+                    }
+                    Some("git_inspect") => {
+                        function["parameters"]["properties"] = json!({"operation":{"type":"string","enum":["status","diff","staged"]}});
+                    }
+                    _ => {}
+                }
+            }
+            return;
+        }
         if !state.checks.is_empty() {
             tools.push(schema("verify", "Run ONE suggested project check through the normal shell. Prefer a relevant scoped check; full workspace tests only if appropriate. Poll running checks using write_stdin.",json!({"command":{"type":"string","enum":state.checks}}),&["command"]));
         }
     }
 
     pub(super) fn resolve_workflow(&self, call: &mut ToolCallRequest, state: &CodingState) {
+        if state.enabled && matches!(call.name.as_str(), "read_file" | "write_file" | "edit_file") {
+            if let Some(args) = call.arguments.as_object_mut() {
+                if !args.contains_key("path") && !args.contains_key("files") && !args.contains_key("paths") {
+                    if let Some(path) = args.remove("file_path") {
+                        args.insert("path".into(), path);
+                    }
+                }
+            }
+        }
         if self.shell
             && !state.review
             && call.name == "verify"

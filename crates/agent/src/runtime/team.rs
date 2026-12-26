@@ -5,12 +5,68 @@ use blockcell_runtime_api::fork_tools::{
     ForkToolExecutor, ForkToolExecutorHandle, ForkToolRequest, ForkedAgentError, ToolPermission,
     WorkspaceScopeEntry,
 };
+use serde_json::{json, Value};
+
+pub(super) fn write_targets<'args>(
+    name: &str,
+    args: &'args Value,
+) -> std::result::Result<&'args [Value], &'static str> {
+    match (name, args.get("files")) {
+        ("edit_file" | "write_file", None) => Ok(std::slice::from_ref(args)),
+        ("apply_patch" | "write_file", Some(files))
+            if args.get("path").is_none() && args.get("file_path").is_none() =>
+        {
+            files
+                .as_array()
+                .filter(|files| (1..=10).contains(&files.len()))
+                .map(Vec::as_slice)
+                .ok_or("Expected 1–10 child write targets")
+        }
+        _ => Err("Ambiguous child write paths"),
+    }
+}
 
 pub(super) struct ProjectTools {
     pub delegate: ForkToolExecutorHandle,
     pub runtime: tokio::sync::Mutex<AgentRuntime>,
     pub msg: InboundMessage,
-    pub grant: Arc<crate::desktop_project::Grant>,
+    pub grant: Option<Arc<crate::desktop_project::Grant>>,
+    pub view: Option<coding::View>,
+}
+
+impl ProjectTools {
+    fn resolve(
+        &self,
+        name: &str,
+        input: &Value,
+    ) -> std::result::Result<ToolCallRequest, ForkedAgentError> {
+        let mut call = ToolCallRequest {
+            id: format!("team-{}", uuid::Uuid::new_v4()),
+            name: name.into(),
+            arguments: input.clone(),
+            thought_signature: None,
+        };
+        if let Some(view) = self.view {
+            view.resolve(&mut call);
+        }
+        if coding_context::backing_tool(name) != Some(call.name.as_str()) {
+            return Err(ForkedAgentError::ToolError(
+                "Unsupported coding child tool or arguments".into(),
+            ));
+        }
+        if let Some(args) = call.arguments.as_object_mut() {
+            if args.contains_key("path") && args.contains_key("paths") {
+                return Err(ForkedAgentError::ToolError("Ambiguous child path".into()));
+            }
+            if let Some(path) = args.remove("file_path") {
+                if args.contains_key("path") || args.contains_key("paths") {
+                    return Err(ForkedAgentError::ToolError("Ambiguous child path".into()));
+                }
+                args.insert("path".into(), path);
+            }
+        }
+        Ok(call)
+    }
 }
 
 #[async_trait::async_trait]
@@ -22,7 +78,62 @@ impl ForkToolExecutor for ProjectTools {
         dir: &Option<PathBuf>,
         scope: &[WorkspaceScopeEntry],
     ) -> std::result::Result<(), ForkedAgentError> {
-        self.delegate.validate_inputs(name, input, dir, scope)
+        let call = self.resolve(name, input)?;
+        let args = &call.arguments;
+        let validate = |name, args: &Value| self.delegate.validate_inputs(name, args, dir, scope);
+        match call.name.as_str() {
+            "read_file" => {
+                if let Some(paths) = args["paths"].as_array() {
+                    for path in paths {
+                        validate("read_file", &json!({"file_path":path}))?;
+                    }
+                }
+                if args.get("path").is_some() || !args["paths"].is_array() {
+                    validate("read_file", &json!({"file_path":args["path"]}))?;
+                }
+            }
+            "write_file" | "edit_file" | "apply_patch" => {
+                if scope.is_empty() {
+                    return Err(ForkedAgentError::ToolError(
+                        "Missing child write scope".into(),
+                    ));
+                }
+                for file in write_targets(name, args)
+                    .map_err(|error| ForkedAgentError::ToolError(error.into()))?
+                {
+                    if file.get("delete").is_some() || file.get("move_to").is_some() {
+                        return Err(ForkedAgentError::ToolError(
+                            "No delegated moves or deletes".into(),
+                        ));
+                    }
+                    if name == "write_file"
+                        || (name == "apply_patch" && file.get("content").is_some())
+                    {
+                        validate(
+                            "write_file",
+                            &json!({"file_path":file["path"],"content":file["content"]}),
+                        )?;
+                    } else {
+                        let edits = file["edits"]
+                            .as_array()
+                            .map(Vec::as_slice)
+                            .unwrap_or_else(|| std::slice::from_ref(file));
+                        for edit in edits {
+                            validate(
+                                "edit_file",
+                                &json!({
+                                    "file_path":file["path"],
+                                    "old_string":edit.get("old_text").or_else(||edit.get("old_string")),
+                                    "new_string":edit.get("new_text").or_else(||edit.get("new_string")),
+                                }),
+                            )?;
+                        }
+                    }
+                }
+            }
+            other => validate(other, args)?,
+        }
+        Ok(())
     }
 
     async fn execute(
@@ -30,7 +141,9 @@ impl ForkToolExecutor for ProjectTools {
         request: ForkToolRequest,
     ) -> std::result::Result<String, ForkedAgentError> {
         let name = request.name.as_str();
-        if !matches!(name, "read_file" | "write_file" | "edit_file") {
+        if self.view.is_none()
+            && !matches!(name, "read_file" | "write_file" | "edit_file")
+        {
             return self.delegate.execute(request).await;
         }
         if request.disallowed_tools.contains(&request.name)
@@ -51,36 +164,23 @@ impl ForkToolExecutor for ProjectTools {
             &request.working_dir,
             &request.workspace_scope,
         )?;
-        let input = &request.input;
-        let mut arguments = serde_json::json!({"path":input["file_path"]});
-        match name {
-            "write_file" => arguments["content"] = input["content"].clone(),
-            "edit_file" => {
-                arguments["old_text"] = input["old_string"].clone();
-                arguments["new_text"] = input["new_string"].clone();
-            }
-            _ => {
-                for key in ["offset", "limit"] {
-                    if let Some(value) = input.get(key) {
-                        arguments[key] = value.clone();
-                    }
-                }
-            }
-        }
-        let call = ToolCallRequest {
-            id: format!("team-{}", uuid::Uuid::new_v4()),
-            name: name.into(),
-            arguments,
-            thought_signature: None,
-        };
+        let call = self.resolve(name, &request.input)?;
         let mut runtime = self.runtime.lock().await;
-        let output = crate::desktop_project::scope(
-            (*self.grant).clone(),
-            Box::pin(runtime.run_tool_pipeline(&call, &self.msg, None, None, None)),
-        )
-        .await;
+        let output = if let Some(grant) = &self.grant {
+            crate::desktop_project::scope(
+                (**grant).clone(),
+                Box::pin(runtime.run_tool_pipeline(&call, &self.msg, None, None, None)),
+            )
+            .await
+        } else {
+            Box::pin(runtime.run_tool_pipeline(&call, &self.msg, None, None, None)).await
+        };
         if output.outcome == ToolOutcome::Succeeded {
-            Ok(output.text)
+            Ok(if name == "project_context" {
+                coding::summarize(&runtime.turn.coding, &output.text)
+            } else {
+                output.text
+            })
         } else {
             Err(ForkedAgentError::ToolError(output.text))
         }

@@ -361,7 +361,10 @@ impl PromptSection for IdentitySection {
     fn priority(&self) -> i32 {
         10
     }
-    fn render(&self, _ctx: &SystemPromptContext<'_>) -> Option<String> {
+    fn render(&self, ctx: &SystemPromptContext<'_>) -> Option<String> {
+        if ctx.mode == InteractionMode::Coding {
+            return Some("You are BlockCell, a coding agent responsible for delivering the user's requested outcome in their workspace.\n".into());
+        }
         Some("You are blockcell, an AI assistant with access to tools.\n\n".to_string())
     }
 }
@@ -435,6 +438,41 @@ impl PromptSection for GhostLearningSection {
 
 struct ToolsSection;
 
+pub(crate) fn coding_tools(names: &[String], rules: &[String]) -> String {
+    let has = |name: &str| names.iter().any(|tool| tool == name);
+    let mut prompt = String::from("\n## Tools\n");
+    if has("glob") && has("grep") {
+        prompt.push_str("- Locate paths with `glob` and search contents with `grep`. Narrow truncated searches.\n");
+    }
+    if has("code_intelligence") && has("find_references") {
+        prompt.push_str("- Use `code_intelligence` for outlines and `find_references` for likely callers. Confirm lexical matches in source.\n");
+    }
+    if has("read_file") {
+        prompt.push_str(
+            "- Batch related reads with `read_file(paths)`. An outline or preview is not a full read. Fetch missing ranges by path, offset and limit before relying on them.\n",
+        );
+    }
+    if has("apply_patch") {
+        prompt.push_str("- Use `apply_patch(files)` for related changes within scope. Put `replace_all` on an individual edit only if every match should change.\n");
+    }
+    prompt.push_str("- A rejected path affects that invocation only; never infer that all project files are inaccessible. Respect denials and continue permitted work.");
+    if has("tool_search") {
+        prompt.push_str(" Use `tool_search` for missing tools, not rejected calls.");
+    }
+    prompt.push('\n');
+    let mut remaining = MAX_TOOL_RULE_TOKENS;
+    for rule in rules {
+        let rule = rule.trim();
+        let cost = blockcell_memory::token::estimate_tokens(rule) + 1;
+        if cost <= remaining {
+            remaining -= cost;
+            prompt.push_str(rule);
+            prompt.push('\n');
+        }
+    }
+    prompt
+}
+
 impl PromptSection for ToolsSection {
     fn id(&self) -> &'static str {
         "tools"
@@ -445,6 +483,9 @@ impl PromptSection for ToolsSection {
     fn render(&self, ctx: &SystemPromptContext<'_>) -> Option<String> {
         if ctx.is_chat() {
             return None;
+        }
+        if ctx.mode == InteractionMode::Coding {
+            return Some(coding_tools(ctx.available_tool_names, ctx.tool_prompt_rules));
         }
         let mut prompt = String::from("\n## Tools\n");
         prompt.push_str("- Use tools when needed; otherwise answer directly.\n");
@@ -494,10 +535,13 @@ impl PromptSection for CodingModeSection {
         "coding_mode"
     }
     fn priority(&self) -> i32 {
-        60
+        15
     }
     fn render(&self, _ctx: &SystemPromptContext<'_>) -> Option<String> {
-        Some(format!("{CODING_MODE_PROMPT}\n"))
+        Some(format!(
+            "{CODING_MODE_PROMPT}\n{}\n",
+            crate::context::CODING_TEAM_SKILL
+        ))
     }
 }
 

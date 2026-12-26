@@ -114,6 +114,8 @@ pub struct AgentDefaults {
     pub temperature: f32,
     #[serde(default = "default_max_tool_iterations")]
     pub max_tool_iterations: u32,
+    #[serde(default = "default_coding_workers")]
+    pub coding_workers: usize,
     #[serde(default = "default_llm_max_retries")]
     pub llm_max_retries: u32,
     #[serde(default = "default_llm_retry_delay_ms")]
@@ -227,6 +229,10 @@ fn default_max_tool_iterations() -> u32 {
     256
 }
 
+fn default_coding_workers() -> usize {
+    2
+}
+
 fn default_llm_max_retries() -> u32 {
     6
 }
@@ -247,6 +253,12 @@ fn default_max_context_tokens() -> u32 {
     1_048_576 // 1M 上下文
 }
 
+impl AgentDefaults {
+    pub fn coding_worker_count(&self) -> usize {
+        self.coding_workers.clamp(1, crate::budget::MAX_ACTIVE_SUBAGENTS)
+    }
+}
+
 impl Default for AgentDefaults {
     fn default() -> Self {
         Self {
@@ -257,6 +269,7 @@ impl Default for AgentDefaults {
             max_tokens: default_max_tokens(),
             temperature: default_temperature(),
             max_tool_iterations: default_max_tool_iterations(),
+            coding_workers: default_coding_workers(),
             llm_max_retries: default_llm_max_retries(),
             llm_retry_delay_ms: default_llm_retry_delay_ms(),
             llm_retry_policy: LlmRetryPolicy::default(),

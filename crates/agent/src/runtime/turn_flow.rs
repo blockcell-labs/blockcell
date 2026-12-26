@@ -760,8 +760,9 @@ impl AgentRuntime {
         skill: &ActiveSkillContext,
         msg: &InboundMessage,
         session_key: &str,
+        track_for_recovery: bool,
     ) {
-        if let Some(memory_system) = self.memory_system.as_mut() {
+        if let Some(memory_system) = self.memory_system.as_mut().filter(|_| track_for_recovery) {
             memory_system.record_skill_load(&skill.name, &skill.prompt_md);
             debug!(skill_name = %skill.name, "[layer4] Tracked skill activation for recovery");
         }
@@ -784,7 +785,7 @@ impl AgentRuntime {
         recent_skill_name: Option<&str>,
     ) -> Result<SkillExecutionResult> {
         self.ensure_session_memory_system(persist_session_key).await;
-        self.record_skill_activation(active_skill, msg, persist_session_key)
+        self.record_skill_activation(active_skill, msg, persist_session_key, true)
             .await;
 
         let mut history = self.session_store.load(persist_session_key)?;

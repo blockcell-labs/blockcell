@@ -92,6 +92,7 @@ impl AgentTypeDefinitionTemplates for AgentTypeDefinition {
                     "glob",
                     "edit_file",
                     "write_file",
+                    "apply_patch",
                     "shell",
                 ]
                 .iter()
