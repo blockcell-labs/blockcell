@@ -34,6 +34,7 @@ pub mod summary_queue;
 pub mod system_event_store;
 pub mod task_record;
 pub mod toggle_settings;
+pub mod token_usage;
 pub mod tool_results;
 pub mod vector;
 

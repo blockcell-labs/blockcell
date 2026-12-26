@@ -221,7 +221,14 @@ pub(crate) fn create_resolved_provider(
         no_proxy,
         tool_call_mode,
     })?;
-    Ok((effective_provider.to_owned(), provider))
+    let metered = crate::metered::Metered {
+        inner: provider,
+        agent: config.runtime_agent.as_deref().unwrap_or("default").to_owned(),
+        provider: effective_provider.to_owned(),
+        model: model.to_owned(),
+        separate_cache: resolved_cfg.api_type == blockcell_core::config::ApiType::Anthropic,
+    };
+    Ok((effective_provider.to_owned(), Box::new(metered)))
 }
 
 /// 为主对话创建 provider

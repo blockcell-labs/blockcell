@@ -933,6 +933,16 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
 
     // 应用 workspace 配置覆盖，确保日志等路径使用配置值
     paths.apply_workspace_config(&config.agents.defaults.workspace);
+    let usage_paths = paths.clone();
+    let usage_runtime = tokio::runtime::Handle::current();
+    blockcell_core::token_usage::install(move |record| {
+        let paths = usage_paths.clone();
+        usage_runtime.spawn_blocking(move || {
+            if let Err(error) = blockcell_storage::token_usage::append(&paths, &record) {
+                tracing::warn!(%error, "Failed to store model usage");
+            }
+        });
+    });
 
     let logs_dir = paths.logs_dir();
 

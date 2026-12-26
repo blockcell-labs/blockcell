@@ -1,0 +1,161 @@
+use blockcell_core::{token_usage::Record, Error, Paths, Result};
+use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
+
+fn failure(error: rusqlite::Error) -> Error {
+    Error::Storage(format!("Token usage: {error}"))
+}
+
+fn open(paths: &Paths, agent: &str) -> Result<Connection> {
+    let path = paths.for_agent(agent).base.join("token-usage.sqlite3");
+    crate::sqlite::open(&path, "token usage", |connection| {
+        connection
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS calls (
+            at INTEGER NOT NULL, turn TEXT NOT NULL, source TEXT NOT NULL, session TEXT,
+            provider TEXT NOT NULL, model TEXT NOT NULL, total INTEGER,
+            input INTEGER, output INTEGER, cache_read INTEGER, cache_write INTEGER
+        ); CREATE INDEX IF NOT EXISTS calls_at ON calls(at);",
+            )
+            .map_err(failure)
+    })
+}
+
+pub fn append(paths: &Paths, record: &Record) -> Result<()> {
+    let tokens = &record.tokens;
+    open(paths, &record.agent)?.execute(
+        "INSERT INTO calls(at,turn,source,session,provider,model,total,input,output,cache_read,cache_write)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        params![record.at, record.turn, record.source, record.session, record.provider, record.model,
+            tokens.total, tokens.input, tokens.output, tokens.cache_read, tokens.cache_write],
+    ).map_err(failure)?;
+    Ok(())
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub struct Query {
+    pub agent: Option<String>,
+    pub days: u32,
+    pub model: Option<String>,
+    pub period: Option<String>,
+    pub recent: bool,
+    pub offset: u32,
+}
+
+#[derive(Serialize)]
+pub struct Report {
+    pub buckets: Vec<Bucket>,
+    pub rows: Vec<Detail>,
+    pub more: bool,
+}
+
+#[derive(Serialize)]
+pub struct Bucket {
+    period: String,
+    model: String,
+    calls: u64,
+    reported: u64,
+    total: Option<u64>,
+    input: Option<u64>,
+    output: Option<u64>,
+    cache_read: Option<u64>,
+    cache_write: Option<u64>,
+}
+
+#[derive(Serialize)]
+pub struct Detail {
+    session: Option<String>,
+    turn: String,
+    source: String,
+    provider: String,
+    model: String,
+    at: i64,
+    calls: u64,
+    reported: u64,
+    total: Option<u64>,
+}
+
+pub fn report_for(paths: &Paths, agent: &str, query: &Query) -> Result<Report> {
+    let mut connection = open(paths, agent)?;
+    let transaction = connection.transaction().map_err(failure)?;
+    let period = if query.days == 1 {
+        "CAST(CAST(strftime('%H', at/1000, 'unixepoch','localtime') AS INTEGER)/3 AS TEXT)"
+    } else {
+        "date(at/1000, 'unixepoch','localtime')"
+    };
+    let since = if query.days == 0 {
+        0
+    } else {
+        transaction
+            .query_row(
+                "SELECT unixepoch('now','localtime','start of day',?,'utc')*1000",
+                [format!("-{} days", query.days - 1)],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(failure)?
+    };
+    let mut summary = transaction
+        .prepare(&format!(
+            "SELECT {period} AS bucket,model,count(*),count(total),sum(total),
+                sum(input),sum(output),sum(cache_read),sum(cache_write)
+         FROM calls WHERE at>=? GROUP BY bucket,model ORDER BY bucket"
+        ))
+        .map_err(failure)?;
+    let buckets = summary
+        .query_map([since], |row| {
+            Ok(Bucket {
+                period: row.get(0)?,
+                model: row.get(1)?,
+                calls: row.get(2)?,
+                reported: row.get(3)?,
+                total: row.get(4)?,
+                input: row.get(5)?,
+                output: row.get(6)?,
+                cache_read: row.get(7)?,
+                cache_write: row.get(8)?,
+            })
+        })
+        .map_err(failure)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(failure)?;
+    let order = if query.recent {
+        "max(at) DESC"
+    } else {
+        "sum(total) DESC, max(at) DESC"
+    };
+    let mut details = transaction
+        .prepare(&format!(
+            "SELECT turn,source,provider,model,max(at),count(*),count(total),sum(total),session
+        FROM calls WHERE at>=?1 AND (?2 IS NULL OR model=?2) AND (?3 IS NULL OR {period}=?3)
+        GROUP BY turn,source,provider,model ORDER BY {order},turn,provider,model LIMIT 6 OFFSET ?4"
+        ))
+        .map_err(failure)?;
+    let mut rows = details
+        .query_map(
+            params![since, query.model, query.period, query.offset],
+            |row| {
+                Ok(Detail {
+                    turn: row.get(0)?,
+                    source: row.get(1)?,
+                    provider: row.get(2)?,
+                    model: row.get(3)?,
+                    at: row.get(4)?,
+                    calls: row.get(5)?,
+                    reported: row.get(6)?,
+                    total: row.get(7)?,
+                    session: row.get(8)?,
+                })
+            },
+        )
+        .map_err(failure)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(failure)?;
+    let more = rows.len() > 5;
+    rows.truncate(5);
+    Ok(Report {
+        buckets,
+        rows,
+        more,
+    })
+}

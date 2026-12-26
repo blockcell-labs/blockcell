@@ -24,6 +24,7 @@ pub mod scope;
 pub mod session_key;
 pub mod system_event;
 pub mod tool_policy;
+pub mod token_usage;
 pub mod types;
 
 pub use abort_token::{AbortToken, CancelledError, CleanupHandle, CleanupRegistry};

@@ -74,7 +74,8 @@ pub(super) async fn run(
     .context("模型暂不可用")?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(55);
     if method == "llm.stream" {
-        let receiver = tokio::time::timeout_at(deadline, provider.chat_stream(&messages, &[]))
+        let request = blockcell_core::token_usage::scope("plugin", None, provider.chat_stream(&messages, &[]));
+        let receiver = tokio::time::timeout_at(deadline, request)
             .await
             .context("模型超时")?
             .map_err(|_| anyhow!("无法连接模型"))?;
@@ -115,7 +116,8 @@ pub(super) async fn run(
         )
             .into_response());
     }
-    let result = tokio::time::timeout_at(deadline, provider.chat(&messages, &[]))
+    let request = blockcell_core::token_usage::scope("plugin", None, provider.chat(&messages, &[]));
+    let result = tokio::time::timeout_at(deadline, request)
         .await
         .context("模型超时")?
         .map_err(|_| anyhow!("模型调用失败"))?;

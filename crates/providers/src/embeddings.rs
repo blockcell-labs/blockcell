@@ -17,6 +17,8 @@ use crate::security::{
 use blockcell_core::config::ApiType;
 
 pub struct OpenAICompatibleEmbedder {
+    agent: String,
+    provider: String,
     client: Client,
     api_key: String,
     api_base: String,
@@ -47,6 +49,8 @@ impl OpenAICompatibleEmbedder {
         )?;
 
         Ok(Self {
+            agent: "default".into(),
+            provider: "openai".into(),
             client,
             api_key: api_key.to_string(),
             api_base: resolved_base,
@@ -76,6 +80,9 @@ impl OpenAICompatibleEmbedder {
 
         let payload: EmbeddingResponse = serde_json::from_slice(&body)
             .map_err(|error| Error::Provider(format!("Embedding decode failed: {}", error)))?;
+        let mut record = blockcell_core::token_usage::Record::begin(&self.agent, &self.provider, &self.model);
+        record.source = "embedding";
+        record.finish(&payload.usage, false);
         let vector = payload
             .data
             .into_iter()
@@ -139,7 +146,7 @@ pub fn create_embedder(config: &Config) -> anyhow::Result<Option<Arc<dyn Embedde
     }
 
     let api_base = crate::factory::endpoint(provider_name, provider_cfg)?;
-    let embedder = OpenAICompatibleEmbedder::new_with_proxy(
+    let mut embedder = OpenAICompatibleEmbedder::new_with_proxy(
         &provider_cfg.api_key,
         Some(api_base),
         model,
@@ -149,11 +156,15 @@ pub fn create_embedder(config: &Config) -> anyhow::Result<Option<Arc<dyn Embedde
     )
     .with_context(|| format!("Failed to create embedder for provider '{}'", provider_name))?;
 
+    embedder.agent = config.runtime_agent.as_deref().unwrap_or("default").to_owned();
+    embedder.provider = provider_name.to_owned();
     Ok(Some(Arc::new(embedder)))
 }
 
 #[derive(Debug, Deserialize)]
 struct EmbeddingResponse {
+    #[serde(default)]
+    usage: serde_json::Value,
     data: Vec<EmbeddingData>,
 }
 

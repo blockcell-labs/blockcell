@@ -1,4 +1,5 @@
 mod capabilities;
+mod metered;
 pub mod client;
 pub mod embeddings;
 pub mod factory;

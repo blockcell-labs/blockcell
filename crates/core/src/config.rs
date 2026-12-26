@@ -46,6 +46,8 @@ fn default_memory_vector_table() -> String {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Config {
+    #[serde(skip)]
+    pub runtime_agent: Option<String>,
     #[serde(default, skip_serializing_if = "PluginSelection::is_default")]
     pub plugins: PluginSelection,
     #[serde(default)]
@@ -135,6 +137,7 @@ impl Default for Config {
         Self {
             providers,
             plugins: PluginSelection::default(),
+            runtime_agent: None,
             budget: BudgetConfig::default(),
             memory: MemoryConfig::default(),
             network: NetworkConfig::default(),
@@ -1119,6 +1122,7 @@ impl Config {
         let resolved = self.resolve_agent_spec(agent_id)?;
         let mut config = self.clone();
         config.agents.defaults = resolved.defaults;
+        config.runtime_agent = Some(resolved.id);
         Some(config)
     }
 
