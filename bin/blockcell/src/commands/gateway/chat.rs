@@ -47,6 +47,7 @@ struct ChatResponse {
 
 #[derive(Serialize)]
 struct HealthResponse {
+    conversation_watch: u8,
     web_runs: u8,
     web_activity: u8,
     web_push: u8,
@@ -295,6 +296,7 @@ pub(super) async fn handle_health(State(state): State<GatewayState>) -> impl Int
     let (active_model, _, _) = active_model_and_provider(&state.config);
 
     Json(HealthResponse {
+        conversation_watch: 1,
         web_runs: 1,
         web_activity: 1,
         web_push: u8::from(super::web_push::contact().is_some()),
@@ -305,6 +307,34 @@ pub(super) async fn handle_health(State(state): State<GatewayState>) -> impl Int
         uptime_secs: start.elapsed().as_secs(),
         version: env!("CARGO_PKG_VERSION").to_string(),
     })
+}
+
+pub(super) async fn handle_token_usage(
+    State(state): State<GatewayState>,
+    Query(query): Query<blockcell_storage::token_usage::Query>,
+) -> impl IntoResponse {
+    let agent = match resolve_requested_agent_id(&state.config, query.agent.as_deref()) {
+        Ok(agent) if matches!(query.days, 0 | 1 | 7 | 30) => agent,
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error":"无效的智能体或统计周期"})),
+            )
+                .into_response();
+        }
+    };
+    match tokio::task::spawn_blocking(move || {
+        blockcell_storage::token_usage::report_for(&state.paths, &agent, &query)
+    })
+    .await
+    {
+        Ok(Ok(report)) => Json(report).into_response(),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error":"读取 Token 用量失败"})),
+        )
+            .into_response(),
+    }
 }
 
 pub(super) async fn handle_tasks(

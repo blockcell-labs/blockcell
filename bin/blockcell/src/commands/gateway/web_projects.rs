@@ -70,6 +70,46 @@ pub(super) struct Scope {
     agent: Option<String>,
 }
 
+pub(super) async fn check_desktop(
+    state: &GatewayState,
+    agent: &str,
+    chat: &str,
+    token: Option<&str>,
+    turn: Option<String>,
+) -> Result<(), &'static str> {
+    let requested = match token {
+        Some(token) => Some(
+            blockcell_agent::desktop_project::ticket_project_id(token, agent, chat)
+                .await
+                .map_err(|_| "项目授权失效，请重新打开项目")?,
+        ),
+        None => None,
+    };
+    let path = state.paths.base.join("web_runs.sqlite");
+    let agent = agent.to_string();
+    let chat = chat.to_string();
+    let allowed = blockcell_core::blocking::spawn_blocking(move || -> rusqlite::Result<bool> {
+        let mut db = super::web_runs::database(&path)?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if let Some(id) = &requested {
+            tx.execute("INSERT OR IGNORE INTO web_bindings(agent,chat,project) VALUES (?1,?2,?3)", params![agent,chat,id])?;
+        }
+        let bound: Option<String> = tx.query_row("SELECT project FROM web_bindings WHERE agent=?1 AND chat=?2",params![agent,chat],|row| row.get(0)).optional()?;
+        if bound != requested { return Ok(false); }
+        if let Some(id) = turn {
+            tx.execute("DELETE FROM web_runs WHERE created < unixepoch()-2592000 AND (status<>'accepted' OR instance<>?1)",[super::web_runs::instance()])?;
+            tx.execute("INSERT INTO web_runs(id,agent,chat,proof,payload,instance,status) VALUES (?1,?2,?3,X'',X'',?4,'accepted')",params![id,agent,chat,super::web_runs::instance()])?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }).await;
+    match allowed {
+        Ok(Ok(true)) => Ok(()),
+        Ok(Ok(false)) => Err("该会话已绑定其他项目，请打开原项目或新建会话"),
+        _ => Err("无法核对项目绑定，请稍后重试"),
+    }
+}
+
 pub(super) async fn list(
     State(state): State<GatewayState>,
     Query(scope): Query<Scope>,

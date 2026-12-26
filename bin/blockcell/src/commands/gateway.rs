@@ -817,6 +817,7 @@ pub(super) async fn run_with_plan(
     let tool_registry_shared = host_registry;
 
     let confirmations = ConfirmationService::default();
+    confirmations.ws.lock().await.streams.start(ws_broadcast_tx.subscribe());
     let (confirm_tx, confirm_rx) = mpsc::channel(16);
     let confirm_handler_handle = tokio::spawn(confirmations.clone().run(
         confirm_rx,
@@ -1098,6 +1099,7 @@ pub(super) async fn run_with_plan(
         .route("/v1/chat", post(handle_chat))
         .route("/v1/health", get(handle_health))
         .route("/v1/tasks", get(handle_tasks))
+        .route("/v1/token-usage", get(handle_token_usage))
         .route("/v1/web-runs", get(web_runs::list))
         .route("/v1/web-sessions/search", post(web_sessions::search).layer(DefaultBodyLimit::max(32768)))
         .route("/v1/web-sessions/remove", post(web_sessions::remove).layer(DefaultBodyLimit::max(4096)))

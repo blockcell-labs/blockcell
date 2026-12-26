@@ -117,6 +117,7 @@ pub(super) async fn remove(
     }
     let paths = state.paths.for_agent(&agent);
     let database = state.paths.base.join("web_runs.sqlite");
+    let changed = web_runs::change(&agent, &body.chat, "deleted");
     let result = blockcell_core::blocking::spawn_blocking(move || -> anyhow::Result<Value> {
         let mut db = web_runs::database(&database)?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -133,7 +134,12 @@ pub(super) async fn remove(
         Ok(json!({"deleted":true}))
     }).await;
     match result {
-        Ok(Ok(value)) => Json(value).into_response(),
+        Ok(Ok(value)) => {
+            if value["deleted"] == true {
+                let _ = state.ws_broadcast.send(changed);
+            }
+            Json(value).into_response()
+        }
         _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }

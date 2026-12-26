@@ -335,12 +335,19 @@ pub(super) async fn handle_session_delete(
         Err(error) => return session_resolution_error(error),
     };
     let session_id = session_id_from_file_stem(&session_file_stem(&key));
+    let changed = web_runs::change(&agent_id, key.strip_prefix("ws:").unwrap_or(""), "deleted");
     let result = blockcell_core::blocking::spawn_blocking(move || {
         match SessionStore::new(paths).clear(&key) {
             Ok(deleted) => serde_json::json!({"status": if deleted {"deleted"} else {"not_found"}, "session_id": session_id}),
             Err(error) => serde_json::json!({"status": "error", "message": error.to_string(), "session_id": session_id}),
         }
     }).await;
+    if result
+        .as_ref()
+        .is_ok_and(|value| value["status"] == "deleted")
+    {
+        let _ = state.ws_broadcast.send(changed);
+    }
     match result {
         Ok(value) => Json(value).into_response(),
         Err(error) => Json(serde_json::json!({"status": "error", "message": error.to_string()}))
@@ -379,6 +386,7 @@ pub(super) async fn handle_session_rename(
     let stem = session_file_stem(&key);
     let session_id = session_id_from_file_stem(&stem);
     let meta_path = paths.sessions_dir().join("_meta.json");
+    let changed = web_runs::change(&agent_id, key.strip_prefix("ws:").unwrap_or(""), "renamed");
     let result = blockcell_core::blocking::spawn_blocking(move || {
         let mut meta = std::fs::read_to_string(&meta_path)
             .ok()
@@ -398,6 +406,9 @@ pub(super) async fn handle_session_rename(
         }
     })
     .await;
+    if result.as_ref().is_ok_and(|value| value["status"] == "ok") {
+        let _ = state.ws_broadcast.send(changed);
+    }
     match result {
         Ok(value) => Json(value).into_response(),
         Err(error) => Json(serde_json::json!({"status": "error", "message": error.to_string()}))

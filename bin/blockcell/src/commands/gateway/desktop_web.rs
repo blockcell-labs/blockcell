@@ -304,6 +304,40 @@ impl Controller {
     async fn manage(&mut self, state: &GatewayState, body: Value) -> Result<Value> {
         let mut settings = self.sharing.options.read().unwrap().clone();
         let action = body["action"].as_str().unwrap_or_default();
+        if action == "bindings" {
+            let agent = body["agent"].as_str().unwrap_or_default().to_owned();
+            ensure!(state.config.agent_exists(&agent), "智能体不可用");
+            let sharing = self.sharing.clone();
+            let path = state.paths.base.join("web_runs.sqlite");
+            return spawn_blocking(move || -> Result<Value> {
+                #[derive(Deserialize)]
+                struct Recent { id: String, root: PathBuf }
+                let recent = std::fs::read(sharing.directory.join("recent-projects.json")).ok()
+                    .and_then(|bytes| serde_json::from_slice::<Vec<Recent>>(&bytes).ok()).unwrap_or_default();
+                let trusted: HashSet<_> = sharing.trusted().into_iter().map(|(root,_)| root).collect();
+                let mut ids = HashMap::new();
+                for item in recent {
+                    if trusted.contains(&item.root) {
+                        if let Ok(project) = WebProject::open(&item.root,&agent) { ids.insert(item.id,project.id().to_owned()); }
+                    }
+                }
+                let mut db = web_runs::database(&path)?;
+                let tx = db.transaction()?;
+                if let Some(legacy) = body["legacy"].as_object() {
+                    for (chat,recent) in legacy {
+                        if let Some(project) = recent.as_str().and_then(|id| ids.get(id)) {
+                            tx.execute("INSERT OR IGNORE INTO web_bindings(agent,chat,project) VALUES (?1,?2,?3)",rusqlite::params![agent,chat,project])?;
+                        }
+                    }
+                }
+                tx.commit()?;
+                let reverse: HashMap<_,_> = ids.into_iter().map(|(recent,id)|(id,recent)).collect();
+                let mut query = db.prepare("SELECT chat,project FROM web_bindings WHERE agent=?1")?;
+                let bindings = query.query_map([agent],|row| Ok((row.get::<_,String>(0)?,reverse.get(&row.get::<_,String>(1)?).cloned())))?
+                    .collect::<rusqlite::Result<HashMap<_,_>>>()?;
+                Ok(json!({"bindings":bindings}))
+            }).await?;
+        }
         if action == "reveal" {
             return Ok(
                 json!({"password":settings.password.as_ref().unwrap_or(&state.web_password)}),
@@ -369,6 +403,7 @@ impl Controller {
                 }
                 self.apply(state, settings.clone(), action != "password")
                     .await?;
+                let _ = state.ws_broadcast.send(web_runs::change("", "", "projects"));
             }
             _ => return Err(anyhow!("未知的远程访问操作")),
         }

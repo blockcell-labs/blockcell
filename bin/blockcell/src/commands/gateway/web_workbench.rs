@@ -97,7 +97,7 @@ fn respond(state: &GatewayState, id: &str, scope: RequestScope) -> anyhow::Resul
                 .into_response());
         }
         Action::Changes | Action::Diff => {
-            let mut query = db.prepare("SELECT id,created FROM web_runs WHERE agent=?1 AND chat=?2 AND status<>'accepted' ORDER BY created DESC,rowid DESC LIMIT 50")?;
+            let mut query = db.prepare("SELECT id,created FROM web_runs WHERE agent=?1 AND chat=?2 AND id NOT LIKE 'desktop:%' AND status<>'accepted' ORDER BY created DESC,rowid DESC LIMIT 50")?;
             let runs = query.query_map([&agent, &scope.chat], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
             })?;

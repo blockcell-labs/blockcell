@@ -35,8 +35,15 @@ impl WebRunSubscriptions {
             return false;
         }
         match event.event_type.as_deref() {
-            Some("web_status") => { self.0.remove(owner); true }
-            Some("confirm_request" | "confirm_expired" | "error") => true,
+            Some("web_status") => {
+                self.0.remove(owner);
+                true
+            }
+            Some(
+                "confirm_request" | "confirm_expired" | "error" | "token" | "stream_reset"
+                | "thinking" | "agent_stage" | "tool_call_start" | "tool_call_result"
+                | "message_done" | "session_renamed",
+            ) => true,
             _ => false,
         }
     }
@@ -366,11 +373,23 @@ async fn set_ws_permission(
     reply.to_string()
 }
 
-async fn handle_ws_connection(socket: WebSocket, state: GatewayState, lease: Option<web_access::Lease>) {
+async fn handle_ws_connection(
+    socket: WebSocket,
+    state: GatewayState,
+    lease: Option<web_access::Lease>,
+) {
     info!("WebSocket client connected");
 
     let (mut ws_sender, mut ws_receiver) = socket.split();
-    let mut broadcast_rx = state.ws_broadcast.subscribe();
+    let mut broadcast_rx = state
+        .pending_confirms
+        .lock()
+        .await
+        .streams
+        .output
+        .as_ref()
+        .unwrap_or(&state.ws_broadcast)
+        .subscribe();
     let subscriptions = Arc::new(Mutex::new(std::collections::HashSet::new()));
     let web_owners = Arc::new(Mutex::new(WebRunSubscriptions::default()));
     let send_owners = Arc::clone(&web_owners);
@@ -383,10 +402,15 @@ async fn handle_ws_connection(socket: WebSocket, state: GatewayState, lease: Opt
     // Task: forward broadcast events to this WS client
     let send_subscriptions = Arc::clone(&subscriptions);
     let send_connection_id = connection_id.clone();
+    let (watch_tx, mut watch_rx) = tokio::sync::watch::channel::<Option<(String,String)>>(None);
+    let observer = state.clone();
+    let remote = lease.is_some();
+    let observer_lease = lease.clone();
     let expiry = web_access::Lease::wait(lease.clone());
     let mut send_task = tokio::spawn(async move {
         tokio::pin!(expiry);
         let mut direct_open = true;
+        let mut refresh = None;
         loop {
             tokio::select! {
                 biased;
@@ -395,6 +419,18 @@ async fn handle_ws_connection(socket: WebSocket, state: GatewayState, lease: Opt
                         code: 4401, reason: "Session expired".into(),
                     }))).await;
                     break;
+                }
+                changed = watch_rx.changed() => {
+                    if changed.is_err() { break; }
+                    refresh = Some(tokio::time::Instant::now());
+                }
+                _ = tokio::time::sleep_until(refresh.unwrap_or_else(tokio::time::Instant::now)), if refresh.is_some() => {
+                    refresh = None;
+                    let Some(key) = watch_rx.borrow().clone() else { continue };
+                    if key.1.is_empty() { continue; }
+                    let reply = web_runs::observe(&observer,&key,remote,&send_connection_id).await;
+                    if observer_lease.as_ref().is_some_and(web_access::Lease::expired) { continue; }
+                    if !watch_rx.has_changed().unwrap_or(true) && ws_sender.send(WsMessage::Text(reply.to_string())).await.is_err() { break; }
                 }
                 direct = direct_rx.recv(), if direct_open => {
                     let Some(msg) = direct else {
@@ -409,12 +445,43 @@ async fn handle_ws_connection(socket: WebSocket, state: GatewayState, lease: Opt
                     let Ok(msg) = received else {
                         break;
                     };
+                    let watched = watch_rx.borrow().clone();
+                    if let Some((agent, chat)) = watched {
+                        if let Ok(event) = serde_json::from_str::<WsEventRouting>(&msg) {
+                            let changed = event.event_type.as_deref() == Some("conversation_changed");
+                            if event.agent_id.as_deref() == Some(&agent) || (changed && event.agent_id.as_deref() == Some("")) {
+                                let local = match event.ws_connection_id.as_deref() {
+                                    Some(owner) if owner.starts_with("web2:") => send_owners.lock().await.0.contains_key(owner),
+                                    Some(owner) => owner == send_connection_id,
+                                    None => false,
+                                };
+                                if !local && !chat.is_empty() && (event.chat_id.as_deref() == Some(&chat) || (changed && event.chat_id.as_deref() == Some(""))) {
+                                    refresh.get_or_insert_with(|| tokio::time::Instant::now() + std::time::Duration::from_millis(180));
+                                }
+                                if changed {
+                                    let Ok(change) = serde_json::from_str::<serde_json::Value>(&msg) else { continue };
+                                    let reason = change["reason"].as_str().unwrap_or_default();
+                                    if local && matches!(reason,"started" | "finished") { continue; }
+                                    let notice = web_runs::change(&agent,event.chat_id.as_deref().unwrap_or_default(),reason);
+                                    if ws_sender.send(WsMessage::Text(notice)).await.is_err() { break; }
+                                }
+                            }
+                            if changed { continue; }
+                        }
+                    }
                     let mut visible = {
                         let subscriptions = send_subscriptions.lock().await;
                         ws_event_visible_to_connection(&subscriptions, &send_connection_id, &msg)
                     };
                     if !visible && msg.contains("web2:") {
                         visible = send_owners.lock().await.accepts(&msg);
+                        if visible {
+                            while let Ok(reply) = direct_rx.try_recv() {
+                                if ws_sender.send(WsMessage::Text(with_ws_session_handle(reply))).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
                     }
                     if !visible {
                         continue;
@@ -470,20 +537,76 @@ async fn handle_ws_connection(socket: WebSocket, state: GatewayState, lease: Opt
                         .unwrap_or("chat");
 
                     if lease.is_some() && mcp::is_desktop() {
-                        if !matches!(msg_type, "chat" | "web_resume" | "web_decision" | "web_cancel") { continue; }
-                        if msg_type == "chat" && (parsed.get("project_ticket").is_some() || !parsed["web_run"].is_string()
-                            || parsed["content"].as_str().is_some_and(|text| text.trim_start().starts_with('/'))) {
+                        if !matches!(
+                            msg_type,
+                            "chat"
+                                | "web_resume"
+                                | "web_decision"
+                                | "web_cancel"
+                                | "conversation_watch"
+                                | "conversation_control"
+                        ) {
+                            continue;
+                        }
+                        if msg_type == "chat"
+                            && (parsed.get("project_ticket").is_some()
+                                || !parsed["web_run"].is_string()
+                                || parsed["content"]
+                                    .as_str()
+                                    .is_some_and(|text| text.trim_start().starts_with('/')))
+                        {
                             let _ = direct_tx.send(serde_json::json!({"type":"error","channel":"ws","agent_id":parsed["agent_id"],"chat_id":parsed["chat_id"],"message":"远程访问仅支持普通任务和已共享项目，不支持桌面凭据或斜杠指令。"}).to_string()).await;
                             continue;
                         }
                     }
                     match msg_type {
+                        "conversation_watch" | "conversation_control" => {
+                            let Some(agent) = parsed["agent_id"]
+                                .as_str()
+                                .filter(|agent| state.config.agent_exists(agent))
+                            else {
+                                continue;
+                            };
+                            let Some(chat) =
+                                parsed["chat_id"].as_str().filter(|chat| chat.len() <= 1024)
+                            else {
+                                continue;
+                            };
+                            let key = (agent.to_owned(), chat.to_owned());
+                            if msg_type == "conversation_watch" {
+                                watch_tx.send_replace(Some(key));
+                            } else {
+                                let watching = watch_tx.borrow().as_ref() == Some(&key);
+                                let ok = watching
+                                    && web_runs::control(&state, &key, remote, &parsed).await;
+                                let result = serde_json::json!({"type":"conversation_result","agent_id":agent,"chat_id":chat,"run_id":parsed["run_id"],"ok":ok});
+                                if direct_tx.send(result.to_string()).await.is_err() {
+                                    break;
+                                }
+                                if watching {
+                                    watch_tx.send_replace(Some(key));
+                                }
+                            }
+                        }
                         "web_resume" | "web_decision" | "web_cancel" => {
                             let agent = parsed["agent_id"].as_str().unwrap_or_default();
                             let chat = parsed["chat_id"].as_str().unwrap_or_default();
-                            let reply = web_runs::handle(&state, &parsed, agent, chat, None).await;
-                            web_owners.lock().await.register(&reply);
-                            if direct_tx.send(reply.to_string()).await.is_err() { break; }
+                            let Ok(slot) = direct_tx.reserve().await else {
+                                break;
+                            };
+                            let mut owners = web_owners.lock().await;
+                            let mut reply =
+                                web_runs::handle(&state, &parsed, agent, chat, None).await;
+                            owners.register(&reply);
+                            if reply["status"] == "accepted" && msg_type == "web_resume" {
+                                state
+                                    .pending_confirms
+                                    .lock()
+                                    .await
+                                    .streams
+                                    .snapshot(&mut reply);
+                            }
+                            slot.send(reply.to_string());
                         }
                         "set_permission" if lease.is_some() => continue,
                         "set_permission" => {
@@ -621,7 +744,7 @@ async fn handle_ws_connection(socket: WebSocket, state: GatewayState, lease: Opt
                                 continue;
                             }
                             let chat_id = assign_session_id(&client_chat_id, &resolved_agent_id);
-                            {
+                            if !web_run {
                                 let mut subscriptions = subscriptions.lock().await;
                                 subscriptions.insert(WsSessionScope {
                                     agent_id: resolved_agent_id.clone(),
@@ -629,15 +752,19 @@ async fn handle_ws_connection(socket: WebSocket, state: GatewayState, lease: Opt
                                 });
                             }
 
-                            let _ = ws_broadcast.send(
-                                WsEvent::SessionBound {
-                                    channel: "ws".to_string(),
-                                    client_chat_id: client_chat_id.clone(),
-                                    chat_id: chat_id.clone(),
-                                    agent_id: resolved_agent_id.clone(),
-                                }
-                                .to_json(),
-                            );
+                            if !web_run {
+                                let _ = direct_tx
+                                    .send(
+                                        WsEvent::SessionBound {
+                                            channel: "ws".to_string(),
+                                            client_chat_id: client_chat_id.clone(),
+                                            chat_id: chat_id.clone(),
+                                            agent_id: resolved_agent_id.clone(),
+                                        }
+                                        .to_json(),
+                                    )
+                                    .await;
+                            }
 
                             // 斜杠命令拦截：在创建 InboundMessage 之前检查
                             let mut ws_metadata = serde_json::json!({
@@ -824,11 +951,36 @@ async fn handle_ws_connection(socket: WebSocket, state: GatewayState, lease: Opt
                             let inbound = with_route_agent_id(inbound, &resolved_agent_id);
 
                             if web_run {
-                                let reply = web_runs::handle(&state, &parsed, &resolved_agent_id, &chat_id, Some(inbound)).await;
-                                web_owners.lock().await.register(&reply);
-                                if direct_tx.send(reply.to_string()).await.is_err() { break; }
+                                let Ok(slot) = direct_tx.reserve().await else {
+                                    break;
+                                };
+                                let mut owners = web_owners.lock().await;
+                                let reply = web_runs::handle(
+                                    &state,
+                                    &parsed,
+                                    &resolved_agent_id,
+                                    &chat_id,
+                                    Some(inbound),
+                                )
+                                .await;
+                                owners.register(&reply);
+                                slot.send(reply.to_string());
                             } else {
-                                enqueue_ws_inbound(&inbound_tx, &direct_tx, inbound);
+                                if let Err(reason) = web_runs::desktop(
+                                    &state,
+                                    inbound,
+                                    &resolved_agent_id,
+                                    parsed["desktop_run"].as_str(),
+                                )
+                                .await
+                                {
+                                    let _ = direct_tx
+                                        .send(
+                                            WsEvent::error(resolved_agent_id, chat_id, reason)
+                                                .to_json(),
+                                        )
+                                        .await;
+                                }
                             }
                         }
                         "confirm_response" => {
@@ -860,6 +1012,11 @@ async fn handle_ws_connection(socket: WebSocket, state: GatewayState, lease: Opt
                                 if allowed {
                                     if let Some(pending) = map.remove(&request_id) {
                                         let _ = pending.response_tx.send(approved);
+                                        let _ = state.ws_broadcast.send(web_runs::change(
+                                            &pending.scope.agent_id,
+                                            &pending.scope.chat_id,
+                                            "approval",
+                                        ));
                                         debug!(request_id = %request_id, approved, "Confirm response routed");
                                     }
                                 } else {

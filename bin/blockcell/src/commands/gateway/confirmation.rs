@@ -13,6 +13,7 @@ pub(super) struct PendingWsConfirmScope {
 
 #[derive(Default)]
 pub(super) struct WsConfirmations {
+    pub(super) streams: super::web_runs::Streams,
     pub(super) web_receipts: HashMap<String, (String, Option<super::web_push::Target>)>,
     pub(super) pending: HashMap<String, PendingWsConfirm>,
     grants: std::collections::HashSet<PendingWsConfirmScope>,
@@ -247,7 +248,14 @@ impl ConfirmationService {
                 },
             );
         }
-        let _ = events.send(event.to_string());
+        if ws_connection_id.starts_with("web2:")
+            && !super::web_runs::may_decide(&event, super::mcp::is_desktop())
+        {
+            let _ = events.send(serde_json::json!({"type":"agent_stage","channel":"ws","agent_id":agent_id,
+                "chat_id":chat_id,"ws_connection_id":ws_connection_id,"stage":"请在电脑端处理敏感授权"}).to_string());
+        } else {
+            let _ = events.send(event.to_string());
+        }
     }
 
     async fn prompt_channel(

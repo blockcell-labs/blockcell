@@ -13,6 +13,447 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::sync::OnceLock;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Weak},
+};
+use tokio::sync::{broadcast, Mutex, OwnedMutexGuard};
+
+type Scope = (String, String);
+type Gates = HashMap<Scope, Weak<Mutex<()>>>;
+
+fn gate(agent: &str, chat: &str) -> Arc<Mutex<()>> {
+    static GATES: std::sync::LazyLock<std::sync::Mutex<Gates>> =
+        std::sync::LazyLock::new(Default::default);
+    let mut gates = GATES.lock().unwrap_or_else(|error| error.into_inner());
+    gates.retain(|_, entry| entry.strong_count() > 0);
+    let slot = gates.entry((agent.into(), chat.into())).or_default();
+    let lock = slot.upgrade().unwrap_or_default();
+    *slot = Arc::downgrade(&lock);
+    lock
+}
+
+#[derive(Default, serde::Serialize)]
+struct Snapshot {
+    owner: String,
+    turn: String,
+    question: String,
+    seq: u64,
+    stage: String,
+    answer: String,
+    steps: Vec<String>,
+    media: Vec<String>,
+}
+
+impl Snapshot {
+    fn id(&self) -> Option<String> {
+        if !self.turn.is_empty() {
+            return Some(format!("desktop:{}", self.turn));
+        }
+        self.owner.strip_prefix("web2:").map(str::to_owned)
+    }
+
+    fn apply(&mut self, event: &mut Value) {
+        let tool = event["tool"].as_str().unwrap_or("工具");
+        match event["type"].as_str().unwrap_or_default() {
+            "token" => {
+                let delta = event["delta"].as_str().unwrap_or_default();
+                if self.answer.len() + delta.len() <= 1024 * 1024 {
+                    self.answer.push_str(delta);
+                }
+                self.stage = "正在回复".into();
+            }
+            "stream_reset" => self.answer.clear(),
+            "thinking" => self.stage = "正在思考".into(),
+            "agent_stage" => self.stage = event["stage"].as_str().unwrap_or_default().into(),
+            "tool_call_start" => {
+                if self.steps.len() < 256 {
+                    self.steps.push(tool.into());
+                }
+                self.stage = if tool == "camera_capture" {
+                    "正在使用摄像头".into()
+                } else {
+                    format!("正在使用 {tool}")
+                };
+            }
+            "tool_call_result" => {
+                self.stage = if event["is_error"] == true {
+                    "工具调用失败，正在整理回复"
+                } else {
+                    "正在整理结果"
+                }
+                .into()
+            }
+            "message_done" => {
+                self.stage = "正在同步结果".into();
+                if let Some(content) = event["content"]
+                    .as_str()
+                    .filter(|text| !text.is_empty() && text.len() <= 1024 * 1024)
+                {
+                    self.answer = content.to_owned();
+                }
+                self.media = serde_json::from_value(event["media"].clone()).unwrap_or_default();
+            }
+            _ => return,
+        }
+        self.seq += 1;
+        event["seq"] = json!(self.seq);
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Streams {
+    live: Arc<std::sync::RwLock<HashMap<Scope, Snapshot>>>,
+    pub(super) output: Option<broadcast::Sender<String>>,
+}
+
+impl Streams {
+    pub(super) fn start(&mut self, mut input: broadcast::Receiver<String>) {
+        let (output, _) = broadcast::channel(1000);
+        self.output = Some(output.clone());
+        let live = self.live.clone();
+        tokio::spawn(async move {
+            loop {
+                let raw = match input.recv().await {
+                    Ok(raw) => raw,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        live.write().unwrap().clear();
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let Ok(mut event) = serde_json::from_str::<Value>(&raw) else {
+                    continue;
+                };
+                if event["channel"] != "ws" {
+                    let _ = output.send(raw);
+                    continue;
+                }
+                let key = (
+                    event["agent_id"].as_str().unwrap_or("default").to_owned(),
+                    event["chat_id"].as_str().unwrap_or_default().to_owned(),
+                );
+                let mut turns = live.write().unwrap();
+                if matches!(
+                    event["type"].as_str(),
+                    Some("turn_begin" | "turn_end" | "web_status" | "session_renamed")
+                ) {
+                    let reason = match event["type"].as_str() {
+                        Some("turn_begin") => "started",
+                        Some("session_renamed") => "renamed",
+                        _ => "finished",
+                    };
+                    let _ = output.send(
+                        json!({"type":"conversation_changed","agent_id":key.0,"chat_id":key.1,
+                        "reason":reason,"ws_connection_id":event["ws_connection_id"]})
+                        .to_string(),
+                    );
+                }
+                if event["type"] == "turn_begin" {
+                    turns.insert(
+                        key,
+                        Snapshot {
+                            owner: event["ws_connection_id"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .into(),
+                            turn: event["desktop_run"].as_str().unwrap_or_default().into(),
+                            question: event["question"].as_str().unwrap_or_default().into(),
+                            ..Default::default()
+                        },
+                    );
+                    continue;
+                }
+                if event["type"] == "turn_end" || event["type"] == "web_status" {
+                    if turns
+                        .get(&key)
+                        .is_some_and(|state| event["ws_connection_id"] == state.owner)
+                    {
+                        turns.remove(&key);
+                    }
+                    if event["type"] == "turn_end" {
+                        continue;
+                    }
+                } else if let Some(state) = turns
+                    .get_mut(&key)
+                    .filter(|_| event["background_delivery"] != true)
+                {
+                    if event["ws_connection_id"].is_null() {
+                        event["ws_connection_id"] = json!(state.owner);
+                    }
+                    if event["ws_connection_id"] == state.owner {
+                        if !state.turn.is_empty() {
+                            event["desktop_run"] = json!(state.turn);
+                        }
+                        if let Some(id) = state.owner.strip_prefix("web2:") {
+                            event["web_run"] = json!(id);
+                        }
+                        if !state.turn.is_empty() || state.owner.starts_with("web2:") {
+                            state.apply(&mut event);
+                        }
+                    }
+                }
+                drop(turns);
+                let _ = output.send(event.to_string());
+            }
+        });
+    }
+
+    pub(super) fn snapshot(&self, reply: &mut Value) {
+        let key = (
+            reply["agent_id"].as_str().unwrap_or_default().into(),
+            reply["chat_id"].as_str().unwrap_or_default().into(),
+        );
+        if let Some(state) = self.live.read().unwrap().get(&key) {
+            if reply["ws_connection_id"] == state.owner {
+                reply["snapshot"] = json!(state);
+            }
+        }
+    }
+}
+
+pub(super) fn change(agent: &str, chat: &str, reason: &str) -> String {
+    json!({"type":"conversation_changed","agent_id":agent,"chat_id":chat,"reason":reason})
+        .to_string()
+}
+
+async fn shared(state: &GatewayState, key: &Scope, remote: bool) -> bool {
+    if !remote {
+        return true;
+    }
+    let path = state.paths.base.join("web_runs.sqlite");
+    let catalog = state.web_projects.clone();
+    let (agent, chat) = key.clone();
+    blockcell_core::blocking::spawn_blocking(move || -> rusqlite::Result<bool> {
+        let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let project: Option<String> = db
+            .query_row(
+                "SELECT project FROM web_bindings WHERE agent=?1 AND chat=?2",
+                [&agent, &chat],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(project.is_none_or(|id| {
+            catalog
+                .snapshot()
+                .get(&agent)
+                .is_some_and(|entries| entries.iter().any(|(_, item)| item.id() == id))
+        }))
+    })
+    .await
+    .is_ok_and(|result| matches!(result, Ok(true)))
+}
+
+pub(super) fn may_decide(prompt: &Value, remote: bool) -> bool {
+    !remote
+        || (matches!(
+            prompt["tool_name"].as_str(),
+            Some("data_process" | "read_file" | "list_dir" | "edit_file" | "write_file")
+        ) && !matches!(
+            prompt["description"]["sandbox_policy"].as_str(),
+            Some("full_access" | "full-access")
+        ) && prompt["description"]["path_confirmation"] != true)
+}
+
+pub(super) async fn observe(
+    state: &GatewayState,
+    key: &Scope,
+    remote: bool,
+    connection: &str,
+) -> Value {
+    let mut reply =
+        json!({"type":"conversation_snapshot","agent_id":key.0,"chat_id":key.1,"run":null});
+    let id = {
+        let confirmations = state.pending_confirms.lock().await;
+        let live = confirmations.streams.live.read().unwrap();
+        live.get(key)
+            .filter(|run| run.owner != connection)
+            .and_then(Snapshot::id)
+    };
+    let Some(id) = id else { return reply };
+    if !shared(state, key, remote).await {
+        return reply;
+    }
+    let confirmations = state.pending_confirms.lock().await;
+    let live = confirmations.streams.live.read().unwrap();
+    let Some(run) = live.get(key).filter(|run| run.id().as_ref() == Some(&id)) else {
+        return reply;
+    };
+    let mut approvals = Vec::new();
+    let mut local_only = false;
+    for (request, item) in &confirmations.pending {
+        if item.response_tx.is_closed()
+            || item.scope.agent_id != key.0
+            || item.scope.chat_id != key.1
+            || item.scope.ws_connection_id.as_ref() != Some(&run.owner)
+        {
+            continue;
+        }
+        let prompt = &item.prompt;
+        if may_decide(prompt, remote) {
+            approvals.push(json!({"request_id":request,"tool_name":prompt["tool_name"],"description":prompt["description"],"paths":prompt["paths"]}));
+        } else {
+            local_only = true;
+        }
+    }
+    reply["run"] = json!({"id":id,"seq":run.seq,"question":run.question,"answer":run.answer,"steps":run.steps,
+        "stage":run.stage,"approvals":approvals,"local_only":local_only});
+    reply
+}
+
+pub(super) async fn control(
+    state: &GatewayState,
+    key: &Scope,
+    remote: bool,
+    frame: &Value,
+) -> bool {
+    if !shared(state, key, remote).await {
+        return false;
+    }
+    let mut confirmations = state.pending_confirms.lock().await;
+    let (id, owner) = {
+        let live = confirmations.streams.live.read().unwrap();
+        let Some(run) = live.get(key) else {
+            return false;
+        };
+        let Some(id) = run.id() else { return false };
+        if frame["run_id"] != id {
+            return false;
+        }
+        (id, run.owner.clone())
+    };
+    let Some((receipt, _)) = confirmations.web_receipts.get(&id) else {
+        return false;
+    };
+    let approved = match frame["action"].as_str() {
+        Some("stop") => {
+            let stopped = cancel_message_receipt_with_ack(receipt).is_some();
+            if stopped {
+                confirmations.web_receipts.remove(&id);
+            }
+            return stopped;
+        }
+        Some("allow") => true,
+        Some("deny") => false,
+        _ => return false,
+    };
+    let Some(request) = frame["request_id"].as_str() else {
+        return false;
+    };
+    let scope = PendingWsConfirmScope {
+        agent_id: key.0.clone(),
+        chat_id: key.1.clone(),
+        ws_connection_id: Some(owner.clone()),
+    };
+    if !confirmations
+        .pending
+        .get(request)
+        .is_some_and(|item| item.scope == scope && may_decide(&item.prompt, remote))
+    {
+        return false;
+    }
+    let sent = confirmations
+        .pending
+        .remove(request)
+        .is_some_and(|item| item.response_tx.send(approved).is_ok());
+    let _ = state.ws_broadcast.send(
+        json!({"type":"confirm_expired","channel":"ws","agent_id":key.0,"chat_id":key.1,
+        "ws_connection_id":owner,"request_id":request,"approved":approved})
+        .to_string(),
+    );
+    sent
+}
+
+pub(super) async fn desktop(
+    state: &GatewayState,
+    mut message: InboundMessage,
+    agent: &str,
+    turn: Option<&str>,
+) -> Result<(), &'static str> {
+    let chat = &message.chat_id;
+    let guard = tokio::time::timeout(
+        std::time::Duration::from_millis(250),
+        gate(agent, chat).lock_owned(),
+    )
+    .await
+    .map_err(|_| "会话正在其他设备执行，请等待完成后再发送")?;
+    let permit = state
+        .inbound_tx
+        .try_reserve()
+        .map_err(|_| "任务队列已满，请稍后重试")?;
+    let turn = turn.filter(|id| id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    let id = turn.map(|id| format!("desktop:{id}"));
+    super::web_projects::check_desktop(
+        state,
+        agent,
+        chat,
+        message.metadata["project_ticket"].as_str(),
+        id.clone(),
+    )
+    .await?;
+    let path = state.paths.base.join("web_runs.sqlite");
+    let events = state.ws_broadcast.clone();
+    let mut marker = json!({"type":"turn_begin","desktop_run":turn,"agent_id":agent,"chat_id":chat,"channel":"ws","ws_connection_id":message.metadata["ws_connection_id"]});
+    let (receipt, result) = register_message_receipt();
+    marker["question"] = json!(message.content);
+    let confirmations = state.pending_confirms.clone();
+    if let Some(id) = &id {
+        confirmations
+            .lock()
+            .await
+            .web_receipts
+            .insert(id.clone(), (receipt.clone(), None));
+    }
+    message.metadata[MESSAGE_RECEIPT_ID] = json!(receipt);
+    let _ = events.send(marker.to_string());
+    permit.send(message);
+    tokio::spawn(async move {
+        let status = terminal(result.await, &receipt).await;
+        if let Some(id) = id {
+            confirmations.lock().await.web_receipts.remove(&id);
+            save_status(path, id, status).await;
+        }
+        if status == "cancelled" {
+            let mut cancelled = marker.clone();
+            cancelled["type"] = json!("turn_stopped");
+            cancelled.as_object_mut().unwrap().remove("question");
+            let _ = events.send(cancelled.to_string());
+        }
+        marker["type"] = json!("turn_end");
+        let _ = events.send(marker.to_string());
+        drop(guard);
+    });
+    Ok(())
+}
+
+async fn terminal(
+    result: Result<Result<(), String>, tokio::sync::oneshot::error::RecvError>,
+    receipt: &str,
+) -> &'static str {
+    match result {
+        Ok(Ok(())) => "completed",
+        Ok(Err(_)) => "failed",
+        Err(_) => {
+            if let Some(cancelled) = cancel_message_receipt_with_ack(receipt) {
+                cancelled.wait().await;
+            }
+            "cancelled"
+        }
+    }
+}
+
+async fn save_status(path: std::path::PathBuf, id: String, status: &'static str) {
+    let saved = blockcell_core::blocking::spawn_blocking(move || {
+        database(&path)?.execute(
+            "UPDATE web_runs SET status=?1 WHERE id=?2 AND instance=?3",
+            params![status, id, instance()],
+        )
+    })
+    .await;
+    if !matches!(saved, Ok(Ok(1))) {
+        tracing::warn!("Conversation terminal status was not persisted");
+    }
+}
 
 pub(super) fn instance() -> &'static str {
     static INSTANCE: OnceLock<String> = OnceLock::new();
@@ -69,7 +510,20 @@ pub(super) async fn list(
         if run["status"] != "accepted" {
             continue;
         }
-        let owner = format!("web2:{}", run["id"].as_str().unwrap_or_default());
+        let id = run["id"].as_str().unwrap_or_default();
+        let owner = if let Some(turn) = id.strip_prefix("desktop:") {
+            let key = (
+                agent.clone(),
+                run["chat"].as_str().unwrap_or_default().to_owned(),
+            );
+            let live = pending.streams.live.read().unwrap();
+            let Some(snapshot) = live.get(&key).filter(|snapshot| snapshot.turn == turn) else {
+                continue;
+            };
+            snapshot.owner.clone()
+        } else {
+            format!("web2:{id}")
+        };
         if pending.pending.values().any(|item| {
             !item.response_tx.is_closed()
                 && item.scope.agent_id == agent
@@ -182,9 +636,20 @@ pub(super) async fn handle(
     let registry = state.web_projects.clone();
     let base = state.paths.base.clone();
     let project = frame.get("web_project").cloned();
+    let guard: Option<OwnedMutexGuard<()>> = inbound
+        .as_ref()
+        .and_then(|_| gate(agent, chat).try_lock_owned().ok());
+    let occupied = inbound.is_some() && guard.is_none();
     let result = blockcell_core::blocking::spawn_blocking(move || -> rusqlite::Result<_> {
         let mut db = database(&file)?;
         if let Some(bytes) = &payload {
+            if occupied {
+                let existing = row.lookup(&db, Some(bytes))?;
+                if existing.is_some() || row.lookup(&db, None)?.is_some() {
+                    return Ok((false, existing, None));
+                }
+                return Ok((false, Some("busy".into()), None));
+            }
             let tx = db.transaction()?;
             if row.record(&tx, bytes)? {
                 let Ok(token) = super::web_projects::authorize(
@@ -227,35 +692,21 @@ pub(super) async fn handle(
             .await
             .web_receipts
             .insert(ticket.id.clone(), (receipt.clone(), push.clone()));
+        let mut start = ticket.frame("accepted");
+        start["type"] = json!("turn_begin");
+        start["question"] = json!(message.content);
+        let _ = state.ws_broadcast.send(start.to_string());
         permit
             .expect("new record requires queue reservation")
             .send(message);
         let events = state.ws_broadcast.clone();
         let task = ticket.clone();
         tokio::spawn(async move {
-            let status = match result.await {
-                Ok(Ok(())) => "completed",
-                Ok(Err(_)) => "failed",
-                Err(_) => {
-                    if let Some(cancelled) = cancel_message_receipt_with_ack(&receipt) {
-                        cancelled.wait().await;
-                    }
-                    "cancelled"
-                }
-            };
+            let status = terminal(result.await, &receipt).await;
             confirmations.lock().await.web_receipts.remove(&task.id);
-            let id = task.id.clone();
-            let saved = blockcell_core::blocking::spawn_blocking(move || {
-                database(&path)?.execute(
-                    "UPDATE web_runs SET status=?1 WHERE id=?2 AND instance=?3",
-                    params![status, id, instance()],
-                )
-            })
-            .await;
-            if !matches!(saved, Ok(Ok(1))) {
-                tracing::warn!("Web run terminal status was not persisted");
-            }
+            save_status(path, task.id.clone(), status).await;
             let _ = events.send(task.frame(status).to_string());
+            drop(guard);
             if let Some(target) = push {
                 target.notify(status);
             }
@@ -281,17 +732,25 @@ pub(super) async fn handle(
     if frame["type"] == "web_decision" {
         let request = frame["request_id"].as_str().unwrap_or_default();
         let sent = frame["approved"].as_bool().is_some_and(|approved| {
-            pending.get(request).is_some_and(|item| item.scope == scope)
-                && pending
-                    .remove(request)
-                    .is_some_and(|item| item.response_tx.send(approved).is_ok())
+            pending.get(request).is_some_and(|item| {
+                item.scope == scope && may_decide(&item.prompt, super::mcp::is_desktop())
+            }) && pending
+                .remove(request)
+                .is_some_and(|item| item.response_tx.send(approved).is_ok())
         });
         reply["decision"] = json!(sent);
+        if sent {
+            let _ = state.ws_broadcast.send(change(agent, chat, "approval"));
+        }
     }
     reply["approvals"] = Value::Array(
         pending
             .values()
-            .filter(|item| item.scope == scope && !item.response_tx.is_closed())
+            .filter(|item| {
+                item.scope == scope
+                    && !item.response_tx.is_closed()
+                    && may_decide(&item.prompt, super::mcp::is_desktop())
+            })
             .map(|item| item.prompt.clone())
             .collect(),
     );
