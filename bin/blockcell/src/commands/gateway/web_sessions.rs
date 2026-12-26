@@ -143,3 +143,29 @@ pub(super) async fn remove(
         _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remove_only_web_chat_ids() {
+        assert!(web_chat("s-web2-1-2-3-4294967295"));
+        for value in [
+            "default",
+            "s-web2-1-2-3",
+            "s-web2-1-2-3-4/..",
+            "ws:s-web2-1-2-3-4",
+        ] {
+            assert!(!web_chat(value));
+        }
+    }
+
+    #[test]
+    fn snippets_only_use_text_parts() {
+        let message =
+            json!([{"type":"image","text":"secret"},{"type":"text","text":"中文 Report"}]);
+        assert_eq!(snippet(&message, "report").as_deref(), Some("中文 Report"));
+        assert_eq!(snippet(&message, "secret"), None);
+    }
+}

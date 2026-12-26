@@ -121,6 +121,14 @@ impl Project {
         self.spawn_terminal(slot, None)
     }
 
+    #[cfg(test)]
+    pub(super) fn launch(&self, slot: usize, command: &str) -> Result<()> {
+        if !self.trusted {
+            return Err("只读项目不能自动运行命令".into());
+        }
+        self.spawn_terminal(slot, Some(command))
+    }
+
     fn spawn_terminal(&self, slot: usize, command: Option<&str>) -> Result<()> {
         let original = self.handle.metadata().map_err(error)?;
         let current = self.root.symlink_metadata().map_err(error)?;
@@ -237,6 +245,11 @@ impl Project {
             }
         });
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn console(&self, slot: usize) -> Result<Value> {
+        self.console_since(slot, None)
     }
 
     pub(super) fn console_since(&self, slot: usize, cursor: Option<&str>) -> Result<Value> {

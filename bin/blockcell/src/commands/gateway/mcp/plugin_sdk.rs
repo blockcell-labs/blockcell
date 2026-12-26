@@ -225,3 +225,10 @@ async fn mcp(
     ensure!(result.to_string().len() <= 320 * 1024, "工具结果超限");
     Ok(result)
 }
+
+#[test]
+fn plugin_inference_is_text_only() {
+    assert!(messages(&json!({"messages":[{"role":"tool","content":"test"}]})).is_err());
+    assert!(messages(&json!({"prompt":"a".repeat(48001)})).is_err());
+    assert_eq!(messages(&json!({"prompt":"translate"})).unwrap().len(), 1);
+}

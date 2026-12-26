@@ -25,6 +25,9 @@ mod signature;
 #[cfg(target_os = "macos")]
 mod syntax;
 
+#[cfg(all(test, target_os = "macos"))]
+mod package_tests;
+
 fn allows_desktop_commands(webview: &str, window: &str) -> bool {
     webview == "main" && window == "main"
 }
@@ -39,5 +42,18 @@ pub(super) fn main_only<R: Runtime>(
             return true;
         }
         handler(invoke)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_main_webview_in_the_main_window_can_invoke_desktop_commands() {
+        assert!(allows_desktop_commands("main", "main"));
+        assert!(!allows_desktop_commands("plugin-preview", "main"));
+        assert!(!allows_desktop_commands("main", "plugin-preview"));
+        assert!(!allows_desktop_commands("plugin", "plugin"));
     }
 }

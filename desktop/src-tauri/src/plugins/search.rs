@@ -282,3 +282,75 @@ impl Grant {
             .ok_or_else(|| UNAVAILABLE.into())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dependency_controls_are_scoped_and_do_not_confer_access() {
+        assert_eq!(
+            operation(r#"{"op":"status","server":"locknote"}"#).unwrap(),
+            Operation::Status
+        );
+        for invalid in [
+            r#"{"op":"status","server":"other"}"#,
+            r#"{"op":"requestAccess","server":"locknote","agent":"other"}"#,
+            r#"{"op":"call","server":"locknote"}"#,
+        ] {
+            assert!(operation(invalid).is_err());
+        }
+        let mut directory = json!({"servers":[],"agents":[{"id":"demo"}]});
+        assert_eq!(unavailable_state(&directory, "demo"), "unconfigured");
+        directory["servers"] = json!([{"name":"locknote","url":"http://127.0.0.1:7420/mcp","state":"idle","tools":["search_notes"]}]);
+        assert_eq!(unavailable_state(&directory, "demo"), "disconnected");
+        directory["servers"][0]["state"] = json!("connected");
+        assert_eq!(unavailable_state(&directory, "demo"), "unauthorized");
+        directory["agents"][0]["activeServers"] = json!(["locknote"]);
+        assert_eq!(unavailable_state(&directory, "demo"), "unavailable");
+    }
+
+    #[test]
+    fn timeout_is_actionable_without_forwarding_gateway_details() {
+        assert_eq!(
+            checked_response(json!({"error":"搜索超时"})).unwrap_err(),
+            TIMEOUT
+        );
+        assert_eq!(
+            checked_response(json!({"error":"private gateway detail"})).unwrap_err(),
+            UNAVAILABLE
+        );
+        assert_eq!(
+            checked_response(json!({"text":"ok"})).unwrap()["text"],
+            "ok"
+        );
+    }
+
+    #[test]
+    fn only_fixed_readonly_calls_are_forwarded() {
+        let valid = json!({"server":"locknote","tool":"search_notes","args":{"query":" hello "}});
+        assert_eq!(
+            arguments(&valid.to_string()).unwrap(),
+            json!({"query":"hello","limit":10})
+        );
+        for (field, value) in [
+            ("server", "other"),
+            ("tool", "delete_note"),
+            ("agent", "other"),
+            ("key", "fake"),
+        ] {
+            let mut altered = valid.clone();
+            altered[field] = json!(value);
+            assert!(arguments(&altered.to_string()).is_err());
+        }
+        for args in [
+            json!({"query":"x","limit":11}),
+            json!({"query":"x","path":"/"}),
+            json!({"query":" "}),
+        ] {
+            let mut altered = valid.clone();
+            altered["args"] = args;
+            assert!(arguments(&altered.to_string()).is_err());
+        }
+    }
+}

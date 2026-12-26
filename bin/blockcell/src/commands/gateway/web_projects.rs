@@ -180,3 +180,52 @@ pub(super) fn authorize(
     )?;
     Ok(Ok(Some(token)))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_binding_is_scoped_and_cannot_be_replaced() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        let project = WebProject::open(&root, "default").unwrap();
+        let other = WebProject::open(directory.path(), "default").unwrap();
+        let first = json!(project.id());
+        let second = json!(other.id());
+        let registry = Registry::from([(
+            "default".into(),
+            vec![("first".into(), project), ("other".into(), other)],
+        )]);
+        let db = super::super::web_runs::database(&directory.path().join("runs.sqlite")).unwrap();
+        let submit = |agent, request| {
+            authorize(
+                &db,
+                &registry,
+                agent,
+                "chat",
+                request,
+                directory.path(),
+                "run",
+            )
+            .unwrap()
+        };
+        assert!(submit("support", Some(&first)).is_err());
+        let raw_path = json!(root);
+        assert!(submit("default", Some(&raw_path)).is_err());
+        assert_eq!(submit("default", None), Ok(None));
+        let token = submit("default", Some(&first)).unwrap().unwrap();
+        assert_ne!(submit("default", Some(&first)).unwrap().unwrap(), token);
+        assert!(submit("default", Some(&second)).is_err());
+        assert!(submit("default", None).is_err());
+        assert_eq!(submit("support", None), Ok(None));
+        std::fs::rename(&root, directory.path().join("old")).unwrap();
+        assert!(submit("default", Some(&first)).is_err());
+        #[cfg(unix)]
+        {
+            std::fs::create_dir(&root).unwrap();
+            assert!(submit("default", Some(&first)).is_err());
+        }
+    }
+}

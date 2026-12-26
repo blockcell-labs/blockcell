@@ -417,3 +417,239 @@ impl Project {
         Ok(json!({"done":done,"removed":removed,"errors":errors,"undo":!undo.is_empty()}))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git(root: &Path, args: &[&str]) {
+        let output = std::process::Command::new("/usr/bin/git")
+            .current_dir(root)
+            .args([
+                "-c",
+                "user.name=Review",
+                "-c",
+                "user.email=review@example.invalid",
+                "-c",
+                "commit.gpgSign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn historical_reviews_follow_file_content_across_commits() {
+        let root = tempfile::tempdir().unwrap();
+        let archive = tempfile::tempdir().unwrap();
+        let mut project = Project::open(root.path(), true).unwrap();
+        project.review_dir = Some(archive.path().into());
+        let run = |args: &[&str]| git(root.path(), args);
+        run(&["init", "-q", "-b", "main"]);
+        for path in ["phase", "unrelated", "committed", "overlap", "changed"] {
+            std::fs::write(root.path().join(path), "initial").unwrap();
+        }
+        run(&["add", "."]);
+        run(&["commit", "-qm", "initial"]);
+        let old = Baseline::read(root.path()).unwrap().head;
+        for (path, text) in [
+            ("phase", "baseline"),
+            ("committed", "AI"),
+            ("changed", "different"),
+        ] {
+            std::fs::write(root.path().join(path), text).unwrap();
+        }
+        run(&["commit", "-qam", "phase one"]);
+        for (path, before) in [
+            ("phase", Some("baseline")),
+            ("unrelated", Some("initial")),
+            ("committed", Some("initial")),
+            ("new file", None),
+            ("overlap", Some("initial")),
+            ("changed", Some("initial")),
+            ("staged", None),
+            ("missing", None),
+        ] {
+            std::fs::write(
+                root.path().join(path),
+                if path == "overlap" { "manual" } else { "AI" },
+            )
+            .unwrap();
+            let entry = Entry {
+                path: path.into(),
+                before: before.map(String::from),
+                after: "AI".into(),
+                head: old.clone(),
+                turn: "turn".into(),
+                revision: path.into(),
+            };
+            Journal::open(archive.path())
+                .unwrap()
+                .prepare(&entry)
+                .unwrap()
+                .publish()
+                .unwrap();
+        }
+        run(&["add", "staged"]);
+        std::fs::remove_file(root.path().join("missing")).unwrap();
+        let list = || project.review("review_list", None).unwrap();
+        let items = list();
+        let item = |path: &str| {
+            items
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["path"] == path)
+                .unwrap()
+        };
+        for path in ["phase", "unrelated", "new file"] {
+            assert!(item(path)["conflict"].is_null(), "{}", item(path));
+        }
+        assert_eq!(item("committed")["status"], "committed");
+        assert_eq!(item("overlap")["status"], "overlap");
+        assert_eq!(item("changed")["status"], "updated");
+        assert_eq!(item("staged")["status"], "updated");
+        assert_eq!(item("missing")["status"], "missing");
+        assert_eq!(list().as_array().unwrap().len(), 7);
+        let reject = |path: &str| {
+            project
+                .review(
+                    "review_decide",
+                    Some(
+                        &json!([{"path":path,"version":item(path)["version"],"accept":false}])
+                            .to_string(),
+                    ),
+                )
+                .unwrap()
+        };
+        assert_eq!(reject("changed")["done"], json!([]));
+        assert_eq!(reject("phase")["done"], json!(["phase"]));
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("phase")).unwrap(),
+            "baseline"
+        );
+        assert_eq!(
+            project.review("review_undo", None).unwrap()["errors"],
+            json!([])
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("phase")).unwrap(),
+            "AI"
+        );
+        let meta = std::process::Command::new("/usr/bin/git")
+            .current_dir(root.path())
+            .args(["rev-parse", "HEAD:phase"])
+            .output()
+            .unwrap();
+        let blob = String::from_utf8(meta.stdout).unwrap();
+        let mut update = std::process::Command::new("/usr/bin/git")
+            .current_dir(root.path())
+            .args(["update-index", "--index-info"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = update.stdin.take().unwrap();
+        writeln!(stdin, "0 {}\tphase", "0".repeat(blob.trim().len())).unwrap();
+        writeln!(stdin, "100644 {} 2\tphase", blob.trim()).unwrap();
+        drop(stdin);
+        assert!(update.wait().unwrap().success());
+        let rows = list();
+        assert_eq!(
+            rows.as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["path"] == "phase")
+                .unwrap()["status"],
+            "unmerged"
+        );
+        assert_eq!(reject("phase")["done"], json!([]));
+    }
+
+    #[test]
+    fn decisions_check_disk_revision_preserve_user_edits_and_support_undo() {
+        let root = tempfile::tempdir().unwrap();
+        let archive = tempfile::tempdir().unwrap();
+        let mut project = Project::open(root.path(), true).unwrap();
+        project.review_dir = Some(archive.path().into());
+        let entry = Entry {
+            path: "test.txt".into(),
+            before: Some("user\na\nmid\nb".into()),
+            after: "user\nA\nmid\nB".into(),
+            turn: "turn".into(),
+            head: String::new(),
+            revision: "1".into(),
+        };
+        let file = root.path().join(&entry.path);
+        std::fs::write(&file, &entry.after).unwrap();
+        Journal::open(archive.path())
+            .unwrap()
+            .prepare(&entry)
+            .unwrap()
+            .publish()
+            .unwrap();
+        let list = || project.review("review_list", None).unwrap();
+        let decision = |version: &Value, accept: bool, index: Option<usize>| {
+            let payload =
+                json!([{"path":"test.txt", "version":version, "accept":accept, "index":index}]);
+            project
+                .review("review_decide", Some(&payload.to_string()))
+                .unwrap()
+        };
+        let stale = list();
+        std::fs::write(&file, "manual\nA\nmid\nB").unwrap();
+        assert_eq!(
+            decision(&stale[0]["version"], false, None)["done"],
+            json!([])
+        );
+        assert_eq!(
+            decision(&list()[0]["version"], true, Some(0))["errors"],
+            json!([])
+        );
+        assert_eq!(
+            decision(&list()[0]["version"], false, None)["errors"],
+            json!([])
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "manual\nA\nmid\nb");
+        assert_eq!(list(), json!([]));
+        project.review("review_undo", None).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "manual\nA\nmid\nB");
+        assert_eq!(list()[0]["blocks"].as_array().unwrap().len(), 1);
+        std::fs::write(&file, "manual\nA\nmid\nexternal").unwrap();
+        let conflict = list();
+        assert!(conflict[0]["conflict"].is_string());
+        assert_eq!(
+            decision(&conflict[0]["version"], false, None)["done"],
+            json!([])
+        );
+        project.trusted = false;
+        assert!(project.review("review_list", None).is_err());
+    }
+
+    #[test]
+    fn rebase_keeps_independent_user_edits_and_blocks_overlap() {
+        let before = "user\nbase\nsecond\n";
+        let after = "user\nAI\nsecond\n";
+        assert_eq!(
+            rebase(before, after, "manual\nAI\nsecond\n").unwrap(),
+            "manual\nbase\nsecond\n"
+        );
+        assert!(rebase(before, after, "user\nmanual\nsecond\n").is_err());
+    }
+
+    #[test]
+    fn decisions_do_not_undo_accepted_hunks() {
+        let before = "a\r\nmid\r\nb";
+        let after = "A\r\nmid\r\nB";
+        let changes = hunks(before, after);
+        assert_eq!(changes.len(), 2);
+        assert_eq!(changes[0].accept(before, after), "A\r\nmid\r\nb");
+        assert_eq!(changes[1].reject(before, after), "A\r\nmid\r\nb");
+    }
+}

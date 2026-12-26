@@ -100,6 +100,32 @@ impl Keyring {
     }
 }
 
+#[test]
+fn pinned_keys_reject_invalid_or_ambiguous_configuration() {
+    let public = STANDARD.encode(
+        ed25519_dalek::SigningKey::from_bytes(&[71; 32])
+            .verifying_key()
+            .as_bytes(),
+    );
+    let other = STANDARD.encode(
+        ed25519_dalek::SigningKey::from_bytes(&[72; 32])
+            .verifying_key()
+            .as_bytes(),
+    );
+    for (id, encoded, role) in [
+        ("main", &other, "overlap"),
+        ("other", &public, "retired"),
+        ("bad id", &other, "overlap"),
+        ("other", &other, "unknown"),
+    ] {
+        let extra = serde_json::json!([{"id":id,"publicKey":encoded,"role":role}]);
+        assert!(Keyring::new("main", &public, Some(&extra.to_string())).is_err());
+    }
+    assert!(Keyring::new("main", &STANDARD.encode([0; 32]), None).is_err());
+    assert!(Keyring::new("main", "invalid", None).is_err());
+    assert!(Keyring::new("", &public, None).is_err());
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Envelope {

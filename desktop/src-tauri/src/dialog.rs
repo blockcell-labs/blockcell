@@ -137,3 +137,30 @@ impl Prompt {
             .map_err(|_| "确认操作已中断")?
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replies_are_bound_to_one_request_and_its_available_choices() {
+        let prompt = Prompt::new("测试", String::new(), "确认", false);
+        let id = prompt.id.clone();
+        let channel = Dialog::new(move |_| {
+            assert!(answer_dialog("stale".into(), Choice::Confirm).is_err());
+            assert!(answer_dialog(id.clone(), Choice::Alternative).is_err());
+            assert!(answer_dialog(id.clone(), Choice::InstallAndEnable).is_err());
+            answer_dialog(id.clone(), Choice::Cancel).unwrap();
+            assert!(answer_dialog(id.clone(), Choice::Confirm).is_err());
+            Ok(())
+        });
+        assert_eq!(prompt.wait(&channel).unwrap(), Choice::Cancel);
+        let prompt = Prompt::new("测试", String::new(), "确认", false).alternative("保留", false);
+        let id = prompt.id.clone();
+        let channel = Dialog::new(move |_| {
+            answer_dialog(id.clone(), Choice::Alternative).unwrap();
+            Ok(())
+        });
+        assert_eq!(prompt.wait(&channel).unwrap(), Choice::Alternative);
+    }
+}

@@ -308,6 +308,19 @@ impl Draft {
         crate::project::verify_plugin_project(&self.project, &link.recent)
     }
 
+    #[cfg(test)]
+    pub(crate) fn preview_document(&self) -> Result<(String, String), String> {
+        let package = self.checked()?;
+        if !package.runnable {
+            return Err("预览需要单个工作区视图和不超过 1 MiB 的脚本与样式".into());
+        }
+        let (script, style) = package.resources()?;
+        Ok((
+            super::runtime::project_document(&package.manifest, &script, &style)?,
+            package.manifest.window_identity(),
+        ))
+    }
+
     pub(crate) fn revalidate(&self) -> Result<(), String> {
         self.checked().map(|_| ())
     }
@@ -1168,4 +1181,57 @@ async fn response(
         })
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropped_archives_use_the_same_package_validation() {
+        let sample = Package::bundled(false).unwrap();
+        tauri::async_runtime::block_on(async {
+            let checked = dropped_package(&STANDARD.encode(sample.archive().unwrap()))
+                .await
+                .unwrap();
+            assert_eq!(checked.digest, sample.digest);
+            assert!(dropped_package("invalid!").await.is_err());
+            assert!(dropped_package(&STANDARD.encode(b"not a zip"))
+                .await
+                .is_err());
+        });
+    }
+
+    #[test]
+    fn unsigned_disabled_and_permission_expanding_installs_require_opt_in() {
+        let package = Package::bundled(false).unwrap();
+        assert!(default_activation(&package, &Source::Bundled, None));
+        assert!(!default_activation(&package, &Source::Local, None));
+        let root = tempfile::tempdir().unwrap();
+        let mut registry = Registry::open(root.path()).unwrap();
+        registry.install(&package, None).unwrap();
+        let mut installed = registry.list().unwrap().remove(0);
+        assert!(!direct_update(&package, &Source::Bundled, Some(&installed)));
+        installed.reviewed = true;
+        assert!(direct_update(&package, &Source::Bundled, Some(&installed)));
+        assert!(!direct_update(&package, &Source::Local, Some(&installed)));
+        assert!(!default_activation(
+            &package,
+            &Source::Bundled,
+            Some(&installed)
+        ));
+        installed.enabled = true;
+        assert!(default_activation(
+            &package,
+            &Source::Bundled,
+            Some(&installed)
+        ));
+        installed.manifest.capabilities.clear();
+        assert!(!direct_update(&package, &Source::Bundled, Some(&installed)));
+        assert!(!default_activation(
+            &package,
+            &Source::Bundled,
+            Some(&installed)
+        ));
+    }
 }

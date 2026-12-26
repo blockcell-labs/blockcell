@@ -446,6 +446,8 @@ mod tests {
                 EvolutionServiceConfig::default(),
             )));
             let state = GatewayState {
+                web_projects: Default::default(),
+                chat_pools: Default::default(),
                 inbound_tx,
                 task_manager: TaskManager::new(),
                 config,
@@ -463,6 +465,7 @@ mod tests {
                 command_tools: Default::default(),
                 web_password: "test".into(),
                 login_rate_limiter: Arc::new(Mutex::new(LoginRateLimiter::default())),
+                web_access: Default::default(),
                 channel_manager,
                 evolution_service,
                 response_caches: Arc::new(RwLock::new(HashMap::new())),
@@ -501,6 +504,146 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ghost_activity_counts_only_messages_between_checkpoints() {
+        let fixture = SessionFixture::new();
+        let state = &fixture.state;
+        let directory = state.paths.sessions_dir();
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("ghost_20261218_120000.jsonl");
+        std::fs::write(
+            path,
+            concat!(
+                "{\"_type\":\"metadata\"}\n",
+                "{\"role\":\"user\",\"content\":\"check\"}\n",
+                "{\"_type\":\"metadata\"}\n",
+                "{\"role\":\"assistant\",\"content\":\"ok\"}\n",
+            ),
+        )
+        .unwrap();
+        let (_, body) =
+            json(handle_ghost_activity(State(state.clone()), Query(Default::default())).await)
+                .await;
+        let activity = &body["activities"][0];
+        assert_eq!(activity["message_count"], 2);
+        assert_eq!(activity["routine_prompt"], "check");
+        assert_eq!(activity["summary"], "ok");
+    }
+
+    #[tokio::test]
+    async fn history_pages_preserve_turns_and_omit_old_bodies() {
+        let fixture = SessionFixture::new();
+        let state = &fixture.state;
+        let store = SessionStore::new(state.paths.clone());
+        let rows = [
+            ChatMessage::user("旧".repeat(135).as_str()),
+            ChatMessage::assistant("old reply"),
+            ChatMessage::user("new"),
+            ChatMessage::assistant("latest"),
+        ];
+        store.save("ws:paged", &rows).unwrap();
+        let sessions = list(state).await;
+        let id = sessions["sessions"][0]["id"].as_str().unwrap();
+        for before in [None, Some(1)] {
+            let (status, page) = json(
+                handle_session_get(
+                    State(state.clone()),
+                    AxumPath(id.into()),
+                    Query(HistoryQuery {
+                        agent: None,
+                        limit: Some(1),
+                        before,
+                        ..Default::default()
+                    }),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(page["messages"].as_array().unwrap().len(), 2);
+            if before.is_none() {
+                assert_eq!(page["offset"], 2);
+                assert_eq!(page["index"][0]["question"], "旧".repeat(120));
+                assert!(!page.to_string().contains("old reply"));
+            } else {
+                assert_eq!(page["messages"][0]["id"], rows[0].id.as_deref().unwrap());
+                assert_eq!(page["messages"][1]["content"], "old reply");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn outline_paging_rejects_replaced_history() {
+        let fixture = SessionFixture::new();
+        let state = &fixture.state;
+        let store = SessionStore::new(state.paths.clone());
+        let key = "ws:outline";
+        store
+            .save(
+                key,
+                &[ChatMessage::user("first"), ChatMessage::user("last")],
+            )
+            .unwrap();
+        let id = session_id_from_file_stem(&session_file_stem(key));
+        let fetch = |before, generation| {
+            handle_session_outline(
+                State(state.clone()),
+                AxumPath(id.clone()),
+                Query(HistoryQuery {
+                    limit: Some(1),
+                    before,
+                    generation,
+                    ..Default::default()
+                }),
+            )
+        };
+        let (status, page) = json(fetch(None, None).await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(page["index"][0]["question"], "last");
+        assert_eq!(page["messages"], serde_json::json!([]));
+        let generation = Some(page["generation"].as_str().unwrap().parse().unwrap());
+        let (_, prior) = json(fetch(Some(1), generation).await).await;
+        assert_eq!(prior["index"][0]["question"], "first");
+        store
+            .save(key, &[ChatMessage::user("replacement")])
+            .unwrap();
+        assert_eq!(
+            fetch(Some(1), generation).await.status(),
+            StatusCode::CONFLICT
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_reply_is_projected_without_rewriting_history() {
+        let fixture = SessionFixture::new();
+        let state = &fixture.state;
+        let store = SessionStore::new(state.paths.clone());
+        let user = ChatMessage::user("first question");
+        let metadata = serde_json::json!({"pending_reply": {
+            "turn_id": "first", "after_id": user.id, "text": "partial"
+        }});
+        store
+            .save_with_metadata("ws:pending", &[user], &metadata)
+            .unwrap();
+        let sessions = list(state).await;
+        let id = sessions["sessions"][0]["id"].as_str().unwrap();
+        let (status, detail) = json(
+            handle_session_get(
+                State(state.clone()),
+                AxumPath(id.into()),
+                Query(HistoryQuery::default()),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(detail["messages"][0]["content"], "first question");
+        assert_eq!(detail["messages"][1]["content"], "partial");
+        assert_eq!(detail["messages"][1]["outcome"], "incomplete");
+        assert_eq!(store.load("ws:pending").unwrap().len(), 1);
+        assert_eq!(store.load_metadata("ws:pending").unwrap(), metadata);
+    }
+
+    #[tokio::test]
     async fn session_list_handles_retain_channel_and_account_identity() {
         let fixture = SessionFixture::new();
         let state = &fixture.state;
@@ -536,7 +679,7 @@ mod tests {
                 handle_session_get(
                     State(state.clone()),
                     AxumPath(session["id"].as_str().unwrap().to_string()),
-                    Query(AgentScopedQuery { agent: None }),
+                    Query(HistoryQuery::default()),
                 )
                 .await,
             )
@@ -547,7 +690,7 @@ mod tests {
         assert!(handle_session_get(
             State(state.clone()),
             AxumPath("a_b".to_string()),
-            Query(AgentScopedQuery { agent: None })
+            Query(HistoryQuery::default())
         )
         .await
         .status()
@@ -594,7 +737,7 @@ mod tests {
                     handle_session_get(
                         State(state.clone()),
                         AxumPath(id.clone()),
-                        Query(AgentScopedQuery { agent: None }),
+                        Query(HistoryQuery::default()),
                     )
                     .await,
                 )
@@ -608,7 +751,7 @@ mod tests {
                     "get" => handle_session_get(
                         State(state.clone()),
                         AxumPath("a_b".into()),
-                        Query(AgentScopedQuery { agent: None }),
+                        Query(HistoryQuery::default()),
                     )
                     .await
                     .into_response(),

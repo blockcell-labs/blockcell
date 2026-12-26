@@ -25,6 +25,11 @@ enum Replacement {
     Rollback,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static ARCHIVE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[derive(serde::Deserialize)]
 #[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
 enum StorageRequest {
@@ -112,6 +117,20 @@ pub(super) struct RuntimeSnapshot {
     pub epoch: String,
     digest: String,
     pub(super) installation: Option<String>,
+}
+
+#[cfg(test)]
+impl RuntimeSnapshot {
+    pub fn fixture() -> Arc<Self> {
+        Arc::new(Self {
+            temporary: false,
+            manifest: Package::bundled(false).unwrap().manifest,
+            revision: "installed".into(),
+            epoch: "test".into(),
+            digest: "test".into(),
+            installation: None,
+        })
+    }
 }
 
 impl Registry {
@@ -410,6 +429,11 @@ impl Registry {
         Ok(Some(message))
     }
 
+    #[cfg(test)]
+    pub fn set_enabled(&self, id: &str, revision: &str, enabled: bool) -> Result<(), String> {
+        self.activate_reviewed(id, revision, enabled, None)
+    }
+
     pub fn activate_reviewed(
         &self,
         id: &str,
@@ -467,6 +491,11 @@ impl Registry {
         let package = self.checked_package(id, revision, false)?;
         self.allow_execution(&package)?;
         Ok(package)
+    }
+
+    #[cfg(test)]
+    pub fn authorize_open(&self, id: &str, revision: &str) -> Result<Manifest, String> {
+        Ok(self.authorized_package(id, revision)?.manifest)
     }
 
     pub fn runtime_snapshot(
@@ -540,6 +569,29 @@ impl Registry {
         Ok(installation + &source.suffix(origin, digest, manifest.storage_version())?)
     }
 
+    #[cfg(test)]
+    pub fn storage(
+        &self,
+        revision: &str,
+        scope: &str,
+        request: &str,
+    ) -> Result<Option<String>, String> {
+        let id: String = self
+            .0
+            .query_row(
+                "SELECT id FROM plugin_activation WHERE revision=?1",
+                [revision],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_error)?
+            .ok_or(STALE)?;
+        let snapshot = self.runtime_snapshot(&id, revision)?;
+        self.storage_with_commit(&snapshot, scope, request, |tx| {
+            tx.commit().map_err(db_error)
+        })
+    }
+
     pub fn storage_with_commit(
         &self,
         snapshot: &RuntimeSnapshot,
@@ -609,6 +661,34 @@ impl Registry {
         };
         commit(tx)?;
         Ok(result)
+    }
+
+    #[cfg(test)]
+    pub fn install(&mut self, package: &Package, expected: Option<&str>) -> Result<(), String> {
+        self.install_checked(package, expected, None, None)
+    }
+
+    #[cfg(test)]
+    pub fn install_checked(
+        &mut self,
+        package: &Package,
+        expected: Option<&str>,
+        sequence: Option<u64>,
+        origin: Option<&ProjectLink>,
+    ) -> Result<(), String> {
+        self.install_reviewed(package, expected, sequence, origin, false)
+    }
+
+    #[cfg(test)]
+    pub fn install_reviewed(
+        &mut self,
+        package: &Package,
+        expected: Option<&str>,
+        sequence: Option<u64>,
+        origin: Option<&ProjectLink>,
+        enable: bool,
+    ) -> Result<(), String> {
+        self.install_scoped(package, expected, sequence, origin, enable, None)
     }
 
     pub fn install_scoped(
@@ -757,6 +837,8 @@ impl Registry {
     }
 
     fn checked_package(&self, id: &str, revision: &str, previous: bool) -> Result<Package, String> {
+        #[cfg(test)]
+        ARCHIVE_READS.with(|count| count.set(count.get() + 1));
         let sql = if previous {
             "SELECT previous_folder,previous_digest FROM packages WHERE id=?1 AND revision=?2 AND previous_folder IS NOT NULL"
         } else {
@@ -793,4 +875,8 @@ impl Registry {
         )
     }
 
+    #[cfg(test)]
+    pub fn remove(&self, id: &str, revision: &str) -> Result<(), String> {
+        self.uninstall(id, revision, true)
+    }
 }

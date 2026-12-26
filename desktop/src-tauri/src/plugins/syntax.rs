@@ -61,3 +61,25 @@ pub(super) fn check(source: &str) -> Result<(), String> {
     };
     Err(format!("main.js:{line}:{column} {reason}"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::check;
+
+    #[test]
+    fn checks_modules_without_running_or_echoing_source() {
+        check("throw Error(); export async function activate(ctx) {}").unwrap();
+        let error = check("export function activate() {\n const secret = ;\n}").unwrap_err();
+        assert!(error.starts_with("main.js:2:"), "{error}");
+        assert!(!error.contains("secret"));
+        for invalid in [
+            "// export function activate(){}",
+            "export function activate(){}; import './other.js'",
+            "export function activate(){return import('other')}",
+            "export function activate(){}; export * from './other.js'",
+            "export function activate(){}; export function activate(){}",
+        ] {
+            assert!(check(invalid).is_err(), "{invalid}");
+        }
+    }
+}

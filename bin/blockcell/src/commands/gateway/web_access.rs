@@ -201,3 +201,43 @@ pub(super) async fn revoke(
     state.web_access.lock().await.revoke(&id);
     Json(json!({"ok":true}))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn leases_expire_and_evict_independently() {
+        let mut sessions = Sessions::default();
+        let first = sessions.issue(String::new());
+        let lease = sessions.authenticate(&first[5..]).unwrap();
+        for _ in 0..LIMIT {
+            sessions.issue(String::new());
+        }
+        assert!(lease.expired());
+        assert!(sessions.authenticate(&first[5..]).is_none());
+        let last = sessions.issue(String::new());
+        sessions.0.last_mut().unwrap().deadline = Instant::now();
+        assert!(sessions.authenticate(&last[5..]).is_none());
+        assert_eq!(sessions.0.len(), LIMIT - 1);
+    }
+
+    #[test]
+    fn shares_only_clean_https_entrypoints() {
+        for address in [
+            "http://example.org/",
+            "https://localhost/",
+            "https://127.0.0.1/",
+            "https://user:pass@example.org/",
+            "https://example.org/?token=x",
+            "https://example.org/#secret",
+            "https://example.org/v1/",
+        ] {
+            assert!(share(address).is_none());
+        }
+        assert_eq!(
+            share("https://example.org/v2/").unwrap()["address"],
+            "https://example.org/v2/"
+        );
+    }
+}

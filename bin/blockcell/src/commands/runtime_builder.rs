@@ -63,7 +63,7 @@ impl RuntimeBuilder {
         mcp_manager: &Arc<McpManager>,
     ) -> anyhow::Result<AgentRuntime> {
         let registry = build_agent_tool_registry(plan, config, Some(mcp_manager)).await?;
-        self.build_prepared(config, paths, provider_pool, registry)
+        self.build_prepared(config, paths, provider_pool, registry, false)
     }
 
     fn build_prepared(

@@ -418,3 +418,267 @@ impl Publisher {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::https;
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    fn source(root: &Path, version: &str) {
+        let (manifest, script, style) = crate::plugins::runtime::sample(false, false);
+        fs::write(
+            root.join("manifest.json"),
+            manifest
+                .replace("local.demo.stock-board", "blockcell.market.board")
+                .replace("1.0.0", version),
+        )
+        .unwrap();
+        fs::write(root.join("main.js"), script).unwrap();
+        fs::write(root.join("styles.css"), style).unwrap();
+    }
+
+    fn publisher() -> Publisher {
+        let key = SigningKey::from_bytes(&[29; 32]);
+        let channel = Channel {
+            url: https("https://example.org/plugins/index.json").unwrap(),
+            keys: signature::Keyring::new(
+                "test",
+                &STANDARD.encode(key.verifying_key().as_bytes()),
+                None,
+            )
+            .unwrap(),
+        };
+        Publisher { key, channel }
+    }
+
+    #[test]
+    fn release_checks_reject_unexpected_files_and_non_regular_artifacts() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("public");
+        let tool = publisher();
+        tool.update(&output, Change::Init).unwrap();
+        let verify =
+            || tauri::async_runtime::block_on(verify_release(&tool.channel, &output, false));
+        assert_eq!(verify().unwrap(), 0);
+        let extra = output.join(".env");
+        fs::write(&extra, "not a public artifact").unwrap();
+        assert!(verify().is_err());
+        fs::remove_file(extra).unwrap();
+        let artifact = output.join(format!("{}.zip", "0".repeat(64)));
+        symlink(output.join("index.json"), &artifact).unwrap();
+        assert!(verify().is_err());
+        fs::remove_file(&artifact).unwrap();
+        fs::write(&artifact, "not an archive").unwrap();
+        assert!(verify().is_err());
+        fs::remove_file(artifact).unwrap();
+        let alias = dir.path().join("linked");
+        symlink(&output, &alias).unwrap();
+        assert!(
+            tauri::async_runtime::block_on(verify_release(&tool.channel, &alias, false)).is_err()
+        );
+        assert!(tool.update(&alias, Change::Renew).is_err());
+        let lock = File::open(&output).unwrap();
+        lock.try_lock().unwrap();
+        assert!(verify().is_err());
+    }
+
+    #[test]
+    fn publishing_incompatible_storage_never_changes_the_live_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("public");
+        let src = dir.path().join("src");
+        fs::create_dir(&src).unwrap();
+        let tool = publisher();
+        tool.update(&output, Change::Init).unwrap();
+        let publish = |version: &str, schema: u32, migrations: serde_json::Value| {
+            source(&src, version);
+            let path = src.join("manifest.json");
+            let mut manifest: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            manifest["capabilities"] = serde_json::json!(["ui.workspace", "storage.private"]);
+            manifest["storageVersion"] = schema.into();
+            manifest["storageMigrations"] = migrations;
+            fs::write(path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+            tool.update(&output, Change::Publish(&src, "升级"))
+        };
+        let index = || fs::read(output.join("index.json")).unwrap();
+        publish("1.0.0", 1, serde_json::json!([])).unwrap();
+        let first = index();
+        assert!(publish("2.0.0", 2, serde_json::json!([])).is_err());
+        assert_eq!(index(), first);
+        publish("2.0.0", 2, serde_json::json!([{"from":1,"rename":[]}])).unwrap();
+        let second = index();
+        assert!(publish("3.0.0", 1, serde_json::json!([])).is_err());
+        assert_eq!(index(), second);
+        assert_eq!(
+            tauri::async_runtime::block_on(verify_release(&tool.channel, &output, false)).unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn rotation_preserves_packages_and_cache_history_without_trusting_retired_catalogs() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("public");
+        let src = dir.path().join("src");
+        fs::create_dir(&src).unwrap();
+        source(&src, "1.0.0");
+        let old = publisher();
+        old.update(&output, Change::Init).unwrap();
+        old.update(&output, Change::Publish(&src, "初版")).unwrap();
+        let index = output.join("index.json");
+        let original = fs::read(&index).unwrap();
+        let mut registry = crate::plugins::registry::Registry::open(dir.path()).unwrap();
+        old.channel.store(&mut registry, &original, now()).unwrap();
+        let rotate = |role: &str| {
+            let key = SigningKey::from_bytes(&[30; 32]);
+            let extra = serde_json::json!([{"id":"test","publicKey":STANDARD.encode(old.key.verifying_key().as_bytes()),"role":role}]);
+            let keys = signature::Keyring::new(
+                "next",
+                &STANDARD.encode(key.verifying_key().as_bytes()),
+                Some(&extra.to_string()),
+            )
+            .unwrap();
+            Publisher {
+                key,
+                channel: Channel {
+                    url: old.channel.url.clone(),
+                    keys,
+                },
+            }
+        };
+        let next = rotate("overlap");
+        next.update(&output, Change::Renew).unwrap();
+        let renewed = fs::read(index).unwrap();
+        let compatible = rotate("packageOnly");
+        assert!(compatible.channel.decode(&original).is_err());
+        assert_eq!(
+            tauri::async_runtime::block_on(verify_release(&compatible.channel, &output, false))
+                .unwrap(),
+            1
+        );
+        let retired = rotate("retired");
+        assert!(
+            tauri::async_runtime::block_on(verify_release(&retired.channel, &output, false))
+                .is_err()
+        );
+        assert!(retired.channel.cached(&registry.0).is_err());
+        let mut catalog = retired.channel.decode(&renewed).unwrap();
+        assert_eq!(catalog.signer, "next");
+        catalog.sequence = 1;
+        assert!(retired
+            .channel
+            .store(&mut registry, &retired.encode(&catalog).unwrap(), now())
+            .is_err());
+        retired
+            .channel
+            .store(&mut registry, &renewed, now())
+            .unwrap();
+        assert_eq!(
+            retired
+                .channel
+                .cached(&registry.0)
+                .unwrap()
+                .unwrap()
+                .sequence,
+            3
+        );
+    }
+
+    #[test]
+    fn publish_upgrade_withdraw_and_renew_roundtrip_through_desktop() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("public");
+        let src = dir.path().join("src");
+        fs::create_dir(&src).unwrap();
+        source(&src, "1.0.0");
+        let tool = publisher();
+        let read = || {
+            tool.channel
+                .decode(&fs::read(output.join("index.json")).unwrap())
+                .unwrap()
+        };
+        let publish = || tool.update(&output, Change::Publish(&src, "初版"));
+        assert!(publish().is_err());
+        tool.update(&output, Change::Init).unwrap();
+        assert!(tool.update(&output, Change::Init).is_err());
+        publish().unwrap();
+        let catalog = read();
+        let release = catalog
+            .select(2, "blockcell.market.board", "1.0.0", now())
+            .unwrap();
+        let file = release
+            .url
+            .strip_prefix("https://example.org/plugins/")
+            .unwrap();
+        let zip = fs::read(output.join(file)).unwrap();
+        assert_eq!(
+            tauri::async_runtime::block_on(verify_release(&tool.channel, &output, false)).unwrap(),
+            1
+        );
+        fs::write(output.join(file), b"corrupt").unwrap();
+        assert!(
+            tauri::async_runtime::block_on(verify_release(&tool.channel, &output, false)).is_err()
+        );
+        fs::write(output.join(file), &zip).unwrap();
+        assert!(release.unpack(&zip, &tool.channel).unwrap().runnable);
+        assert!(publish().is_err());
+        source(&src, "2.0.0");
+        publish().unwrap();
+        source(&src, "1.5.0");
+        assert!(publish().is_err());
+        assert_eq!(read().sequence, 3);
+        tool.update(&output, Change::Withdraw("blockcell.market.board", "2.0.0"))
+            .unwrap();
+        assert!(read()
+            .select(4, "blockcell.market.board", "2.0.0", now())
+            .is_err());
+        source(&src, "2.0.0");
+        assert!(publish().is_err());
+        source(&src, "2.1.0");
+        publish().unwrap();
+        tool.update(&output, Change::Renew).unwrap();
+        assert_eq!(read().sequence, 6);
+        assert_eq!(read().withdrawn.len(), 1);
+        assert_eq!(fs::read(output.join(file)).unwrap(), zip);
+        fs::write(output.join("index.json"), b"broken").unwrap();
+        assert!(tool.update(&output, Change::Renew).is_err());
+        assert_eq!(fs::read(output.join("index.json")).unwrap(), b"broken");
+    }
+
+    #[test]
+    fn local_pack_needs_no_key_and_never_overwrites() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip = dir.path().join("share.zip");
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/plugins/stock-board");
+        pack(&src, &zip).unwrap();
+        assert!(Package::read(&fs::read(&zip).unwrap()).unwrap().runnable);
+        assert!(pack(&src, &zip).is_err());
+    }
+
+    #[test]
+    fn private_seed_is_exclusive_and_never_in_public_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let seed = dir.path().join("key");
+        let out = dir.path().join("out");
+        fs::create_dir(&out).unwrap();
+        keygen(&seed).unwrap();
+        assert!(keygen(&seed).is_err());
+        assert!(load_key(&seed, dir.path()).is_err());
+        assert!(load_key(&seed, &out).is_ok());
+        fs::set_permissions(&seed, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(load_key(&seed, &out).is_err());
+    }
+
+    #[test]
+    fn source_rejects_unexpected_files_and_links() {
+        let dir = tempfile::tempdir().unwrap();
+        source(dir.path(), "1.0.0");
+        fs::write(dir.path().join(".env"), b"private").unwrap();
+        assert!(collect(dir.path()).is_err());
+        fs::remove_file(dir.path().join(".env")).unwrap();
+        symlink("main.js", dir.path().join("LICENSE")).unwrap();
+        assert!(collect(dir.path()).is_err());
+    }
+}

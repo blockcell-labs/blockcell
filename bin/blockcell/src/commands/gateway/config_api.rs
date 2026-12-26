@@ -842,6 +842,8 @@ mod r4_config_tests {
                 EvolutionServiceConfig::default(),
             )));
             let state = GatewayState {
+                web_projects: Default::default(),
+                chat_pools: Default::default(),
                 inbound_tx,
                 task_manager: TaskManager::new(),
                 config,
@@ -859,6 +861,7 @@ mod r4_config_tests {
                 command_tools: Default::default(),
                 web_password: "test".into(),
                 login_rate_limiter: Arc::new(Mutex::new(LoginRateLimiter::default())),
+                web_access: Default::default(),
                 channel_manager,
                 evolution_service,
                 response_caches: Arc::new(RwLock::new(HashMap::new())),

@@ -822,3 +822,245 @@ pub(super) async fn handle(
             .unwrap_or_else(|error| json!({"error":error.to_string()})),
     ).into_response()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn plugin_session_grant_is_scoped_to_one_tool_and_catalog() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let paths = Paths::with_base(directory.path().to_owned());
+        let program = r#"
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if 'id' not in req: continue
+    result = {}
+    if req['method'] == 'tools/list':
+        result['tools'] = [{'name':name,'annotations':{'readOnlyHint':True},'inputSchema':{'type':'object'}} for name in ['find','other']]
+    if req['method'] == 'tools/call':
+        result['content'] = [{'type':'text','text':'fixture'}]
+    print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':result}),flush=True)
+"#;
+        fs::write(paths.mcp_config_file(), json!({"servers":{"notes":{"command":"python3","args":["-I","-c",program]}}}).to_string())?;
+        let catalog = Catalog::read(&paths)?;
+        let config = Config::default();
+        let live = LiveMcp::default();
+        let mut registry = blockcell_tools::ToolRegistry::new();
+        live.bind(&mut registry, "default", true, vec![], vec![]);
+        live.replace("notes", Some(catalog.resolved.servers["notes"].clone()), true);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while live.status("notes").0 != "connected" {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await?;
+        let bind = |tool: &str, grants: &Value| plugin_binding(&live, &catalog, &config, "default", "notes", tool, grants);
+        let grants = json!({"notes__find":catalog.version});
+        assert!(bind("find", &Value::Null).is_none());
+        assert!(bind("find", &json!({"notes__find":"stale"})).is_none());
+        assert!(bind("other", &grants).is_none());
+        let (_, client) = bind("find", &grants).unwrap();
+        assert_eq!(client.invoke(json!({})).await?, "fixture");
+        assert!(registry.get("notes__find").is_none());
+        assert!(bind("find", &Value::Null).is_none());
+        live.replace("notes", None, false);
+        Ok(())
+    }
+
+    #[test]
+    fn plugin_search_restricts_tool_arguments_and_result_size() {
+        let valid = json!({"query":"  记忆  ","limit":5});
+        assert_eq!(
+            search_args(&valid).unwrap(),
+            json!({"query":"记忆","limit":5})
+        );
+        for invalid in [
+            json!({"query":" "}),
+            json!({"query":"a".repeat(257)}),
+            json!({"query":"a","limit":11}),
+            json!({"query":"a","limit":0}),
+            json!({"query":"a","tool":"delete_note"}),
+            json!({"query":"a","notebook":"all"}),
+        ] {
+            assert!(search_args(&invalid).is_err());
+        }
+        assert!(search_text(json!({"token":"secret"})).is_err());
+        assert!(search_text(json!("a".repeat(65537))).is_err());
+        assert_eq!(search_text(json!("结果")).unwrap(), "结果");
+    }
+
+    #[test]
+    fn desktop_http_definition_rejects_mixed_transports_and_cleartext_remote() {
+        let mut data = json!({"type":"streamable-http","url":"http://127.0.0.1:7420/mcp","headers":{"Authorization":"Bearer fixture"}});
+        assert!(validate(&data).is_ok());
+        data["command"] = json!("sh");
+        assert!(validate(&data).is_err());
+        data.as_object_mut().unwrap().remove("command");
+        data["url"] = json!("http://example.org/mcp");
+        assert!(validate(&data).is_err());
+    }
+
+    #[test]
+    fn desktop_http_import_is_atomic_and_binds_credentials_to_address() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let paths = Paths::with_base(directory.path().to_owned());
+        let entries = json!([{"name":"notes","type":"streamable-http","url":"http://127.0.0.1:7420/mcp","headers":{"Authorization":"Bearer fixture"}}, {"name":"local","command":"demo"}]);
+        let catalog = Catalog::read(&paths)?;
+        assert!(catalog
+            .import(&paths, &json!([entries[0], entries[0]]))
+            .is_err());
+        assert!(!paths.mcp_config_file().exists());
+        catalog.import(&paths, &entries)?;
+        let catalog = Catalog::read(&paths)?;
+        assert!(!catalog.resolved.servers["notes"].enabled);
+        let mut editor = catalog.editor("notes")?;
+        assert!(!editor.to_string().contains("fixture"));
+        let restored = catalog.draft("notes", &json!({"editing":true,"definition":editor}))?;
+        assert_eq!(restored["headers"], entries[0]["headers"]);
+        editor["url"] = json!("https://example.org/mcp");
+        assert!(catalog
+            .draft("notes", &json!({"editing":true,"definition":editor}))
+            .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn desktop_mcp_edit_preserves_unset_and_redacted_env() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let paths = Paths::with_base(directory.path().to_owned());
+        fs::write(
+            paths.mcp_config_file(),
+            r#"{"servers":{"plain":{"command":"demo"},"secret":{"command":"demo","env":{"TOKEN":"private"}}}}"#,
+        )?;
+        let catalog = Catalog::read(&paths)?;
+        for id in ["plain", "secret"] {
+            let editor = catalog.editor(id)?;
+            assert!(!editor.to_string().contains("private"));
+            let draft = catalog.draft(id, &json!({"editing":true,"definition":editor}))?;
+            assert_eq!(draft, catalog.definition(id)?);
+            validate(&draft)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn desktop_mcp_bad_file_does_not_hide_healthy_services() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let paths = Paths::with_base(directory.path().to_owned());
+        fs::create_dir_all(paths.mcp_dir())?;
+        fs::write(paths.mcp_config_file(), "{")?;
+        fs::write(paths.mcp_dir().join("bad.json"), "not json")?;
+        fs::write(
+            paths.mcp_dir().join("ok.json"),
+            r#"{"name":"ok","command":"demo"}"#,
+        )?;
+        let catalog = Catalog::read(&paths)?;
+        assert_eq!(catalog.resolved.servers.len(), 1);
+        assert_eq!(catalog.resolved.servers["ok"].command, "demo");
+        assert_eq!(fs::read_to_string(paths.mcp_config_file())?, "{");
+        Ok(())
+    }
+
+    #[test]
+    fn desktop_mcp_revisions_and_sources() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let paths = Paths::with_base(directory.path().to_owned());
+        fs::create_dir_all(paths.mcp_dir())?;
+        fs::write(
+            paths.mcp_config_file(),
+            r#"{"servers":{"docs":{"command":"old"},"other":{"command":"keep"}}}"#,
+        )?;
+        let file = paths.mcp_dir().join("different.json");
+        fs::write(
+            &file,
+            r#"{"name":"docs","command":"active","env":{"KEY":"private"}}"#,
+        )?;
+        let catalog = Catalog::read(&paths)?;
+        assert_eq!(catalog.resolved.servers["docs"].command, "active");
+        let version = catalog.version.clone();
+        assert!(catalog.check("stale").is_err());
+        catalog.write(&paths, "docs", Some(json!({"enabled":false})))?;
+        let saved: Value = serde_json::from_slice(&fs::read(&file)?)?;
+        assert_eq!(saved["env"]["KEY"], "private");
+        assert_eq!(saved["enabled"], false);
+        let catalog = Catalog::read(&paths)?;
+        assert!(catalog.check(&version).is_err());
+        assert!(catalog.write(&paths, "docs", None).is_err());
+        assert!(catalog
+            .write(&paths, "../escape", Some(json!({"command":"bad"})))
+            .is_err());
+        catalog.write(&paths, "other", Some(json!({"enabled":false})))?;
+        assert!(!Catalog::read(&paths)?.resolved.servers["other"].enabled);
+        Ok(())
+    }
+
+    #[test]
+    fn desktop_mcp_service_update_does_not_activate_other_pending_changes() {
+        let current = vec!["keep__read".into(), "repo__old".into()];
+        let saved = vec!["other__write".into(), "repo__new".into()];
+        let result = scoped_grants(current, saved, |key| key.starts_with("repo__"));
+        assert_eq!(result, ["keep__read", "repo__new"]);
+    }
+
+    #[test]
+    fn desktop_mcp_service_scope_preserves_unrelated_access() -> anyhow::Result<()> {
+        let mut config = Config::default();
+        config.agents.list.push(AgentProfileConfig {
+            id: "ops".into(),
+            ..Default::default()
+        });
+        config.agents.defaults.allowed_mcp_servers = vec!["repo".into(), "other".into()];
+        config.agents.defaults.allowed_mcp_tools = vec!["repo__old".into(), "repo2__read".into()];
+        let original = config.resolve_agent_spec("ops").unwrap().defaults;
+        let discovered = vec!["read".into()];
+        let update = |config: &mut Config, scope, tools: Vec<String>| {
+            set_service_grant(config, "default", "repo", scope, tools, &discovered)
+        };
+        assert!(update(&mut config, "selected", vec!["unknown".into()]).is_err());
+        assert!(update(&mut config, "selected", vec![]).is_err());
+        update(&mut config, "selected", vec!["read".into()])?;
+        let selected = config.resolve_agent_spec("default").unwrap().defaults;
+        assert_eq!(selected.allowed_mcp_servers, ["other"]);
+        assert_eq!(selected.allowed_mcp_tools, ["repo2__read", "repo__read"]);
+        update(&mut config, "all", vec![])?;
+        assert_eq!(
+            config
+                .resolve_agent_spec("default")
+                .unwrap()
+                .defaults
+                .allowed_mcp_servers,
+            ["other", "repo"]
+        );
+        update(&mut config, "none", vec![])?;
+        let revoked = config.resolve_agent_spec("default").unwrap().defaults;
+        assert_eq!(revoked.allowed_mcp_servers, ["other"]);
+        assert_eq!(revoked.allowed_mcp_tools, ["repo2__read"]);
+        let other = config.resolve_agent_spec("ops").unwrap().defaults;
+        assert_eq!(other.allowed_mcp_servers, original.allowed_mcp_servers);
+        assert_eq!(other.allowed_mcp_tools, original.allowed_mcp_tools);
+        Ok(())
+    }
+
+    #[test]
+    fn desktop_mcp_grants_do_not_leak_to_other_agents() -> anyhow::Result<()> {
+        let mut config = Config::default();
+        config.agents.list.push(AgentProfileConfig {
+            id: "ops".into(),
+            ..Default::default()
+        });
+        config.agents.defaults.allowed_mcp_tools = vec!["repo__read".into()];
+        set_grants(&mut config, "default", vec!["repo".into()])?;
+        assert!(config
+            .resolve_agent_spec("ops")
+            .unwrap()
+            .defaults
+            .allowed_mcp_servers
+            .is_empty());
+        let default = config.resolve_agent_spec("default").unwrap().defaults;
+        assert_eq!(default.allowed_mcp_servers, ["repo"]);
+        assert_eq!(default.allowed_mcp_tools, ["repo__read"]);
+        assert!(set_grants(&mut config, "absent", vec![]).is_err());
+        Ok(())
+    }
+}

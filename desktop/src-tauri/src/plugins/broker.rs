@@ -622,3 +622,106 @@ pub unsafe extern "C" fn blockcell_plugin_request_free(reply: *mut c_char) {
         drop(unsafe { CString::from_raw(reply) });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_never_reuses_live_authority_or_previous_preview() {
+        let mut host = Broker::default();
+        let preview = Target::Preview(super::super::runtime::Preview::Board);
+        assert!(host.start("alpha", preview.clone()).is_err());
+        host.sync(Some("alpha".into()));
+        let live = Session {
+            ticket: Uuid::new_v4(),
+            snapshot: RuntimeSnapshot::fixture(),
+            owner: None,
+            search: None,
+            root: PathBuf::new(),
+            scope: Some("real".into()),
+        };
+        let old = host.start("alpha", live.into()).unwrap();
+        let token = host.start("alpha", preview.clone()).unwrap();
+        assert!(host.current(old).is_none());
+        assert!(host.current(token).unwrap().installed().is_none());
+        let fresh = host.start("alpha", preview).unwrap();
+        assert_ne!(token, fresh);
+        host.sync(None);
+        assert!(host.current(fresh).is_none());
+    }
+
+    #[test]
+    fn delayed_close_after_switch_cannot_revoke_a_new_window() {
+        let mut host = Broker::default();
+        let preview = Target::Preview(super::super::runtime::Preview::Board);
+        assert_eq!(host.sync(Some("alpha".into())), None);
+        let first = host.start("alpha", preview.clone()).unwrap();
+        assert_eq!(host.sync(Some("alpha".into())), None);
+        assert_eq!(host.sync(Some("beta".into())), Some(first));
+        let second = host.start("beta", preview).unwrap();
+        host.revoke_if_current(first);
+        assert!(host.current(second).is_some());
+        assert_eq!(host.sync(None), Some(second));
+        assert!(host.current(second).is_none());
+    }
+
+    #[test]
+    fn cancelled_open_is_scoped_to_the_pending_ticket() {
+        let mut host = Broker::default();
+        host.sync(Some("alpha".into()));
+        let target = Target::Preview(super::super::runtime::Preview::Board);
+        let token = host.start("alpha", target).unwrap();
+        let first = Uuid::new_v4();
+        let second = Uuid::new_v4();
+        host.reserve("alpha", first).unwrap();
+        assert!(host.reserve("alpha", second).is_err());
+        assert_eq!(host.cancel_open(first), None);
+        assert!(host.current(token).is_some());
+        host.reserve("alpha", second).unwrap();
+        let (sender, receiver) = mpsc::channel();
+        host.pending = Some(sender);
+        assert_eq!(host.cancel_open(first), None);
+        assert!(host.pending.is_some());
+        assert_eq!(host.cancel_open(second), Some(token));
+        assert!(host.current(token).is_none());
+        assert!(receiver.try_recv().is_err());
+        host.reserve("alpha", first).unwrap();
+        host.sync(None);
+        host.sync(Some("alpha".into()));
+        assert!(host.opening.is_none());
+    }
+
+    #[test]
+    fn stale_window_cannot_reuse_grant_after_pause_or_workspace_switch() {
+        let mut host = Broker::default();
+        let session = Target::Installed(Session {
+            ticket: Uuid::new_v4(),
+            snapshot: RuntimeSnapshot::fixture(),
+            owner: None,
+            search: None,
+            root: PathBuf::new(),
+            scope: Some("alpha".into()),
+        });
+        assert!(host.start("alpha", session.clone()).is_err());
+        host.sync(Some("alpha".into()));
+        let token = host.start("alpha", session.clone()).unwrap();
+        assert_eq!(host.start("alpha", session.clone()).unwrap(), token);
+        let ticket = session.installed().unwrap().ticket;
+        assert_eq!(host.workspace(ticket), Some(token));
+        assert_eq!(host.workspace(Uuid::new_v4()), None);
+        let (sender, cancelled) = mpsc::channel();
+        host.cancel_search = Some(Box::new(move || sender.send(()).unwrap()));
+        assert!(host.current(token + 1).is_none());
+        host.sync(None);
+        assert_eq!(host.workspace(ticket), None);
+        assert!(cancelled.try_recv().is_ok());
+        assert!(host.current(token).is_none());
+        host.sync(Some("alpha".into()));
+        let reopened = host.start("alpha", session.clone()).unwrap();
+        assert_ne!(token, reopened);
+        host.sync(Some("beta".into()));
+        assert!(host.current(reopened).is_none());
+        assert!(host.start("alpha", session).is_err());
+    }
+}

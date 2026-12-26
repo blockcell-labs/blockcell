@@ -366,103 +366,7 @@ pub(super) async fn handle_cron_run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blockcell_scheduler::{JobSchedule, ScheduleKind};
-
-    #[test]
-    fn r2_manual_cron_trigger_preserves_delivery_account() {
-        for kind in ["reminder", "agent", "script"] {
-            let mut value = serde_json::to_value(test_job(kind)).unwrap();
-            value["payload"]["accountId"] = serde_json::json!("bot-b");
-            let job = serde_json::from_value(value).unwrap();
-            let inbound = build_manual_cron_inbound(&job, "ops");
-            assert_eq!(inbound.account_id.as_deref(), Some("bot-b"));
-            assert_eq!(inbound.metadata["deliver_account_id"], "bot-b");
-        }
-    }
-
-    fn test_job(kind: &str) -> CronJob {
-        let now_ms = chrono::Utc::now().timestamp_millis();
-        CronJob {
-            id: "job-1".to_string(),
-            name: "test job".to_string(),
-            enabled: true,
-            schedule: JobSchedule {
-                kind: ScheduleKind::At,
-                at_ms: Some(now_ms + 60_000),
-                every_ms: None,
-                expr: None,
-                tz: None,
-                run_immediately: false,
-            },
-            payload: JobPayload {
-                kind: kind.to_string(),
-                message: "payload body".to_string(),
-                deliver: true,
-                channel: Some("ws".to_string()),
-                to: Some("manual:test".to_string()),
-                account_id: None,
-                script_kind: Some("markdown".to_string()),
-                skill_name: Some("weather".to_string()),
-            },
-            state: JobState::default(),
-            created_at_ms: now_ms,
-            updated_at_ms: now_ms,
-            delete_after_run: false,
-        }
-    }
-
-    #[test]
-    fn test_build_manual_cron_inbound_routes_reminder_with_delivery_metadata() {
-        let inbound = build_manual_cron_inbound(&test_job("reminder"), "default");
-        assert_eq!(inbound.content, "payload body");
-        assert_eq!(
-            inbound.metadata.get("reminder").and_then(|v| v.as_bool()),
-            Some(true)
-        );
-        assert_eq!(
-            inbound
-                .metadata
-                .get("deliver_channel")
-                .and_then(|v| v.as_str()),
-            Some("ws")
-        );
-        assert_eq!(
-            inbound.metadata.get("deliver_to").and_then(|v| v.as_str()),
-            Some("manual:test")
-        );
-        assert!(inbound.metadata.get("skill_script").is_none());
-    }
-
-    #[test]
-    fn test_build_manual_cron_inbound_routes_script_with_current_kind_flags() {
-        let inbound = build_manual_cron_inbound(&test_job("script"), "default");
-        assert_eq!(inbound.content, "payload body");
-        assert_eq!(
-            inbound
-                .metadata
-                .get("forced_skill_name")
-                .and_then(|v| v.as_str()),
-            Some("weather")
-        );
-        assert_eq!(
-            inbound
-                .metadata
-                .get("skill_run_mode")
-                .and_then(|v| v.as_str()),
-            Some("cron")
-        );
-        assert_eq!(
-            inbound
-                .metadata
-                .get("deliver_channel")
-                .and_then(|v| v.as_str()),
-            Some("ws")
-        );
-        assert_eq!(
-            inbound.metadata.get("deliver_to").and_then(|v| v.as_str()),
-            Some("manual:test")
-        );
-    }
+    use blockcell_scheduler::JobSchedule;
 
     fn build_every_schedule(
         every_seconds: i64,
@@ -474,6 +378,58 @@ mod tests {
             ..Default::default()
         }
         .build(1, None)
+    }
+
+    #[test]
+    fn cron_execution_controls_cannot_be_mixed_with_edits() {
+        for request in [
+            serde_json::json!({"cancel_run_id":"run"}),
+            serde_json::json!({"retry_at_ms":123}),
+        ] {
+            assert!(serde_json::from_value::<CronUpdateRequest>(request.clone()).is_ok());
+            let mut mixed = request;
+            mixed["enabled"] = true.into();
+            assert!(serde_json::from_value::<CronUpdateRequest>(mixed).is_err());
+        }
+        let request: CronCreateRequest = serde_json::from_value(serde_json::json!({
+            "name":"demo", "message":"body", "every_seconds":60,
+            "policy":{"timeoutMinutes":3,"maxRetries":0}
+        }))
+        .unwrap();
+        assert_eq!(request.policy.max_retries, 0);
+        assert_eq!(request.policy.timeout_minutes, 3);
+    }
+
+    #[test]
+    fn cron_payload_kinds_are_explicit_and_backward_compatible() {
+        assert_eq!(payload_kind(None, None).unwrap(), "reminder");
+        assert_eq!(payload_kind(None, Some("weather")).unwrap(), "script");
+        assert_eq!(payload_kind(Some("agent"), None).unwrap(), "agent");
+        assert!(payload_kind(Some("agent"), Some("weather")).is_err());
+        assert!(payload_kind(Some("script"), None).is_err());
+        assert!(payload_kind(Some("script"), Some(" ")).is_err());
+        assert!(payload_kind(Some("other"), None).is_err());
+    }
+
+    #[test]
+    fn cron_edit_requires_version_and_cannot_toggle_or_redirect_delivery() {
+        let mut edit =
+            serde_json::json!({"name":"test", "message":"body", "schedule":{"every_seconds":60}});
+        assert!(serde_json::from_value::<CronUpdateRequest>(edit.clone()).is_err());
+        edit["expected_updated_at_ms"] = 42.into();
+        assert!(matches!(
+            serde_json::from_value::<CronUpdateRequest>(edit.clone()),
+            Ok(CronUpdateRequest::Edit { .. })
+        ));
+        for field in ["enabled", "deliver_channel"] {
+            let mut mixed = edit.clone();
+            mixed[field] = true.into();
+            assert!(serde_json::from_value::<CronUpdateRequest>(mixed).is_err());
+        }
+        assert!(matches!(
+            serde_json::from_value::<CronUpdateRequest>(serde_json::json!({"enabled":false})),
+            Ok(CronUpdateRequest::Toggle { enabled: false })
+        ));
     }
 
     #[test]

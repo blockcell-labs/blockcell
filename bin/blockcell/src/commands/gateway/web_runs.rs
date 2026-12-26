@@ -756,3 +756,44 @@ pub(super) async fn handle(
     );
     reply
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn receipts_are_durable_scoped_and_never_redispatched() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("runs.sqlite");
+        let frame = json!({"web_run":"a".repeat(32),"resume_key":"b".repeat(64)});
+        let ticket = Ticket::parse(&frame, "default", "chat").unwrap();
+        assert!(ticket.record(&database(&path).unwrap(), b"first").unwrap());
+        let db = database(&path).unwrap();
+        assert!(!ticket.record(&db, b"first").unwrap());
+        assert_eq!(
+            ticket.lookup(&db, Some(b"first")).unwrap().as_deref(),
+            Some("accepted")
+        );
+        assert_eq!(ticket.lookup(&db, Some(b"other")).unwrap(), None);
+        for mut other in [
+            Ticket::parse(&frame, "ops", "chat").unwrap(),
+            Ticket::parse(&frame, "default", "other").unwrap(),
+        ] {
+            assert_eq!(other.lookup(&db, None).unwrap(), None);
+            other.agent = ticket.agent.clone();
+            other.chat = ticket.chat.clone();
+            other.proof.clear();
+            assert_eq!(other.lookup(&db, None).unwrap(), None);
+        }
+        db.execute("UPDATE web_runs SET instance='old'", [])
+            .unwrap();
+        assert!(recent(&db, "other").unwrap().is_empty());
+        let activity = recent(&db, "default").unwrap();
+        assert_eq!(activity[0]["status"], "interrupted");
+        assert_eq!(activity[0].as_object().unwrap().len(), 4);
+        assert_eq!(
+            ticket.lookup(&db, None).unwrap().as_deref(),
+            Some("interrupted")
+        );
+    }
+}

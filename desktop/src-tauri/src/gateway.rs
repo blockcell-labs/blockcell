@@ -415,7 +415,23 @@ mod tests {
     fn shutdown_prevents_late_start() {
         let mut manager = GatewayManager::default();
         manager.shutdown();
-        assert_eq!(manager.ensure().unwrap_err(), "桌面端正在退出");
+        assert_eq!(manager.ensure(|_| {}).unwrap_err(), "桌面端正在退出");
+    }
+
+    #[test]
+    fn startup_errors_only_expose_categories() {
+        let input = b"Error: Failed to load config: token=private";
+        let mut output = Vec::new();
+        assert_eq!(
+            forward_stderr(&input[..], &mut output),
+            Some("网关配置读取失败")
+        );
+        assert_eq!(output, input);
+        assert_eq!(
+            forward_stderr(&b"Address already in use"[..], Vec::new()),
+            Some("网关端口已被占用")
+        );
+        assert_eq!(forward_stderr(&b"other"[..], Vec::new()), None);
     }
 
     #[test]
@@ -423,8 +439,16 @@ mod tests {
     fn sidecar_lifecycle() {
         let expected = std::env::var("BLOCKCELL_TEST_EXPECTED_TOKEN").unwrap();
         let mut manager = GatewayManager::default();
-        let payload = manager.ensure().unwrap();
-        assert_eq!(manager.ensure().unwrap()["wsUrl"], payload["wsUrl"]);
+        let stages = std::cell::RefCell::new(Vec::new());
+        let payload = manager
+            .ensure(|stage| stages.borrow_mut().push(stage))
+            .unwrap();
+        assert_eq!(stages.take(), ["spawn", "health"]);
+        let reused = manager
+            .ensure(|stage| stages.borrow_mut().push(stage))
+            .unwrap();
+        assert_eq!(stages.take(), ["health"]);
+        assert_eq!(reused["wsUrl"], payload["wsUrl"]);
         let handle = manager.handle.as_mut().unwrap();
         let port = handle.port;
         assert!(health_ok(port));
@@ -445,12 +469,31 @@ mod tests {
         connection.read_exact(&mut status).unwrap();
         assert_eq!(&status, b"HTTP/1.1 200");
         drop(connection);
+        let body = serde_json::json!({"key":payload["mcpKey"],"action":"list"}).to_string();
+        let mut probe = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        probe
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        write!(probe, "POST /v1/desktop/mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        let mut response = String::new();
+        probe.read_to_string(&mut response).unwrap();
+        let directory: serde_json::Value =
+            serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+        if std::env::var_os("BLOCKCELL_TEST_SLOW_MCP").is_some() {
+            assert_eq!(directory["invalid"], serde_json::json!(["mcp.d/invalid.json"]));
+            assert_eq!(directory["servers"][0]["name"], "slow");
+            assert_eq!(directory["servers"][0]["state"], "connecting");
+        } else {
+            assert_eq!(directory["servers"], serde_json::json!([]));
+        }
+        assert!(directory["agents"].is_array());
         let child = handle.child.as_mut().unwrap();
         let pid = child.id();
         child.kill().unwrap();
         child.wait().unwrap();
         assert!(!health_ok(port));
-        let recovered = manager.ensure().unwrap();
+        let recovered = manager.ensure(|_| {}).unwrap();
+        assert!(recovered["mcpKey"] != payload["mcpKey"]);
         let replacement = manager.handle.as_ref().unwrap();
         assert_ne!(replacement.child.as_ref().unwrap().id(), pid);
         let new_port = replacement.port;
@@ -458,6 +501,6 @@ mod tests {
         assert!(health_ok(new_port));
         manager.shutdown();
         assert!(!health_ok(new_port));
-        assert!(manager.ensure().is_err());
+        assert!(manager.ensure(|_| {}).is_err());
     }
 }

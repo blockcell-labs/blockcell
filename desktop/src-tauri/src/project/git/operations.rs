@@ -22,6 +22,32 @@ fn confirmation(action: &str, trusted_push: bool) -> Option<(&'static str, &'sta
     }
 }
 
+#[test]
+fn confirmations_only_interrupt_risky_operations() {
+    for action in [
+        "fetch",
+        "pull",
+        "stash",
+        "apply_stash",
+        "switch_branch",
+        "create_branch",
+        "rename_branch",
+        "track_branch",
+    ] {
+        assert!(confirmation(action, false).is_none());
+    }
+    for action in [
+        "push",
+        "delete_branch",
+        "drop_stash",
+        "add_remote",
+        "remove_remote",
+    ] {
+        assert!(confirmation(action, false).is_some());
+    }
+    assert!(confirmation("push", true).is_none());
+}
+
 fn https_url(value: &str) -> bool {
     value.starts_with("https://")
         && value.len() <= 1024

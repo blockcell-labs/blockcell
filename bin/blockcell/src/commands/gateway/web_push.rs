@@ -330,3 +330,60 @@ impl Target {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn push_endpoints_are_restricted_to_https_providers() {
+        for value in [
+            "https://fcm.googleapis.com/fcm/send/id",
+            "https://updates.push.services.mozilla.com/wpush/v2/id",
+            "https://web.push.apple.com/id",
+        ] {
+            assert!(endpoint(value).is_ok());
+        }
+        for value in [
+            "http://fcm.googleapis.com/id",
+            "https://fcm.googleapis.com:444/id",
+            "https://web.push.apple.com@localhost/id",
+            "https://localhost@web.push.apple.com/id",
+            "https://fcm.googleapis.com.example.org/id",
+            "https://127.0.0.1/id",
+        ] {
+            assert!(endpoint(value).is_err());
+        }
+    }
+
+    #[test]
+    fn push_keys_survive_reopening_the_gateway_database() {
+        let directory = tempfile::tempdir().unwrap();
+        let load = || identity(&database(directory.path()).unwrap()).unwrap();
+        assert_eq!(load().public_key().as_ref(), load().public_key().as_ref());
+        assert!(encrypt(&[0; 65], &[0; 16], b"test").is_err());
+    }
+
+    #[test]
+    #[ignore = "requires Node.js for independent Web Push interoperability verification"]
+    fn push_interop() {
+        use std::process::Command;
+        let script = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../webui-v2/tests/push-interop.mjs"
+        );
+        let receiver = Command::new("node").arg(script).output().unwrap();
+        assert!(receiver.status.success());
+        let key = identity(&database(tempfile::tempdir().unwrap().path()).unwrap()).unwrap();
+        let url = endpoint("https://web.push.apple.com/id").unwrap();
+        let header = authorization(&key, &url, "mailto:fixture@example.com").unwrap();
+        let body = encrypt(&receiver.stdout, &[1; 16], b"test payload").unwrap();
+        assert!(Command::new("node")
+            .arg(script)
+            .arg(header)
+            .arg(B64.encode(body))
+            .status()
+            .unwrap()
+            .success());
+    }
+}

@@ -6,6 +6,9 @@ pub(crate) use plugin::{plugin_files, verify_plugin_project};
 mod review;
 mod runner;
 mod search;
+#[cfg(test)]
+mod tests;
+
 use crate::dialog::{Choice, Dialog, Prompt};
 use rustix::fs::{openat, renameat, unlinkat, AtFlags, Dir, FileType, Mode, OFlags};
 use serde_json::{json, Value};

@@ -296,3 +296,39 @@ pub(super) fn handle(access: &Access, method: &str, args: &Value) -> Result<Valu
         id,
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn public_https_only() {
+        for address in [
+            "127.0.0.1",
+            "169.254.169.254",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "100.64.0.1",
+            "::1",
+            "::ffff:127.0.0.1",
+        ] {
+            assert!(!public(address.parse().unwrap()));
+        }
+        for url in [
+            "http://example.com",
+            "https://127.1/",
+            "https://user@example.com",
+            "https://example.com:8443",
+            "https://host.local",
+        ] {
+            assert!(target(&json!({"url":url})).is_err())
+        }
+        assert_eq!(
+            target(&json!({"url":"https://api.example.com","query":{"city":"New York"}}))
+                .unwrap()
+                .0
+                .as_str(),
+            "https://api.example.com/?city=New+York"
+        );
+    }
+}

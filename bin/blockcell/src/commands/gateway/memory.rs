@@ -432,6 +432,8 @@ mod tests {
         )));
 
         GatewayState {
+            web_projects: Default::default(),
+            chat_pools: Default::default(),
             inbound_tx,
             task_manager: TaskManager::new(),
             config,
@@ -449,6 +451,7 @@ mod tests {
             command_tools: Default::default(),
             web_password: "test-password".to_string(),
             login_rate_limiter: Arc::new(Mutex::new(LoginRateLimiter::default())),
+            web_access: Default::default(),
             channel_manager,
             evolution_service,
             response_caches: Arc::new(RwLock::new(HashMap::new())),
@@ -473,6 +476,125 @@ mod tests {
         assert!(cloned.config_write_lock.try_lock().is_err());
         drop(guard);
         assert!(cloned.config_write_lock.try_lock().is_ok());
+    }
+
+    #[tokio::test]
+    async fn memory_center_scopes_reads_and_checks_review_targets() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = Paths::with_base(directory.path().to_owned());
+        paths.ensure_dirs().unwrap();
+        std::fs::write(paths.user_md(), "- [id:one] [source:inferred] 中文回答\n").unwrap();
+        let store =
+            blockcell_storage::MemoryStore::open(&paths.memory_dir().join("memory.db")).unwrap();
+        let mut state = test_gateway_state(Arc::new(
+            blockcell_storage::memory_adapter::MemoryStoreAdapter::new(store),
+        ));
+        state.paths = paths;
+        let query = || {
+            Query(MemoryQueryParams {
+                center: true,
+                ..Default::default()
+            })
+        };
+        let data = response_json(handle_memory_list(State(state.clone()), query()).await).await;
+        assert_eq!(data["stats"]["profile"], 1, "{data}");
+        for (agent, file, success) in [
+            ("unknown", "USER.md", false),
+            ("default", "../USER.md", false),
+            ("default", "USER.md", true),
+        ] {
+            let request = MemoryReview {
+                id: "one".into(),
+                file: file.into(),
+                expected: "中文回答".into(),
+                action: "confirm".into(),
+                content: None,
+                other: None,
+            };
+            let result = response_json(
+                handle_memory_review(
+                    State(state.clone()),
+                    Query(AgentScopedQuery {
+                        agent: Some(agent.into()),
+                    }),
+                    Json(request),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(result["status"] == "ok", success, "{result}");
+        }
+        let data = response_json(handle_memory_list(State(state), query()).await).await;
+        assert_eq!(data["entries"][0]["item"]["source"], "user_statement");
+    }
+
+    #[tokio::test]
+    async fn markdown_editor_reads_missing_without_creating_and_checks_revisions() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = Paths::with_base(directory.path().to_owned());
+        paths.ensure_dirs().unwrap();
+        let mut state = test_gateway_state(Arc::new(CaptureMemoryStore::new()));
+        state.paths = paths.clone();
+        let request = |body| {
+            handle_markdown_document(
+                State(state.clone()),
+                Query(AgentScopedQuery::default()),
+                Json(serde_json::from_value(body).unwrap()),
+            )
+        };
+        for path in ["USER.md", "memory/MEMORY.md", "SOUL.md", "AGENTS.md"] {
+            let result = request(json!({"path":path,"action":"read"})).await.0;
+            assert_eq!(result["exists"], false, "{result}");
+            assert!(!paths.workspace().join(path).exists());
+            let save = json!({"path":path,"action":"save","content":"新建内容"});
+            let result = request(save.clone()).await.0;
+            assert_eq!(result["content"], "新建内容", "{result}");
+            assert!(request(save).await.0["error"].is_string());
+        }
+        for path in [
+            "../USER.md",
+            "user.md",
+            "memory/shadow/USER.md",
+            "memory/memory.md",
+            "config.json",
+        ] {
+            assert!(request(json!({"path":path,"action":"read"})).await.0["error"].is_string());
+        }
+    }
+
+    #[tokio::test]
+    async fn memory_center_merge_requires_two_matching_previews() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = Paths::with_base(directory.path().to_owned());
+        paths.ensure_dirs().unwrap();
+        let original = "- [id:one] 中文\n- [id:two] 简洁";
+        std::fs::write(paths.user_md(), original).unwrap();
+        let store =
+            blockcell_storage::MemoryStore::open(&paths.memory_dir().join("memory.db")).unwrap();
+        let mut state = test_gateway_state(Arc::new(
+            blockcell_storage::memory_adapter::MemoryStoreAdapter::new(store),
+        ));
+        state.paths = paths;
+        for expected in ["旧内容", "简洁"] {
+            let request = serde_json::from_value(json!({"file":"USER.md", "action":"merge", "id":"one", "expected":"中文", "other":{"id":"two", "expected":expected}, "content":"简洁中文"})).unwrap();
+            let result = response_json(
+                handle_memory_review(
+                    State(state.clone()),
+                    Query(AgentScopedQuery::default()),
+                    Json(request),
+                )
+                .await,
+            )
+            .await;
+            let current = std::fs::read_to_string(state.paths.user_md()).unwrap();
+            if expected == "旧内容" {
+                assert!(result["error"].is_string());
+                assert_eq!(current, original);
+            } else {
+                assert_eq!(result["status"], "ok", "{result}");
+                assert!(current.contains("简洁中文") && !current.contains("[id:two]"));
+            }
+        }
     }
 
     #[tokio::test]

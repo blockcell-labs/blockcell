@@ -183,3 +183,67 @@ pub(crate) fn show(target: &Path, reveal: bool) -> Result<(), String> {
         Err("无法打开系统文件管理器".into())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn system_open_accepts_regular_html_files() {
+        assert!(matches!(serde_json::from_str::<Operation>(r#""open_document""#), Ok(Operation::OpenDocument)));
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        for name in ["网页 #1.HTML", "demo.htm", "demo.html.command"] {
+            let file = directory.path().join(name);
+            std::fs::write(&file, "<html></html>").unwrap();
+            assert_eq!(document_allowed(&file), matches!(name, "网页 #1.HTML" | "demo.htm"));
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(!document_allowed(&file));
+        }
+        let folder = directory.path().join("folder.html");
+        std::fs::create_dir(&folder).unwrap();
+        assert!(!document_allowed(&folder));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_regular_non_executable_documents_can_open() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("report.MD");
+        std::fs::write(&file, "hello").unwrap();
+        assert!(document_allowed(&file));
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!document_allowed(&file));
+        let script = directory.path().join("run.command");
+        std::fs::write(&script, "hello").unwrap();
+        assert!(!document_allowed(&script));
+    }
+
+    #[test]
+    fn workspace_paths_are_relative_and_confined() {
+        let root = std::env::temp_dir().join(format!("blockcell-folder-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("子目录 test")).unwrap();
+        let root = root.canonicalize().unwrap();
+        let config = serde_json::json!({"agents":{"defaults":{"workspace":"~/子目录 test"}, "list":[{"id":"ops"}, {"id":"../outside"}]}});
+        let roots = configured_roots(&root, &config);
+        assert_eq!(roots["default"], root.join("子目录 test"));
+        assert_eq!(roots["ops"], root.join(".blockcell/agents/ops/workspace"));
+        assert!(!roots["../outside"].to_string_lossy().contains(".."));
+        assert_eq!(resolve(&root, ".").unwrap(), root);
+        assert_eq!(
+            resolve(&root, "子目录 test").unwrap(),
+            root.join("子目录 test")
+        );
+        for path in ["", "..", "../other", "/", "a\\b", "missing", "file\nname"] {
+            assert!(resolve(&root, path).is_err());
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.parent().unwrap(), root.join("outside")).unwrap();
+            assert!(resolve(&root, "outside").is_err());
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

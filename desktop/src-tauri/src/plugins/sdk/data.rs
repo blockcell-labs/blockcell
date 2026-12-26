@@ -227,3 +227,37 @@ fn sql(existing: Option<&[u8]>, method: &str, args: &Value) -> Result<(Value, Ve
         std::fs::read(file.path()).map_err(|_| "无法保存数据库")?,
     ))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn isolated_database_and_paths() {
+        for path in ["../a", "/tmp/a", "a//b", "a/..", "a\\b"] {
+            assert!(!valid_path(path));
+        }
+        let (_,bytes)=sql(None,"db.transaction",&json!({"statements":[{"sql":"CREATE TABLE notes(title TEXT)"},{"sql":"INSERT INTO notes VALUES(?)","params":["test"]}]})).unwrap();
+        assert_eq!(
+            sql(
+                Some(&bytes),
+                "db.query",
+                &json!({"sql":"SELECT * FROM notes"})
+            )
+            .unwrap()
+            .0,
+            json!([{"title":"test"}])
+        );
+        for statement in [
+            "ATTACH ':memory:' AS other",
+            "PRAGMA database_list",
+            "SELECT load_extension('x')",
+            "VACUUM INTO 'x'",
+            "DELETE FROM notes RETURNING title",
+        ] {
+            assert!(
+                sql(Some(&bytes), "db.query", &json!({"sql":statement})).is_err(),
+                "{statement}"
+            );
+        }
+    }
+}

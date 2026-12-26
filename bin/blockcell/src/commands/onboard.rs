@@ -427,6 +427,7 @@ mod auto_upgrade_tests {
         let config = blockcell_core::config::parse_json5_value(&example_config().unwrap())
             .expect("example config should parse");
 
+        assert!(config["agents"]["defaults"].get("maxToolIterations").is_none());
         assert_eq!(config["autoUpgrade"]["requireSignature"], false);
         assert_eq!(config["providers"]["openai"]["apiType"], "openai");
     }

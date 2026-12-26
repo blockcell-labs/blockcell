@@ -96,3 +96,30 @@ pub(super) async fn history_export(
     state.apply(&ticket.ok_or("缺少导出票据")?, &operation, text)?;
     Ok(None)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atomic_export_and_stale_tickets() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chat.md");
+        std::fs::write(&path, "old").unwrap();
+        let state = Exports::default();
+        assert!(state.begin(dir.path().join("chat.js")).is_err());
+        let first = state.begin(path.clone()).unwrap();
+        state
+            .apply(&first, "write", Some("partial".into()))
+            .unwrap();
+        state.apply(&first, "abort", None).unwrap();
+        let next = state.begin(path.clone()).unwrap();
+        assert!(state.apply(&first, "commit", None).is_err());
+        for part in ["记录", "🌸"] {
+            state.apply(&next, "write", Some(part.into())).unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
+        state.apply(&next, "commit", None).unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "记录🌸");
+    }
+}

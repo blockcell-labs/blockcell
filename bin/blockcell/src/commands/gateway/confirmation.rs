@@ -494,6 +494,7 @@ mod tests {
         let (response_tx, receiver) = oneshot::channel();
         (
             ConfirmRequest {
+                description: serde_json::Value::Null,
                 tool_name: "read_file".into(),
                 paths: vec!["/example".into()],
                 response_tx,
@@ -554,6 +555,28 @@ mod tests {
         state.set_mode(&scope, true, None).unwrap();
         state.disconnect("owner");
         assert!(state.grants.is_empty());
+    }
+
+    #[tokio::test]
+    async fn expired_ws_confirmation_notifies_only_originating_scope_once() {
+        let service = ConfirmationService::default();
+        let (events, mut prompts) = broadcast::channel(4);
+        let (mut req, answer) = request("ws");
+        req.ws_connection_id = Some("owner".into());
+        service.prompt_ws(req, &events).await;
+        let request: serde_json::Value =
+            serde_json::from_str(&prompts.try_recv().unwrap()).unwrap();
+        drop(answer);
+        let mut state = service.ws.lock().await;
+        state.expire(&events);
+        state.expire(&events);
+        let expired: serde_json::Value =
+            serde_json::from_str(&prompts.try_recv().unwrap()).unwrap();
+        assert_eq!(expired["type"], "confirm_expired");
+        for field in ["request_id", "agent_id", "chat_id", "ws_connection_id"] {
+            assert_eq!(expired[field], request[field]);
+        }
+        assert!(prompts.try_recv().is_err());
     }
 
     #[tokio::test]

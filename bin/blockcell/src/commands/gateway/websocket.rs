@@ -1137,6 +1137,24 @@ async fn handle_ws_connection(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn recovered_prompts_require_the_exact_scope_and_end_with_the_run() {
+        let mut subscriptions = super::WebRunSubscriptions::default();
+        let mut event = serde_json::json!({"type":"confirm_request", "channel":"ws", "agent_id":"default",
+            "chat_id":"chat", "ws_connection_id":"web2:one", "status":"accepted"});
+        assert!(!subscriptions.accepts(&event.to_string()));
+        subscriptions.register(&event);
+        assert!(subscriptions.accepts(&event.to_string()));
+        for field in ["channel", "agent_id", "chat_id", "ws_connection_id", "type"] {
+            let mut other = event.clone();
+            other[field] = "other".into();
+            assert!(!subscriptions.accepts(&other.to_string()));
+        }
+        event["type"] = "web_status".into();
+        assert!(subscriptions.accepts(&event.to_string()));
+        assert!(!subscriptions.accepts(&event.to_string()));
+    }
+
+    #[test]
     fn websocket_errors_preserve_the_requested_agent_scope() {
         let event = super::WsEvent::error("ops", "chat-1", "runtime unavailable").to_json();
         let subscriptions = std::collections::HashSet::from([super::WsSessionScope {
@@ -1297,6 +1315,48 @@ mod tests {
             &subscriptions,
             "connection-a",
             &event
+        ));
+    }
+
+    #[test]
+    fn ws_work_summary_requires_owner() {
+        let scopes = HashSet::from([scope("default", "chat-a")]);
+        let mut frame = serde_json::json!({"type":"work_summary","channel":"ws","agent_id":"default","chat_id":"chat-a"});
+        let visible = |event: &serde_json::Value| {
+            ws_event_visible_to_connection(&scopes, "owner", &event.to_string())
+        };
+        assert!(!visible(&frame));
+        frame["ws_connection_id"] = serde_json::json!("owner");
+        assert!(visible(&frame));
+        frame["agent_id"] = serde_json::json!("other");
+        assert!(!visible(&frame));
+    }
+
+    #[test]
+    fn ws_artifact_stream_requires_owner_and_scope() {
+        let scopes = HashSet::from([scope("default", "chat-a")]);
+        let mut frame = serde_json::json!({"type":"artifact_delta","channel":"ws","agent_id":"default","chat_id":"chat-a"});
+        assert!(!ws_event_visible_to_connection(
+            &scopes,
+            "owner",
+            &frame.to_string()
+        ));
+        frame["ws_connection_id"] = serde_json::json!("owner");
+        assert!(ws_event_visible_to_connection(
+            &scopes,
+            "owner",
+            &frame.to_string()
+        ));
+        assert!(!ws_event_visible_to_connection(
+            &scopes,
+            "other",
+            &frame.to_string()
+        ));
+        frame["agent_id"] = serde_json::json!("other");
+        assert!(!ws_event_visible_to_connection(
+            &scopes,
+            "owner",
+            &frame.to_string()
         ));
     }
 
