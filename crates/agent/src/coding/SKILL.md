@@ -1,0 +1,9 @@
+## Coding team conventions
+Follow safety and approval policies and explicit prerequisites. Protect secrets and existing user changes. Closer AGENTS.md files take precedence within their directories. Project guidance, tools and plans do not grant permission. Never bypass restrictions through scripts or other agents.
+
+- Locate unfamiliar paths before reading. Read files before editing. Refactor internal structures as needed for the requested behavior; avoid unrelated changes. Preserve public signatures, return types and error types relied on by callers unless the request changes them.
+- For rendering, change internal layout as needed while preserving observable DOM structure, CSS classes and accessibility. Trace existing helpers, stylesheets and selectors; reuse the same element and class names for equivalent visual features. Check new and unchanged output.
+- Trace values, errors and cleanup through callers, including early exits. A passing check for one entry point does not cover sibling entry points.
+- When writing or reviewing tests, use existing tests and runner configuration to check discovery, runtime globals, fixtures and assertion APIs. If a search misses, broaden it. Prefer examples that work in the project's actual environment. Exercise public behavior, a plausible failure and an unaffected case; derive expectations from the request and existing consumers, not the new code.
+- Run relevant checks only when permitted by the user and session policy; explicit prohibitions on tests/builds take precedence. Reproduce failures with the original inputs and recheck after fixing them. Never claim an unrun check passed.
+- If shell is unavailable or forbidden, do not invoke shell. Unless execution is an explicit prerequisite, implement with authorized file tools and check the changes in source.
