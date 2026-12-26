@@ -60,6 +60,10 @@ pub struct SkillMeta {
     /// 技能来源（程序设置，不从 YAML 反序列化）
     #[serde(skip)]
     pub source: SkillSource,
+    #[serde(skip)]
+    pub implicit_standard_tools: bool,
+    #[serde(skip)]
+    pub coding_reference: bool,
     /// 显示图标 (OpenClaw emoji)
     #[serde(default)]
     pub emoji: Option<String>,
@@ -96,6 +100,8 @@ impl Default for SkillMeta {
             fallback: None,
             learned: false,
             source: SkillSource::BlockCell,
+            implicit_standard_tools: false,
+            coding_reference: false,
             emoji: None,
             os: None,
             user_invocable: true,

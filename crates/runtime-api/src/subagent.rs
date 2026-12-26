@@ -9,6 +9,9 @@
 use async_trait::async_trait;
 use blockcell_core::Result;
 
+pub const AGENT_MODE_HINT: &str = "Omit subagent_type for synchronous fork mode with inherited context and shared prompt cache. \
+Specify it for a background task returning task_id. To cancel immediately, call cancel_task before list_tasks.";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SubagentKind {
     Independent,

@@ -47,14 +47,18 @@ fn build_glob(pattern: Option<&str>) -> Result<Option<glob::Pattern>> {
         .map_err(|e| Error::Validation(format!("Invalid glob pattern: {e}")))
 }
 
-fn walker(root: &Path) -> ignore::Walk {
+fn walk_builder(root: &Path) -> WalkBuilder {
     let mut builder = WalkBuilder::new(root);
     builder
         .standard_filters(true)
         .require_git(false)
         .hidden(false)
         .follow_links(false);
-    builder.build()
+    builder
+}
+
+fn walker(root: &Path) -> ignore::Walk {
+    walk_builder(root).build()
 }
 
 fn path_matches(root: &Path, path: &Path, pattern: Option<&glob::Pattern>) -> bool {
@@ -238,6 +242,45 @@ pub(crate) fn glob_sync(
     let pattern = required_string(&params, "pattern")?;
     let file_glob = build_glob(Some(pattern))?;
     let result_limit = max_results(&params);
+    if let Some(check) = admission.as_ref().filter(|_| params["inventory"] == true) {
+        let check = check.clone();
+        let workspace = root.clone();
+        let mut builder = walk_builder(&scope);
+        builder.sort_by_file_name(|left, right| left.cmp(right));
+        builder.filter_entry(move |entry| {
+            entry.file_type().is_some_and(|kind| kind.is_file() || kind.is_dir())
+                && entry.path().canonicalize().is_ok_and(|candidate| {
+                    candidate.starts_with(&workspace)
+                        && candidate.to_str().is_some_and(|path| {
+                            check("glob", &json!({"path":path})).is_ok()
+                        })
+                })
+        });
+        let mut paths = Vec::new();
+        let mut output_bytes = 0usize;
+        let mut truncated = false;
+        for entry in builder.build() {
+            let Ok(entry) = entry else {
+                truncated = true;
+                continue;
+            };
+            if entry.depth() == 0 || !path_matches(&scope, entry.path(), file_glob.as_ref()) {
+                continue;
+            }
+            let mut path = relative_path(&root, entry.path());
+            if entry.file_type().is_some_and(|kind| kind.is_dir()) {
+                path.push('/');
+            }
+            let item = Value::String(path);
+            output_bytes = output_bytes.saturating_add(estimated_json_bytes(&item) + 1);
+            if paths.len() >= result_limit || output_bytes > MAX_OUTPUT_BYTES {
+                truncated = true;
+                break;
+            }
+            paths.push(item);
+        }
+        return Ok(json!({"paths": paths, "count": paths.len(), "truncated": truncated}));
+    }
     let mut files = Vec::new();
 
     for entry in walker(&scope) {

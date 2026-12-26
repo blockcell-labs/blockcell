@@ -1,5 +1,6 @@
 use async_trait::async_trait;
 use blockcell_core::{Error, Result};
+use blockcell_tool_api::plan::{FunctionalModule, QueueTask};
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -29,9 +30,24 @@ impl PlanStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Execution {
+    Serial,
+    Parallel,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct PlanItem {
     step: String,
     status: PlanStatus,
+    #[serde(flatten, default, skip_serializing_if = "Option::is_none")]
+    task: Option<QueueTask>,
+    #[serde(flatten, default, skip_serializing_if = "Option::is_none")]
+    module: Option<FunctionalModule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    execution: Option<Execution>,
 }
 
 #[derive(Debug, Clone)]
@@ -70,7 +86,9 @@ fn parse_plan(params: &Value) -> Result<Vec<PlanItem>> {
         .get("plan")
         .and_then(Value::as_array)
         .ok_or_else(|| Error::Validation("Missing required array parameter: plan".to_string()))?;
+    let tasks = QueueTask::parse_plan(plan).map_err(Error::Validation)?;
     let mut in_progress = 0usize;
+    let mut modules = std::collections::HashSet::new();
     let mut items = Vec::with_capacity(plan.len());
     for (index, item) in plan.iter().enumerate() {
         let step = item
@@ -81,9 +99,29 @@ fn parse_plan(params: &Value) -> Result<Vec<PlanItem>> {
             .ok_or_else(|| {
                 Error::Validation(format!("plan item {} requires a non-empty step", index + 1))
             })?;
+        let task = tasks.get(index).cloned();
+        let module = if task.is_none()
+            && ["module", "files", "acceptance"]
+                .iter()
+                .any(|key| item.get(*key).is_some())
+        {
+            let spec = FunctionalModule::from_step(item)
+                .map_err(|reason| Error::Validation(format!("plan item {} {reason}", index + 1)))?;
+            if !modules.insert(spec.module.clone()) || plan.len() > 64 || step.chars().count() > 400
+            {
+                return Err(Error::Validation(format!("plan item {} needs a unique module id, at most 64 steps and 400 characters per module step", index + 1)));
+            }
+            Some(spec)
+        } else {
+            None
+        };
         let status_value = item
             .get("status")
             .cloned()
+            .or_else(|| {
+                (task.is_some() || module.is_some() || item["target"].is_string())
+                    .then(|| json!("pending"))
+            })
             .ok_or_else(|| Error::Validation(format!("plan item {} requires status", index + 1)))?;
         let status: PlanStatus = serde_json::from_value(status_value).map_err(|_| {
             Error::Validation(format!(
@@ -94,12 +132,32 @@ fn parse_plan(params: &Value) -> Result<Vec<PlanItem>> {
         if status == PlanStatus::InProgress {
             in_progress += 1;
         }
+        let execution = match item.get("execution") {
+            Some(value) => Some(serde_json::from_value(value.clone()).map_err(|_| {
+                Error::Validation(format!(
+                    "plan item {} execution must be serial or parallel",
+                    index + 1
+                ))
+            })?),
+            None if item["independent"] == true => Some(Execution::Parallel),
+            None if item.get("independent").is_some() => Some(Execution::Serial),
+            None if module.is_some() || task.is_some() => Some(Execution::Serial),
+            None => None,
+        };
         items.push(PlanItem {
             step: step.to_string(),
+            task,
+            module,
             status,
+            execution,
+            target: item
+                .get("target")
+                .and_then(Value::as_str)
+                .filter(|target| !target.is_empty() && target.len() <= 512)
+                .map(str::to_owned),
         });
     }
-    if in_progress > 1 {
+    if in_progress > 1 && tasks.is_empty() {
         return Err(Error::Validation(
             "plan may contain at most one in_progress step".to_string(),
         ));
@@ -114,7 +172,17 @@ fn render_plan(items: &[PlanItem], heading: &str) -> String {
         return rendered;
     }
     for item in items {
-        rendered.push_str(&format!("- [{}] {}\n", item.status.as_str(), item.step));
+        let label = item
+            .module
+            .as_ref()
+            .map(|spec| format!("{}: ", spec.module))
+            .or_else(|| item.task.as_ref().map(|task| format!("{}: ", task.id)))
+            .unwrap_or_default();
+        rendered.push_str(&format!(
+            "- [{}] {label}{}\n",
+            item.status.as_str(),
+            item.step
+        ));
     }
     rendered.trim_end().to_string()
 }
@@ -171,10 +239,17 @@ pub fn render_plan_for_recovery(session_key: &str) -> Option<String> {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     store.touch(session_key);
-    store
-        .plans
-        .get(session_key)
-        .map(|stored| render_plan(&stored.items, "Current Plan (Recovery)"))
+    let stored = store.plans.get(session_key)?;
+    if stored.items.iter().any(|item| item.task.is_some()) {
+        let mut items = stored.items.clone();
+        for item in &mut items {
+            if let Some(task) = &mut item.task {
+                task.decision = None;
+            }
+        }
+        return Some(format!("## Current Plan (Recovery)\n{}", json!({"plan":items})));
+    }
+    Some(render_plan(&stored.items, "Current Plan (Recovery)"))
 }
 
 #[async_trait]
@@ -200,6 +275,7 @@ impl Tool for UpdatePlanTool {
                             "type": "object",
                             "properties": {
                                 "step": {"type": "string"},
+                                "target": {"type":"string", "maxLength":512, "description":"Workspace-relative output file, if any."},
                                 "status": {
                                     "type": "string",
                                     "enum": ["pending", "in_progress", "completed"]

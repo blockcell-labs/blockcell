@@ -12,7 +12,7 @@ impl Tool for AgentStatusTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "agent_status".to_string(),
-            description: "Inspect configured agent nodes. You MUST provide `action`. action='list': no extra params, returns all agents. action='summary': no extra params, returns compact overview. action='channels': no extra params, returns channel/account routing. action='get': requires `agent_id`.".to_string(),
+            description: "Inspect configured agent nodes. action='summary': BlockCell version, build git commit, redacted runtime defaults and node overview. action='list': all agents. action='channels': channel/account routing. action='get': requires `agent_id`.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -54,7 +54,7 @@ impl Tool for AgentStatusTool {
 
     fn prompt_rule(&self, _ctx: &PromptContext) -> Option<String> {
         Some(
-            "- When the user asks about current agent nodes, node status, which agent handles which channel, or to list all configured agents, call `agent_status` instead of guessing from memory."
+            "- Use `agent_status` for nodes and routing. For BlockCell version, git commit or redacted configuration use action=summary, not workspace git or secret files."
                 .to_string(),
         )
     }
@@ -124,6 +124,13 @@ fn summary(ctx: &ToolContext) -> Value {
         .collect::<Vec<_>>();
 
     json!({
+        "blockcell_version": env!("CARGO_PKG_VERSION"),
+        "build_git_commit": option_env!("BLOCKCELL_BUILD_COMMIT"),
+        "defaults": {
+            "model": ctx.config.agents.defaults.model,
+            "provider": ctx.config.agents.defaults.provider,
+            "max_tool_iterations": ctx.config.agents.defaults.max_tool_iterations,
+        },
         "agent_count": agent_ids.len(),
         "agents": agent_ids,
         "channel_bindings": channel_summary,

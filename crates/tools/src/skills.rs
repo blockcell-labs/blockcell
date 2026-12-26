@@ -106,13 +106,13 @@ impl Tool for SkillManageTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "skill_manage".to_string(),
-            description: "Create, patch, delete, or update supporting files for workspace skills. Use for reusable procedures learned from successful work.".to_string(),
+            description: "Manage workspace skills. Edit description or content separately; undo_latest restores the last snapshot.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "action": {"type": "string", "enum": ["create", "edit", "patch", "delete", "write_file", "remove_file", "undo_latest"]},
                     "name": {"type": "string", "description": "Workspace skill id from list_skills (preferred), or an unambiguous standard name."},
-                    "description": {"type": "string", "description": "Required for create."},
+                    "description": {"type": "string", "description": "Required for create; for edit specify either description or content."},
                     "content": {"type": "string", "description": "Skill body, full SKILL.md rewrite, replacement text, or file content."},
                     "old_text": {"type": "string", "description": "Unique text to replace for patch."},
                     "path": {"type": "string", "description": "Supporting path under references/, templates/, scripts/, or assets/, or top-level SKILL.md/SKILL.rhai/SKILL.py/meta.yaml/meta.json."}
@@ -129,6 +129,14 @@ impl Tool for SkillManageTool {
             "create" => {
                 require_string(params, "description")?;
                 require_string(params, "content")?;
+            }
+            "edit" if params.get("description").is_some() => {
+                require_string(params, "description")?;
+                if params.get("content").is_some() {
+                    return Err(Error::Validation(
+                        "Edit description or content separately".into(),
+                    ));
+                }
             }
             "edit" => {
                 require_string(params, "content")?;
@@ -169,6 +177,10 @@ impl Tool for SkillManageTool {
                 require_string(&params, "description")?,
                 require_string(&params, "content")?,
             ),
+            "edit" if params.get("description").is_some() => {
+                self.validate(&params)?;
+                store.edit_skill_description_json(name, require_string(&params, "description")?)
+            }
             "edit" => store.edit_skill_json(name, require_string(&params, "content")?),
             "patch" => store.patch_skill_json(
                 name,

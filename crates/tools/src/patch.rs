@@ -1,4 +1,4 @@
-use crate::fs::{parse_edits, replace_edits};
+use crate::fs::{edit_item_schema, parse_edits, replace_edits};
 use crate::fs_backend::{FilesystemBackend, LocalFilesystem};
 use crate::{ExecutionEnvironment, Tool, ToolContext, ToolSchema};
 use async_trait::async_trait;
@@ -17,11 +17,15 @@ impl Tool for ApplyPatch {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "apply_patch".into(),
-            description: "Preflight up to 10 related text changes. Read existing files first. Each project-relative path appears once: content creates a NEW file, edits replace unique exact text, move_to requires an absent destination, delete removes a file. Never mix operations.".into(),
+            description: concat!(
+                "Preflight 1–10 related files as JSON, not a unified diff. One entry per project-relative path and exactly one operation: content creates a NEW file, edits modify existing text, move_to needs an absent destination, delete=true removes a file. ",
+                "Read existing files first. Group ordered edits per path: each old_text must match once after prior edits. Keep distinguishing surrounding lines in both strings; replace_all=true only for all occurrences. ",
+                "If preflight fails, no files are changed. Reread stale or ambiguous regions and correct the batch; do not replay successful calls."
+            ).into(),
             parameters: json!({"type":"object","required":["files"],"properties":{"files":{
                 "type":"array","minItems":1,"maxItems":10,"items":{"type":"object","required":["path"],"additionalProperties":false,
                 "properties":{"path":{"type":"string","minLength":1},"content":{"type":"string"},"delete":{"type":"boolean","enum":[true]},"move_to":{"type":"string","minLength":1},
-                "edits":{"type":"array","minItems":1,"items":{"type":"object","required":["old_text","new_text"],"properties":{"old_text":{"type":"string","minLength":1},"new_text":{"type":"string"}}}}},
+                "edits":{"type":"array","minItems":1,"items":edit_item_schema()}},
                 "oneOf":[{"required":["content"]},{"required":["delete"]},{"required":["move_to"]},{"required":["edits"]}]}}}}),
         }
     }

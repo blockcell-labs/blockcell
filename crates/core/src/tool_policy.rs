@@ -195,6 +195,10 @@ impl ToolPolicy {
         Self::compile(config, false)
     }
 
+    pub fn is_permissive(&self) -> bool {
+        self.compiled.is_empty() && self.default_decision == ToolPolicyDecision::Allow
+    }
+
     pub fn permissive() -> Self {
         Self {
             compiled: Vec::new(),

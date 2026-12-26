@@ -83,9 +83,11 @@ impl Tool for ReadFileTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "read_file".to_string(),
-            description:
-                "Read via path or up to 10 paths, not both; do not call this tool with `{}`. Data files (csv/tsv/jsonl/ndjson/log) default to a 20-line, 4000-character sample; set limit explicitly for more."
-                    .to_string(),
+            description: concat!(
+                "Read an existing file via path or up to 10 via paths, not both; do not call this tool with `{}`. ",
+                "Use exact workspace-relative names, including case and extension. If unsure or not found, locate with glob or list_dir instead of guessing or retrying the same path. ",
+                "Read current text before editing; use 1-based offset and limit for large files. Data files (csv/tsv/jsonl/ndjson/log) default to a 20-line, 4000-character sample; set limit explicitly for more."
+            ).to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -121,7 +123,10 @@ impl Tool for ReadFileTool {
         }
     }
 
-    fn prompt_rule(&self, _ctx: &crate::PromptContext) -> Option<String> {
+    fn prompt_rule(&self, ctx: &crate::PromptContext) -> Option<String> {
+        if ctx.has_intent("Coding") {
+            return Some("- **read_file**: Use `path` or `paths` (up to 10), not both. Use `offset` and `limit` to continue a partial read.".into());
+        }
         Some("- **read_file**: Use `path` or `paths` (up to 10), not both. Data files default to a small sample; process the original file with a script, not the sample. Use explicit `offset`/`limit` only when more rows are necessary.".to_string())
     }
 
@@ -408,7 +413,10 @@ impl Tool for WriteFileTool {
         }
     }
 
-    fn prompt_rule(&self, _ctx: &crate::PromptContext) -> Option<String> {
+    fn prompt_rule(&self, ctx: &crate::PromptContext) -> Option<String> {
+        if ctx.has_intent("Coding") {
+            return Some("- **write_file**: Use `path` and `content` or up to 10 `files`. On FS_NOT_OBSERVED, read the current file before retrying. Never replace a file from a partial preview.".into());
+        }
         Some("- **write_file**: Use `path`+`content` or up to 10 `files`; batch small related project files. For independent documents write the first alone in a separate step, then 2–3 short documents or one long report per step. Emit relative path before content. Never call with `{}`. Example: `{\"path\":\"out.txt\",\"content\":\"text\"}`. To change an existing file, use `read_file` first so its current version is recorded. If a write returns FS_NOT_OBSERVED, follow its read_file instruction before retrying; the diagnostic preview alone does not record an observation. Never replace a whole file based on a truncated preview.".to_string())
     }
 
@@ -487,6 +495,20 @@ impl Tool for WriteFileTool {
 
 // ============ edit_file ============
 
+pub(crate) fn edit_item_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Exact JSON keys, no padding. Put indentation and code inside the string values: {\"old_text\":\"before\",\"new_text\":\"after\"}. Use an empty new_text only for deletion.",
+        "properties": {
+            "old_text": {"type": "string", "minLength": 1},
+            "new_text": {"type": "string"},
+            "replace_all": {"type": "boolean"}
+        },
+        "required": ["old_text", "new_text"],
+        "additionalProperties": false
+    })
+}
+
 #[async_trait]
 impl Tool for EditFileTool {
     fn coding_exposure(&self) -> crate::base_packs::CodingExposure {
@@ -508,25 +530,23 @@ impl Tool for EditFileTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "edit_file".to_string(),
-            description: "Replace exact old_text once. Supply old_text + new_text OR edits; do not call this tool with `{}`."
-                .to_string(),
+            description: concat!(
+                "Edit one existing file. Supply path and either old_text + new_text or an ordered edits array, never both; do not call this tool with `{}`. ",
+                "Copy exact text from the latest read_file. Include enough adjacent lines for a unique match and retain that context in new_text. ",
+                "Each edit sees earlier replacements. Use replace_all=true on an edit only when every match should change; new_text=\"\" deletes. ",
+                "On stale or missing text, reread the affected region and rebuild the failed batch."
+            ).to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "minLength": 1},
                     "old_text": {"type": "string", "minLength": 1},
                     "new_text": {"type": "string"},
+                    "replace_all": {"type": "boolean"},
                     "edits": {
                         "type": "array",
                         "minItems": 1,
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "old_text": {"type": "string", "minLength": 1},
-                                "new_text": {"type": "string"}
-                            },
-                            "required": ["old_text", "new_text"]
-                        }
+                        "items": edit_item_schema()
                     }
                 },
                 "required": ["path"],
@@ -593,20 +613,34 @@ pub(crate) fn replace_edits(
             let closest = crate::fuzzy_match::closest_line_context(&new_content, edit.old_text, 5)
                 .unwrap_or_else(|| "<empty file>".to_string());
             return Err(Error::Tool(format!(
-                    "edit {} failed: old_text not found in {}\nclosest matching context (±5 lines):\n{}",
+                    "FS_EDIT_PRECONDITION: edit {} failed: old_text not found in {}. No changes applied. Re-read and correct the batch.\nclosest matching context (±5 lines):\n{}",
                     index + 1,
                     path.display(),
                     closest
                 )));
         }
-        if count > 1 {
+        if count > 1 && !edit.replace_all {
+            let locations = new_content
+                .match_indices(edit.old_text)
+                .take(4)
+                .map(|(offset, _)| {
+                    let before = &new_content[..offset];
+                    let line = before.matches('\n').count() + 1;
+                    let column = before.rsplit('\n').next().unwrap_or_default().chars().count() + 1;
+                    format!("{line}:{column}")
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
             return Err(Error::Tool(format!(
-                    "edit {} failed: old_text appears {} times in file; provide more context so it is unique",
-                    index + 1,
-                    count
-                )));
+                "FS_EDIT_PRECONDITION: edit {} failed: old_text appears {count} times in {} (line:column before this edit: {locations}). No changes applied. Resubmit with unique surrounding text in both old_text and new_text, or set replace_all=true on this edit only if every match should change.",
+                index + 1, path.display()
+            )));
         }
-        new_content = new_content.replacen(edit.old_text, edit.new_text, 1);
+        let growth = edit.new_text.len().saturating_sub(edit.old_text.len());
+        if count > 1 && growth.saturating_mul(count) > 32 * 1024 * 1024 {
+            return Err(Error::Validation("replace_all would add over 32 MiB".into()));
+        }
+        new_content = new_content.replacen(edit.old_text, edit.new_text, count);
     }
     Ok(new_content)
 }
@@ -614,16 +648,17 @@ pub(crate) fn replace_edits(
 pub(crate) struct Edit<'a> {
     old_text: &'a str,
     new_text: &'a str,
+    replace_all: bool,
 }
 
 pub(crate) fn parse_edits(params: &Value) -> Result<Vec<Edit<'_>>> {
     if let Some(edits) = params.get("edits") {
-        if ["old_text", "new_text", "old_string", "new_string"]
-            .iter()
-            .any(|key| params.get(*key).is_some())
+        if params.as_object().is_some_and(|fields| fields.keys().any(|key| {
+            matches!(key.trim(), "old_text" | "new_text" | "old_string" | "new_string" | "replace_all")
+        }))
         {
             return Err(Error::Validation(
-                "Use edits OR old_text + new_text, never both".into(),
+                "FS_EDIT_PRECONDITION: No changes applied. Use edits OR old_text + new_text, never both. Put replace_all on the individual edit.".into(),
             ));
         }
         let edits = edits
@@ -639,33 +674,42 @@ pub(crate) fn parse_edits(params: &Value) -> Result<Vec<Edit<'_>>> {
     parse_edit(params, None).map(|edit| vec![edit])
 }
 
-fn parse_edit(params: &Value, index: Option<usize>) -> Result<Edit<'_>> {
-    for (key, alias) in [("old_text", "old_string"), ("new_text", "new_string")] {
-        if params
-            .get(key)
-            .zip(params.get(alias))
-            .is_some_and(|(left, right)| left != right)
-        {
+fn edit_text<'a>(params: &'a Value, key: &str, alias: &str) -> Result<Option<&'a str>> {
+    let mut found = None;
+    for (name, value) in params.as_object().into_iter().flatten() {
+        let name = name.trim();
+        if name != key && name != alias {
+            continue;
+        }
+        if found.is_some_and(|previous| previous != value) {
             return Err(Error::Validation(format!("Conflicting {key} and {alias}")));
         }
+        found = Some(value);
     }
+    Ok(found.and_then(Value::as_str))
+}
+
+fn parse_edit(params: &Value, index: Option<usize>) -> Result<Edit<'_>> {
     let label = index
         .map(|index| format!("edit {index}"))
         .unwrap_or_else(|| "edit".to_string());
-    let old_text = params
-        .get("old_text")
-        .and_then(Value::as_str)
-        .or_else(|| params.get("old_string").and_then(Value::as_str))
+    let old_text = edit_text(params, "old_text", "old_string")?
         .filter(|value| !value.is_empty())
         .ok_or_else(|| {
             Error::Validation(format!("{label} requires non-empty old_text or old_string"))
         })?;
-    let new_text = params
-        .get("new_text")
-        .and_then(Value::as_str)
-        .or_else(|| params.get("new_string").and_then(Value::as_str))
-        .ok_or_else(|| Error::Validation(format!("{label} requires new_text or new_string")))?;
-    Ok(Edit { old_text, new_text })
+    let new_text = edit_text(params, "new_text", "new_string")?
+        .ok_or_else(|| Error::Validation(format!(
+            "FS_EDIT_PRECONDITION: {label} requires new_text or new_string. No changes applied. Resubmit with replacement text as a string value, not a JSON key: {{\"old_text\":\"before\",\"new_text\":\"after\"}}. Use new_text=\"\" only for deletion."
+        )))?;
+    let replace_all = match params.get("replace_all") {
+        None => false,
+        Some(Value::Bool(value)) => *value,
+        _ => return Err(Error::Validation(format!(
+            "FS_EDIT_PRECONDITION: {label} replace_all must be a boolean. No changes applied."
+        ))),
+    };
+    Ok(Edit { old_text, new_text, replace_all })
 }
 
 #[async_trait]

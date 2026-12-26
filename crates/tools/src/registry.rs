@@ -725,13 +725,15 @@ impl ToolRegistry {
     /// Collect prompt rules from loaded tools.
     /// Returns a sorted list of markdown rule strings for tools that provide them.
     pub fn get_prompt_rules(&self, names: &[&str], ctx: &crate::PromptContext) -> Vec<String> {
+        let coding = ctx.has_intent("Coding");
         let mut rules: Vec<(String, String)> = self
             .effective_tools()
             .into_iter()
             .filter(|(name, _)| names.contains(&name.as_str()))
+            .filter(|(_, tool)| !coding || tool.coding_exposure().initial)
             .filter_map(|(name, tool)| tool.prompt_rule(ctx).map(|rule| (name, rule)))
             .collect();
-        if names.iter().any(|name| {
+        if !coding && names.iter().any(|name| {
             self.get(name)
                 .is_some_and(|tool| tool.accepts_execution_annotations())
         }) {

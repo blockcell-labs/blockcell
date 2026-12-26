@@ -25,6 +25,8 @@ fn metadata_view(skill: &Skill) -> SkillView {
         available: skill.available,
         current_version: skill.current_version.clone(),
         meta: SkillViewMeta {
+            implicit_standard_tools: skill.meta.implicit_standard_tools,
+            coding_reference: skill.meta.coding_reference,
             description: skill.meta.description.clone(),
             tools: skill.meta.effective_tools(),
             always: skill.meta.always,

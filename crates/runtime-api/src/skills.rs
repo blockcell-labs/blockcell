@@ -52,6 +52,8 @@ pub struct SkillView {
 pub struct SkillViewMeta {
     pub description: String,
     pub tools: Vec<String>,
+    pub implicit_standard_tools: bool,
+    pub coding_reference: bool,
     pub always: bool,
     pub user_invocable: bool,
     pub disable_model_invocation: bool,

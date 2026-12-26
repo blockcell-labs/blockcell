@@ -414,7 +414,7 @@ pub fn validate_fork_tool_inputs(
             let resolved = resolve_forked_path(file_path, working_dir)?;
             ensure_write_in_workspace_scope(&resolved, workspace_scope)?;
         }
-        "exec" | "shell" => {
+        "exec" | "shell" | "shell_run" => {
             let command = required_string("command")?;
             if let Some(dir) = input.get("working_dir").and_then(Value::as_str) {
                 resolve_forked_path(dir, working_dir)?;
@@ -689,7 +689,7 @@ async fn execute_request(request: ForkToolRequest) -> Result<String, ForkedAgent
             }
         },
 
-        "exec" | "shell" => {
+        "exec" | "shell" | "shell_run" => {
             let command = input
                 .get("command")
                 .and_then(|v| v.as_str())
@@ -1030,6 +1030,10 @@ async fn execute_request(request: ForkToolRequest) -> Result<String, ForkedAgent
                             .or_else(|| meta.get("description").and_then(|v| v.as_str()))
                             .unwrap_or("Learned reusable procedure");
                         store.create_skill_json(name, description, content)
+                    }
+                    "edit" if input.get("description").is_some() => {
+                        crate::Tool::validate(&crate::skills::SkillManageTool, input)
+                            .and_then(|_| store.edit_skill_description_json(name, input["description"].as_str().unwrap_or_default()))
                     }
                     "edit" => store.edit_skill_json(name, content),
                     "patch" => store.patch_skill_json(

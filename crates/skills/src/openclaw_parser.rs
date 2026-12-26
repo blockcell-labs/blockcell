@@ -110,6 +110,7 @@ pub(crate) fn parse_standard_skill(skill_dir: &Path, content: &str) -> Result<(S
 #[derive(Deserialize)]
 struct OpenClawMetadataWrapper {
     openclaw: Option<OpenClawSkillMetadata>,
+    blockcell: Option<serde_yaml::Value>,
 }
 
 #[derive(Deserialize)]
@@ -179,6 +180,14 @@ fn parse_skill(skill_dir: &Path, content: &str, standard: bool) -> Result<(Skill
     })?;
 
     // 3. 映射到 SkillMeta
+    let coding_reference = standard
+        && fm
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.blockcell.as_ref())
+            .and_then(|blockcell| blockcell.get("coding"))
+            .and_then(serde_yaml::Value::as_bool)
+            == Some(true);
     let oc = fm.metadata.and_then(|m| m.openclaw);
     let requires = oc.as_ref().and_then(|o| o.requires.as_ref());
 
@@ -193,6 +202,10 @@ fn parse_skill(skill_dir: &Path, content: &str, standard: bool) -> Result<(Skill
     let body = body.replace("{baseDir}", &base_dir);
 
     // 5. 推断工具列表
+    let implicit_standard_tools = standard
+        && fm.allowed_tools.is_none()
+        && fm.tools.is_none()
+        && fm.capabilities.is_none();
     let tools = if standard {
         fm.allowed_tools
             .map(AllowedTools::into_tools)
@@ -250,6 +263,7 @@ fn parse_skill(skill_dir: &Path, content: &str, standard: bool) -> Result<(Skill
             SkillSource::OpenClaw
         },
         requires: requirements,
+        coding_reference,
         always: fm
             .always
             .or_else(|| oc.as_ref().and_then(|o| o.always))
@@ -258,6 +272,7 @@ fn parse_skill(skill_dir: &Path, content: &str, standard: bool) -> Result<(Skill
         os: oc.as_ref().and_then(|o| o.os.clone()),
         user_invocable: fm.user_invocable.unwrap_or(true),
         disable_model_invocation: fm.disable_model_invocation.unwrap_or(false),
+        implicit_standard_tools,
         tools,
         output_format,
         install: oc

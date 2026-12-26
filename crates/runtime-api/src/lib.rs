@@ -356,6 +356,11 @@ pub trait SkillFileStoreOps: Send + Sync {
     fn view_skill_json(&self, name: &str) -> Result<Value>;
     fn create_skill_json(&self, name: &str, description: &str, content: &str) -> Result<Value>;
     fn edit_skill_json(&self, name: &str, content: &str) -> Result<Value>;
+    fn edit_skill_description_json(&self, _name: &str, _description: &str) -> Result<Value> {
+        Err(blockcell_core::Error::Validation(
+            "Skill description editing is unavailable".into(),
+        ))
+    }
     fn patch_skill_json(&self, name: &str, old_text: &str, content: &str) -> Result<Value>;
     fn delete_skill_json(&self, name: &str) -> Result<Value>;
     fn write_skill_file_json(&self, name: &str, path: &str, content: &str) -> Result<Value>;

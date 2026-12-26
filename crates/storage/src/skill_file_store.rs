@@ -294,6 +294,69 @@ impl SkillFileStore {
         })
     }
 
+    fn edit_description(&self, name: &str, description: &str) -> Result<SkillFileMutation> {
+        let description = normalize_description(description)?;
+        scan_learned_skill_content(&description)?;
+        let target = self.resolve_existing_skill_target(name)?;
+        let _wg = self.acquire_write_guard(&target)?;
+        let _guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| Error::Other("skill file write lock poisoned".to_string()))?;
+        let _file_guard = OwnerAwareFileLock::acquire(&self.lock_path)?;
+        let path = target.dir.join("meta.yaml");
+        let markdown = target.dir.join("SKILL.md");
+        self.validate_skill_path(&path)?;
+        self.validate_skill_path(&markdown)?;
+        let original = fs::read_to_string(&path)?;
+        let mut meta: serde_yaml::Mapping = serde_yaml::from_str(&original)
+            .map_err(|err| Error::Validation(format!("Invalid meta.yaml: {err}")))?;
+        let old = meta
+            .get("description")
+            .and_then(serde_yaml::Value::as_str)
+            .ok_or_else(|| Error::Validation("Missing description in meta.yaml".into()))?;
+        if old == description {
+            return Err(Error::Validation("Skill description is unchanged".into()));
+        }
+        let updated_body = if markdown.is_file() {
+            let body = fs::read_to_string(&markdown)?;
+            let prefix = format!("# {}\n\n{old}\n\n## Shared {{#shared}}", target.name);
+            body.strip_prefix(&prefix).map(|rest| {
+                format!(
+                    "# {}\n\n{description}\n\n## Shared {{#shared}}{rest}",
+                    target.name
+                )
+            })
+        } else {
+            None
+        };
+        meta.insert("description".into(), description.into());
+        let updated = serde_yaml::to_string(&meta)
+            .map_err(|err| Error::Validation(format!("Invalid metadata: {err}")))?;
+        ensure_len("meta.yaml", &updated, AUX_FILE_CHAR_LIMIT)?;
+        scan_learned_skill_content(&updated)?;
+        if let Some(body) = &updated_body {
+            ensure_len("SKILL.md", body, SKILL_MD_CHAR_LIMIT)?;
+            scan_learned_skill_content(body)?;
+        }
+        let snapshot_ref = self.snapshot_skill_dir(&target)?;
+        atomic_write(&path, &updated)?;
+        if let Some(body) = updated_body {
+            if let Err(err) = atomic_write(&markdown, &body) {
+                atomic_write(&path, &original)?;
+                return Err(err);
+            }
+        }
+        self.run_post_commit_maintenance(&target.display_name);
+        Ok(SkillFileMutation {
+            skill_name: target.display_name,
+            action: "edit".into(),
+            path,
+            snapshot_ref,
+            message: "Skill description updated; use undo_latest to restore".into(),
+        })
+    }
+
     pub fn edit(&self, name: &str, content: &str) -> Result<SkillFileMutation> {
         let target = self.resolve_existing_skill_target(name)?;
         let skill_name = target.display_name.clone();
@@ -550,6 +613,10 @@ impl SkillFileStoreOps for SkillFileStore {
 
     fn edit_skill_json(&self, name: &str, content: &str) -> Result<Value> {
         Ok(mutation_json(self.edit(name, content)?))
+    }
+
+    fn edit_skill_description_json(&self, name: &str, description: &str) -> Result<Value> {
+        Ok(mutation_json(self.edit_description(name, description)?))
     }
 
     fn patch_skill_json(&self, name: &str, old_text: &str, content: &str) -> Result<Value> {
