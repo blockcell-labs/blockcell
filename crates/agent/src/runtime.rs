@@ -83,13 +83,14 @@ pub mod path_security;
 // --- submodules extracted from the original monolithic runtime.rs ---
 pub mod agent_loop;
 mod agent_pool;
+mod agent_team;
 mod background_tasks;
 mod coding;
 mod coding_context;
 mod coding_contract;
 mod coding_workflow;
 mod interface_review;
-pub(crate) use coding_workflow::{collapse_read, visible_file_reads};
+pub(crate) use coding_workflow::visible_file_reads;
 mod compaction;
 #[cfg(test)]
 mod contact_query_services_tests;
@@ -134,7 +135,6 @@ mod skill_session;
 mod subagent;
 mod subagent_provider;
 mod work_dispatch;
-mod plan_queue;
 mod workspace_coordinator;
 mod team;
 mod task_progress;
@@ -2583,7 +2583,7 @@ fn task_wait_targets_are_local_bounded_and_opt_in() {
 
 #[derive(Default)]
 struct TurnState {
-    plan_queue: Option<plan_queue::SharedPlan>,
+    agent_team: Option<Arc<agent_team::AgentTeam>>,
     assignment: Option<agent_pool::Assignment>,
     workspace: Option<workspace_coordinator::SharedWorkspace>,
     team: Option<Arc<team::Team>>,
@@ -2836,6 +2836,11 @@ impl AgentRuntime {
     /// Unknown but configured tools still reach normal validation/Unknown-tool
     /// errors; the registry remains the authority on whether they can execute.
     fn tool_within_capability(&self, name: &str, args: &serde_json::Value) -> bool {
+        if self.turn.agent_team.is_some() && agent_team::is_tool(name) {
+            return !profile_denies_tool(&self.config, self.agent_id.as_deref(), name)
+                && !(self.turn.assignment.is_some() && matches!(name, "spawn_agent" | "wait_agent"))
+                && self.tool_within_capability("agent", args);
+        }
         if name == "apply_patch"
             && ["write_file", "edit_file"]
                 .iter()

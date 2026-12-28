@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use blockcell_core::{Error, Result};
-use blockcell_tool_api::plan::{FunctionalModule, QueueTask};
+use blockcell_tool_api::plan::FunctionalModule;
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -40,8 +40,6 @@ enum Execution {
 struct PlanItem {
     step: String,
     status: PlanStatus,
-    #[serde(flatten, default, skip_serializing_if = "Option::is_none")]
-    task: Option<QueueTask>,
     #[serde(flatten, default, skip_serializing_if = "Option::is_none")]
     module: Option<FunctionalModule>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -86,7 +84,6 @@ fn parse_plan(params: &Value) -> Result<Vec<PlanItem>> {
         .get("plan")
         .and_then(Value::as_array)
         .ok_or_else(|| Error::Validation("Missing required array parameter: plan".to_string()))?;
-    let tasks = QueueTask::parse_plan(plan).map_err(Error::Validation)?;
     let mut in_progress = 0usize;
     let mut modules = std::collections::HashSet::new();
     let mut items = Vec::with_capacity(plan.len());
@@ -99,11 +96,9 @@ fn parse_plan(params: &Value) -> Result<Vec<PlanItem>> {
             .ok_or_else(|| {
                 Error::Validation(format!("plan item {} requires a non-empty step", index + 1))
             })?;
-        let task = tasks.get(index).cloned();
-        let module = if task.is_none()
-            && ["module", "files", "acceptance"]
-                .iter()
-                .any(|key| item.get(*key).is_some())
+        let module = if ["module", "files", "acceptance"]
+            .iter()
+            .any(|key| item.get(*key).is_some())
         {
             let spec = FunctionalModule::from_step(item)
                 .map_err(|reason| Error::Validation(format!("plan item {} {reason}", index + 1)))?;
@@ -119,8 +114,7 @@ fn parse_plan(params: &Value) -> Result<Vec<PlanItem>> {
             .get("status")
             .cloned()
             .or_else(|| {
-                (task.is_some() || module.is_some() || item["target"].is_string())
-                    .then(|| json!("pending"))
+                (module.is_some() || item["target"].is_string()).then(|| json!("pending"))
             })
             .ok_or_else(|| Error::Validation(format!("plan item {} requires status", index + 1)))?;
         let status: PlanStatus = serde_json::from_value(status_value).map_err(|_| {
@@ -141,12 +135,11 @@ fn parse_plan(params: &Value) -> Result<Vec<PlanItem>> {
             })?),
             None if item["independent"] == true => Some(Execution::Parallel),
             None if item.get("independent").is_some() => Some(Execution::Serial),
-            None if module.is_some() || task.is_some() => Some(Execution::Serial),
+            None if module.is_some() => Some(Execution::Serial),
             None => None,
         };
         items.push(PlanItem {
             step: step.to_string(),
-            task,
             module,
             status,
             execution,
@@ -157,7 +150,7 @@ fn parse_plan(params: &Value) -> Result<Vec<PlanItem>> {
                 .map(str::to_owned),
         });
     }
-    if in_progress > 1 && tasks.is_empty() {
+    if in_progress > 1 {
         return Err(Error::Validation(
             "plan may contain at most one in_progress step".to_string(),
         ));
@@ -176,7 +169,6 @@ fn render_plan(items: &[PlanItem], heading: &str) -> String {
             .module
             .as_ref()
             .map(|spec| format!("{}: ", spec.module))
-            .or_else(|| item.task.as_ref().map(|task| format!("{}: ", task.id)))
             .unwrap_or_default();
         rendered.push_str(&format!(
             "- [{}] {label}{}\n",
@@ -240,15 +232,6 @@ pub fn render_plan_for_recovery(session_key: &str) -> Option<String> {
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     store.touch(session_key);
     let stored = store.plans.get(session_key)?;
-    if stored.items.iter().any(|item| item.task.is_some()) {
-        let mut items = stored.items.clone();
-        for item in &mut items {
-            if let Some(task) = &mut item.task {
-                task.decision = None;
-            }
-        }
-        return Some(format!("## Current Plan (Recovery)\n{}", json!({"plan":items})));
-    }
     Some(render_plan(&stored.items, "Current Plan (Recovery)"))
 }
 
@@ -316,40 +299,15 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn compact_plan_recovery_keeps_snapshot_fields_not_transient_decisions() {
-        let session = format!("recovery-{}", uuid::Uuid::new_v4());
-        let args = json!({"plan":[
-            {"id":"aspect","step":"Group traits","status":"completed","acceptance":"retain values"},
-            {"id":"query","step":"Match groups","status":"pending","acceptance":"match all",
-             "depends_on":["aspect"],"execution":"parallel","decision":"takeover"}
-        ]});
-        replace_plan_for_session(&session, &args).unwrap();
-        let recovery = render_plan_for_recovery(&session).unwrap();
-        assert!(recovery.contains("retain values") && recovery.contains("match all"));
-        assert!(recovery.contains(r#""depends_on":["aspect"]"#));
-        assert!(recovery.contains("parallel") && !recovery.contains("takeover"));
-    }
-
-    #[test]
-    fn team_plan_roundtrips_dependencies_and_rejects_ambiguous_jobs() {
+    fn extra_identifiers_do_not_allow_parallel_in_progress_steps() {
         let plan = json!({"plan":[
-            {"id":"first","step":"Parse","acceptance":"accept valid input","execution":"serial"},
-            {"id":"second","step":"Render","acceptance":"render output","execution":"parallel","depends_on":["first"]}
+            {"id":"first","step":"Parse","status":"in_progress"},
+            {"id":"second","step":"Render","status":"in_progress"}
         ]});
-        let parsed = json!(parse_plan(&plan).unwrap());
-        assert_eq!(parsed[1]["depends_on"], json!(["first"]));
-        assert_eq!(parsed[1]["acceptance"], "render output");
-        for (field, invalid) in [
-            ("id", json!("first")),
-            ("depends_on", json!(["second"])),
-            ("depends_on", json!(["unknown"])),
-            ("acceptance", json!("")),
-            ("target", json!("one.rs")),
-        ] {
-            let mut bad = plan.clone();
-            bad["plan"][1][field] = invalid;
-            assert!(parse_plan(&bad).is_err(), "{bad}");
-        }
+        assert!(parse_plan(&plan)
+            .unwrap_err()
+            .to_string()
+            .contains("at most one"));
     }
 
     fn context(session_key: &str) -> ToolContext {

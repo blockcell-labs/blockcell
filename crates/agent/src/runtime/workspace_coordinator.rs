@@ -6,7 +6,6 @@ pub(super) type SharedWorkspace = Arc<WorkspaceCoordinator>;
 
 pub(super) struct WorkspaceCoordinator {
     gate: tokio::sync::Mutex<()>,
-    plan: plan_queue::SharedPlan,
 }
 
 #[derive(PartialEq, Eq)]
@@ -16,7 +15,7 @@ pub(super) enum Revision {
     Metadata(FileVersion),
 }
 
-fn revision(runtime: &AgentRuntime, path: &Path) -> Option<Revision> {
+fn snapshot(runtime: &AgentRuntime, path: &Path) -> Option<Revision> {
     let resolved = resolve_for_policy(path);
     let root = crate::desktop_project::workspace(&runtime.paths);
     if !resolved.starts_with(resolve_for_policy(&root)) {
@@ -34,18 +33,13 @@ fn revision(runtime: &AgentRuntime, path: &Path) -> Option<Revision> {
     {
         return Some(Revision::Metadata(version));
     }
-    observer
-        .read_snapshot(path)
-        .ok()
-        .map(|snapshot| Revision::Content(snapshot.sha256))
+    let snapshot = observer.read_snapshot(path).ok()?;
+    Some(Revision::Content(snapshot.sha256))
 }
 
 impl WorkspaceCoordinator {
-    pub fn new(plan: plan_queue::SharedPlan) -> SharedWorkspace {
-        Arc::new(Self {
-            gate: Default::default(),
-            plan,
-        })
+    pub fn for_team() -> SharedWorkspace {
+        Arc::new(Self { gate: Default::default() })
     }
 
     pub async fn enter(&self, name: &str) -> Option<tokio::sync::MutexGuard<'_, ()>> {
@@ -82,8 +76,10 @@ impl WorkspaceCoordinator {
             .chain(operations)
             .flatten()
             .map(|name| runtime.resolve_path(name))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
             .map(|path| {
-                let before = revision(runtime, &path);
+                let before = snapshot(runtime, &path);
                 (path, before)
             })
             .collect()
@@ -96,11 +92,10 @@ impl WorkspaceCoordinator {
     ) {
         let root = crate::desktop_project::workspace(&runtime.paths);
         for (path, before) in files {
-            let after = revision(runtime, &path);
+            let after = snapshot(runtime, &path);
             let changed = before.is_some() && after.is_some() && before != after;
             let needs_read = changed || before.is_none() || after.is_none();
             let removed = after == Some(Revision::Missing);
-            let created = before == Some(Revision::Missing);
             let relative = path
                 .strip_prefix(&root)
                 .unwrap_or(&path)
@@ -132,15 +127,6 @@ impl WorkspaceCoordinator {
             if !changed {
                 continue;
             }
-            let Some(shared) = &runtime.turn.workspace else {
-                continue;
-            };
-            shared.plan.lock().unwrap().record_change(
-                &relative,
-                runtime.turn.assignment.is_none(),
-                removed,
-                created,
-            );
             if let Some(assignment) = runtime.turn.assignment.as_mut() {
                 if restored {
                     assignment.delivery.files.remove(&relative);
@@ -153,7 +139,6 @@ impl WorkspaceCoordinator {
                     assignment.delivery.removed.remove(&relative);
                 }
                 assignment.delivery.files.insert(relative);
-                assignment.delivery.edits += 1;
             }
         }
     }

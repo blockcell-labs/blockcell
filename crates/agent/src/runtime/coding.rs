@@ -8,6 +8,8 @@ pub(super) struct CodingState {
     pub(super) context: Option<std::sync::Arc<super::coding_context::CodingContext>>,
     pub(super) enabled: bool,
     pub(super) review: bool,
+    pub(super) implementation_requested: bool,
+    pub(super) explored: bool,
     pub(super) prior: Value,
     pub(super) inspected: BTreeSet<String>,
     pub(super) read_starts: HashMap<PathBuf, BTreeSet<u64>>,
@@ -29,6 +31,16 @@ pub(super) struct CodingState {
 }
 
 impl CodingState {
+    pub(super) fn should_review_rule_scope(&self) -> bool {
+        self.implementation_requested
+            && self.explored
+            && !self.rules_seen.is_empty()
+            && self.written.is_empty()
+            && self.required_reads.is_empty()
+            && self.remaining_steps.is_none()
+            && self.prior.is_null()
+    }
+
     pub(super) fn restored(&self, revision: usize) -> bool {
         !self.write_baselines.is_empty()
             && self.written.is_empty()

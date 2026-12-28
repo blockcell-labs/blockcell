@@ -255,7 +255,7 @@ fn default_max_tool_iterations() -> u32 {
 }
 
 fn default_coding_workers() -> usize {
-    2
+    3
 }
 
 fn default_llm_max_retries() -> u32 {
@@ -558,11 +558,11 @@ mod tests {
     }
 
     #[test]
-    fn coding_workers_default_to_two_and_respect_the_session_limit() {
+    fn coding_workers_default_to_three_and_respect_the_session_limit() {
         let legacy: AgentDefaults = serde_json::from_str("{}").unwrap();
         for defaults in [AgentDefaults::default(), legacy] {
-            assert_eq!(defaults.coding_worker_count(), 2);
-            assert_eq!(serde_json::to_value(defaults).unwrap()["codingWorkers"], 2);
+            assert_eq!(defaults.coding_worker_count(), 3);
+            assert_eq!(serde_json::to_value(defaults).unwrap()["codingWorkers"], 3);
         }
         for (requested, expected) in [(0, 1), (1, 1), (2, 2), (3, 3), (4, 4), (5, 4)] {
             let defaults: AgentDefaults = serde_json::from_value(serde_json::json!({

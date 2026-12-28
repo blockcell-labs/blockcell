@@ -418,8 +418,13 @@ impl AgentRuntime {
             self.record_rejected_tool_call(&inv, &denied).await;
             return ToolCallOutput::rejected(denied);
         }
-        let plan_update = self.turn.plan_queue.clone().filter(|_|inv.call.name == "update_plan");
-        if self.one_shot_cli_auto_coding && self.turn.coding.enabled && !self.turn.coding.review
+        let checklist = self.turn.agent_team.is_some() && inv.call.name == "update_plan";
+        if checklist && !agent_team::checklist(&inv.args) {
+            let reason = r#"Use only {"plan":[{"step":"...","status":"pending"}]}. The checklist does not dispatch work."#;
+            self.record_rejected_tool_call(&inv, reason).await;
+            return ToolCallOutput::rejected(reason.into());
+        }
+        if !checklist && self.one_shot_cli_auto_coding && self.turn.coding.enabled && !self.turn.coding.review
             && self.turn.assignment.is_none() && inv.call.name == "update_plan"
         {
             if let Err(reason) = coding_contract::validate_personal_review(&self.turn.coding, &inv.args["plan"]) {
@@ -427,12 +432,10 @@ impl AgentRuntime {
                 return ToolCallOutput::rejected(reason);
             }
         }
-        let contract = if self.one_shot_cli_auto_coding && self.turn.coding.context.is_some()
+        let contract = if !checklist && self.one_shot_cli_auto_coding && self.turn.coding.context.is_some()
             && inv.call.name == "update_plan" && !self.turn.coding.review
         {
-            match coding_contract::CodingContract::prepare(
-                &self.turn.coding, &inv.args, self.turn.assignment.is_some(),
-            ) {
+            match coding_contract::CodingContract::prepare(&self.turn.coding, &inv.args) {
                 Ok(contract) => contract,
                 Err(reason) => {
                     self.record_rejected_tool_call(&inv, &reason).await;
@@ -442,19 +445,7 @@ impl AgentRuntime {
         } else {
             None
         };
-        if let Some(queue) = &plan_update {
-            let result = {
-                let mut queue=queue.lock().unwrap();
-                let result=queue.revise(&inv.args["plan"],false);
-                if result.is_ok() {queue.paused=true;}
-                result
-            };
-            if let Err(denied)=result {
-                self.record_rejected_tool_call(&inv,&denied).await;
-                return ToolCallOutput::rejected(denied);
-            }
-        }
-        if self.one_shot_cli_auto_coding && self.turn.coding.enabled && inv.call.name == "update_plan" && !inv.args["plan"][0]["id"].is_string() {
+        if !checklist && self.one_shot_cli_auto_coding && self.turn.coding.enabled && inv.call.name == "update_plan" {
             if let Some(plan) = inv.args.get_mut("plan") {
                 self.turn.coding.align_cursor(plan, &crate::desktop_project::workspace(&self.paths));
             }
@@ -524,19 +515,6 @@ impl AgentRuntime {
         if !before.is_empty() {
             workspace_coordinator::WorkspaceCoordinator::reconcile(self, before, tracked_write);
         }
-        if let Some(queue)=&plan_update {
-            let mut state=queue.lock().unwrap();
-            if !outcome.is_error() {
-                if let Err(error)=state.revise(&inv.args["plan"],true){
-                    state.paused=false;
-                    return ToolCallOutput::rejected(error);
-                }
-                if state.active() && self.turn.workspace.is_none() {
-                    self.turn.workspace=Some(workspace_coordinator::WorkspaceCoordinator::new(queue.clone()));
-                }
-            }
-            state.paused=!outcome.is_error() && inv.args["read_before_edit"].is_array();
-        }
         let mut current_diagnostics = Vec::new();
         if self.turn.coding.enabled
             && inv.call.name == "update_plan"
@@ -573,6 +551,11 @@ impl AgentRuntime {
                     outcome.result_str = outcome.result_json.to_string();
                 }
             }
+        }
+        if self.turn.coding.enabled && !outcome.is_error()
+            && matches!(inv.call.name.as_str(), "grep" | "glob" | "list_dir" | "read_file")
+        {
+            self.turn.coding.explored = true;
         }
         if self.turn.coding.enabled
             && !outcome.is_error()
@@ -616,15 +599,6 @@ impl AgentRuntime {
             if let Some(check) = coding_contract::browser_test_check(&inv.call.name, &inv.args) {
                 outcome.result_json["test_runtime_check"] = json!(check);
                 outcome.result_str = outcome.result_json.to_string();
-            }
-        }
-        if let Some(queue) = &self.turn.plan_queue {
-            if !outcome.is_error() && matches!(inv.call.name.as_str(), "read_file" | "grep")
-                && inv.args["view"] != "outline"
-                && outcome.result_str.chars().count() <= self.response_cache.max_result_size_chars()
-            {
-                let root = crate::desktop_project::workspace(&self.paths);
-                queue.lock().unwrap().observe(&root, &inv.call.name, &outcome.result_json);
             }
         }
         let mut evidence = self
@@ -683,6 +657,22 @@ impl AgentRuntime {
         }
     }
 
+    pub(super) async fn admit_team_call(
+        &mut self,
+        call: &ToolCallRequest,
+        msg: &InboundMessage,
+    ) -> std::result::Result<ToolCallRequest, String> {
+        let mut inv = ToolInvocation {
+            call, original_name: &call.name, msg, args: call.arguments.clone(),
+            policy_confirmed: false, dangerous_confirmed: false, active_skill_dir: None, policy: None,
+        };
+        if let Err(reason) = self.admit_tool_call(&mut inv, false).await {
+            self.record_rejected_tool_call(&inv, &reason).await;
+            return Err(reason);
+        }
+        Ok(ToolCallRequest { arguments: inv.args, ..call.clone() })
+    }
+
     async fn admit_tool_call(
         &mut self,
         inv: &mut ToolInvocation<'_>,
@@ -712,9 +702,9 @@ impl AgentRuntime {
     }
 
     fn guard_execution_contract(&self, inv: &ToolInvocation<'_>) -> GuardResult {
-        if (self.turn.plan_queue.is_some() || self.turn.workspace.is_some()) && matches!(inv.call.name.as_str(), "agent"|"spawn") {
+        if (self.turn.agent_team.is_some() || self.turn.workspace.is_some()) && matches!(inv.call.name.as_str(), "agent"|"spawn") {
             return Err(
-                "Direct delegation is disabled. Continue as lead using the work queue.".into(),
+                "Direct delegation is disabled. Use only the available tools.".into(),
             );
         }
         if let Some(scope) = &self.turn.child_scope {
@@ -746,7 +736,7 @@ impl AgentRuntime {
                     }
                 }
             }
-        } else if (crate::desktop_project::active() || self.turn.plan_queue.is_some() || self.turn.workspace.is_some())
+        } else if (crate::desktop_project::active() || self.turn.agent_team.is_some() || self.turn.workspace.is_some())
             && self
                 .task_manager
                 .workspace_busy(&crate::desktop_project::workspace(&self.paths))
@@ -782,6 +772,9 @@ impl AgentRuntime {
                 .task_contract
                 .as_ref()
                 .is_some_and(|contract| !contract.verification.permits_execution());
+        if forbidden && inv.call.name == "update_plan" && coding_contract::claims_execution(&inv.args) {
+            return Err("Verification is deferred or forbidden. Describe source evidence instead of claiming execution.".into());
+        }
         if forbidden
             && self
                 .services
@@ -975,6 +968,11 @@ impl AgentRuntime {
             .services
             .toggle_settings(&self.paths)
             .disabled_for_skill(name);
+        if self.turn.agent_team.is_some() && agent_team::is_tool(name)
+            && (disabled.tools.contains("agent") || disabled.tools.contains("dispatch_team"))
+        {
+            return Err(disabled_tool_result(name));
+        }
         if name == "apply_patch"
             && (disabled.tools.contains("write_file") || disabled.tools.contains("edit_file"))
         {
@@ -1011,6 +1009,11 @@ impl AgentRuntime {
         }
         if !self.tool_within_capability(&inv.call.name, &inv.args) {
             return Err(scoped_tool_denied_result(&inv.call.name));
+        }
+        if self.turn.agent_team.is_some() && inv.call.name == "spawn_agent" {
+            if let PolicyOutcome::Denied(reason) = self.check_tool_policy("agent", "agent", &inv.args, inv.msg).await {
+                return Err(reason);
+            }
         }
         if inv.call.name == "apply_patch" {
             if let Some(tool) = self.tool_registry.get("apply_patch") {

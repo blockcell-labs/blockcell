@@ -910,9 +910,6 @@ async fn run_metered_fork(params: ForkedAgentParams) -> Result<ForkedAgentResult
                     name: Some(tool_name.clone()),
                 };
 
-                if tool_success {
-                    crate::runtime::collapse_read(&mut current_messages, &tool_result_msg);
-                }
                 current_messages.push(tool_result_msg.clone());
                 output_messages.push(tool_result_msg);
             }

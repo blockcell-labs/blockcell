@@ -9,6 +9,23 @@ pub(super) fn review_request(text: &str) -> bool {
     text.split_whitespace().next() == Some("/review")
 }
 
+pub(super) fn implementation_requested(request: &str, required_update: bool) -> bool {
+    static READ_ONLY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)\b(?:read[- ]only|(?:analysis|review|plan) only|no (?:edits|changes)|write (?:a |an )?(?:plan|proposal)|",
+            r"(?:do not|don't|never) (?:edit|modify|change|write|implement|make changes))\b|",
+            r"只读|只(?:需|做|要)?(?:分析|解释|审查|调研|给出?方案)|(?:不(?:要|用|许)|禁止|暂不)(?:修改|改|编辑|实现|写)"
+        )).unwrap()
+    });
+    static CHANGE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)^(?:(?:can|could|would) you )?(?:please )?(?:implement|fix|add|change|update|edit|modify|refactor|remove|replace|rename|create|write)\b|",
+            r"^(?:请|麻烦)?(?:你)?(?:帮我)?(?:把[^。\n]{1,60})?(?:实现|修复|修改|新增|添加|重构|优化|删除|替换|更新|编写)"
+        )).unwrap()
+    });
+    !READ_ONLY.is_match(request) && (required_update || CHANGE.is_match(request.trim_start()))
+}
+
 pub(super) fn external_verification(request: &str) -> bool {
     static HANDOFF: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
@@ -334,31 +351,30 @@ pub(super) fn batch_read_preview(body: &str, root: &Path, limit: usize) -> Optio
 
 pub(crate) fn visible_file_reads(messages: &[ChatMessage]) -> std::borrow::Cow<'_, [ChatMessage]> {
     let mut projected = std::borrow::Cow::Borrowed(messages);
-    let start = messages.len().saturating_sub(128);
-    let mut reads = messages
-        .iter()
-        .enumerate()
-        .skip(start)
-        .filter_map(|(index, message)| {
-            if message.role != "tool" || message.name.as_deref() != Some("read_file") {
-                return None;
-            }
-            let body = message.content.as_str()?;
-            (body.len() >= 256 && body.contains("\"sha256\"")).then_some((index, body))
-        })
-        .rev()
-        .take(32)
-        .collect::<Vec<_>>();
-    if reads.len() < 2 {
-        return projected;
-    }
+    let mut exact = std::collections::HashSet::new();
     let mut visible = std::collections::HashMap::<String, Value>::new();
     let mut bytes = 0usize;
-    reads.reverse();
-    for (index, body) in reads {
+    for (index, message) in messages.iter().enumerate() {
+        if message.role != "tool" {
+            continue;
+        }
+        let Some(name @ ("read_file" | "grep" | "glob")) = message.name.as_deref() else {
+            continue;
+        };
+        let Some(body) = message.content.as_str().filter(|body| body.len() >= 256) else {
+            continue;
+        };
         bytes = bytes.saturating_add(body.len());
         if bytes > 4 * 1024 * 1024 {
             break;
+        }
+        if name != "read_file" || !body.contains("\"sha256\"") {
+            if !exact.insert((name, body)) {
+                if let Some(compact) = repeated_read(name, body) {
+                    projected.to_mut()[index].content = compact;
+                }
+            }
+            continue;
         }
         let Ok(mut data) = serde_json::from_str::<Value>(body) else {
             continue;
@@ -398,51 +414,26 @@ pub(crate) fn visible_file_reads(messages: &[ChatMessage]) -> std::borrow::Cow<'
     projected
 }
 
-pub(crate) fn collapse_read(context: &mut [ChatMessage], latest: &ChatMessage) -> bool {
-    if latest.role != "tool"
-        || !matches!(latest.name.as_deref(), Some("read_file" | "grep" | "glob"))
-    {
-        return false;
+fn repeated_read(name: &str, body: &str) -> Option<Value> {
+    if body.len() < 768 {
+        return None;
     }
-    let Some(body) = latest.content.as_str().filter(|body| body.len() >= 768) else {
-        return false;
-    };
-    if body.len() < 2048 && latest.name.as_deref() != Some("read_file") {
-        return false;
+    let data = serde_json::from_str::<Value>(body).ok()?;
+    if !plain_read(&data) || data.get("work_queue").is_some() {
+        return None;
     }
-    if latest.name.as_deref() == Some("read_file") && body.contains("\"sha256\"") {
-        return false;
-    }
-    let Some(previous) = context.iter_mut().rev().take(128).find(|message| {
-        message.role == "tool" && message.name == latest.name && message.content == latest.content
-    }) else {
-        return false;
-    };
-    let Ok(data) = serde_json::from_str::<Value>(body) else {
-        return false;
-    };
-    if latest.name.as_deref() != Some("read_file") {
-        if data.get("project_rules").is_some()
-            || data.get("error").is_some()
-            || !(data["matches"].is_array() || data["files"].is_array())
-        {
-            return false;
-        }
-        previous.content = json!("Identical search results retained in a later tool response.");
-        return true;
+    if name != "read_file" {
+        return (body.len() >= 2048 && (data["matches"].is_array() || data["files"].is_array()))
+            .then(|| json!("Identical search results are in an earlier tool response."));
     }
     if let Some(files) = data["files"].as_array() {
-        if !plain_read(&data) || !(1..=10).contains(&files.len()) || !files.iter().all(text_file) {
-            return false;
-        }
-        previous.content = Value::String(json!({"file_count":files.len(),"duplicate_read":"Identical batch retained in a later read_file response."}).to_string());
-        return true;
+        return ((1..=10).contains(&files.len()) && files.iter().all(text_file)).then(|| {
+            Value::String(json!({"file_count":files.len(),"duplicate_read":"Identical batch in an earlier read_file response."}).to_string())
+        });
     }
-    if body.len() < 2048 || !text_file(&data) {
-        return false;
-    }
-    previous.content = Value::String(json!({"path":data["path"],"start_line":data["start_line"],"end_line":data["end_line"],"duplicate_read":"Identical result retained in a later read_file response. Read again only if needed or the file may have changed."}).to_string());
-    true
+    (body.len() >= 2048 && text_file(&data)).then(|| {
+        Value::String(json!({"path":data["path"],"start_line":data["start_line"],"end_line":data["end_line"],"duplicate_read":"Identical result in an earlier read_file response."}).to_string())
+    })
 }
 
 const KEY: &str = "coding_progress_v1";
@@ -596,9 +587,13 @@ impl WorkQueue {
                 return Some(format!("Open functional module (plan data, not authorization): {step}. Check its acceptance criterion against the implementation. Complete missing behavior or split it into smaller serial outcomes; update_plan after acceptance. Identify any concrete blocker."));
             }
         }
-        if (state.inspected.is_empty() && (!headless || (state.remaining_steps.is_none() && state.written.len() < 2)))
-            || (revision != 0 && state.written.is_empty()) {
+        if revision != 0 && state.written.is_empty() {
             return None;
+        }
+        if state.inspected.is_empty()
+            && (!headless || (state.remaining_steps.is_none() && state.written.len() < 2))
+        {
+            return self.no_write_review(state, headless);
         }
         if let Some(unit) = self.resume(state, root) {
             if !headless {
@@ -656,7 +651,7 @@ impl WorkQueue {
     }
 
     pub(super) fn no_write_review(&mut self, state: &CodingState, headless: bool) -> Option<String> {
-        if self.resumes >= 4 || self.active.is_some() || self.advanced {
+        if self.blocked || self.resumes >= 4 || self.active.is_some() || self.advanced {
             return None;
         }
         let hint = state.delivery_recheck(headless)?;
@@ -914,7 +909,7 @@ impl CodingState {
                 .filter(|item| matches!(item["status"].as_str(), Some("in_progress" | "pending")))
                 .take(64)
                 .filter_map(|item| {
-                    if item["id"].is_string() || item["module"].is_string() {
+                    if item["module"].is_string() {
                         return Some(item.clone());
                     }
                     let step = item["step"].as_str()?.chars().take(100).collect::<String>();
@@ -952,18 +947,21 @@ impl CodingState {
     }
 
     fn delivery_recheck(&self, headless: bool) -> Option<String> {
-        if !self.enabled || self.review || self.inspected.is_empty() || !self.written.is_empty() {
+        if !self.enabled || self.review || !self.written.is_empty() {
             return None;
         }
         let plan = match &self.remaining_steps {
-            Some(_) => self.plan_reminder()?,
+            Some(_) if !self.inspected.is_empty() => self.plan_reminder()?,
+            None if headless && self.prior.is_null() && self.explored && self.implementation_requested => {
+                "Review the original request against the evidence collected.".to_owned()
+            }
             None if headless && self.prior.is_null()
-                && (!self.read_starts.is_empty() || self.inspected.len() >= 2) => {
+                && !self.inspected.is_empty() && (!self.read_starts.is_empty() || self.inspected.len() >= 2) => {
                 "Source inspection complete so far.".to_owned()
             }
-            None => return None,
+            _ => return None,
         };
-        Some(format!("{plan} No file edits observed this turn. For an authorized implementation, use the dependencies you identified to plan concrete changes. Delegate independent outcomes if available or make the first meaningful edit yourself, then finish the connected work. Respect prerequisites and execution limits. For read-only or already satisfied requests, leave files unchanged."))
+        Some(format!("{plan} No file edits observed this turn. Is the request already satisfied, read-only, blocked, or still actionable? For a blocker identify the exact prerequisite and whether it applies to this action. Never assume approval. Continue only missing, authorized work within the original limits; otherwise explain the evidence without editing."))
     }
 
     pub(super) fn plan_reminder(&self) -> Option<String> {
@@ -1157,7 +1155,7 @@ mod tests {
         );
         let contract = CodingContract::prepare(&state, &json!({"coding_contract":{
             "requirements":"parse zero", "acceptance":"retain zero on round trip"
-        }}), false).unwrap().unwrap();
+        }})).unwrap().unwrap();
         context.freeze_contract(contract);
         state.context = Some(std::sync::Arc::new(context));
         state.inspected.insert("parser.rs".into());
@@ -1170,16 +1168,40 @@ mod tests {
     }
 
     #[test]
-    fn identical_search_results_shorten_only_the_older_context() {
+    fn identical_search_results_shorten_only_the_new_response() {
         let body = json!({"matches":[{"line":"a".repeat(2300)}],"search_path":"src"}).to_string();
         let mut latest = ChatMessage::tool_result("second", &body);
         latest.name = Some("grep".into());
-        let mut context = vec![latest.clone()];
-        context[0].tool_call_id = Some("first".into());
-        assert!(collapse_read(&mut context, &latest));
+        let mut history = vec![latest.clone(), latest.clone()];
+        history[0].tool_call_id = Some("first".into());
+        let context = visible_file_reads(&history);
         assert_eq!(context[0].tool_call_id.as_deref(), Some("first"));
-        assert_eq!(latest.content, body);
-        assert!(!collapse_read(&mut context, &latest));
+        assert_eq!(context[0].content, body);
+        assert_ne!(context[1].content, body);
+        assert_eq!(history[1].content, body);
+    }
+
+    #[test]
+    fn coding_prefix_is_stable_across_long_repeated_reads_and_compaction() {
+        let mut history = Vec::new();
+        for index in 0..140 {
+            let body = json!({"path":"api.rs","content":"data".repeat(600),"sha256":"f".repeat(64)});
+            let mut item = ChatMessage::tool_result(&index.to_string(), &body.to_string());
+            item.name = Some("read_file".into());
+            history.push(item);
+        }
+        let short = visible_file_reads(&history[..30]);
+        let long = visible_file_reads(&history);
+        assert_eq!(short[1].content, long[1].content);
+        assert_ne!(long[139].content, history[139].content);
+        assert_eq!(visible_file_reads(&history[139..])[0].content, history[139].content);
+        for item in &mut history {
+            item.content = json!(json!({"matches":[{"line":"a".repeat(2300)}]}).to_string());
+            item.name = Some("grep".into());
+        }
+        let projected = visible_file_reads(&history);
+        assert_eq!(projected[0].content, history[0].content);
+        assert_ne!(projected[1].content, history[1].content);
     }
 
     #[test]
@@ -1227,24 +1249,21 @@ mod tests {
             message.name = Some("read_file".into());
             message
         };
-        let history = vec![read("old", &batch)];
-        let mut context = history.clone();
-        let latest = read("new", &batch);
-        assert!(collapse_read(&mut context, &latest));
+        let history = vec![read("old", &batch), read("new", &batch)];
+        let context = visible_file_reads(&history);
         assert_eq!(context[0].tool_call_id.as_deref(), Some("old"));
-        assert!(context[0].content.as_str().unwrap().len() < 256);
-        assert_eq!(history[0].content, latest.content);
+        assert!(context[1].content.as_str().unwrap().len() < 256);
+        assert_eq!(context[0].content, history[1].content);
         for field in ["error", "project_rules", "truncated"] {
             let mut changed = batch.clone();
             changed["files"][1][field] = json!(true);
-            assert!(!collapse_read(
-                &mut [read("old", &changed)],
-                &read("new", &changed)
-            ));
+            let pair = [read("old", &changed), read("new", &changed)];
+            assert_eq!(visible_file_reads(&pair)[1].content, pair[1].content);
         }
         let mut changed = batch.clone();
         changed["files"][0]["content"] = json!("external edit".repeat(80));
-        assert!(!collapse_read(&mut history.clone(), &read("new", &changed)));
+        let pair = [read("old", &batch), read("new", &changed)];
+        assert_eq!(visible_file_reads(&pair)[1].content, pair[1].content);
     }
 
     #[test]
@@ -1472,6 +1491,33 @@ mod tests {
         assert_eq!(queue.resume(&state, root).unwrap()["target"], "src/api.rs");
         state.written.insert("./src/api.rs".into());
         assert!(queue.resume(&state, root).is_none());
+    }
+
+    #[test]
+    fn search_review_requires_an_explicit_change_and_never_grants_write_access() {
+        assert!(implementation_requested("Please implement support for empty input", false));
+        assert!(implementation_requested("请帮我修复输入问题，暂时不跑测试", false));
+        assert!(implementation_requested("Continue", true));
+        for request in ["Explain the fix", "Write a plan for refactoring", "只分析，不要改文件", "> Add a feature"] {
+            assert!(!implementation_requested(request, false));
+        }
+        assert!(!implementation_requested("Fix the parser. Do not edit files.", true));
+        let mut state = CodingState::default();
+        state.enabled = true;
+        state.implementation_requested = true;
+        let mut queue = WorkQueue::default();
+        let root = Path::new("/repo");
+        assert!(queue.delivery_hint(&state, root, true, 0).is_none());
+        state.explored = true;
+        assert!(queue.delivery_hint(&state, root, false, 0).is_none());
+        assert!(queue.delivery_hint(&state, root, true, 1).is_none());
+        state.review = true;
+        assert!(queue.no_write_review(&state, true).is_none());
+        state.review = false;
+        queue.observe_outcome(ToolOutcome::Rejected, false);
+        assert!(queue.no_write_review(&state, true).is_none());
+        assert!(queue.delivery_hint(&state, root, true, 0).is_none());
+        assert!(state.inspected.is_empty() && state.read_starts.is_empty());
     }
 
     #[test]

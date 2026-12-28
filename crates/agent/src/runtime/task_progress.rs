@@ -419,6 +419,16 @@ impl TaskProgress {
     }
 
     pub fn observe(&mut self, evidence: &ToolEvidence, succeeded: bool) {
+        self.observe_scoped(evidence, succeeded, true);
+    }
+
+    pub(super) fn observe_member(&mut self, results: Vec<(ToolEvidence, bool)>) {
+        for (evidence, succeeded) in results {
+            self.observe_scoped(&evidence, succeeded, false);
+        }
+    }
+
+    fn observe_scoped(&mut self, evidence: &ToolEvidence, succeeded: bool, integrated: bool) {
         self.repair_candidate = None;
         let check = evidence.command.as_ref().map(|command| CheckIdentity {
             command: command.clone(),
@@ -466,7 +476,7 @@ impl TaskProgress {
             {
                 self.test_required = true;
             }
-            if succeeded && evidence.completed && evidence.check_candidate {
+            if integrated && succeeded && evidence.completed && evidence.check_candidate {
                 if let Some(check) = &check {
                     self.successful_check = Some((check.clone(), self.revision));
                 }
@@ -576,8 +586,10 @@ impl TaskProgress {
                 if self.recheck.as_ref() == Some(&check) {
                     self.recheck = None;
                 }
-                self.verified_revision = Some(revision);
-                self.last_verification = Some((intent, check.command));
+                if integrated {
+                    self.verified_revision = Some(revision);
+                    self.last_verification = Some((intent, check.command));
+                }
             }
         }
     }
@@ -839,6 +851,17 @@ mod tests {
             },
             true,
         );
+    }
+
+    #[test]
+    fn agent_team_local_pass_does_not_verify_the_integrated_workspace() {
+        let mut progress = TaskProgress::default();
+        mark_edit(&mut progress);
+        let passed = check("cargo test", 0);
+        progress.observe_member(vec![(passed.clone(), true)]);
+        assert!(progress.needs_verification());
+        progress.observe(&passed, true);
+        assert!(!progress.needs_verification());
     }
 
     #[test]

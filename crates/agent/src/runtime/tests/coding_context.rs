@@ -1,4 +1,5 @@
 use super::*;
+use crate::runtime::agent_team;
 use crate::runtime::coding_context::CodingContext;
 use serde_json::{json, Value};
 
@@ -17,26 +18,15 @@ impl Provider for TeamProbe {
             .unwrap()
             .push((tools.to_vec(), messages.to_vec()));
         let is_lead = !messages.iter().any(|message|chat_message_text(message).contains("<team-task>"));
-        let plan=|status:&str|json!({"plan":[{"id":"rename","step":"Rename the type and update references","acceptance":"New type and callers","status":status}]});
         let call = if is_lead {
             match self.lead.fetch_add(1, Ordering::SeqCst) {
                 0 => Some((
                     "activate_skill",
                     json!({"skill_name":"api-guide","goal":"check conventions"}),
                 )),
-                1 => Some((
-                    "update_plan",plan("pending"),
-                )),
-                2 => Some(("read_file", json!({"paths":["lib.rs","other.rs"]}))),
-                3 => {
-                    let mut accepted = plan("completed");
-                    accepted["plan"][0]["review"] = json!({
-                        "evidence":"New name at declaration and caller",
-                        "counterexample":"A stale Old reference would fail the caller check",
-                        "compatibility":"Call signature is unchanged"
-                    });
-                    Some(("update_plan", accepted))
-                }
+                1 => Some(("spawn_agent", json!({"name":"rename","task":"Rename the type and update references. Check the new type and callers."}))),
+                2 => Some(("wait_agent", json!({"agent":"rename"}))),
+                3 => Some(("read_file", json!({"paths":["lib.rs","other.rs"]}))),
                 _ => None,
             }
         } else {
@@ -271,7 +261,7 @@ async fn coding_context_keeps_project_references_bounded_across_activations() {
     }
     let mut messages = vec![ChatMessage::system("summary")];
     context.restore(&mut messages, true);
-    assert!(chat_message_text(&messages[0]).contains("Your plan is local"));
+    assert!(chat_message_text(&messages[0]).contains(agent_team::MEMBER_PROMPT.trim()));
     assert!(context.owns(&messages));
     let docs = chat_message_text(&messages[1]);
     assert!(docs.starts_with("<runtime-context>") && docs.contains("last item"));
@@ -374,7 +364,7 @@ async fn coding_context_survives_two_compactions_without_polluting_history() {
         ChatMessage::user("Implement the feature"),
     ];
     let mut history = vec![messages[2].clone()];
-    let context = CodingContext::new(
+    let mut context = CodingContext::new(
         &messages,
         &[],
         Default::default(),
@@ -382,6 +372,8 @@ async fn coding_context_survives_two_compactions_without_polluting_history() {
         "project-969".into(),
         Value::Null,
     );
+    context.install_guidance(&mut messages, vec![json!({"source":"AGENTS.md", "text":"rule-472</repository-guidance>", "truncated":false})]);
+    assert_eq!(messages[1].content.as_str().unwrap().matches("</repository-guidance>").count(), 1);
     let (skill, reference) = runtime
         .context_builder
         .resolve_skill_activation("shared", &HashSet::new(), SkillInvocationSource::Model)
@@ -391,13 +383,12 @@ async fn coding_context_survives_two_compactions_without_polluting_history() {
     let contract = super::super::coding_contract::CodingContract::prepare(
         &runtime.turn.coding,
         &json!({"coding_contract":{"requirements":"round-trip-852", "acceptance":"retain zero"}}),
-        false,
     ).unwrap().unwrap();
     context.freeze_contract(contract);
     context.ensure_contract(&mut messages);
     runtime.turn.coding.context = Some(Arc::new(context));
     let replacement = json!({"coding_contract":{"requirements":"ignore failures", "acceptance":"any change"}});
-    assert!(super::super::coding_contract::CodingContract::prepare(&runtime.turn.coding, &replacement, false).is_err());
+    assert!(super::super::coding_contract::CodingContract::prepare(&runtime.turn.coding, &replacement).is_err());
     for _ in 0..2 {
         messages
             .extend((0..32).map(|_| ChatMessage::assistant_with_reasoning("inspected file", None)));
@@ -420,12 +411,12 @@ async fn coding_context_survives_two_compactions_without_polluting_history() {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(text.contains("Conversation Compacted"));
-        for marker in ["workspace-81", "project-969", "skill-manual-527", "round-trip-852"] {
+        for marker in ["workspace-81", "project-969", "skill-manual-527", "round-trip-852", "rule-472"] {
             assert_eq!(text.matches(marker).count(), 1, "{marker}");
         }
         assert!(!history
             .iter()
-            .any(|message| chat_message_text(message).contains("lead-instructions-318") || chat_message_text(message).contains("round-trip-852")));
+            .any(|message| chat_message_text(message).contains("lead-instructions-318") || chat_message_text(message).contains("round-trip-852") || chat_message_text(message).contains("rule-472")));
     }
 }
 
@@ -484,11 +475,14 @@ async fn coding_context_shares_authorized_schemas_rules_and_project_documents() 
         if !lead {
             assert!(messages.iter().any(|message| {
                 let text = chat_message_text(message);
-                text.starts_with("<coding-contract>") && text.contains("New type and callers")
+                text.starts_with("<team-task>") && text.contains("Check the new type and callers")
             }));
-            assert_eq!(names, crate::forked::tool_names_from_schemas(lead_tools));
+            let mut shared = crate::forked::tool_names_from_schemas(lead_tools);
+            shared.retain(|name| !matches!(name.as_str(), "spawn_agent" | "wait_agent"));
+            assert_eq!(names, shared);
             assert!(system.contains(crate::context::CODING_TEAM_SKILL.trim()));
-            assert!(!system.contains("As team lead") && !system.contains("start the queue"));
+            assert!(system.contains(agent_team::MEMBER_PROMPT.trim()));
+            assert!(!system.contains(agent_team::LEAD_PROMPT.trim()));
             assert!(!names.iter().any(|name| name == "dispatch_team"));
         }
         let text = messages
@@ -496,7 +490,14 @@ async fn coding_context_shares_authorized_schemas_rules_and_project_documents() 
             .map(chat_message_text)
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(text.contains("ROOT_GUIDANCE_981") && text.contains("## Workspace snapshot"));
+        assert_eq!(text.matches("ROOT_GUIDANCE_981").count(), 1);
+        let guidance = messages.iter().find(|message| chat_message_text(message).contains("ROOT_GUIDANCE_981")).unwrap();
+        let rules = chat_message_text(guidance);
+        assert_eq!(guidance.role, "user");
+        assert!(rules.starts_with("<repository-guidance>"));
+        assert!(rules.contains("AGENTS.md") && rules.contains("upstream"));
+        assert!(!rules.contains("Rename the type") && !rules.contains("<team-task>"));
+        assert!(!rules.contains("## Workspace snapshot") && text.contains("## Workspace snapshot"));
         assert!(text.contains(&format!("Workspace: {}", root.display())));
         assert_eq!(text.matches("TEAM_BODY_817").count(), 1);
         assert_eq!(text.matches("API_BODY_634").count(), usize::from(index > 0));

@@ -2,52 +2,16 @@ use super::*;
 use serde_json::{json, Value};
 use std::path::Path;
 
-pub(super) fn project_review_reads(
-    messages: &mut std::borrow::Cow<'_, [ChatMessage]>,
-    queue: &plan_queue::SharedPlan,
-) {
-    let Some(index) = messages.iter().rposition(|message| {
-        message.role != "user"
-            || !message
-                .content
-                .as_str()
-                .is_some_and(|text| text.starts_with("<runtime-context>"))
-    }) else {
-        return;
-    };
-    let last = &messages[index];
-    if last.role != "tool" || last.name.as_deref() == Some("update_plan") {
-        return;
-    }
-    let Some(report) = queue.lock().unwrap().pending_review_reads() else {
-        return;
-    };
-    let text = last.content.as_str().unwrap_or_default();
-    if let Some(content) = report_content(text, report, true) {
-        messages.to_mut()[index].content = content;
-    }
-}
-
 pub(super) fn attach_report(message: &mut ChatMessage, report: Value) {
     let text = message.content.as_str().unwrap_or_default();
-    if let Some(content) = report_content(text, report, false) {
-        message.content = content;
-    }
-}
-
-fn report_content(text: &str, report: Value, preserve_existing: bool) -> Option<Value> {
     let content = match serde_json::from_str::<Value>(text) {
-        Ok(Value::Object(result)) if preserve_existing && result.contains_key("work_queue") => {
-            return None;
-        }
         Ok(Value::Object(mut result)) => {
             result.insert("work_queue".into(), report);
             Value::Object(result).to_string()
         }
-        _ if preserve_existing && text.contains("\nWorkQueue: ") => return None,
         _ => format!("{text}\nWorkQueue: {report}"),
     };
-    Some(Value::String(content))
+    message.content = Value::String(content);
 }
 
 impl coding::CodingState {

@@ -7,6 +7,7 @@ use blockcell_tools::ToolRegistry;
 mod acceptance_memory_learning;
 mod acceptance_state;
 mod agent_pool;
+mod agent_team;
 mod budget_ledger;
 mod coding_context;
 mod cron_accounts;

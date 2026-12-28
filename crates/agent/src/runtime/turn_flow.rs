@@ -259,7 +259,7 @@ impl AgentRuntime {
     }
 
     /// 带 agent/request、agent/request-error、model/response 事件的模型调用。
-    async fn chat_with_provider_observed(
+    pub(super) async fn chat_with_provider_observed(
         &self,
         msg: &InboundMessage,
         session_id: &str,

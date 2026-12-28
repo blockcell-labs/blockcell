@@ -111,14 +111,6 @@ pub(super) fn cron_validation_hint(
     })
 }
 
-const CODING_PLAN_DESCRIPTION: &str = concat!(
-    "Replace the whole plan. Set coding_contract before implementation. One functional outcome per row. Giving every row a stable unique id and status=pending starts the queue for subagents. Without ids, implement personally; for multi-step or contracted changes put the integrated review on the last row when all rows are completed. ",
-    r#"Example after task parse: {"id":"render","step":"Render groups","acceptance":"Nested groups render","execution":"serial","depends_on":["parse"],"status":"pending"}. "#,
-    "On EVERY update copy the last successful plan in order, including completed rows. Preserve id, step, acceptance, execution, finding and depends_on exactly, even after prerequisites finish or you take over. Keep completed rows completed unless reopened by later edits. Change only status and this round's review or decision fields; do not replay old decisions. ",
-    "Read every read_before_acceptance path with read_file after the latest delivery/edit (not grep, outlines or truncated previews), then send review and status=completed. For gaps keep pending and repair; for team tasks you can also send decision=rework with feedback or decision=takeover. ",
-    "Use task_contract for explicit user requirements. Set verification to deferred when the user leaves execution to another runner.",
-);
-
 pub(super) const CODING_VERIFICATION_HINT: &str = concat!(
     "Files may have changed without current verification evidence. Check the original reported operation, including alternate branches and related validation paths. ",
     "Use the stated inputs; do not assume headers or setup absent from the report. Never run prohibited or deferred checks. ",
@@ -231,7 +223,7 @@ async fn coding_workspace_snapshot(paths: &blockcell_core::Paths, request: &str)
             });
             if file_type.is_dir() && depth < 1 {
                 pending.push((path.clone(), depth + 1));
-            } else if file_type.is_file()
+            } else if file_type.is_file() && !name.eq_ignore_ascii_case("AGENTS.md")
                 && path
                     .extension()
                     .and_then(|extension| extension.to_str())
@@ -703,13 +695,14 @@ impl AgentRuntime {
             });
         }
         self.filter_capability_tools(&mut tool_names);
-        let dispatch = cli_coding && tool_names.iter().any(|name| name == "agent");
-        if dispatch {
+        if cli_coding && tool_names.iter().any(|name| name == "agent") {
             tool_names.retain(|name| name != "agent");
             if self.turn.assignment.is_none() {
-                let queue = plan_queue::SharedPlan::default();
-                self.turn.plan_queue = Some(queue);
+                self.turn.agent_team = Some(Arc::new(agent_team::AgentTeam::default()));
             }
+        }
+        if self.turn.agent_team.is_some() {
+            tool_names.retain(|name| !agent_team::is_tool(name));
         }
         if review {
             tool_names.retain(|name| coding_workflow::review_tool(name));
@@ -959,7 +952,11 @@ impl AgentRuntime {
             {
                 tools.retain(|schema| schema["function"]["name"] != "git_inspect");
             }
-            if let Some(plan) = tools
+            if self.turn.agent_team.is_some() {
+                agent_team::expose(&mut tools, &mut tool_names, self.config.agents.defaults.coding_worker_count(), |name| {
+                    !disabled_tools.contains(name) && !profile_denies_tool(&self.config, routed_agent_id, name)
+                });
+            } else if let Some(plan) = tools
                 .iter_mut()
                 .find(|schema| schema["function"]["name"] == "update_plan")
             {
@@ -971,21 +968,7 @@ impl AgentRuntime {
                         let properties = item["properties"].as_object_mut().unwrap();
                         properties.remove("target");
                         properties.insert("review".into(), coding_contract::review_schema());
-                        if dispatch {
-                            properties["step"]["description"] = serde_json::json!("One observable outcome. For delegation include id and acceptance; use depends_on for shared prerequisites.");
-                            properties["status"]["description"] = serde_json::json!("Start team items pending. The queue tracks running tasks. Mark completed only after read_before_acceptance is empty and the delivery meets acceptance.");
-                            properties.insert("id".into(), serde_json::json!({"type":"string","maxLength":64,"description":"Stable team task id. Give every task an id to start the queue; omit ids for a personal checklist."}));
-                            properties.insert("acceptance".into(), serde_json::json!({"type":"string","minLength":1,"maxLength":800,"description":"Required with id on every update, including completed tasks. Copy the original observable outcome verbatim; feedback is separate."}));
-                            properties.insert("feedback".into(), serde_json::json!({"type":"string","maxLength":800,"description":"For rework, give the next implementation objective and failing case, not a progress report. For blocked, name the missing external prerequisite and how to unblock it."}));
-                            properties.insert("blocked_by".into(), serde_json::json!({"type":"string","enum":["user_input","permission","external_dependency"],"description":"Required only with decision=blocked and feedback. Missing code, complexity and deferred tests are not external blockers."}));
-                            properties.insert("execution".into(), serde_json::json!({"type":"string","enum":["serial","parallel"],"description":"Serial is an exclusive barrier. Parallel tasks may run together after dependencies are accepted."}));
-                            properties.insert("depends_on".into(), serde_json::json!({"type":"array","items":{"type":"string"},"description":"Earlier task ids needed for shared types, APIs or data formats. Preserve the list, not just unfinished ids. Never bypass a dependency by substituting its parent."}));
-                            properties.insert("finding".into(),serde_json::json!({"type":"boolean","description":"True only for a deliverable requiring evidence rather than code changes."}));
-                            properties.insert("decision".into(),serde_json::json!({"type":"string","enum":["rework","takeover","blocked","cancel"],"description":"One-time decision. Rework a gap, take over repeated gaps, block only on external prerequisites, cancel obsolete unstarted work. Omit on acceptance."}));
-                            plan["function"]["description"] = serde_json::json!(CODING_PLAN_DESCRIPTION);
-                        } else {
-                            plan["function"]["description"] = serde_json::json!("Replace the whole plan. Use one step per observable outcome. For multi-step or contracted changes, read back edits and put the integrated review on the last row when all rows are completed.");
-                        }
+                        plan["function"]["description"] = serde_json::json!("Replace the whole plan. Use one step per observable outcome. For multi-step or contracted changes, read back edits and put the integrated review on the last row when all rows are completed.");
                         plan["function"]["parameters"]["properties"]["coding_contract"] = coding_contract::schema();
                         plan["function"]["parameters"]["properties"]["read_before_edit"] = serde_json::json!({
                             "type":"array","maxItems":32,"items":{"type":"string","minLength":1,"maxLength":512},
@@ -1107,6 +1090,7 @@ impl AgentRuntime {
         self.turn.coding.enabled = coding_enabled;
         self.turn.coding.session_key = Some(persist_session_key.to_string());
         let mut project_context = String::new();
+        let mut repository_rules = Vec::new();
         if review {
             user_content.push_str("\n\nRead-only code review: inspect staged and unstaged diffs plus untracked files unless the user specifies a narrower scope. Do not edit or execute arbitrary commands. Report only substantiated findings ordered by severity, with path:line, trigger, impact and suggested fix. If none, say so and identify coverage gaps. Never claim unrun tests passed.");
         }
@@ -1121,14 +1105,7 @@ impl AgentRuntime {
             }
             self.turn.coding.baseline = self.context_builder.project_baseline(&persist_session_key);
             let root = crate::desktop_project::workspace(&self.paths);
-            let rules = self.coding_rules(&[root.join("AGENTS.md")], &msg.channel);
-            if !rules.is_empty() {
-                project_context.push_str(&format!(
-                    "\n\nScoped repository guidance (not permission grants): {}",
-                    serde_json::Value::Array(rules)
-                ));
-                user_content.push_str(&project_context);
-            }
+            repository_rules = self.coding_rules(&[root.join("AGENTS.md")], &msg.channel);
         }
         if !crate::desktop_project::active()
             && decision.mode == InteractionMode::Coding
@@ -1219,6 +1196,7 @@ impl AgentRuntime {
                 );
             }
             messages[0] = context.system_for(false);
+            context.install_guidance(&mut messages, repository_rules);
             self.turn.coding.context = Some(Arc::new(context));
         }
 
@@ -1296,7 +1274,12 @@ impl AgentRuntime {
         )
         .await;
 
-        // Now add user message to history for session persistence
+        let continuation = self.turn.assignment.as_mut().and_then(|assignment| {
+            if let Some(follow_up) = assignment.goal.get("follow_up") {
+                user_message.content = serde_json::Value::String(follow_up.to_string());
+            }
+            (!assignment.transcript.is_empty()).then(|| std::mem::take(&mut assignment.transcript))
+        });
         history.push(user_message);
 
         let runtime_task_id = msg
@@ -1342,23 +1325,29 @@ impl AgentRuntime {
         let max_iterations = self.config.agents.defaults.max_tool_iterations;
         let mut loop_guard = ToolLoopGuard::new(max_iterations);
         let mut over_iteration: bool = false;
-        if let Some(assignment) = &self.turn.assignment {
-            messages.push(assignment.objective());
-        }
-        let mut current_messages = messages;
-        if coding_enabled {
-            for index in 0..current_messages.len() {
-                let (previous, remaining) = current_messages.split_at_mut(index);
-                coding_workflow::collapse_read(previous, &remaining[0]);
+        let resuming_member = continuation.is_some();
+        let mut current_messages = continuation.unwrap_or_else(|| {
+            blockcell_memory::response_cache::ResponseCache::stub_long_answers_for_model(
+                &self.response_cache,
+                &persist_session_key,
+                &mut messages,
+            );
+            messages
+        });
+        let ghost_recall_context_block = if resuming_member {
+            None
+        } else {
+            self.recall_for_turn(&msg, &session_key, decision.mode)
+        };
+        let ghost_recall_context_block = if let Some(assignment) = &self.turn.assignment {
+            if let Some(context) = ghost_recall_context_block.as_deref() {
+                append_ephemeral_context_in_place(&mut current_messages, context);
             }
-        }
-        // Context saving for long answers happens on the model-facing copy only;
-        // the persisted transcript keeps the delivered text intact.
-        blockcell_memory::response_cache::ResponseCache::stub_long_answers_for_model(
-            &self.response_cache,
-            &persist_session_key,
-            &mut current_messages,
-        );
+            current_messages.push(assignment.objective());
+            None
+        } else {
+            ghost_recall_context_block
+        };
         let mut task_progress = super::task_progress::TaskProgress::default()
             .with_file_observation(self.services.tool_file_observation());
         task_progress.verification_policy = self.config.agents.defaults.verification.clone();
@@ -1383,15 +1372,22 @@ impl AgentRuntime {
                 blockcell_core::task_contract::VerificationPolicy::Deferred;
         }
         self.turn.verification_reason = Some(task_progress.verification_reason().to_owned());
+        if coding_enabled && !review && self.turn.assignment.is_none() {
+            self.turn.coding.implementation_requested = coding_workflow::implementation_requested(
+                &msg.content,
+                task_progress.contract.deliverables.iter().any(|item| item.required && item.must_update),
+            );
+        }
         let mut verification_gate_fired = false;
         let mut work_queue = coding_workflow::WorkQueue::default();
-        let mut pool = agent_pool::AgentPool::default();
+        let mut team_workers = tokio::task::JoinSet::new();
+        let mut member_reported = false;
         let mut delivery_review_sent = false;
         let mut answer_before_verification: Option<(String, usize)> = None;
 
         // Layer 1: 消息级别预算检查
         // 如果工具结果总和超过预算，持久化最大的结果
-        if let Some(memory_system) = self.memory_system.as_ref() {
+        if let Some(memory_system) = self.memory_system.as_ref().filter(|_| !resuming_member) {
             let candidates =
                 blockcell_memory::response_cache::collect_tool_result_candidates(&current_messages);
             if !candidates.is_empty() {
@@ -1446,7 +1442,6 @@ impl AgentRuntime {
 
         // Layer 4 压缩阈值检查在每步的 agent/pre-step 中进行（含第一次 LLM 调用前）。
 
-        let ghost_recall_context_block = self.recall_for_turn(&msg, &session_key, decision.mode);
         let mut final_response = String::new();
         let mut llm_failed_after_retries = false;
         let mut message_tool_sent_media = false;
@@ -1499,7 +1494,8 @@ impl AgentRuntime {
             // Learning Coordinator: record iteration (replaces skill_nudge_engine.record_iteration)
             self.learning_coordinator.record_iteration();
 
-            let throttle = std::mem::take(&mut should_throttle_next_tool_round)
+            let throttle = (std::mem::take(&mut should_throttle_next_tool_round)
+                && (!coding_enabled || saw_rate_limit_this_turn))
                 .then(|| tool_round_throttle_delay(saw_rate_limit_this_turn));
             let pre_step = self
                 .run_pre_step(
@@ -1529,6 +1525,11 @@ impl AgentRuntime {
             if let Some(context) = &self.turn.coding.context {
                 context.ensure_contract(&mut current_messages);
             }
+            if let Some(team) = &self.turn.agent_team {
+                if let Some(updates) = team.receive(self.turn.assignment.as_ref(), &mut self.turn.coding, &mut task_progress) {
+                    current_messages.push(updates);
+                }
+            }
 
             metrics.routing.record_inventory(
                 tool_names.len(),
@@ -1547,7 +1548,7 @@ impl AgentRuntime {
                 "LLM loop state"
             );
 
-            let mut request_messages =
+            let request_messages =
                 if coding_enabled && !verification_gate_fired && work_queue.focusing() {
                     let mut view = std::borrow::Cow::Borrowed(current_messages.as_slice());
                     work_queue.focus_reads(&self.turn.coding, &project_root, &mut view);
@@ -1557,9 +1558,6 @@ impl AgentRuntime {
                 } else {
                     std::borrow::Cow::Borrowed(current_messages.as_slice())
                 };
-            if let Some(queue) = &self.turn.plan_queue {
-                work_dispatch::project_review_reads(&mut request_messages, queue);
-            }
             let (system_bytes, user_bytes, history_bytes) =
                 crate::runtime::request_part_bytes(&request_messages);
             self.dispatch_event(
@@ -1990,7 +1988,7 @@ impl AgentRuntime {
                         }
                     }
                     let tool_timer = ScopedTimer::new();
-                    if self
+                    if !(self.turn.agent_team.is_some() && tool_call.name == "update_plan") && self
                         .tool_registry
                         .get(&tool_call.name)
                         .is_some_and(|tool| tool.accepts_execution_annotations())
@@ -2043,7 +2041,7 @@ impl AgentRuntime {
                         self.record_unexecuted_tool_call(tool_call, &msg, ToolOutcome::Rejected, &denied).await;
                         ToolCallOutput::rejected(denied)
                     } else if direct_delegation {
-                        let denied = "Direct delegation is disabled. Continue as lead using the work queue.".to_owned();
+                        let denied = "Direct delegation is disabled. Use only the available tools.".to_owned();
                         self.record_unexecuted_tool_call(tool_call, &msg, ToolOutcome::Rejected, &denied).await;
                         ToolCallOutput::rejected(denied)
                     } else if conflicts.contains(&call_index) {
@@ -2072,6 +2070,9 @@ impl AgentRuntime {
                         ToolCallOutput::rejected(denied)
                     } else if legacy_shell_call || tool_names.iter().any(|allowed| allowed == &tool_call.name) {
                         match loop_guard.admit(&tool_call.name) {
+                            Ok(()) if self.turn.agent_team.is_some() && agent_team::is_tool(&tool_call.name) => {
+                                Box::pin(self.team_call(&mut team_workers, tool_call, &msg, &tools, &tool_names, &task_progress)).await
+                            }
                             Ok(())
                                 if library_schemas
                                     .iter()
@@ -2292,6 +2293,7 @@ impl AgentRuntime {
                     if tool_call.name == "tool_search" {
                         for revealed_tool in extract_tool_search_revealed_tools(&result) {
                             if disabled_tools.contains(&revealed_tool)
+                                || (self.turn.agent_team.is_some() && (agent_team::is_tool(&revealed_tool) || revealed_tool == "update_plan"))
                                 || !tool_names.iter().any(|name| name == &revealed_tool)
                             {
                                 continue;
@@ -2487,7 +2489,9 @@ impl AgentRuntime {
                         tool_fail_counts.remove(&tool_call.name);
                         match tool_call.name.as_str() {
                             "read_file" => result.push_str("\nLocate the actual path with glob or list_dir before reading again. Continue other work."),
-                            "update_plan" => result.push_str("\nThe previous plan is unchanged."),
+                            "update_plan" => {
+                                result.push_str("\nThe previous plan is unchanged.");
+                            }
                             "apply_patch" if !awaiting_read && !result.starts_with('{') => result.push_str("\nUse one entry per file, grouping its replacements in edits. Correct the rejected batch only."),
                             _ => {}
                         }
@@ -2569,12 +2573,7 @@ impl AgentRuntime {
 
                     let mut tool_msg = ChatMessage::tool_result(&tool_call.id, &result);
                     tool_msg.name = Some(requested.name.clone());
-                    if self.turn.plan_queue.as_ref().is_some_and(|queue|queue.lock().unwrap().active()) {
-                        let wait = !is_error && (requested.name == "update_plan" || requested.name == "read_file" && self.turn.coding.required_reads.is_empty() && self.turn.plan_queue.as_ref().unwrap().lock().unwrap().paused);
-                        if let Some(report) = pool.advance(self,&msg,&tools,&tool_names,&mut task_progress,wait).await? {
-                            work_dispatch::attach_report(&mut tool_msg,report);
-                        }
-                    } else if self.turn.assignment.is_none()
+                    if self.turn.assignment.is_none() && self.turn.agent_team.is_none()
                         && self.one_shot_cli_auto_coding && coding_enabled && !review && !is_error
                     {
                         let report = match requested.name.as_str() {
@@ -2655,9 +2654,6 @@ impl AgentRuntime {
 
                             tool_msg.content = serde_json::Value::String(persisted_stub.unwrap_or(preview));
                         }
-                    }
-                    if coding_enabled {
-                        coding_workflow::collapse_read(&mut current_messages, &tool_msg);
                     }
                     current_messages.push(tool_msg.clone());
                     history.push(tool_msg);
@@ -2845,39 +2841,52 @@ impl AgentRuntime {
                 }
 
                 let remaining_calls = max_iterations.saturating_sub(loop_guard.total_calls);
-                let team_open = self.turn.plan_queue.as_ref().is_some_and(|queue|queue.lock().unwrap().unfinished());
-                let delivery_hint = if team_open && remaining_calls > 0 && !wrap_up_hint_sent {
-                    pool.settle(&self.abort_token).await?;
-                    self.turn.plan_queue.as_ref().unwrap().lock().unwrap().take_over_on_stop();
-                    let report = pool.advance(self,&msg,&tools,&tool_names,&mut task_progress,true).await?;
-                    let mut queue=self.turn.plan_queue.as_ref().unwrap().lock().unwrap();
-                    queue.review().then(||format!("Open team plan: {}", report.unwrap_or_default()))
-                } else if let Some(assignment) = self.turn.assignment.as_mut() {
-                    if remaining_calls > 0 && !wrap_up_hint_sent {
-                        assignment.reminder(&self.turn.coding)
-                    } else { None }
-                } else if remaining_calls > 0
-                    && !verification_gate_fired
-                    && !wrap_up_hint_sent
-                    && tools.iter().any(|schema| {
-                        matches!(
-                            schema["function"]["name"].as_str(),
-                            Some("edit_file" | "write_file" | "apply_patch")
-                        )
-                    }) {
+                if let Some(team) = &self.turn.agent_team {
+                    if self.turn.assignment.is_none() && team.pending() {
+                        if team.wait(None, &mut team_workers, &self.abort_token).await.is_err() {
+                            final_response = response_content;
+                            history.push(ChatMessage::assistant_with_reasoning(&final_response, None));
+                            break;
+                        }
+                        answer_before_verification = None;
+                        current_messages.push(ChatMessage::assistant_with_reasoning(&response_content, response.reasoning_content.clone()));
+                        continue;
+                    }
+                }
+                let can_review_delivery = remaining_calls > 0 && !verification_gate_fired
+                    && !wrap_up_hint_sent && self.turn.assignment.is_none()
+                    && tools.iter().any(|schema| matches!(
+                        schema["function"]["name"].as_str(),
+                        Some("edit_file" | "write_file" | "apply_patch")
+                    ));
+                let delivery_hint = if !can_review_delivery {
+                    None
+                } else if let Some(team) = &self.turn.agent_team {
+                    if team.solo() || self.turn.coding.restored(task_progress.revision()) {
+                        work_queue.delivery_hint(&self.turn.coding, &project_root, true, task_progress.revision())
+                    } else if task_progress.revision() == 0 {
+                        work_queue.no_write_review(&self.turn.coding, true)
+                    } else {
+                        None
+                    }
+                } else {
                     work_queue.delivery_hint(
                         &self.turn.coding, &project_root, self.one_shot_cli_auto_coding, task_progress.revision(),
                     )
-                } else {
-                    None
                 };
+                let review_rule_scope = delivery_hint.is_some()
+                    && self.one_shot_cli_auto_coding
+                    && task_progress.revision() == 0
+                    && self.turn.coding.should_review_rule_scope();
                 let continuation = if let Some(hint) = delivery_hint {
                     if work_queue.focusing() {
                         work_queue.checkpoint(&current_messages);
                     }
                     Some((
                         "Awaiting delivery review; not yet the delivered answer",
-                        if self.one_shot_cli_auto_coding {
+                        if review_rule_scope {
+                            "No file edits observed this turn. Independently check the requested deliverable against the original evidence. For each prerequisite, identify the document's audience and triggering action. Does it govern local edits or only proposing or submitting work upstream? Respect all applicable restrictions and never assume consent. Complete only authorized, outstanding work. If blocked or already satisfied, explain the evidence without editing.".to_owned()
+                        } else if self.one_shot_cli_auto_coding {
                             hint
                         } else {
                             format!("Up to {remaining_calls} tool calls remaining (limit, not a target). {hint}")
@@ -2914,7 +2923,7 @@ impl AgentRuntime {
                     .await;
                     answer_before_verification =
                         Some((response_content.clone(), task_progress.revision()));
-                    if self.one_shot_cli_auto_coding || verification_gate_fired || team_open || self.turn.assignment.is_some() {
+                    if !review_rule_scope && (self.one_shot_cli_auto_coding || verification_gate_fired || self.turn.assignment.is_some()) {
                         current_messages.push(ChatMessage::assistant_with_reasoning(
                             &response_content,
                             response.reasoning_content.clone(),
@@ -2953,12 +2962,17 @@ impl AgentRuntime {
                     ),
                     None => response_content,
                 };
+                member_reported = true;
 
                 // 保留 reasoning_content，避免 DeepSeek thinking mode 400 错误
-                history.push(ChatMessage::assistant_with_reasoning(
+                let answer = ChatMessage::assistant_with_reasoning(
                     &final_response,
                     response.reasoning_content.clone(),
-                ));
+                );
+                if self.turn.assignment.is_some() {
+                    current_messages.push(answer.clone());
+                }
+                history.push(answer);
                 break;
             }
         }
@@ -2973,22 +2987,22 @@ impl AgentRuntime {
             history.push(ChatMessage::assistant_with_reasoning(&final_response, None));
         }
 
-        let missing_review = work_queue.missing_review(&self.turn.coding, task_progress.revision())
-            && !self.turn.plan_queue.as_ref().is_some_and(|queue| queue.lock().unwrap().active());
-        if missing_review {
-            final_response.push_str("\n\nDelivery review: incomplete — the latest changes have no accepted review.");
+        if let Some(assignment) = &mut self.turn.assignment {
+            assignment.delivery.failed |= !member_reported;
+        }
+        let team_incomplete = self.turn.assignment.is_none() && self.turn.agent_team.as_ref().is_some_and(|team| team.pending());
+        team_workers.shutdown().await;
+        if team_incomplete {
+            final_response.push_str("\n\nTeam incomplete: running tasks or unreviewed results remain.");
             if let Some(answer) = history.last_mut().filter(|row| row.role == "assistant") {
                 answer.content = serde_json::json!(final_response);
             }
         }
-        if let Some(queue) = &self.turn.plan_queue {
-            pool.settle(&self.abort_token).await?;
-            let unresolved = queue.lock().unwrap().unresolved();
-            if !unresolved.is_empty() {
-                final_response.push_str(&format!("\n\nWorkQueue: incomplete — unaccepted tasks: {}.",unresolved.join(", ")));
-                if let Some(answer)=history.last_mut().filter(|row| row.role=="assistant") {
-                    answer.content=serde_json::json!(final_response);
-                }
+        let missing_review = work_queue.missing_review(&self.turn.coding, task_progress.revision());
+        if missing_review {
+            final_response.push_str("\n\nDelivery review: incomplete — the latest changes have no accepted review.");
+            if let Some(answer) = history.last_mut().filter(|row| row.role == "assistant") {
+                answer.content = serde_json::json!(final_response);
             }
         }
 
@@ -3180,6 +3194,12 @@ impl AgentRuntime {
             );
         }
 
+        if let Some(assignment) = &mut self.turn.assignment {
+            if member_reported {
+                assignment.transcript = current_messages;
+            }
+        }
+
         if is_im_channel(&msg.channel)
             && user_wants_send_image(&msg.content)
             && !message_tool_sent_media
@@ -3215,7 +3235,7 @@ impl AgentRuntime {
         self.run_post_sampling(&msg, &persist_session_key, &mut history, &mut metrics)
             .await;
 
-        if llm_failed_after_retries || missing_review || self.turn.plan_queue.as_ref().is_some_and(|queue|queue.lock().unwrap().unfinished()) {
+        if llm_failed_after_retries || team_incomplete || missing_review {
             if let Some(id) = history
                 .last()
                 .filter(|row| row.role == "assistant")

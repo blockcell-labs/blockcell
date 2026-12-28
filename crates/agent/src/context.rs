@@ -62,18 +62,6 @@ For analysis or review only, leave files unchanged. For changes, deliver the req
 - Compare the result against the request one behavior at a time; repair gaps and check unaffected cases before stopping. Distinguish unfinished work from checks that cannot run. A passing subset cannot clear an unresolved failed check. Report changes, evidence and unverified checks separately.
 "#;
 
-pub(crate) const CODING_LEAD_PROMPT: &str = r#"
-## Implementation pipeline
-As team lead, deliver the working change. For multi-part work, map each requested behavior to a functional outcome before editing, not phases like inspect/implement/review. Keep distinct rules and exceptions explicit in `coding_contract` and record required audits.
-- For separable outcomes prefer delegating via `update_plan`: pending tasks with `id` and `acceptance` start the queue. Establish shared interfaces first; use `depends_on` for consumers. Parallelize only independent work. Handle small or tightly coupled changes directly.
-- Own final acceptance either way. Read the integrated changes, check each outcome against the original request and changed tests against the project's harness. Repair gaps or request rework; submit `review` only for satisfied outcomes. Report external checks as unverified.
-"#;
-
-pub(crate) const CODING_MEMBER_PROMPT: &str = r#"
-## Assigned task
-Your plan is local. Deliver your objective, not the whole team's work. Use the original request to resolve ambiguity. Coordinate through shared interfaces without duplicating teammates' changes. Check each assigned behavior against the resulting code, repair gaps and hand off evidence and any unresolved cases to the lead.
-"#;
-
 #[derive(Debug, Clone)]
 pub struct ActiveSkillContext {
     pub name: String,

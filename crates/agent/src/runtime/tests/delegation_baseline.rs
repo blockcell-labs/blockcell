@@ -1,4 +1,5 @@
 use super::*;
+use crate::runtime::agent_team;
 use blockcell_runtime_api::subagent::{
     SubagentKind, SubagentPermissions, SubagentProvider, SubagentRequest,
 };
@@ -278,14 +279,13 @@ async fn oversized_coding_batch_exposes_each_file_and_followup_offsets() {
 }
 
 #[tokio::test]
-async fn coding_prompt_matches_exposed_tools_and_deferred_queue() {
+async fn coding_prompt_matches_exposed_tools_and_deferred_checks() {
     let paths = test_runtime_paths("coding-prompt");
     std::fs::create_dir_all(paths.workspace()).unwrap();
     std::fs::write(paths.workspace().join("go.mod"), "module demo\n").unwrap();
     let provider = Arc::new(DelegationDataProvider {
         calls: vec![tool_call_with_id("plan", "update_plan", serde_json::json!({
-            "plan":[{"step":"inspect","target":""}],
-            "task_contract":{"verification":"deferred"}
+            "plan":[{"step":"inspect","status":"in_progress"}]
         }))],
         observations: Mutex::new(Vec::new()),
     });
@@ -295,6 +295,7 @@ async fn coding_prompt_matches_exposed_tools_and_deferred_queue() {
     parent.set_one_shot_cli_auto_coding(true);
     parent.init_runtime_handle();
     let mut msg = test_main_session_inbound("cli", "coding-prompt");
+    msg.metadata = serde_json::json!({"task_contract":{"verification":"deferred"}});
     msg.content = "Inspect the module. Tests run separately.".into();
     parent.process_message(msg.clone()).await.unwrap();
     let first_turn = provider.observations.lock().unwrap().len();
@@ -304,10 +305,7 @@ async fn coding_prompt_matches_exposed_tools_and_deferred_queue() {
     assert!(first_turn >= 2);
     let shell = observations[0].0.iter().find(|tool| tool["function"]["name"] == "exec_command").unwrap();
     let guidance = shell["function"]["description"].as_str().unwrap();
-    assert!(guidance.contains("cwd and environment persist"));
-    assert!(guidance.contains("Prefer direct test/build/lint commands"));
-    assert!(guidance.contains("executor-confirmed pipefail"));
-    assert!(guidance.contains("nonzero exit code"));
+    assert!(guidance.contains("read-only") && !guidance.contains("pipefail"));
     assert!(observations[first_turn].1.iter().any(|message| {
         let text = chat_message_text(message);
         text.contains("<task-context>") && text.contains("Inspect the module. Tests run separately.")
@@ -317,12 +315,9 @@ async fn coding_prompt_matches_exposed_tools_and_deferred_queue() {
         let prompt = system.content.as_str().unwrap();
         assert!(prompt.contains(crate::context::CODING_MODE_PROMPT.trim()));
         assert!(prompt.contains("coding agent"));
-        assert!(prompt.contains("team lead") && prompt.contains("pipeline"));
-        assert!(prompt.contains("prefer delegating") && prompt.contains("before editing"));
-        assert!(prompt.contains("`id`") && prompt.contains("`acceptance`"));
-        assert!(!prompt.contains("Work directly by default"));
+        assert!(prompt.contains(agent_team::LEAD_PROMPT.trim()));
+        assert!(tools.iter().any(|tool| tool["function"]["name"] == "spawn_agent"));
         assert!(!prompt.contains("When `dispatch_team` is available, split"));
-        assert!(prompt.contains("update_plan") && prompt.contains("queue"));
         assert_eq!(prompt.matches("`old_text` must match exactly").count(), 1);
         assert!(!messages.iter().any(|message| chat_message_text(message).contains("<task-context>")));
         assert!(!prompt.contains("or delegated agents"));
@@ -342,21 +337,13 @@ async fn coding_prompt_matches_exposed_tools_and_deferred_queue() {
     assert!(!shell["function"]["description"].as_str().unwrap().contains("pipefail"));
     let plan = tools.iter().find(|tool| tool["function"]["name"] == "update_plan").unwrap();
     let description = plan["function"]["description"].as_str().unwrap();
-    assert!(description.contains("starts the queue"));
-    assert!(description.contains("status=pending") && description.contains("subagents"));
+    assert!(description.contains("local checklist"));
     let properties = &plan["function"]["parameters"]["properties"];
-    assert!(properties["coding_contract"]["properties"]["invariants"].is_object());
-    assert!(properties["plan"]["items"]["properties"]["review"]["properties"]["counterexample"].is_object());
-    assert!(properties.get("handoff").is_none());
+    assert_eq!(properties.as_object().unwrap().len(), 1);
+    let item = &properties["plan"]["items"]["properties"];
+    assert_eq!(item.as_object().unwrap().len(), 2);
+    assert!(item["step"].is_object() && item["status"].is_object());
     assert!(!tools.iter().any(|tool|tool["function"]["name"]=="dispatch_team"));
-    let item=&properties["plan"]["items"]["properties"];
-    assert!(item["id"].is_object() && item["acceptance"].is_object() && item["depends_on"].is_object());
-    let step = item["step"]["description"].as_str().unwrap_or_default();
-    assert!(step.contains("id") && step.contains("acceptance"));
-    assert!(item["status"]["description"].as_str().unwrap_or_default().contains("pending"));
-    assert!(item.get("target").is_none());
-    assert!(plan["function"]["parameters"]["properties"]["plan"]["items"]["properties"]["execution"]["enum"]
-        .as_array().unwrap().iter().any(|mode| mode == "parallel"));
     assert_eq!(messages.iter().filter(|message| message.content.to_string().contains("## Current Plan")).count(), 1);
 }
 
@@ -369,8 +356,8 @@ async fn lead_can_complete_parallel_capable_work_without_dispatching() {
     let provider = Arc::new(DelegationDataProvider {
         calls: vec![
             tool_call_with_id("plan", "update_plan", json!({"plan":[
-                {"step":"create first","target":"one.txt","execution":"parallel"},
-                {"step":"create second","target":"two.txt","execution":"parallel"}
+                {"step":"create first","status":"in_progress"},
+                {"step":"create second","status":"pending"}
             ]})),
             tool_call_with_id("first", "write_file", json!({"path":"one.txt","content":"first"})),
             tool_call_with_id("second", "write_file", json!({"path":"two.txt","content":"second"})),
@@ -400,6 +387,8 @@ async fn lead_can_complete_parallel_capable_work_without_dispatching() {
 enum HandoffCase {
     Inspection,
     SingleRead,
+    SearchOnly,
+    AnalysisOnly,
     Delegated,
     InvalidRegex,
     MissingRead,
@@ -424,17 +413,24 @@ impl Provider for HandoffProvider {
         } else {
             self.messages.lock().unwrap().push(messages.to_vec());
             match self.turns.fetch_add(1, Ordering::SeqCst) {
+                0 if matches!(self.case, HandoffCase::SearchOnly | HandoffCase::AnalysisOnly) => {
+                    vec![tool_call_with_id("search", "grep", json!({"pattern":"before"}))]
+                }
+                _ if matches!(self.case, HandoffCase::SearchOnly | HandoffCase::AnalysisOnly) => {
+                    content = Some("No files changed; upstream approval may be needed.".into());
+                    vec![]
+                }
                 0 if self.case == HandoffCase::SingleRead => vec![tool_call_with_id("source", "read_file", json!({"path":"core.rs"}))],
                 _ if self.case == HandoffCase::SingleRead => {
                     content = Some("This needs coordinated changes. No files were changed.".into());
                     vec![]
                 }
-                0 if self.case == HandoffCase::Delegated => vec![tool_call_with_id("unit", "update_plan", json!({"plan":[
-                    {"id":"core", "step":"change core.rs", "acceptance":"implements core"}
-                ]}))],
+                0 if self.case == HandoffCase::Delegated => vec![
+                    tool_call_with_id("unit", "spawn_agent", json!({"name":"core", "task":"change core.rs"})),
+                    tool_call_with_id("wait", "wait_agent", json!({})),
+                ],
                 0 => vec![tool_call_with_id("plan", "update_plan", json!({
-                    "plan":[{"step":"change core","target":""},{"step":"add tests","target":""}],
-                    "task_contract":{"verification":"deferred"}
+                    "plan":[{"step":"change core","status":"in_progress"},{"step":"add tests","status":"pending"}]
                 }))],
                 1 if self.case != HandoffCase::Delegated => vec![tool_call_with_id("read", "read_file", json!({"path":"core.rs"}))],
                 2 if self.case == HandoffCase::InvalidRegex => vec![tool_call_with_id("bad", "grep", json!({"pattern":"test(t"}))],
@@ -482,6 +478,12 @@ impl blockcell_tools::Tool for DeniedInspection {
 }
 
 #[tokio::test]
+async fn lead_rechecks_search_only_stop_once_for_implementation_only() {
+    check_delivery_handoff(HandoffCase::SearchOnly, 3, "No file edits observed").await;
+    check_delivery_handoff(HandoffCase::AnalysisOnly, 2, "").await;
+}
+
+#[tokio::test]
 async fn lead_rechecks_an_unplanned_stop_after_one_source_read_once() {
     check_delivery_handoff(HandoffCase::SingleRead, 3, "No file edits").await;
 }
@@ -493,7 +495,7 @@ async fn delivery_handoff_keeps_file_work_after_denied_git_inspection() {
 
 #[tokio::test]
 async fn delivery_handoff_ignores_claimed_writes_without_receipts() {
-    check_delivery_handoff(HandoffCase::Delegated, 4, "rework").await;
+    check_delivery_handoff(HandoffCase::Delegated, 2, "no_confirmed_edits").await;
 }
 
 #[tokio::test]
@@ -513,6 +515,9 @@ async fn check_delivery_handoff(case: HandoffCase, turns: usize, expected: &str)
     std::fs::write(root.join("core.rs"), "before").unwrap();
     let other = "missing".repeat(2000);
     std::fs::write(root.join("other.rs"), &other).unwrap();
+    if matches!(case, HandoffCase::SearchOnly | HandoffCase::AnalysisOnly) {
+        std::fs::write(root.join("AGENTS.md"), "Ask before publishing a contribution.").unwrap();
+    }
     let provider = Arc::new(HandoffProvider {
         case,
         turns: AtomicUsize::new(0),
@@ -526,10 +531,29 @@ async fn check_delivery_handoff(case: HandoffCase, turns: usize, expected: &str)
     parent.set_one_shot_cli_auto_coding(true);
     parent.init_runtime_handle();
     let mut msg = test_main_session_inbound("cli", &format!("handoff-{case:?}"));
-    msg.content = "Change core.rs and add tests.".into();
+    msg.metadata = serde_json::json!({"task_contract":{"verification":"deferred"}});
+    msg.content = if case == HandoffCase::AnalysisOnly {
+        "Explain how to change core.rs and add tests. Do not edit files."
+    } else {
+        "Change core.rs and add tests."
+    }.into();
     timeout(Duration::from_secs(15), parent.process_message(msg)).await.unwrap().unwrap();
     let messages = provider.messages.lock().unwrap();
-    if case == HandoffCase::SingleRead {
+    if matches!(case, HandoffCase::SearchOnly | HandoffCase::AnalysisOnly) {
+        assert!(messages[1].iter().any(|message| message.tool_call_id.as_deref() == Some("search")
+            && chat_message_text(message).contains("core.rs")));
+        assert_eq!(messages.len(), turns);
+        if case == HandoffCase::AnalysisOnly {
+            return;
+        }
+        let review = messages.last().unwrap();
+        assert_eq!(review.len(), messages[1].len() + 1);
+        assert_eq!(serde_json::json!(&review[..messages[1].len()]), serde_json::json!(messages[1]));
+        let text = chat_message_text(review.last().unwrap());
+        assert!(text.contains("prerequisite") && text.contains("local edits"));
+        assert!(review.iter().any(|message| chat_message_text(message).contains("Ask before publishing")));
+        assert!(!review.iter().any(|message| chat_message_text(message).contains("upstream approval may be needed")));
+    } else if case == HandoffCase::SingleRead {
         assert_eq!(messages.len(), turns);
         let resumed = messages.last().unwrap();
         let draft = &resumed[resumed.len() - 2];
@@ -542,8 +566,10 @@ async fn check_delivery_handoff(case: HandoffCase, turns: usize, expected: &str)
         assert!(messages[4].iter().any(|message| message.tool_call_id.as_deref() == Some("git")
             && message.content.to_string().contains("inspection denied")));
     } else if case == HandoffCase::Delegated {
-        assert!(messages[1].iter().any(|message| message.tool_call_id.as_deref() == Some("unit")
-            && message.content.to_string().contains("rework") && message.content.to_string().contains("confirmed_writes")));
+        assert!(messages[1].iter().any(|message| {
+            let text = chat_message_text(message);
+            text.contains("no_confirmed_edits") && text.contains("\"confirmed_files\":[]")
+        }));
     } else {
         let error = messages[3].iter().find(|message| message.tool_call_id.as_deref() == Some("bad")).unwrap();
         let reason = if case == HandoffCase::InvalidRegex { "Invalid regular expression" } else { "FS_NOT_OBSERVED" };
@@ -571,7 +597,6 @@ impl Provider for ResearchProvider {
         let child=messages.iter().any(|message|chat_message_text(message).contains("<team-task>"));
         let content="entry point found in lib.rs";
         let calls=if child {
-            assert!(messages.iter().any(|message| chat_message_text(message).contains("\"deliverable\":\"evidence-only\"")));
             if messages.iter().any(|message|message.role=="tool") {vec![]} else {
                 self.readers.fetch_add(1,Ordering::SeqCst);
                 self.ready.wait().await;
@@ -579,10 +604,13 @@ impl Provider for ResearchProvider {
             }
         } else {
             let index=self.turns.fetch_add(1,Ordering::SeqCst);
-            if index==0 {vec![tool_call_with_id("plan","update_plan",json!({"plan":[
-                {"id":"entry","step":"Locate entry","execution":"parallel","acceptance":"entry point","finding":true},
-                {"id":"usage","step":"Find callers","execution":"parallel","acceptance":"caller list","finding":true}
-            ]}))]} else {vec![]}
+            if index == 0 {
+                vec![
+                    tool_call_with_id("entry", "spawn_agent", json!({"name":"entry","task":"Locate entry"})),
+                    tool_call_with_id("usage", "spawn_agent", json!({"name":"usage","task":"Find callers"})),
+                    tool_call_with_id("all", "wait_agent", json!({})),
+                ]
+            } else {vec![]}
         };
         Ok(LLMResponse {
             content: calls.is_empty().then(|| content.to_string()),
@@ -618,106 +646,6 @@ async fn team_findings_run_in_parallel_without_read_only_roles() {
     assert!(!parent.task_manager.workspace_busy(&root));
 }
 
-struct CodingBatchProvider {
-    root: PathBuf,
-    accept: bool,
-    verification: &'static str,
-    workers: usize,
-    turns: AtomicUsize,
-    active: AtomicUsize,
-    peak: AtomicUsize,
-    started: AtomicUsize,
-    refilled: tokio::sync::Notify,
-    ready: tokio::sync::Barrier,
-}
-
-#[async_trait::async_trait]
-impl Provider for CodingBatchProvider {
-    async fn chat(&self, messages: &[ChatMessage], tools: &[serde_json::Value]) -> Result<LLMResponse> {
-        use serde_json::json;
-        let names = crate::forked::tool_names_from_schemas(tools);
-        let task = messages.iter().find(|msg|msg.role=="user" && chat_message_text(msg).contains("<team-task>"));
-        assert!(names.iter().any(|name|name=="update_plan"));
-        assert!(!names.iter().any(|name|matches!(name.as_str(),"dispatch_team"|"agent"|"spawn")));
-        let last = messages.iter().rev().find(|msg| msg.role == "tool");
-        let calls = if task.is_none() {
-            let plan = |status:&str| (0..10).map(|index| json!({
-                "id":format!("job-{index}"),"step":format!("Create file-{index}.txt"),"acceptance":"Every fixture contains just ok","execution":"parallel","status":status
-            })).collect::<Vec<_>>();
-            match self.turns.fetch_add(1,Ordering::SeqCst) {
-                0 => vec![tool_call_with_id("queue","update_plan",json!({"plan":plan("pending")}))],
-                1 => {
-                    assert!(chat_message_text(last.unwrap()).contains("confirmed_writes"));
-                    assert!(self.started.load(Ordering::SeqCst)<10);
-                    vec![]
-                },
-                2 if self.accept => {
-                    assert!(self.root.join("file-9.txt").exists());
-                    vec![tool_call_with_id("read-results","read_file",json!({"paths":(0..10).map(|index|format!("file-{index}.txt")).collect::<Vec<_>>() }))]
-                },
-                3 if self.accept => {
-                    let mut items = plan("completed");
-                    for item in &mut items {
-                        item["review"] = json!({
-                            "evidence":"Read back the expected contents",
-                            "counterexample":"An empty file would fail the exact match",
-                            "compatibility":"Sibling outputs still match"
-                        });
-                    }
-                    vec![tool_call_with_id("accept","update_plan",json!({"plan":items}))]
-                }
-                4 if self.accept => {assert!(chat_message_text(last.unwrap()).contains("accepted"));vec![]},
-                2 if !self.accept => vec![tool_call_with_id("bypass","agent",json!({"prompt":"create extra1.txt"}))],
-                3 if !self.accept => { assert!(chat_message_text(last.unwrap()).contains("Direct delegation is disabled"));vec![] },
-                _ => vec![]
-            }
-        } else if last.is_some() {
-            self.active.fetch_sub(1,Ordering::SeqCst);
-            vec![]
-        } else {
-            let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
-            self.peak.fetch_max(active, Ordering::SeqCst);
-            let number = self.started.fetch_add(1, Ordering::SeqCst);
-            if number < self.workers { self.ready.wait().await; }
-            if self.workers > 1 && number == 0 { self.refilled.notified().await; }
-            if number == self.workers { self.refilled.notify_one(); }
-            assert!(messages.iter().any(|msg| msg.role == "user" && chat_message_text(msg).contains("Every fixture contains just ok")));
-            let assignment = chat_message_text(task.unwrap());
-            let goal: serde_json::Value = serde_json::from_str(
-                assignment.strip_prefix("<team-task>").unwrap().split_once("</team-task>").unwrap().0,
-            ).unwrap();
-            let path = goal["objective"].as_str().unwrap().strip_prefix("Create ").unwrap();
-            assert_eq!(path, format!("file-{}.txt", goal["id"].as_str().unwrap().strip_prefix("job-").unwrap()));
-            assert!(goal["parallel_work"].as_array().is_none_or(|peers| peers.len() <= 3
-                && peers.iter().all(|other| other["id"] != goal["id"])));
-            vec![tool_call_with_id(path, "write_file", json!({"file_path":path,"content":"ok"}))]
-        };
-        Ok(LLMResponse {
-            content: calls.is_empty().then(|| "finished".into()),
-            reasoning_content: None,
-            finish_reason: if calls.is_empty() { "stop" } else { "tool_calls" }.into(),
-            tool_calls: calls,
-            usage: json!({"input_tokens":10,"output_tokens":10}),
-        })
-    }
-}
-
-#[tokio::test]
-async fn one_shot_dispatch_refills_two_workers_and_returns_ten_writes() {
-    check_coding_batch(true, "allowed", None, 2).await;
-}
-
-#[tokio::test]
-async fn one_shot_dispatch_refills_four_workers_and_caps_higher_settings() {
-    check_coding_batch(true, "allowed", Some(4), 4).await;
-    check_coding_batch(true, "allowed", Some(8), 4).await;
-}
-
-#[tokio::test]
-async fn one_shot_dispatch_deferred_checks_still_allow_file_workers() {
-    check_coding_batch(true, "deferred", Some(3), 3).await;
-}
-
 #[tokio::test]
 async fn one_shot_dispatch_file_unit_exception_is_not_a_command_grant() {
     use blockcell_core::task_contract::VerificationPolicy::{Deferred, Forbidden};
@@ -725,7 +653,7 @@ async fn one_shot_dispatch_file_unit_exception_is_not_a_command_grant() {
     use tool_pipeline::InvocationPolicy::Direct;
 
     let mut parent = test_runtime_with_default_tools();
-    parent.turn.workspace=Some(workspace_coordinator::WorkspaceCoordinator::new(Default::default()));
+    parent.turn.workspace=Some(workspace_coordinator::WorkspaceCoordinator::for_team());
     let msg = test_main_session_inbound("cli", "queue-policy");
     let unit = tool_call(
         "agent",
@@ -769,51 +697,6 @@ async fn one_shot_dispatch_file_unit_exception_is_not_a_command_grant() {
         output.text
     );
     assert!(parent.turn.delegations.snapshot().is_empty());
-}
-
-#[tokio::test]
-async fn one_shot_dispatch_takeover_blocks_stale_plans_and_direct_calls() {
-    check_coding_batch(false, "allowed", None, 2).await;
-}
-
-async fn check_coding_batch(accept: bool, verification: &'static str, configured: Option<usize>, workers: usize) {
-    let paths = test_runtime_paths("dispatch-batch");
-    let root = paths.workspace();
-    std::fs::create_dir_all(&root).unwrap();
-    let provider = Arc::new(CodingBatchProvider {
-        root: root.clone(),
-        accept,
-        verification,
-        workers,
-        turns: AtomicUsize::new(0),
-        active: AtomicUsize::new(0),
-        peak: AtomicUsize::new(0),
-        started: AtomicUsize::new(0),
-        refilled: tokio::sync::Notify::new(),
-        ready: tokio::sync::Barrier::new(workers),
-    });
-    let mut parent = delegation_data_parent(provider.clone(), paths, false);
-    parent.set_background_tasks_enabled(false);
-    parent.config.agents.defaults.max_tool_iterations = 12;
-    if let Some(count) = configured {
-        parent.config.agents.defaults.coding_workers = count;
-    }
-    parent.config.agents.defaults.verification.mode = blockcell_core::config::VerificationMode::Report;
-    parent.set_forced_interaction_mode(Some(InteractionMode::Coding));
-    parent.set_one_shot_cli_auto_coding(true);
-    parent.init_runtime_handle();
-    let mut msg = test_main_session_inbound("cli", &format!("dispatch-{accept}"));
-    msg.metadata = serde_json::json!({"task_contract":{"verification":provider.verification}});
-    msg.content = "Create ten independent text files.".into();
-    timeout(Duration::from_secs(90), parent.process_message(msg)).await.unwrap().unwrap();
-    assert_eq!(provider.peak.load(Ordering::SeqCst), workers);
-    assert_eq!(provider.started.load(Ordering::SeqCst), 10);
-    assert!(provider.turns.load(Ordering::SeqCst)>=5);
-    assert!(!root.join("extra1.txt").exists());
-    for index in 0..10 {
-        assert_eq!(std::fs::read_to_string(root.join(format!("file-{index}.txt"))).unwrap(), "ok");
-    }
-    assert!(!parent.task_manager.workspace_busy(&root));
 }
 
 #[cfg(unix)]
