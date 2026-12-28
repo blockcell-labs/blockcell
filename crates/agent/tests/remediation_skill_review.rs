@@ -1,4 +1,3 @@
-use blockcell_agent::AgentRuntime;
 use blockcell_core::types::{ChatMessage, LLMResponse};
 use blockcell_core::{Config, InboundMessage, Paths};
 use blockcell_providers::{Provider, ProviderPool};
@@ -67,7 +66,8 @@ async fn forced_skill_empty_continuation_must_deliver_an_explanation() {
     config.security.path_access.policy_file = paths.path_access_file().display().to_string();
     let provider = Arc::new(EmptyContinuation(AtomicUsize::new(0)));
     let pool = ProviderPool::from_single_provider("test/mock", "test", provider.clone());
-    let mut runtime = AgentRuntime::new(config, paths, pool, ToolRegistry::new()).unwrap();
+    let mut runtime =
+        blockcell_host_services::new_runtime(config, paths, pool, ToolRegistry::new()).unwrap();
     let reply = runtime.process_message(InboundMessage {
         channel: "cli".into(), account_id: None, sender_id: "user".into(), chat_id: "review".into(),
         content: "Explain findings and produce required.json".into(), media: vec![],

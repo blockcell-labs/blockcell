@@ -30,6 +30,66 @@ fn rule(name: &str, tool: &str, decision: ToolPolicyDecision) -> ToolPolicyRule 
 }
 
 #[test]
+fn shell_policy_keeps_the_strictest_original_and_effective_action() {
+    let policy = ToolPolicy::from_config(ToolPolicyConfig {
+        rules: vec![
+            rule("ask", "shell", ToolPolicyDecision::Ask),
+            rule("deny", "shell_input", ToolPolicyDecision::Deny),
+        ],
+        ..Default::default()
+    });
+    for name in ["shell", "shell_run", "shell_input"] {
+        let result = policy.evaluate(&ctx(
+            name,
+            &serde_json::json!({"action":"write_stdin"}),
+            "cli",
+        ));
+        assert_eq!(result.matched_rule.as_deref(), Some("deny"));
+    }
+    assert_eq!(
+        policy
+            .evaluate(&ctx(
+                "shell_poll",
+                &serde_json::json!({"action":"poll"}),
+                "cli"
+            ))
+            .decision,
+        ToolPolicyDecision::Ask
+    );
+}
+
+#[test]
+fn invalid_policy_version_is_denied_even_in_simulation() {
+    let policy = ToolPolicy::from_config(ToolPolicyConfig {
+        version: 2,
+        simulation_mode: true,
+        ..Default::default()
+    });
+    assert_eq!(
+        policy
+            .evaluate(&ctx("read_file", &serde_json::json!({}), "cli"))
+            .decision,
+        ToolPolicyDecision::Deny
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn missing_policy_and_broken_policy_link_are_distinct() {
+    let path = std::env::temp_dir().join(format!("blockcell-policy-link-{}", std::process::id()));
+    let args = serde_json::json!({});
+    let call = ctx("read_file", &args, "cli");
+    assert_eq!(
+        ToolPolicy::load(&path).evaluate(&call).decision,
+        ToolPolicyDecision::Allow
+    );
+    std::os::unix::fs::symlink(path.with_extension("missing"), &path).unwrap();
+    let result = ToolPolicy::load(&path).evaluate(&call);
+    fs::remove_file(path).unwrap();
+    assert_eq!(result.decision, ToolPolicyDecision::Deny);
+}
+
+#[test]
 fn glob_tool_rules_match_mcp_tools() {
     let policy = ToolPolicy::from_config(ToolPolicyConfig {
         rules: vec![rule("deny-mcp", "mcp__*", ToolPolicyDecision::Deny)],

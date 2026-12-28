@@ -4,20 +4,35 @@
 
 #[cfg(test)]
 mod tests {
-    use blockcell_agent::auto_memory::{ExtractionCursor, ExtractionCursorManager, MemoryType};
-    use blockcell_agent::memory_system::{evaluate_memory_hooks, MemorySystem, MemorySystemConfig};
-    use blockcell_agent::session_memory::{
-        should_extract_memory, SessionMemoryConfig, SessionMemoryState,
-    };
     use blockcell_core::config::Layer4Config;
     use blockcell_core::types::ChatMessage;
+    use blockcell_memory::auto_memory::{ExtractionCursor, ExtractionCursorManager, MemoryType};
+    use blockcell_memory::memory_system::{
+        evaluate_memory_hooks, MemorySystem, MemorySystemConfig,
+    };
+    use blockcell_memory::session_memory::{
+        should_extract_memory, SessionMemoryConfig, SessionMemoryState,
+    };
     use std::path::PathBuf;
+
+    fn local_memory_system(
+        config: MemorySystemConfig,
+        workspace_dir: PathBuf,
+        config_dir: PathBuf,
+        session_id: String,
+    ) -> MemorySystem {
+        let memory_io = std::sync::Arc::new(blockcell_storage::memory_io::LocalMemoryIo::new(
+            workspace_dir.clone(),
+            config_dir.clone(),
+        ));
+        MemorySystem::new(config, workspace_dir, config_dir, session_id, memory_io)
+    }
 
     /// 测试 MemorySystem 初始化
     #[test]
     fn test_memory_system_init() {
         let config = MemorySystemConfig::default();
-        let memory_system = MemorySystem::new(
+        let memory_system = local_memory_system(
             config,
             PathBuf::from("/tmp/workspace"),
             PathBuf::from("/tmp/config"),
@@ -39,7 +54,7 @@ mod tests {
             },
             ..Default::default()
         };
-        let memory_system = MemorySystem::new(
+        let memory_system = local_memory_system(
             config,
             PathBuf::from("/tmp/workspace"),
             PathBuf::from("/tmp/config"),
@@ -60,7 +75,7 @@ mod tests {
     #[tokio::test]
     async fn test_post_sampling_hook_none() {
         let config = MemorySystemConfig::default();
-        let mut memory_system = MemorySystem::new(
+        let mut memory_system = local_memory_system(
             config,
             PathBuf::from("/tmp/workspace"),
             PathBuf::from("/tmp/config"),
@@ -84,7 +99,7 @@ mod tests {
             },
             ..Default::default()
         };
-        let mut memory_system = MemorySystem::new(
+        let mut memory_system = local_memory_system(
             config,
             PathBuf::from("/tmp/workspace"),
             PathBuf::from("/tmp/config"),
@@ -179,7 +194,7 @@ mod tests {
     /// 测试内容替换状态
     #[test]
     fn test_content_replacement_state() {
-        use blockcell_agent::response_cache::ContentReplacementState;
+        use blockcell_memory::response_cache::ContentReplacementState;
 
         let mut state = ContentReplacementState::default();
 
@@ -189,6 +204,182 @@ mod tests {
         // 检查是否包含
         assert!(state.seen_ids.contains("tool-123"));
         assert!(!state.seen_ids.contains("tool-456"));
+    }
+
+    #[test]
+    fn response_cache_reconstruct_preserves_record_precedence_and_eviction_order() {
+        use blockcell_memory::response_cache::{ContentReplacementRecord, ContentReplacementState};
+        use std::collections::HashMap;
+
+        let record = ContentReplacementRecord {
+            kind: "persist".into(),
+            tool_use_id: "oldest".into(),
+            replacement: "from transcript".into(),
+        };
+        let inherited = HashMap::from([
+            ("oldest".into(), "from parent".into()),
+            ("parent-only".into(), "inherited".into()),
+        ]);
+        let mut state = ContentReplacementState::reconstruct(
+            &["oldest".into()],
+            &[record],
+            Some(&inherited),
+            2,
+        );
+
+        assert_eq!(state.get_replacement("oldest"), Some("from transcript"));
+        state.mark_seen("oldest".into());
+        state.mark_seen("new".into());
+        assert!(!state.is_seen("oldest"));
+        assert_eq!(state.get_replacement("oldest"), None);
+        assert!(state.is_seen("parent-only"));
+        assert_eq!(state.get_replacement("parent-only"), Some("inherited"));
+        assert!(state.is_seen("new"));
+    }
+
+    #[tokio::test]
+    async fn response_cache_persisted_output_matches_recall_reference() {
+        use blockcell_memory::response_cache::{
+            build_large_tool_result_message, persist_tool_result, sanitize_session_key,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().canonicalize().unwrap();
+        let content = "甲乙丙";
+        let store = blockcell_storage::tool_results::LocalToolResultStore::new(workspace.clone());
+        let result = persist_tool_result(content, "call.1", "agent:main", &store, 2)
+            .await
+            .unwrap();
+        let suffix = result.tool_ref.strip_prefix("tool:call1:").unwrap();
+        let uuid = uuid::Uuid::parse_str(suffix).unwrap();
+        assert_eq!(suffix, uuid.simple().to_string());
+        let expected_path = workspace
+            .join(".tool_results")
+            .join(sanitize_session_key("agent:main"))
+            .join(format!("call1_{suffix}"))
+            .join("output.txt");
+        assert_eq!(result.filepath, expected_path);
+        assert_eq!(
+            tokio::fs::read_to_string(&expected_path).await.unwrap(),
+            content
+        );
+        assert_eq!(
+            build_large_tool_result_message(&result, 2),
+            format!(
+                concat!(
+                    "<persisted-output>\nOutput too large (9 B). Full output saved to: {}\n",
+                    "Tool ID: {reference}\nRecall with: session_recall(id=\"{reference}\")\n\n",
+                    "Preview (first 2 chars):\n甲乙\n...\n</persisted-output>"
+                ),
+                expected_path.display(),
+                reference = result.tool_ref,
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn response_cache_disk_failure_preserves_fallback_message() {
+        use blockcell_memory::response_cache::{process_tool_result, ContentReplacementState};
+
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().canonicalize().unwrap();
+        tokio::fs::write(workspace.join(".tool_results"), "not a directory")
+            .await
+            .unwrap();
+        let store = blockcell_storage::tool_results::LocalToolResultStore::new(workspace.clone());
+        let message = process_tool_result(
+            "甲乙丙",
+            "call.1",
+            "agent:main",
+            &ContentReplacementState::new(),
+            0,
+            &store,
+            2,
+        )
+        .await;
+        assert_eq!(
+            message.as_deref(),
+            Some(concat!(
+                "<memory-fallback>\nWarning: Disk persistence failed. Content preserved in memory preview.\n\n",
+                "Tool ID: call1\nPreview (first 2 chars):\n甲乙\n",
+                "... (content truncated due to disk error)\n</memory-fallback>"
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn response_cache_exact_budget_leaves_messages_and_state_unchanged() {
+        use blockcell_memory::response_cache::{
+            apply_budget, apply_budget_async, collect_tool_result_candidates,
+            ContentReplacementState,
+        };
+
+        let messages = [ChatMessage::tool_result("first", "甲乙")];
+        let candidates = collect_tool_result_candidates(&messages);
+        let mut state = ContentReplacementState::default();
+        let temp = tempfile::tempdir().unwrap();
+        let store =
+            blockcell_storage::tool_results::LocalToolResultStore::new(temp.path().to_path_buf());
+        let sync = apply_budget(&messages, &candidates, &mut state, 6, 1);
+        assert_eq!(sync[0].content, messages[0].content);
+        assert!(!state.is_seen("first"));
+        let persisted =
+            apply_budget_async(&messages, &candidates, &mut state, 6, &store, "session", 1).await;
+        assert_eq!(persisted[0].content, messages[0].content);
+        assert!(!state.is_seen("first"));
+        assert!(!temp.path().join(".tool_results").exists());
+    }
+
+    #[tokio::test]
+    async fn response_cache_budget_skips_seen_and_breaks_size_ties_in_input_order() {
+        use blockcell_memory::response_cache::{
+            apply_budget, apply_budget_async, collect_tool_result_candidates,
+            ContentReplacementState,
+        };
+
+        let messages = [
+            ChatMessage::tool_result("frozen", "already seen"),
+            ChatMessage::tool_result("small", "ok"),
+            ChatMessage::tool_result("first", "甲乙"),
+            ChatMessage::tool_result("second", "123456"),
+        ];
+        let candidates = collect_tool_result_candidates(&messages);
+        let mut sync_state = ContentReplacementState::default();
+        sync_state.mark_seen("frozen".into());
+        let mut async_state = sync_state.clone();
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().canonicalize().unwrap();
+
+        let sync = apply_budget(&messages, &candidates, &mut sync_state, 20, 1);
+        let store = blockcell_storage::tool_results::LocalToolResultStore::new(workspace.clone());
+        let persisted = apply_budget_async(
+            &messages,
+            &candidates,
+            &mut async_state,
+            20,
+            &store,
+            "session",
+            1,
+        )
+        .await;
+        assert_eq!(sync[2].content.as_str(), Some(concat!(
+            "<memory-fallback>\nOutput too large for inline display. Not persisted to disk; preview only.\n\n",
+            "Preview (first 1 chars):\n甲\n\n</memory-fallback>"
+        )));
+        assert!(persisted[2]
+            .content
+            .as_str()
+            .unwrap()
+            .contains("session_recall(id=\"tool:first:"));
+        for (result, state) in [(&sync, &sync_state), (&persisted, &async_state)] {
+            assert_eq!(result.len(), messages.len());
+            assert_eq!(state.get_replacement("first"), result[2].content.as_str());
+            for index in [0, 1, 3] {
+                assert_eq!(result[index].content, messages[index].content);
+            }
+            assert!(!state.is_seen("small"));
+            assert!(!state.is_seen("second"));
+        }
     }
 
     /// 测试记忆系统配置默认值
@@ -213,7 +404,7 @@ mod tests {
     #[tokio::test]
     async fn test_background_task_tracking() {
         let config = MemorySystemConfig::default();
-        let mut memory_system = MemorySystem::new(
+        let mut memory_system = local_memory_system(
             config,
             PathBuf::from("/tmp/workspace"),
             PathBuf::from("/tmp/config"),
@@ -242,7 +433,7 @@ mod tests {
     #[tokio::test]
     async fn test_abort_all_background_tasks() {
         let config = MemorySystemConfig::default();
-        let mut memory_system = MemorySystem::new(
+        let mut memory_system = local_memory_system(
             config,
             PathBuf::from("/tmp/workspace"),
             PathBuf::from("/tmp/config"),
@@ -358,7 +549,7 @@ mod tests {
         let messages = vec![msg1, msg2, msg3];
 
         // 使用消息 ID 定位
-        let count = blockcell_agent::session_memory::count_tool_calls_since(
+        let count = blockcell_memory::session_memory::count_tool_calls_since(
             &messages,
             Some("msg-1"), // 从 msg-1 之后开始
             None,
@@ -399,7 +590,7 @@ mod tests {
     #[test]
     fn test_memory_system_update_with_id() {
         let config = MemorySystemConfig::default();
-        let mut memory_system = MemorySystem::new(
+        let mut memory_system = local_memory_system(
             config,
             PathBuf::from("/tmp/workspace"),
             PathBuf::from("/tmp/config"),
@@ -428,7 +619,7 @@ mod tests {
     #[test]
     fn test_layer1_layer2_interaction() {
         use blockcell_agent::history_projector::COMPACTABLE_TOOLS;
-        use blockcell_agent::response_cache::{
+        use blockcell_memory::response_cache::{
             generate_preview, PREVIEW_SIZE_CHARS, TIME_BASED_MC_CLEARED_MESSAGE,
         };
 
@@ -450,10 +641,10 @@ mod tests {
     /// 验证：Compact 后能正确恢复 Session Memory 关键信息
     #[test]
     fn test_layer3_layer4_recovery_interaction() {
-        use blockcell_agent::compact::{
+        use blockcell_memory::compact::{
             FileTracker, RecoveryBudget, MAX_FILE_RECOVERY_TOKENS, MAX_SINGLE_FILE_TOKENS,
         };
-        use blockcell_agent::session_memory::{Section, SectionPriority};
+        use blockcell_memory::session_memory::{Section, SectionPriority};
 
         // Layer 3: 创建会话记忆章节（验证类型可构造）
         let _section = Section {
@@ -596,8 +787,8 @@ mod tests {
     /// 验证：消息处理流程中各层正确协作
     #[test]
     fn test_full_memory_flow() {
-        use blockcell_agent::memory_system::MemorySystemConfig;
-        use blockcell_agent::response_cache::{
+        use blockcell_memory::memory_system::MemorySystemConfig;
+        use blockcell_memory::response_cache::{
             DEFAULT_MAX_RESULT_SIZE_CHARS, MAX_TOOL_RESULTS_PER_MESSAGE_CHARS,
         };
 
@@ -619,7 +810,7 @@ mod tests {
             ..Default::default()
         };
 
-        let memory_system = MemorySystem::new(
+        let memory_system = local_memory_system(
             config,
             PathBuf::from("/tmp/workspace"),
             PathBuf::from("/tmp/config"),
@@ -638,7 +829,7 @@ mod tests {
     /// 验证：Pre/Post Compact Hook 能正确注册和调用
     #[test]
     fn test_compact_hooks_registration() {
-        use blockcell_agent::compact::{
+        use blockcell_memory::compact::{
             CompactHookRegistry, PostCompactContext, PreCompactContext,
         };
 
@@ -646,12 +837,12 @@ mod tests {
 
         // 注册 Pre-Hook
         registry.register_pre_hook(|_ctx: PreCompactContext| {
-            Box::pin(async { blockcell_agent::compact::PreCompactResult::Continue })
+            Box::pin(async { blockcell_memory::compact::PreCompactResult::Continue })
         });
 
         // 注册 Post-Hook
         registry.register_post_hook(|_ctx: PostCompactContext| {
-            Box::pin(async { blockcell_agent::compact::PostCompactResult::Success })
+            Box::pin(async { blockcell_memory::compact::PostCompactResult::Success })
         });
 
         // 验证 Hook 已注册
@@ -664,15 +855,15 @@ mod tests {
     /// 验证：实现常量与设计文档一致
     #[test]
     fn test_constants_consistency() {
-        use blockcell_agent::compact::{
+        use blockcell_memory::compact::{
             MAX_FILES_TO_RECOVER, MAX_FILE_RECOVERY_TOKENS, MAX_SINGLE_FILE_TOKENS,
             MAX_SKILL_RECOVERY_TOKENS,
         };
-        use blockcell_agent::response_cache::{
+        use blockcell_memory::response_cache::{
             DEFAULT_MAX_RESULT_SIZE_CHARS, IMAGE_MAX_TOKEN_SIZE,
             MAX_TOOL_RESULTS_PER_MESSAGE_CHARS, PREVIEW_SIZE_CHARS,
         };
-        use blockcell_agent::session_memory::{
+        use blockcell_memory::session_memory::{
             MAX_SECTION_LENGTH, MAX_TOTAL_SESSION_MEMORY_TOKENS,
         };
 
@@ -706,8 +897,10 @@ mod tests {
     /// 3. 达到阈值时正确触发 Compact
     #[test]
     fn test_layer1_to_layer4_compact_trigger() {
-        use blockcell_agent::compact::should_compact;
-        use blockcell_agent::response_cache::{ToolResultCandidate, DEFAULT_MAX_RESULT_SIZE_CHARS};
+        use blockcell_memory::compact::should_compact;
+        use blockcell_memory::response_cache::{
+            ToolResultCandidate, DEFAULT_MAX_RESULT_SIZE_CHARS,
+        };
 
         // 模拟 Layer 1: 工具结果候选
         let candidates: Vec<ToolResultCandidate> = (0..10)
@@ -744,8 +937,8 @@ mod tests {
     /// 3. 满足条件时触发提取
     #[test]
     fn test_layer3_to_layer5_extraction_flow() {
-        use blockcell_agent::auto_memory::{ExtractionCursor, MemoryType};
-        use blockcell_agent::session_memory::{
+        use blockcell_memory::auto_memory::{ExtractionCursor, MemoryType};
+        use blockcell_memory::session_memory::{
             should_extract_memory, SessionMemoryConfig, SessionMemoryState,
         };
 
@@ -881,7 +1074,7 @@ mod tests {
             ..Default::default()
         };
 
-        let mut memory_system = MemorySystem::new(
+        let mut memory_system = local_memory_system(
             config,
             PathBuf::from("/tmp/workspace"),
             PathBuf::from("/tmp/config"),
@@ -918,7 +1111,7 @@ mod tests {
     #[tokio::test]
     async fn test_background_task_lifecycle() {
         let config = MemorySystemConfig::default();
-        let mut memory_system = MemorySystem::new(
+        let mut memory_system = local_memory_system(
             config,
             PathBuf::from("/tmp/workspace"),
             PathBuf::from("/tmp/config"),
@@ -958,7 +1151,7 @@ mod tests {
     #[tokio::test]
     async fn test_background_task_timeout_handling() {
         let config = MemorySystemConfig::default();
-        let mut memory_system = MemorySystem::new(
+        let mut memory_system = local_memory_system(
             config,
             PathBuf::from("/tmp/workspace"),
             PathBuf::from("/tmp/config"),
@@ -1004,7 +1197,7 @@ mod tests {
     /// 4. Token 预算正确应用
     #[test]
     fn test_compact_recovery_reinjection() {
-        use blockcell_agent::compact::{
+        use blockcell_memory::compact::{
             build_recovery_message, FileTracker, RecoveryBudget, SkillTracker,
             MAX_FILES_TO_RECOVER, MAX_SINGLE_FILE_TOKENS,
         };
@@ -1096,7 +1289,7 @@ _No errors encountered._
     /// 验证恢复消息的格式符合预期，能被 LLM 正确理解
     #[test]
     fn test_compact_recovery_message_format() {
-        use blockcell_agent::compact::{
+        use blockcell_memory::compact::{
             build_recovery_message, FileTracker, RecoveryBudget, SkillTracker,
         };
 
@@ -1138,7 +1331,7 @@ _No errors encountered._
     /// 验证恢复内容的 Token 数在预算范围内
     #[test]
     fn test_compact_recovery_token_budget() {
-        use blockcell_agent::compact::{
+        use blockcell_memory::compact::{
             build_recovery_message, FileTracker, RecoveryBudget, SkillTracker,
             MAX_SINGLE_FILE_TOKENS,
         };
@@ -1201,7 +1394,7 @@ _No errors encountered._
     /// Layer 2: 时间触发清理旧工具结果
     #[test]
     fn test_layer1_to_layer2_workflow() {
-        use blockcell_agent::response_cache::{
+        use blockcell_memory::response_cache::{
             ContentReplacementState, DEFAULT_MAX_RESULT_SIZE_CHARS,
             MAX_TOOL_RESULTS_PER_MESSAGE_CHARS,
         };
@@ -1279,7 +1472,7 @@ _No errors encountered._
             ..Default::default()
         };
 
-        let memory_system = MemorySystem::new(
+        let memory_system = local_memory_system(
             config,
             PathBuf::from("/tmp/workspace"),
             PathBuf::from("/tmp/config"),
@@ -1300,7 +1493,7 @@ _No errors encountered._
     /// 4. Layer 4: Compact 触发评估
     #[test]
     fn test_full_layer_workflow() {
-        use blockcell_agent::compact::should_compact;
+        use blockcell_memory::compact::should_compact;
 
         // ========== Layer 1: 工具结果处理 ==========
         // 模拟消息历史
@@ -1357,7 +1550,7 @@ _No errors encountered._
             ..Default::default()
         };
 
-        let mut memory_system = MemorySystem::new(
+        let mut memory_system = local_memory_system(
             config,
             PathBuf::from("/tmp/workspace"),
             PathBuf::from("/tmp/config"),
@@ -1388,13 +1581,13 @@ _No errors encountered._
     /// 测试 Layer 各层 Token 预算约束
     #[test]
     fn test_layer_token_budgets() {
-        use blockcell_agent::compact::{
+        use blockcell_memory::compact::{
             MAX_FILE_RECOVERY_TOKENS, MAX_SINGLE_FILE_TOKENS, MAX_SKILL_RECOVERY_TOKENS,
         };
-        use blockcell_agent::response_cache::{
+        use blockcell_memory::response_cache::{
             DEFAULT_MAX_RESULT_SIZE_CHARS, MAX_TOOL_RESULTS_PER_MESSAGE_CHARS, PREVIEW_SIZE_CHARS,
         };
-        use blockcell_agent::session_memory::MAX_SECTION_LENGTH;
+        use blockcell_memory::session_memory::MAX_SECTION_LENGTH;
 
         // Layer 1 预算
         assert_eq!(PREVIEW_SIZE_CHARS, 2000);
@@ -1416,7 +1609,7 @@ _No errors encountered._
     /// 测试 MemorySystem 状态一致性
     #[test]
     fn test_memory_system_state_consistency() {
-        let mut memory_system = MemorySystem::new(
+        let mut memory_system = local_memory_system(
             MemorySystemConfig::default(),
             PathBuf::from("/tmp/workspace"),
             PathBuf::from("/tmp/config"),

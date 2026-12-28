@@ -76,7 +76,8 @@ fn runtime(provider: Arc<ControlledProvider>) -> (tempfile::TempDir, AgentRuntim
     config.agents.ghost.learning.enabled = false;
     config.security.path_access.policy_file = paths.path_access_file().display().to_string();
     let pool = ProviderPool::from_single_provider("test/mock", "test", provider);
-    let mut runtime = AgentRuntime::new(config, paths, pool, ToolRegistry::new()).unwrap();
+    let mut runtime =
+        blockcell_host_services::new_runtime(config, paths, pool, ToolRegistry::new()).unwrap();
     runtime.set_agent_id(Some("default".into()));
     (dir, runtime)
 }

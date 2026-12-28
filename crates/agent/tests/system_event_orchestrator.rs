@@ -2,6 +2,7 @@ use blockcell_agent::summary_queue::MainSessionSummaryQueue;
 use blockcell_agent::system_event_orchestrator::SystemEventOrchestrator;
 use blockcell_agent::system_event_store::{InMemorySystemEventStore, SystemEventStoreOps};
 use blockcell_core::system_event::{DeliveryPolicy, EventPriority, SystemEvent};
+use blockcell_storage::summary_queue::JsonSummaryQueuePersistence;
 
 fn build_event(id: &str, priority: EventPriority) -> SystemEvent {
     let mut event = SystemEvent::new_main_session(
@@ -19,7 +20,8 @@ fn build_event(id: &str, priority: EventPriority) -> SystemEvent {
 fn orchestrator_sends_critical_events_as_immediate_notifications() {
     let store = InMemorySystemEventStore::default();
     let queue = MainSessionSummaryQueue::with_policy(5, 30_000);
-    let orchestrator = SystemEventOrchestrator::new(store.clone(), queue.clone());
+    let orchestrator =
+        SystemEventOrchestrator::new(std::sync::Arc::new(store.clone()), queue.clone());
 
     let mut event = build_event("critical", EventPriority::Critical);
     event.delivery = DeliveryPolicy::critical();
@@ -38,7 +40,8 @@ fn orchestrator_sends_critical_events_as_immediate_notifications() {
 fn orchestrator_enqueues_normal_events_for_summary() {
     let store = InMemorySystemEventStore::default();
     let queue = MainSessionSummaryQueue::with_policy(5, 30_000);
-    let orchestrator = SystemEventOrchestrator::new(store.clone(), queue.clone());
+    let orchestrator =
+        SystemEventOrchestrator::new(std::sync::Arc::new(store.clone()), queue.clone());
 
     let event = build_event("normal", EventPriority::Normal);
     store.emit(event.clone());
@@ -55,7 +58,8 @@ fn orchestrator_enqueues_normal_events_for_summary() {
 fn orchestrator_keeps_low_events_silent_by_default() {
     let store = InMemorySystemEventStore::default();
     let queue = MainSessionSummaryQueue::with_policy(5, 30_000);
-    let orchestrator = SystemEventOrchestrator::new(store.clone(), queue.clone());
+    let orchestrator =
+        SystemEventOrchestrator::new(std::sync::Arc::new(store.clone()), queue.clone());
 
     let event = build_event("low", EventPriority::Low);
     store.emit(event.clone());
@@ -73,7 +77,8 @@ fn orchestrator_keeps_low_events_silent_by_default() {
 fn orchestrator_only_returns_immediately_ackable_event_ids() {
     let store = InMemorySystemEventStore::default();
     let queue = MainSessionSummaryQueue::with_policy(5, 30_000);
-    let orchestrator = SystemEventOrchestrator::new(store.clone(), queue.clone());
+    let orchestrator =
+        SystemEventOrchestrator::new(std::sync::Arc::new(store.clone()), queue.clone());
 
     let first = build_event("one", EventPriority::Normal);
     let second = build_event("two", EventPriority::Critical);
@@ -89,7 +94,7 @@ fn orchestrator_only_returns_immediately_ackable_event_ids() {
 fn orchestrator_forces_notification_at_event_max_delay() {
     let store = InMemorySystemEventStore::default();
     let queue = MainSessionSummaryQueue::with_policy(5, 30_000);
-    let orchestrator = SystemEventOrchestrator::new(store.clone(), queue);
+    let orchestrator = SystemEventOrchestrator::new(std::sync::Arc::new(store.clone()), queue);
 
     let mut event = build_event("deadline", EventPriority::Normal);
     event.created_at_ms = 1_000;
@@ -114,8 +119,13 @@ fn orchestrator_does_not_persist_summary_for_transient_event() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("summary_queue.json");
     let store = InMemorySystemEventStore::default();
-    let queue = MainSessionSummaryQueue::with_persistence(5, 30_000, path.clone()).unwrap();
-    let orchestrator = SystemEventOrchestrator::new(store.clone(), queue);
+    let queue = MainSessionSummaryQueue::with_backend(
+        5,
+        30_000,
+        std::sync::Arc::new(JsonSummaryQueuePersistence::new(path.clone())),
+    )
+    .unwrap();
+    let orchestrator = SystemEventOrchestrator::new(std::sync::Arc::new(store.clone()), queue);
 
     let mut event = build_event("transient", EventPriority::Normal);
     event.delivery.persist = false;
@@ -123,6 +133,11 @@ fn orchestrator_does_not_persist_summary_for_transient_event() {
     orchestrator.process_tick(1_000);
     drop(orchestrator);
 
-    let restored = MainSessionSummaryQueue::with_persistence(5, 30_000, path).unwrap();
+    let restored = MainSessionSummaryQueue::with_backend(
+        5,
+        30_000,
+        std::sync::Arc::new(JsonSummaryQueuePersistence::new(path)),
+    )
+    .unwrap();
     assert_eq!(restored.snapshot().pending_count, 0);
 }

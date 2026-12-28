@@ -50,6 +50,7 @@ fn due_job(index: usize) -> CronJob {
         created_at_ms: 1,
         updated_at_ms: 1,
         delete_after_run: false,
+        policy: Default::default(),
     }
 }
 
@@ -126,10 +127,32 @@ async fn review_dropped_tick_must_keep_claimed_job_leased_until_ack() {
             }
         }
     });
-    let next = receive(&mut rx).await;
-    complete(&next);
+    let redelivered_after_ack =
+        tokio::time::timeout(std::time::Duration::from_millis(150), rx.recv()).await;
     fresh.abort();
     let _ = fresh.await;
+    assert!(redelivered_after_ack.is_err(), "cancellation acknowledgement was incorrectly treated as proof of no preceding side effects");
+    let job = service.list_jobs().await.remove(0);
+    assert!(
+        !job.enabled,
+        "unknown claimed execution must require explicit retry"
+    );
+    assert!(job
+        .state
+        .last_error
+        .as_deref()
+        .unwrap()
+        .contains("unknown outcome"));
+    // Keep the original successful-retry coverage, but require an explicit
+    // operator decision after the unknown result has been made observable.
+    service.update_job_enabled(&job.id, true).await.unwrap();
+    let explicit = tokio::spawn({
+        let service = service.clone();
+        async move { service.run_tick().await }
+    });
+    let next = receive(&mut rx).await;
+    complete(&next);
+    explicit.await.unwrap().unwrap();
 }
 
 #[tokio::test]

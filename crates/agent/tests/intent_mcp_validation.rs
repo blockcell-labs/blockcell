@@ -10,6 +10,7 @@ fn resolved_mcp(server_name: &str) -> McpResolvedConfig {
     servers.insert(
         server_name.to_string(),
         McpServerConfig {
+            endpoint: Default::default(),
             command: "npx".to_string(),
             args: vec!["-y".to_string(), "dummy".to_string()],
             env: HashMap::new(),

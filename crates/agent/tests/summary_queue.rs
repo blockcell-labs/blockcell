@@ -1,5 +1,7 @@
 use blockcell_agent::summary_queue::MainSessionSummaryQueue;
 use blockcell_core::system_event::{EventPriority, SummaryCategory, SummaryItem, SummaryScope};
+use blockcell_storage::summary_queue::JsonSummaryQueuePersistence;
+use std::sync::Arc;
 
 fn build_item(id: &str, created_at_ms: i64, merge_key: Option<&str>, title: &str) -> SummaryItem {
     SummaryItem {
@@ -102,12 +104,67 @@ fn summary_queue_flushes_due_items_by_count_or_age() {
 fn summary_queue_restores_pending_items_after_restart() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("summary_queue.json");
-    let queue = MainSessionSummaryQueue::with_persistence(5, 30_000, path.clone()).unwrap();
+    let queue = MainSessionSummaryQueue::with_backend(
+        5,
+        30_000,
+        Arc::new(JsonSummaryQueuePersistence::new(path.clone())),
+    )
+    .unwrap();
     queue.enqueue(build_item("persistent", 100, None, "Persistent summary"));
     drop(queue);
 
-    let restored = MainSessionSummaryQueue::with_persistence(5, 30_000, path).unwrap();
+    let restored = MainSessionSummaryQueue::with_backend(
+        5,
+        30_000,
+        Arc::new(JsonSummaryQueuePersistence::new(path)),
+    )
+    .unwrap();
     let snapshot = restored.snapshot();
     assert_eq!(snapshot.pending_count, 1);
     assert_eq!(snapshot.items[0].title, "Persistent summary");
+}
+
+#[test]
+fn selected_backend_filters_transient_items_and_persists_acknowledgement() {
+    let temp = tempfile::tempdir().unwrap();
+    let selected = temp.path().join("selected/queue.json");
+    let backend = Arc::new(JsonSummaryQueuePersistence::new(selected.clone()));
+    let queue = MainSessionSummaryQueue::with_backend(5, 30_000, backend.clone()).unwrap();
+    queue.enqueue(build_item("durable", 100, None, "Durable"));
+    let mut transient = build_item("transient", 200, None, "Transient");
+    transient.persist = false;
+    queue.enqueue(transient);
+    assert_eq!(queue.snapshot().pending_count, 2);
+    let restored = MainSessionSummaryQueue::with_backend(5, 30_000, backend.clone()).unwrap();
+    assert_eq!(restored.snapshot().pending_count, 1);
+    assert_eq!(restored.snapshot().items[0].id, "durable");
+    queue.clone().acknowledge_items(&["durable".into()]);
+    assert_eq!(queue.snapshot().pending_count, 1);
+    assert_eq!(
+        MainSessionSummaryQueue::with_backend(5, 30_000, backend)
+            .unwrap()
+            .snapshot()
+            .pending_count,
+        0
+    );
+    assert!(!temp.path().join("queue.json").exists());
+}
+
+#[test]
+fn injected_load_failure_is_returned_without_an_empty_queue_fallback() {
+    struct Broken;
+    impl blockcell_runtime_api::summary_queue::SummaryQueuePersistenceOps for Broken {
+        fn load(&self) -> std::io::Result<Vec<SummaryItem>> {
+            Err(std::io::Error::other("selected summary backend failed"))
+        }
+        fn save(&self, _: &[SummaryItem]) -> std::io::Result<()> {
+            panic!("failed load must not save a replacement queue")
+        }
+    }
+    match MainSessionSummaryQueue::with_backend(5, 30_000, Arc::new(Broken)) {
+        Err(error) => assert!(error
+            .to_string()
+            .contains("selected summary backend failed")),
+        Ok(_) => panic!("selected backend failure must not fall back"),
+    }
 }
