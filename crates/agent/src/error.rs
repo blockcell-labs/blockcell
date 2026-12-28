@@ -134,6 +134,7 @@ pub(crate) enum ToolFailureKind {
     Permanent,
     /// This operation needs approval; the tool itself remains available.
     ApprovalRequired,
+    PathRejected,
     /// Domain/resource-level miss — the requested object/path/page does not exist.
     ResourceMissing,
     /// Skill context missing — need to call activate_skill first.
@@ -164,7 +165,7 @@ pub(crate) fn classify_tool_failure(result: &str) -> ToolFailureKind {
         if value["code"] == "PATH_ACCESS_DENIED"
             || (value["code"] == "NEEDS_CONFIRMATION_NONINTERACTIVE" && value["paths"].is_array())
         {
-            return ToolFailureKind::Transient;
+            return ToolFailureKind::PathRejected;
         }
         if value["code"] == "NEEDS_CONFIRMATION_NONINTERACTIVE" {
             return ToolFailureKind::ApprovalRequired;
@@ -301,12 +302,15 @@ mod tests {
         assert!(hint.contains("Only this invocation was rejected"));
         assert!(hint.contains("Keep and use files and facts already discovered"));
         assert!(hint.contains("Continue the remaining authorized work"));
-        assert_eq!(classify_tool_failure(&denied), ToolFailureKind::Transient);
+        assert_eq!(
+            classify_tool_failure(&denied),
+            ToolFailureKind::PathRejected
+        );
         assert_eq!(
             classify_tool_failure(
                 r#"{"code":"NEEDS_CONFIRMATION_NONINTERACTIVE","paths":["/outside/out"],"error":"no confirmation channel available"}"#
             ),
-            ToolFailureKind::Transient
+            ToolFailureKind::PathRejected
         );
         // Credential failures remain permanent; approval is invocation-scoped.
         assert_eq!(

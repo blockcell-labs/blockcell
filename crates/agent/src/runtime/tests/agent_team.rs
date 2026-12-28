@@ -13,6 +13,81 @@ fn coding_runtime(probe: Arc<dyn Provider>) -> AgentRuntime {
     runtime
 }
 
+#[tokio::test]
+async fn coding_path_refusals_do_not_end_authorized_team_work() {
+    struct PathProbe;
+
+    #[async_trait::async_trait]
+    impl Provider for PathProbe {
+        async fn chat(&self, messages: &[ChatMessage], tools: &[Value]) -> Result<LLMResponse> {
+            let lead = tools
+                .iter()
+                .any(|tool| tool["function"]["name"] == "spawn_agent");
+            let transcript = messages
+                .iter()
+                .map(chat_message_text)
+                .collect::<Vec<_>>()
+                .join("\n");
+            let calls = match messages
+                .iter()
+                .filter(|message| message.role == "assistant")
+                .count()
+            {
+                0 => ["first", "second"]
+                    .map(|name| {
+                        tool_call_with_id(
+                            name,
+                            "list_dir",
+                            json!({"path":format!("/__blockcell_external_fixture__/{name}")}),
+                        )
+                    })
+                    .to_vec(),
+                1 => {
+                    assert_eq!(transcript.matches("\"scope\":\"invocation\"").count(), 2);
+                    assert!(!transcript.contains("现在用已经拿到的证据给出结论"));
+                    assert!(!transcript.contains("以下工具连续失败"));
+                    assert!(!transcript.contains("金融数据查询"));
+                    let path = if lead { "api.rs" } else { "lib.rs" };
+                    vec![tool_call_with_id(
+                        "write",
+                        "write_file",
+                        json!({"path":path,"content":"ok"}),
+                    )]
+                }
+                2 if lead => vec![tool_call_with_id(
+                    "member",
+                    "spawn_agent",
+                    json!({"name":"lib","task":"Create lib.rs"}),
+                )],
+                3 if lead => vec![tool_call_with_id("wait", "wait_agent", json!({}))],
+                _ => Vec::new(),
+            };
+            Ok(LLMResponse {
+                content: calls.is_empty().then(|| "done".into()),
+                finish_reason: if calls.is_empty() {
+                    "stop"
+                } else {
+                    "tool_calls"
+                }
+                .into(),
+                tool_calls: calls,
+                ..Default::default()
+            })
+        }
+    }
+
+    let mut runtime = coding_runtime(Arc::new(PathProbe));
+    let mut msg = test_main_session_inbound("cli", "path-refusals");
+    msg.content = "Implement the API and library.".into();
+    runtime.process_message(msg).await.unwrap();
+    for path in ["api.rs", "lib.rs"] {
+        assert_eq!(
+            std::fs::read_to_string(runtime.paths.workspace().join(path)).unwrap(),
+            "ok"
+        );
+    }
+}
+
 #[derive(Default)]
 struct TeamProbe {
     lead: AtomicUsize,
@@ -28,6 +103,15 @@ impl Provider for TeamProbe {
     async fn chat(&self, messages: &[ChatMessage], tools: &[Value]) -> Result<LLMResponse> {
         let texts = messages.iter().map(chat_message_text).collect::<Vec<_>>();
         let member = texts.iter().any(|text| text.starts_with("<team-task>"));
+        assert!(texts
+            .iter()
+            .any(|text| text.contains("round trip") && text.contains("framework defaults")));
+        assert!(texts
+            .iter()
+            .any(|text| text.contains("fallback") && text.contains("unsupported")));
+        assert!(texts
+            .iter()
+            .any(|text| text.contains("overloads") && text.contains("omitted")));
         for text in &texts {
             if let Some((_, reminder)) = text
                 .split_once("</team-updates>")
@@ -35,11 +119,13 @@ impl Provider for TeamProbe {
             {
                 assert!(reminder.contains("original request"));
                 assert!(reminder.contains("existing consumers"));
+                assert!(reminder.contains("assumptions") && !reminder.contains("fallback"));
             }
         }
         let exposes = |name: &str| tools.iter().any(|tool| tool["function"]["name"] == name);
         assert_eq!(exposes("spawn_agent"), !member);
         assert_eq!(exposes("wait_agent"), !member);
+        assert!(!exposes("lsp"));
         assert!(exposes("send_message") && exposes("list_agents") && exposes("write_file"));
         let sends: Vec<_> = tools
             .iter()
@@ -150,6 +236,10 @@ impl Provider for TeamProbe {
                         handoff.contains("Integration check:")
                             && handoff.contains("test helpers")
                             && handoff.contains("bypass")
+                            && handoff.contains("callback")
+                            && handoff.contains("return types")
+                            && handoff.contains("registration")
+                            && !handoff.contains("Fix gaps yourself")
                     );
                     assert_eq!(
                         texts
@@ -351,6 +441,32 @@ async fn default_coding_team_only_exposes_checklist_planning() {
     let fields = &plan["function"]["parameters"]["properties"];
     assert!(fields.get("action").is_none());
     assert!(fields["plan"]["items"]["properties"].get("id").is_none());
+}
+
+#[tokio::test]
+async fn one_shot_coding_exposes_lsp_only_with_a_confirmation_path() {
+    for (interactive, request, visible) in [
+        (false, "Implement the API", false),
+        (true, "Implement the API", true),
+        (
+            false,
+            r#"确认执行 lsp {"action":"diagnostics","path":"api.rs"}"#,
+            true,
+        ),
+    ] {
+        let probe = Arc::new(ScopeSchemaProvider::default());
+        let mut runtime = coding_runtime(probe.clone());
+        let (sender, _receiver) = tokio::sync::mpsc::channel(1);
+        if interactive {
+            runtime.set_confirm(sender);
+        }
+        let mut msg = test_main_session_inbound("cli", "lsp-approval");
+        msg.content = request.into();
+        runtime.process_message(msg).await.unwrap();
+        let names = crate::forked::tool_names_from_schemas(&probe.schemas.lock().unwrap()[0]);
+        assert_eq!(names.iter().any(|name| name == "lsp"), visible);
+        assert!(names.iter().any(|name| name == "read_file"));
+    }
 }
 
 #[tokio::test]

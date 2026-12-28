@@ -744,6 +744,13 @@ impl AgentRuntime {
             }) {
                 disabled_tools.insert("apply_patch".into());
             }
+            if self.one_shot_cli_auto_coding
+                && self.confirm_tx.is_none()
+                && !msg.content.trim_start().starts_with("确认执行 lsp ")
+                && self.tool_registry.requires_confirmation("lsp", &serde_json::Value::Null)
+            {
+                disabled_tools.insert("lsp".into());
+            }
             tool_names.retain(|name| !disabled_tools.contains(name));
         }
         let library = markdown_library::scope(&msg)?;
@@ -2499,7 +2506,7 @@ impl AgentRuntime {
                         tool_fail_counts.remove(&tool_call.name);
                         result.push_str("\nCorrect the failed edit and resubmit the uncommitted batch, or split it into smaller edits. Do not repeat unchanged arguments or reapply successful calls.");
                     } else if is_error {
-                        if is_policy_rejection(&result) {
+                        if !coding_enabled && is_policy_rejection(&result) {
                             policy_rejection_streak = policy_rejection_streak.saturating_add(1);
                             if policy_rejection_streak >= POLICY_REJECTION_WRAP_UP_THRESHOLD
                                 && !wrap_up_hint_sent
@@ -2519,7 +2526,7 @@ impl AgentRuntime {
                         }
                         let failure_kind = classify_tool_failure(&result);
                         match failure_kind {
-                            ToolFailureKind::ApprovalRequired => {
+                            ToolFailureKind::ApprovalRequired | ToolFailureKind::PathRejected => {
                                 // The structured result explains the refusal. Do not
                                 // turn a denied operation into a tool outage or add
                                 // a redundant user message that invites workarounds.
@@ -2750,10 +2757,12 @@ impl AgentRuntime {
                 // to alternative tools. This prevents infinite retry loops (e.g. qveris without API key).
                 let repeated_failures = turn_guidance.new_failures(&tool_fail_counts);
                 if !repeated_failures.is_empty() {
-                    let hint = format!(
-                        "⚠️ 以下工具连续失败: {}。请不要继续重试，改用其他可用工具完成任务。对于金融数据查询失败，可降级使用 `web_search` 搜索相关新闻。",
-                        repeated_failures.join(", ")
-                    );
+                    let failures = repeated_failures.join(", ");
+                    let hint = if coding_enabled {
+                        format!("Repeated tool failures: {failures}. Do not repeat unchanged calls or bypass restrictions. Continue authorized work and report any remaining blockers.")
+                    } else {
+                        format!("⚠️ 以下工具连续失败: {failures}。请不要继续重试，改用其他可用工具完成任务。对于金融数据查询失败，可降级使用 `web_search` 搜索相关新闻。")
+                    };
                     warn!(failures = ?repeated_failures, "Injecting fallback hint due to repeated tool failures");
                     current_messages.push(ChatMessage::user(&hint));
                 }

@@ -2,22 +2,22 @@ use super::agent_pool::{Assignment, Delivery, MemberSession};
 use super::task_progress::TaskProgress;
 use super::*;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
 
 pub(super) const LEAD_PROMPT: &str = r#"
 ## Coding team
-Own the user's end result. Work directly or start teammates for independent outcomes. Before assigning a cross-module change to a specific layer, confirm where existing callers and tests enter, or ask a teammate to establish that boundary. Assign behavior and acceptance checks, not an assumed design. Keep independent edits disjoint and moving in parallel. Share decisions; reuse the same member for follow-ups. Inspect changes, integrate and verify the original requirements yourself. Reports are evidence, not approval. A checklist never dispatches work.
+Own the user's end result. Work directly or start teammates for independent outcomes. Confirm where existing callers and tests enter, or ask a teammate to establish that boundary. Assign behavior and acceptance checks, not an assumed design. Give each integration point a single owner; parallelize independent edits. Share decisions; reuse the same member for follow-ups. Inspect changes, integrate and verify the original requirements yourself. Reports are evidence, not approval. A checklist never dispatches work.
 "#;
 
 pub(super) const MEMBER_PROMPT: &str = r#"
 ## Coding team
-Complete your team-task in the shared workspace within the original request and permissions. Preserve concurrent changes. Check the proposed boundary against existing callers and tests; share mismatches, decisions and blockers promptly. Verify the behavior through the project's own entry points. Report actual changes, evidence and gaps to lead in plain text. Your checklist is local.
+Complete your team-task in the shared workspace within the original request and permissions. Preserve concurrent changes. Check the proposed boundary against existing callers and tests; share mismatches, decisions and blockers promptly. Verify through the project's own entry points. Report changes, where and how they connect (file and symbol), evidence, assumptions and gaps to lead in plain text. Your checklist is local.
 "#;
 
-pub(super) const TEAM_REMINDER: &str = "The original request governs. Assignments divide ownership, not overall scope. Distinguish requirements from design proposals, even when teammates agree. Cite evidence for shared contracts, flag assumptions and resolve conflicts using existing consumers or comparable project code.";
+pub(super) const TEAM_REMINDER: &str = "The original request governs. Assignments divide ownership, not scope. Flag assumptions even when teammates agree. Derive new behavior from the request, including how features compose. Use existing consumers and tests for compatibility, not to invent exceptions.";
 
 pub(super) fn is_tool(name: &str) -> bool {
     matches!(
@@ -205,12 +205,21 @@ impl AgentTeam {
         progress: &mut TaskProgress,
     ) -> Option<ChatMessage> {
         let mut state = self.state.lock().unwrap();
-        let (items, deliveries, check_integration) = if let Some(assignment) = assignment {
+        let mut previously_read = BTreeSet::new();
+        let (mut items, deliveries, check_integration) = if let Some(assignment) = assignment {
             let member = state.members.get_mut(&assignment.name)?;
             (std::mem::take(&mut member.inbox), Vec::new(), false)
         } else {
             let mut deliveries = std::mem::take(&mut state.deliveries);
             for delivery in &mut deliveries {
+                for path in delivery.files.intersection(&coding.inspected) {
+                    if previously_read.len() == 6 {
+                        break;
+                    }
+                    if path.len() <= 256 && !delivery.removed.contains(path) {
+                        previously_read.insert(path.clone());
+                    }
+                }
                 coding.written.append(&mut delivery.files);
             }
             let check = !deliveries.is_empty()
@@ -236,6 +245,9 @@ impl AgentTeam {
         if items.is_empty() {
             return None;
         }
+        if !previously_read.is_empty() {
+            items.push(json!({"previously_read":previously_read}));
+        }
         let data = json!(items)
             .to_string()
             .replace('<', "\\u003c")
@@ -245,10 +257,13 @@ impl AgentTeam {
              <team-updates>{data}</team-updates>\n{TEAM_REMINDER}"
         );
         if check_contract {
-            update.push_str("\nContract check: Before requesting a change of approach, compare an existing caller and a pre-existing test for the same outcome. Give the teammate the conflicting evidence or a concrete failing input, not a preferred implementation. Tests written this turn are not independent evidence of compatibility.");
+            update.push_str("\nContract check: For new behavior, test the proposed contract against the user's wording with a concrete caller example. Challenge unstated exceptions now, even without a precedent. For compatibility, compare an existing caller and a pre-existing test. Send conflicting evidence or a counterexample, not a preferred implementation.");
+        }
+        if !previously_read.is_empty() {
+            update.push_str("\nEarlier reads of previously_read files may be stale. Before changing related wiring, use read_file to check the current declarations and how they are connected. A missed search match is not proof of missing registration.");
         }
         if check_integration {
-            update.push_str("\nIntegration check: Independently verify the latest changes, not just reported issues. Start from existing callers and test helpers. First check that entry points still load and initialize with the changed dependencies. Trace each affected path: can direct or wrapped calls bypass the requested behavior? Check shared state and unaffected cases. Fix concrete gaps; inspect source when execution is deferred or forbidden.");
+            update.push_str("\nIntegration check: Start from existing callers and test helpers, not the patch. Combine two behaviors not tested together. Trace one boundary input through the public calls, comparing inferred types at each step, callback arguments and return types with the request. Can wrapped calls bypass the behavior? Check shared state and unaffected cases. Verify imports, registration and initialization in current source before correcting a concrete mismatch.");
         }
         Some(ChatMessage::user(&update))
     }
@@ -485,6 +500,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn lead_refreshes_overlapping_reads_on_delivery_before_the_team_finishes() {
+        let team = AgentTeam::default();
+        let mut coding = coding::CodingState::default();
+        let mut progress = TaskProgress::default();
+        let shared = "src/<entry>.rs";
+        coding
+            .inspected
+            .extend([shared, "old.rs", "other.rs"].map(String::from));
+        team.register("parser", 2).unwrap();
+        team.register("reader", 2).unwrap();
+        team.finish(
+            "parser",
+            json!({"from":"parser"}),
+            Delivery {
+                files: [shared, "new.rs", "old.rs"].map(String::from).into(),
+                removed: [String::from("old.rs")].into(),
+                ..Default::default()
+            },
+        );
+        let update = team.receive(None, &mut coding, &mut progress).unwrap();
+        let text = update.content.as_str().unwrap();
+        assert!(text.contains("previously_read") && text.contains("read_file"));
+        assert!(!text.contains("Integration check:") && !text.contains("<entry>"));
+        let data = text
+            .split_once("<team-updates>")
+            .unwrap()
+            .1
+            .split_once("</team-updates>")
+            .unwrap()
+            .0;
+        let reports: Value = serde_json::from_str(data).unwrap();
+        assert_eq!(reports[1]["previously_read"], json!([shared]));
+        assert!(coding.written.contains(shared));
+        assert!(team.receive(None, &mut coding, &mut progress).is_none());
+
+        team.finish("reader", json!({}), Delivery::default());
+        let update = team.receive(None, &mut coding, &mut progress).unwrap();
+        let text = update.content.as_str().unwrap();
+        assert!(text.contains("Integration check:") && !text.contains("previously_read"));
+    }
+
+    #[test]
     fn lead_checks_the_caller_contract_before_rework_while_members_are_running() {
         let team = AgentTeam::default();
         let mut coding = coding::CodingState::default();
@@ -500,6 +557,8 @@ mod tests {
             let text = update.content.as_str().unwrap();
             assert!(text.contains(message));
             assert_eq!(text.contains("Contract check:"), index == 0);
+            assert_eq!(text.contains("For new behavior"), index == 0);
+            assert_eq!(text.contains("For compatibility"), index == 0);
             assert!(!text.contains("Integration check:"));
         }
         team.finish(

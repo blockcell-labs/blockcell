@@ -940,7 +940,7 @@ impl super::AgentRuntime {
                     || access.path.starts_with("/__unknown_shell_cwd__/")
             });
             let mut alternative = String::from(
-                "Only this invocation was rejected; the tool remains available. Do not use tool_search or switch to another tool to get around path policy. For test fixtures, use literal workspace paths such as ./.tmp/src, ./.tmp/out and ./.tmp/missing (leave missing absent for negative tests). Retry the corrected invocation with the same tool. Do not retry denied access or bypass policy/user denials.",
+                "Only this invocation was rejected; the tool remains available. Do not retry denied access or use tool_search or another tool to bypass policy or user denials. Continue authorized work using workspace files and existing evidence. Use literal workspace paths for test fixtures. Report only genuinely blocked requirements.",
             );
             if unresolved {
                 // 这里的拒绝不是"越权"，是"解析不出来"。原文案统一劝"不要改写脚本"，
