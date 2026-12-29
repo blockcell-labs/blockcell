@@ -652,17 +652,16 @@ impl AgentRuntime {
                 }
             }
         }
-        let cli_coding = self.one_shot_cli_auto_coding
-            && self.runtime_handle.is_some()
-            && decision.mode == InteractionMode::Coding
-            && !review && self.turn.team.is_none() && !crate::desktop_project::active()
+        let coding_request = decision.mode == InteractionMode::Coding || prior.is_some() || crate::desktop_project::active();
+        let automatic = coding_request && !review && agent_team::AgentTeam::automatic(self, &msg);
+        let auto_team = automatic && agent_team::AgentTeam::available(self, &msg)
             && available_tools.contains("agent") && !disabled_tools.contains("agent")
             && !disabled_tools.contains("dispatch_team")
             && !profile_denies_tool(&self.config, routed_agent_id, "dispatch_team")
             && !profile_denies_tool(&self.config, routed_agent_id, "agent");
-        if self.one_shot_cli_auto_coding {
+        if self.one_shot_cli_auto_coding || automatic {
             tool_names.retain(|name| name != "spawn" && name != "agent");
-            if cli_coding { tool_names.push("agent".into()); }
+            if auto_team { tool_names.push("agent".into()); }
         }
         hide_runtime_handle_tools(&mut tool_names, self.runtime_handle.is_some());
 
@@ -695,14 +694,16 @@ impl AgentRuntime {
             });
         }
         self.filter_capability_tools(&mut tool_names);
-        if cli_coding && tool_names.iter().any(|name| name == "agent") {
-            tool_names.retain(|name| name != "agent");
-            if self.turn.assignment.is_none() {
-                self.turn.agent_team = Some(Arc::new(agent_team::AgentTeam::default()));
-            }
+        if auto_team && tool_names.iter().any(|name| name == "agent") {
+            self.turn.agent_team = Some(Arc::new(agent_team::AgentTeam::new(self, &msg)));
         }
-        if self.turn.agent_team.is_some() {
-            tool_names.retain(|name| !agent_team::is_tool(name));
+        if automatic {
+            self.turn.team = None;
+        }
+        let team_coding = self.turn.agent_team.is_some();
+        let coding_review = self.one_shot_cli_auto_coding || team_coding;
+        if team_coding || automatic {
+            tool_names.retain(|name| !agent_team::is_tool(name) && !matches!(name.as_str(), "agent" | "spawn" | "dispatch_team" | "list_tasks" | "cancel_task"));
         }
         if review {
             tool_names.retain(|name| coding_workflow::review_tool(name));
@@ -720,10 +721,7 @@ impl AgentRuntime {
             .tool_runtime()
             .retain_configured_web_tools(&mut tool_names, &self.config);
 
-        let coding_enabled = (decision.mode == InteractionMode::Coding
-            || prior.is_some()
-            || crate::desktop_project::active())
-            && !tool_names.is_empty();
+        let coding_enabled = coding_request && !tool_names.is_empty();
         let prompt_mode = if coding_enabled && decision.active_skill.is_none() {
             InteractionMode::Coding
         } else {
@@ -959,8 +957,8 @@ impl AgentRuntime {
             {
                 tools.retain(|schema| schema["function"]["name"] != "git_inspect");
             }
-            if self.turn.agent_team.is_some() {
-                agent_team::expose(&mut tools, &mut tool_names, self.config.agents.defaults.coding_worker_count(), |name| {
+            if let Some(team) = &self.turn.agent_team {
+                agent_team::expose(&mut tools, &mut tool_names, team, |name| {
                     !disabled_tools.contains(name) && !profile_denies_tool(&self.config, routed_agent_id, name)
                 });
             } else if let Some(plan) = tools
@@ -1177,7 +1175,7 @@ impl AgentRuntime {
             );
             if decision.active_skill.is_none() && !disabled_tools.contains(ACTIVATE_SKILL_TOOL_NAME)
             {
-                if !crate::desktop_project::active()
+                if (!crate::desktop_project::active() || team_coding)
                     && tools
                         .iter()
                         .any(|tool| tool["function"]["name"] == "read_file")
@@ -1240,29 +1238,40 @@ impl AgentRuntime {
             }
         }
 
-        if coding_enabled && crate::desktop_project::active() {
-            if !review && tool_names.iter().any(|name| name == "update_plan") {
+        if coding_enabled && !review && crate::desktop_project::active() && self.turn.assignment.is_none() {
+            if tool_names.iter().any(|name| name == "update_plan") {
                 messages = append_ephemeral_context_to_latest_user_message(
                     &messages,
                     Some("For complex multi-stage changes only, use update_plan to split requested outcomes into concrete steps. Keep one step active, reconcile progress as work lands, and preserve deferred checks as pending. Do not create a plan for a simple edit."),
                 ).into_owned();
             }
+            let project_hint = concat!(
+                "Project: use grep(view=symbols) and find_references(view=impact) before contract changes when available. Confirm candidates in source. ",
+                "Implement requested edits in this turn unless asked to stop. Respect explicit restrictions across turns. ",
+                "Batch related reads and edits (up to 10 files each). For permitted shell checks use explicit workspace paths rather than generated paths or shell substitutions. Recheck changed files, not unrelated ones."
+            );
             messages = append_ephemeral_context_to_latest_user_message(
-                &messages,
-                Some(concat!(
-                    "Desktop project: use grep(view=symbols) for declarations and find_references(view=impact) before contract changes. For ambiguous dispatch use lsp(action=implementation or references) if available and permitted. Fall back to lexical search and confirm candidates in source. ",
-                    "For a local edit, inspect then implement in this turn unless asked to stop. A plan step is not a task-wide test deferral. Respect explicit restrictions across turns. ",
-                    "Batch related reads and edits (up to 10 files each). For shell checks use explicit workspace paths rather than generated paths or shell substitutions. Recheck changed files, not unrelated ones. ",
-                    "Unless explicitly assigned scoped edits by the team policy, delegate only read-only work. Give each child a distinct scope and known paths. Dispatch in one batch. ",
-                    "Do not repeat delegated searches. When ready to merge use one list_tasks with wait_ms=90000 for the group, not repeated immediate polls. Verify in the parent."
-                )),
+                &messages, Some(project_hint),
             ).into_owned();
+            if self.turn.team.is_none() && !team_coding && tool_names.iter().any(|name| name == "agent") {
+                append_ephemeral_context_in_place(&mut messages, "Unless assigned scoped edits by team policy, delegate read-only work. Give each child distinct paths. Wait once with list_tasks(wait_ms=90000) and verify in the parent.");
+            }
         }
 
-        if let Some(team) = &self.turn.team {
+        if let Some(team) = self.turn.team.as_ref().filter(|_| !review) {
             messages =
                 append_ephemeral_context_to_latest_user_message(&messages, Some(&team.instruction))
                     .into_owned();
+        } else if team_coding && msg.channel == "ws" && self.turn.assignment.is_none() {
+            let roles = &self.config.agents.team;
+            if !roles.lead_prompt.trim().is_empty() {
+                append_ephemeral_context_in_place(&mut messages, roles.lead_prompt.trim());
+            }
+            match roles.strategy.as_str() {
+                "parallel" => append_ephemeral_context_in_place(&mut messages, "Prefer parallel teammates for independent outcomes."),
+                "minimal" => append_ephemeral_context_in_place(&mut messages, "Delegate only when collaboration is clearly useful."),
+                _ => {}
+            }
         }
         if decision.mode != InteractionMode::Coding || !is_new_session || task_continues {
             if let Some(context) = task_context.render() {
@@ -1479,8 +1488,8 @@ impl AgentRuntime {
             if review {
                 restrict_review(&mut tools);
             } else if coding_enabled {
-                if self.one_shot_cli_auto_coding {
-                    tools.retain(|schema| !matches!(schema["function"]["name"].as_str(), Some("agent" | "spawn")));
+                if coding_review || automatic {
+                    tools.retain(|schema| !matches!(schema["function"]["name"].as_str(), Some("agent" | "spawn" | "dispatch_team")));
                 }
                 self.turn.coding.checks = if task_progress.contract.verification.permits_execution()
                 {
@@ -1493,6 +1502,9 @@ impl AgentRuntime {
                     Vec::new()
                 };
                 coding_view.refresh_checks(&mut tools, &self.turn.coding, task_progress.contract.verification);
+                if let Some(assignment) = self.turn.assignment.as_ref().filter(|_| self.turn.child_scope.is_some()) {
+                    tools.clone_from(&assignment.tools);
+                }
                 if disabled_tools.contains("verify") {
                     tools.retain(|schema| schema["function"]["name"] != "verify");
                 }
@@ -1621,6 +1633,9 @@ impl AgentRuntime {
                 let (input, output) = super::extract_llm_usage_tokens(&response.usage);
                 let (cache_read, _) = super::extract_llm_cache_tokens(&response.usage);
                 metrics.record_llm_usage(input, output, cache_read);
+                if let (Some(team), Some(assignment)) = (&self.turn.agent_team, &self.turn.assignment) {
+                    team.observe(&assignment.name, input.saturating_add(output), 0);
+                }
             }
 
             let (response, served_by) = match llm_result {
@@ -1965,7 +1980,7 @@ impl AgentRuntime {
                 };
                 for (call_index, tool_call) in resolved_calls.iter().enumerate() {
                     let requested = &response.tool_calls[call_index];
-                    let direct_delegation = self.one_shot_cli_auto_coding && matches!(tool_call.name.as_str(), "agent" | "spawn" | "dispatch_team");
+                    let direct_delegation = (coding_review || automatic) && matches!(tool_call.name.as_str(), "agent" | "spawn" | "dispatch_team");
                     if !review && self.turn.workspace.is_none() && call_index == batch.ends_at {
                         batch = self
                             .prefetch_read_only_tools(
@@ -2225,6 +2240,9 @@ impl AgentRuntime {
                         );
                     }
                     if let Some(assignment) = &mut self.turn.assignment {
+                        if let Some(team) = &self.turn.agent_team {
+                            team.observe(&assignment.name, 0, 1);
+                        }
                         let success = tool_output.outcome == ToolOutcome::Succeeded;
                         assignment.delivery.errors += usize::from(!success);
                         if evidence.check_candidate && evidence.completed {
@@ -2377,7 +2395,7 @@ impl AgentRuntime {
                     );
                     let edit_precondition =
                         is_edit_precondition(&tool_call.name, routing_outcome, &result);
-                    let correctable = self.one_shot_cli_auto_coding
+                    let correctable = coding_review
                         && coding_enabled
                         && !review
                         && (awaiting_read || (requested.name == "update_plan" && routing_outcome == ToolOutcome::Rejected)
@@ -2671,7 +2689,7 @@ impl AgentRuntime {
                     if let Some(hint) = task_progress.take_recheck_hint() {
                         tool_round_hints.push(ChatMessage::user(&hint));
                     }
-                    if !self.one_shot_cli_auto_coding && !delivery_review_sent && self.turn.coding.written.len() >= 2 {
+                    if !coding_review && !delivery_review_sent && self.turn.coding.written.len() >= 2 {
                         delivery_review_sent = true;
                         if let Some(reminder) = self.turn.coding.plan_reminder() {
                             tool_round_hints.push(ChatMessage::user(&reminder));
@@ -2884,7 +2902,7 @@ impl AgentRuntime {
                     )
                 };
                 let review_rule_scope = delivery_hint.is_some()
-                    && self.one_shot_cli_auto_coding
+                    && coding_review
                     && task_progress.revision() == 0
                     && self.turn.coding.should_review_rule_scope();
                 let continuation = if let Some(hint) = delivery_hint {
@@ -2895,7 +2913,7 @@ impl AgentRuntime {
                         "Awaiting delivery review; not yet the delivered answer",
                         if review_rule_scope {
                             "No file edits observed this turn. Independently check the requested deliverable against the original evidence. For each prerequisite, identify the document's audience and triggering action. Does it govern local edits or only proposing or submitting work upstream? Respect all applicable restrictions and never assume consent. Complete only authorized, outstanding work. If blocked or already satisfied, explain the evidence without editing.".to_owned()
-                        } else if self.one_shot_cli_auto_coding {
+                        } else if coding_review {
                             hint
                         } else {
                             format!("Up to {remaining_calls} tool calls remaining (limit, not a target). {hint}")
@@ -2906,7 +2924,7 @@ impl AgentRuntime {
                         self.turn.coding.restored(task_progress.revision()),
                     )
                     && self.config.agents.defaults.verification.should_gate(
-                        self.one_shot_cli_auto_coding,
+                        self.one_shot_cli_auto_coding || (team_coding && self.turn.assignment.is_none()),
                         task_progress.contract.verification
                             == blockcell_core::task_contract::VerificationPolicy::Required,
                     )
@@ -2932,7 +2950,7 @@ impl AgentRuntime {
                     .await;
                     answer_before_verification =
                         Some((response_content.clone(), task_progress.revision()));
-                    if !review_rule_scope && (self.one_shot_cli_auto_coding || verification_gate_fired || self.turn.assignment.is_some()) {
+                    if !review_rule_scope && (coding_review || verification_gate_fired || self.turn.assignment.is_some()) {
                         current_messages.push(ChatMessage::assistant_with_reasoning(
                             &response_content,
                             response.reasoning_content.clone(),
@@ -3002,6 +3020,7 @@ impl AgentRuntime {
         let team_incomplete = self.turn.assignment.is_none() && self.turn.agent_team.as_ref().is_some_and(|team| team.pending());
         team_workers.shutdown().await;
         if team_incomplete {
+            if let Some(team) = &self.turn.agent_team { team.incomplete(); }
             final_response.push_str("\n\nTeam incomplete: running tasks or unreviewed results remain.");
             if let Some(answer) = history.last_mut().filter(|row| row.role == "assistant") {
                 answer.content = serde_json::json!(final_response);

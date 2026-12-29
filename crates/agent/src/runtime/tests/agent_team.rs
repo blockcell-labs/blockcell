@@ -14,6 +14,359 @@ fn coding_runtime(probe: Arc<dyn Provider>) -> AgentRuntime {
 }
 
 #[tokio::test]
+async fn coding_frontends_share_auto_team_but_respect_explicit_choices() {
+    for (channel, mode, expected) in [
+        ("cli", "", true),
+        ("ws", "", true),
+        ("ws", "auto", true),
+        ("ws", "solo", false),
+        ("ws", "selected", false),
+    ] {
+        let probe = Arc::new(ScopeSchemaProvider::default());
+        let mut runtime = coding_runtime(probe.clone());
+        runtime.set_one_shot_cli_auto_coding(false);
+        let mut msg = test_main_session_inbound(channel, &format!("coding-{mode}"));
+        msg.content = "Implement the API and update its callers.".into();
+        if !mode.is_empty() {
+            let ids = if mode == "selected" {
+                vec!["developer"]
+            } else {
+                vec![]
+            };
+            let roles = runtime
+                .config
+                .agents
+                .team
+                .select(json!({"mode":mode,"ids":ids}))
+                .unwrap();
+            msg.metadata = json!({"team_mode":mode,"team_roles":roles});
+        }
+        runtime.process_message(msg).await.unwrap();
+        let schemas = probe.schemas.lock().unwrap();
+        let names = crate::forked::tool_names_from_schemas(&schemas[0]);
+        for tool in ["spawn_agent", "send_message", "list_agents", "wait_agent"] {
+            assert_eq!(
+                names.iter().any(|name| name == tool),
+                expected,
+                "{channel} {mode} {tool}"
+            );
+        }
+        assert_eq!(names.iter().any(|name| name == "agent"), mode == "selected");
+        assert!(!names.iter().any(|name| name == "spawn"));
+    }
+}
+
+#[tokio::test]
+async fn coding_gateway_members_keep_project_scope_review_and_progress_on_resume() {
+    #[derive(Default)]
+    struct GatewayProbe {
+        lead: AtomicUsize,
+        member: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for GatewayProbe {
+        async fn chat(&self, messages: &[ChatMessage], tools: &[Value]) -> Result<LLMResponse> {
+            let transcript = messages
+                .iter()
+                .map(chat_message_text)
+                .collect::<Vec<_>>()
+                .join("\n");
+            let has = |name: &str| tools.iter().any(|tool| tool["function"]["name"] == name);
+            assert!(!transcript.contains("Wait via list_tasks"));
+            let calls = if transcript.contains("<team-task>") {
+                assert!(has("read_file") && has("write_file") && has("send_message"));
+                assert!(!has("spawn_agent") && !has("exec_command") && !has("agent"));
+                match self.member.fetch_add(1, Ordering::SeqCst) {
+                    0 => vec![
+                        tool_call_with_id(
+                            "allowed",
+                            "write_file",
+                            json!({"path":"api.rs","content":"first"}),
+                        ),
+                        tool_call_with_id(
+                            "sibling",
+                            "write_file",
+                            json!({"path":"other.rs","content":"blocked"}),
+                        ),
+                    ],
+                    2 => {
+                        assert!(transcript.contains("follow_up") && transcript.contains("api.rs"));
+                        vec![tool_call_with_id(
+                            "second",
+                            "write_file",
+                            json!({"path":"model.rs","content":"second"}),
+                        )]
+                    }
+                    _ => vec![],
+                }
+            } else {
+                assert!(has("spawn_agent") && !has("agent"));
+                match self.lead.fetch_add(1, Ordering::SeqCst) {
+                    0 => vec![
+                        tool_call_with_id(
+                            "start",
+                            "spawn_agent",
+                            json!({"name":"api","task":"private assignment","workspace_scope":["api.rs","model.rs"]}),
+                        ),
+                        tool_call_with_id("wait1", "wait_agent", json!({})),
+                    ],
+                    1 => vec![
+                        tool_call_with_id(
+                            "more",
+                            "send_message",
+                            json!({"agent":"api","message":"private followup"}),
+                        ),
+                        tool_call_with_id("wait2", "wait_agent", json!({})),
+                    ],
+                    _ => {
+                        assert!(
+                            transcript.contains("Integration check:"),
+                            "missing integration check"
+                        );
+                        vec![]
+                    }
+                }
+            };
+            Ok(LLMResponse {
+                content: calls.is_empty().then(|| "delivered".into()),
+                finish_reason: if calls.is_empty() {
+                    "stop"
+                } else {
+                    "tool_calls"
+                }
+                .into(),
+                tool_calls: calls,
+                usage: json!({"prompt_tokens":12,"completion_tokens":3}),
+                ..Default::default()
+            })
+        }
+    }
+
+    for desktop in [false, true] {
+        let mut runtime = coding_runtime(Arc::new(GatewayProbe::default()));
+        runtime.set_one_shot_cli_auto_coding(false);
+        runtime.set_forced_interaction_mode(None);
+        let (sender, mut events) = tokio::sync::broadcast::channel(128);
+        runtime.set_event_tx(sender);
+        let project = tempfile::tempdir_in(runtime.paths.workspace()).unwrap();
+        let archive = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        let grant = crate::desktop_project::WebProject::open(&root, "default").unwrap();
+        let mut msg = test_main_session_inbound("ws", "coding-project");
+        msg.content = "Implement an API and its model.".into();
+        let ticket = grant
+            .issue("default", &msg.chat_id, archive.path(), "review")
+            .unwrap();
+        msg.metadata = json!({"project_ticket":ticket,"ws_connection_id":"owner"});
+        if desktop {
+            msg.metadata["team_mode"] = json!("auto");
+            msg.metadata["team_roles"] = json!(runtime.config.agents.team);
+        }
+        tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            Box::pin(runtime.process_message(msg)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("api.rs")).unwrap(),
+            "first"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("model.rs")).unwrap(),
+            "second"
+        );
+        assert!(!root.join("other.rs").exists());
+        assert!(!runtime.paths.workspace().join("api.rs").exists());
+        assert_eq!(
+            grant
+                .changes(
+                    archive.path(),
+                    &runtime.path_policy,
+                    "coding-project",
+                    "review",
+                    None
+                )
+                .unwrap()
+                .len(),
+            2
+        );
+        let mut snapshots = Vec::new();
+        while let Ok(raw) = events.try_recv() {
+            let event: Value = serde_json::from_str(&raw).unwrap();
+            assert!(!raw.contains("private assignment") && !raw.contains("private followup"));
+            assert!(!event["chat_id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("team-")));
+            if event["type"] == "coding_team" {
+                assert_eq!(event["chat_id"], "coding-project");
+                assert_eq!(event["ws_connection_id"], "owner");
+                snapshots.push(event["coding_team"].clone());
+            }
+        }
+        assert!(snapshots
+            .iter()
+            .any(|snapshot| snapshot["members"][0]["status"] == "running"));
+        let last = snapshots.last().unwrap();
+        assert_eq!(last["stage"], "reviewing");
+        let member = &last["members"][0];
+        assert_eq!(member["round"], 2);
+        assert_eq!(member["tokens"], 60);
+        assert_eq!(member["tools"], 3);
+        assert_eq!(member["files"], 2);
+    }
+}
+
+#[tokio::test]
+async fn coding_frontends_recognize_explicit_edits_without_forcing_chat_into_coding() {
+    for channel in ["cli", "ws"] {
+        for (request, coding) in [
+            (
+                "修复 crates/agent/src/runtime.rs 中的 bug，然后运行 cargo test",
+                true,
+            ),
+            ("你好", false),
+        ] {
+            let probe = Arc::new(ScopeSchemaProvider::default());
+            let mut runtime = coding_runtime(probe.clone());
+            runtime.set_forced_interaction_mode(None);
+            runtime.set_one_shot_cli_auto_coding(false);
+            let mut msg = test_main_session_inbound(channel, "coding-mode");
+            msg.content = request.into();
+            runtime.process_message(msg).await.unwrap();
+            let names = crate::forked::tool_names_from_schemas(&probe.schemas.lock().unwrap()[0]);
+            assert_eq!(
+                names.iter().any(|name| name == "spawn_agent"),
+                coding,
+                "{channel} {request}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn coding_gateway_read_only_member_cannot_grant_itself_files_or_commands() {
+    #[derive(Default)]
+    struct ReadProbe {
+        lead: AtomicUsize,
+        member: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for ReadProbe {
+        async fn chat(&self, messages: &[ChatMessage], tools: &[Value]) -> Result<LLMResponse> {
+            let transcript = messages
+                .iter()
+                .map(chat_message_text)
+                .collect::<Vec<_>>()
+                .join("\n");
+            let names = crate::forked::tool_names_from_schemas(tools);
+            let calls = if transcript.contains("<team-task>") {
+                assert!(names.iter().any(|name| name == "read_file"));
+                assert!(!names.iter().any(|name| matches!(
+                    name.as_str(),
+                    "write_file" | "apply_patch" | "shell_run" | "exec_command" | "spawn_agent"
+                )));
+                if self.member.fetch_add(1, Ordering::SeqCst) == 0 {
+                    vec![
+                        tool_call_with_id(
+                            "write",
+                            "write_file",
+                            json!({"path":"blocked.txt","content":"not allowed"}),
+                        ),
+                        tool_call_with_id(
+                            "shell",
+                            "shell",
+                            json!({"command":"echo blocked > shell.txt"}),
+                        ),
+                        tool_call_with_id("read", "read_file", json!({"path":"existing.txt"})),
+                    ]
+                } else {
+                    assert!(messages.iter().any(|message| message.role == "tool"
+                        && chat_message_text(message).contains("authorized input")));
+                    vec![]
+                }
+            } else if self.lead.fetch_add(1, Ordering::SeqCst) == 0 {
+                let schema = tools
+                    .iter()
+                    .find(|schema| schema["function"]["name"] == "spawn_agent")
+                    .unwrap();
+                assert!(schema["function"]["parameters"]["properties"]
+                    .get("workspace_scope")
+                    .is_none());
+                vec![
+                    tool_call_with_id(
+                        "bad",
+                        "spawn_agent",
+                        json!({"name":"reader","task":"Check sources","workspace_scope":["blocked.txt"]}),
+                    ),
+                    tool_call_with_id(
+                        "start",
+                        "spawn_agent",
+                        json!({"name":"reader","task":"Check sources"}),
+                    ),
+                    tool_call_with_id("wait", "wait_agent", json!({})),
+                ]
+            } else {
+                assert!(transcript.contains("read-only without an authorized writable project"));
+                assert!(transcript.contains("no_confirmed_edits"));
+                vec![]
+            };
+            Ok(LLMResponse {
+                content: calls.is_empty().then(|| "inspected".into()),
+                finish_reason: if calls.is_empty() {
+                    "stop"
+                } else {
+                    "tool_calls"
+                }
+                .into(),
+                tool_calls: calls,
+                ..Default::default()
+            })
+        }
+    }
+
+    let probe = Arc::new(ReadProbe::default());
+    let mut runtime = coding_runtime(probe.clone());
+    runtime.set_one_shot_cli_auto_coding(false);
+    let root = runtime.paths.workspace();
+    std::fs::write(root.join("existing.txt"), "authorized input").unwrap();
+    let mut msg = test_main_session_inbound("ws", "no-project");
+    msg.content = "Inspect the code and report findings only".into();
+    runtime.process_message(msg).await.unwrap();
+    assert_eq!(probe.member.load(Ordering::SeqCst), 2);
+    assert!(!root.join("blocked.txt").exists() && !root.join("shell.txt").exists());
+}
+
+#[tokio::test]
+async fn coding_gateway_review_and_disabled_roles_do_not_dispatch() {
+    for (request, disabled) in [
+        ("/review current diff", false),
+        ("Implement API changes", true),
+    ] {
+        let probe = Arc::new(ScopeSchemaProvider::default());
+        let mut runtime = coding_runtime(probe.clone());
+        runtime.set_one_shot_cli_auto_coding(false);
+        let mut msg = test_main_session_inbound("ws", "restricted");
+        msg.content = request.into();
+        if disabled {
+            runtime.config.agents.team.members.clear();
+        }
+        msg.metadata = json!({"team_mode":"auto","team_roles":runtime.config.agents.team});
+        runtime.process_message(msg).await.unwrap();
+        let names = crate::forked::tool_names_from_schemas(&probe.schemas.lock().unwrap()[0]);
+        assert!(!names
+            .iter()
+            .any(|name| matches!(name.as_str(), "agent" | "spawn_agent" | "spawn")));
+        if !disabled {
+            assert!(!names.iter().any(|name| name == "write_file"));
+        }
+    }
+}
+
+#[tokio::test]
 async fn coding_path_refusals_do_not_end_authorized_team_work() {
     struct PathProbe;
 
@@ -290,6 +643,8 @@ impl Provider for TeamProbe {
 async fn agent_team_delegates_before_planning_and_resumes_the_same_session() {
     let probe = Arc::new(TeamProbe::default());
     let mut runtime = coding_runtime(probe.clone());
+    let (sender, mut events) = tokio::sync::broadcast::channel(256);
+    runtime.set_event_tx(sender);
     let root = runtime.paths.workspace();
     let mut msg = test_main_session_inbound("cli", "team-resume");
     msg.content = "Implement the parser and preserve the public interface.".into();
@@ -308,6 +663,10 @@ async fn agent_team_delegates_before_planning_and_resumes_the_same_session() {
         "revised"
     );
     assert_eq!(probe.member.load(Ordering::SeqCst), 6);
+    assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|raw| {
+        let event: Value = serde_json::from_str(&raw).unwrap();
+        event["channel"] == "cli" && event["coding_team"]["stage"] == "reviewing"
+    }));
 }
 
 struct ParallelProbe {

@@ -2836,11 +2836,20 @@ impl AgentRuntime {
     /// Unknown but configured tools still reach normal validation/Unknown-tool
     /// errors; the registry remains the authority on whether they can execute.
     fn tool_within_capability(&self, name: &str, args: &serde_json::Value) -> bool {
+        if let Some(assignment) = self.turn.assignment.as_ref().filter(|_| self.turn.child_scope.is_some()) {
+            if !assignment.names.iter().any(|allowed| allowed == name) {
+                return false;
+            }
+        }
         if self.turn.agent_team.is_some() && agent_team::is_tool(name) {
             return !profile_denies_tool(&self.config, self.agent_id.as_deref(), name)
                 && !(self.turn.assignment.is_some() && matches!(name, "spawn_agent" | "wait_agent"))
-                && self.tool_within_capability("agent", args);
+                && self.base_tool_within_capability("agent", args);
         }
+        self.base_tool_within_capability(name, args)
+    }
+
+    fn base_tool_within_capability(&self, name: &str, args: &serde_json::Value) -> bool {
         if name == "apply_patch"
             && ["write_file", "edit_file"]
                 .iter()

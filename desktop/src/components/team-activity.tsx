@@ -5,10 +5,18 @@ import type { TaskCard } from '../lib/fixtures';
 import { store, useApp } from '../lib/store';
 import { colors, teamConfig, teamResult, type Member } from '../lib/team';
 import type { ToolCall } from '../lib/types';
+import { memberSummary, teamSummary as codingSummary, type CodingTeam } from '../lib/web-run-state';
 import { Icon } from './icons';
 import './team-activity.css';
 
 const labels: Record<string,string> = {read_file:'读取', write_file:'写入', edit_file:'编辑', grep:'搜索内容', glob:'查找文件', list_dir:'列出目录'};
+
+export function CodingTeamActivity({team}: {team:CodingTeam}) {
+  return <details className="mcp-activity" open={team.stage === 'incomplete'}>
+    <summary>{codingSummary(team)}</summary>
+    {team.members.map(member => <div key={member.name}>{memberSummary(member)}</div>)}
+  </details>;
+}
 
 function showTask(task: TaskCard) {
   store.output.runTarget = `task:${task.id}`;

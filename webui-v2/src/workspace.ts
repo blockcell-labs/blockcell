@@ -1,5 +1,6 @@
 import { api, connect, logout, prefix, upload } from './api'
-import {observedTurn, runLabel, terminalReceipt, toolStage, type ConversationEvent, type RemoteTurn} from '../../desktop/src/lib/web-run-state.ts'
+import {planSteps} from '../../desktop/src/lib/tool-events.ts'
+import {decodeCodingTeam, observedTurn, runLabel, terminalReceipt, toolStage, type CodingTeam, type ConversationEvent, type RemoteTurn} from '../../desktop/src/lib/web-run-state.ts'
 import {cardRequest} from './cards'
 import type {ChartFocus} from '../../desktop/src/lib/chat-ui'
 import {deferPoll,syncDelay,trimHistory,type Flag} from './library'
@@ -13,13 +14,17 @@ export type Project = {id:string; name:string}
 type Approval = { request_id: string; tool_name: string; description: unknown; paths?: string[] }
 type Frame = Approval & {
   approved?:boolean
-  seq?:number; snapshot?:{seq:number;question?:string;answer:string;steps:string[];stage:string;media?:string[]}
+  coding_team?:unknown
+  seq?:number; snapshot?:{seq:number;question?:string;answer:string;steps:string[];stage:string;media?:string[];coding_team?:unknown;plan?:unknown}
+  outcome?:string; result?:{steps?:unknown}
   is_error?: boolean
   type: string; channel: string; agent_id: string; chat_id: string; session_id?: string
   web_run?: string; status?: string; approvals?: Approval[]; decision?: boolean; ws_connection_id?: string
   message?: string; content?: string; delta?: string; tool?: string; stage?: string; media?: string[]
 }
 type Run = {
+  coding_team?:CodingTeam
+  plan?:ReturnType<typeof planSteps>
   seq?:number; files?:File[]; turn?:Turn; resolution?:string
   ticket?: {web_run:string; resume_key:string}; accepted?: boolean; completed?: boolean
   question?: string; media?:string[]; answer: string; stage: string; before: number; started: number
@@ -562,6 +567,8 @@ export class Workspace {
           run.seq = snapshot.seq
           run.answer = snapshot.answer
           run.steps = snapshot.steps
+          run.coding_team = decodeCodingTeam(snapshot.coding_team)
+          run.plan = planSteps(snapshot.plan)
           if (!run.stopping) run.stage = snapshot.stage || '任务已接收，等待执行'
         } else if (!run.accepted && !run.stopping) run.stage = '任务已接收，等待执行'
         if (run.detached && !snapshot && !run.stopping) run.stage = '任务执行中，正在同步进度'
@@ -605,11 +612,14 @@ export class Workspace {
       return
     }
     if (run.detached && !['confirm_request','confirm_expired'].includes(frame.type)) return
+    const team = frame.type === 'coding_team' ? decodeCodingTeam(frame.coding_team) : undefined
+    if (frame.type === 'coding_team' && !team) return
     if (frame.seq !== undefined) {
-      if (frame.seq <= (run.seq ?? 0)) return
+      if (!Number.isSafeInteger(frame.seq) || frame.seq <= (run.seq ?? 0)) return
       run.seq = frame.seq
     }
     switch (frame.type) {
+      case 'coding_team': run.coding_team = team; break
       case 'session_bound': run.stage = '会话已连接，等待执行'; break
       case 'thinking': run.stage = '正在思考'; break
       case 'token':
@@ -628,6 +638,9 @@ export class Workspace {
         run.steps.push(frame.tool || frame.tool_name || '工具')
         break
       case 'tool_call_result':
+        if (frame.tool === 'update_plan' && frame.outcome === 'succeeded' && !frame.is_error) {
+          run.plan = planSteps(frame.result?.steps) ?? run.plan
+        }
         if (!run.stopping && !run.approvals.length) run.stage = toolStage(frame.tool || frame.tool_name, frame.is_error === true)
         break
       case 'agent_stage': run.stage = frame.stage || run.stage; break

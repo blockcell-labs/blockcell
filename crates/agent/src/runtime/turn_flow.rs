@@ -720,6 +720,13 @@ impl AgentRuntime {
             });
         }
 
+        let explicit_coding = static_scope && self.runtime_handle.is_some()
+            && self.forced_interaction_mode.is_none() && matches!(msg.channel.as_str(), "cli" | "ws")
+            && if hints_enabled {
+                chat_intents.contains(&IntentCategory::Coding)
+            } else {
+                classifier.classify(&msg.content).contains(&IntentCategory::Coding)
+            };
         let code_workspace_fallback = self.one_shot_cli_auto_coding
             && self.forced_interaction_mode.is_none()
             && (static_scope
@@ -731,7 +738,7 @@ impl AgentRuntime {
             false,
             if static_scope { &[] } else { &chat_intents },
             self.forced_interaction_mode,
-            code_workspace_fallback,
+            explicit_coding || code_workspace_fallback,
         );
         info!(
             mode = ?mode,

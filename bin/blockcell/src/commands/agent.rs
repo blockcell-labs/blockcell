@@ -25,6 +25,21 @@ use super::slash_commands::{CommandContext, CommandResult, SLASH_COMMAND_HANDLER
 use setup::{build_pool_with_overrides, extract_media_from_input, resolve_agent_context};
 use tui::{clear_prompt_line, read_line_with_command_picker, restore_prompt_line, short_task_id};
 
+fn coding_team_summary(event: &serde_json::Value) -> Option<String> {
+    let team = &event["coding_team"];
+    let stage = match team["stage"].as_str()? {
+        "reviewing" => "lead review",
+        "incomplete" => "incomplete",
+        _ => return None,
+    };
+    let members = team["members"].as_array()?.iter().map(|member| {
+        format!("{} #{} {} ({} tokens, {} tools, {} files)",
+            member["name"].as_str().unwrap_or_default(), member["round"],
+            member["status"].as_str().unwrap_or_default(), member["tokens"], member["tools"], member["files"])
+    }).collect::<Vec<_>>();
+    Some(format!("Team {stage}: {}", members.join("; ")))
+}
+
 pub async fn run(
     message: Option<String>,
     agent: Option<String>,
@@ -158,6 +173,11 @@ pub(super) async fn run_with_plan(
                                         emitted_thinking = true;
                                         print!("{}", content);
                                         let _ = stdout.flush();
+                                    }
+                                }
+                                "coding_team" => {
+                                    if let Some(summary) = coding_team_summary(&event) {
+                                        eprintln!("\n{summary}");
                                     }
                                 }
                                 "tool_call_start" => {
@@ -412,6 +432,13 @@ pub(super) async fn run_with_plan(
                                             emitted_thinking = true;
                                             print!("{}", content);
                                             let _ = stdout.flush();
+                                        }
+                                    }
+                                    "coding_team" => {
+                                        if let Some(summary) = coding_team_summary(&event) {
+                                            clear_prompt_line(&current_input, &mut stdout);
+                                            eprintln!("{summary}");
+                                            restore_prompt_line(&current_input, &mut stdout);
                                         }
                                     }
                                     "tool_call_start" => {
@@ -964,6 +991,16 @@ mod tests {
     use super::*;
     use blockcell_core::config::AgentProfileConfig;
     use std::path::PathBuf;
+
+    #[test]
+    fn coding_team_terminal_reports_review_not_approval() {
+        let mut event = serde_json::json!({"coding_team":{"stage":"working","members":[{
+            "name":"api","round":2,"status":"reported","tokens":60,"tools":3,"files":2,"task":"private"
+        }]}});
+        assert!(coding_team_summary(&event).is_none());
+        event["coding_team"]["stage"] = "reviewing".into();
+        assert_eq!(coding_team_summary(&event).unwrap(), "Team lead review: api #2 reported (60 tokens, 3 tools, 2 files)");
+    }
 
     #[test]
     fn test_resolve_agent_context_defaults_to_default_agent() {

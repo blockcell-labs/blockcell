@@ -41,7 +41,7 @@ impl WebRunSubscriptions {
             }
             Some(
                 "confirm_request" | "confirm_expired" | "error" | "token" | "stream_reset"
-                | "thinking" | "agent_stage" | "tool_call_start" | "tool_call_result"
+                | "thinking" | "agent_stage" | "coding_team" | "tool_call_start" | "tool_call_result"
                 | "message_done" | "session_renamed",
             ) => true,
             _ => false,
@@ -147,7 +147,7 @@ fn ws_event_visible_to_connection(
     if (event_type.starts_with("artifact_")
         || matches!(
             event_type,
-            "work_summary" | "knowledge_sources" | "knowledge_draft"
+            "work_summary" | "knowledge_sources" | "knowledge_draft" | "coding_team"
         ))
         && (event.ws_connection_id.as_deref() != Some(connection_id)
             || connection_id.is_empty()
@@ -1143,6 +1143,8 @@ mod tests {
             "chat_id":"chat", "ws_connection_id":"web2:one", "status":"accepted"});
         assert!(!subscriptions.accepts(&event.to_string()));
         subscriptions.register(&event);
+        assert!(subscriptions.accepts(&event.to_string()));
+        event["type"] = "coding_team".into();
         assert!(subscriptions.accepts(&event.to_string()));
         for field in ["channel", "agent_id", "chat_id", "ws_connection_id", "type"] {
             let mut other = event.clone();

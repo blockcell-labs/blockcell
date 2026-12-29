@@ -164,7 +164,7 @@ impl AgentRuntime {
         let eval = self.tool_policy.evaluate(&ToolCallContext {
             tool_name,
             tool_args: args,
-            channel: &msg.channel,
+            channel: self.policy_channel(&msg.channel),
         });
         if eval.decision != ToolPolicyDecision::Allow {
             return false;

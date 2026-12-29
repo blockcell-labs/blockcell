@@ -42,6 +42,10 @@ struct Snapshot {
     stage: String,
     answer: String,
     steps: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    coding_team: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plan: Option<Vec<Value>>,
     media: Vec<String>,
 }
 
@@ -66,6 +70,7 @@ impl Snapshot {
             "stream_reset" => self.answer.clear(),
             "thinking" => self.stage = "正在思考".into(),
             "agent_stage" => self.stage = event["stage"].as_str().unwrap_or_default().into(),
+            "coding_team" => self.coding_team = Some(event["coding_team"].clone()),
             "tool_call_start" => {
                 if self.steps.len() < 256 {
                     self.steps.push(tool.into());
@@ -77,6 +82,14 @@ impl Snapshot {
                 };
             }
             "tool_call_result" => {
+                if tool == "update_plan" && event["outcome"] == "succeeded" && event["is_error"] != true {
+                    if let Some(steps) = event["result"]["steps"].as_array().filter(|steps| steps.len() <= 64) {
+                        self.plan = Some(steps.iter().map(|row| json!({
+                            "step":row["step"].as_str().unwrap_or_default().chars().take(180).collect::<String>(),
+                            "status":row["status"],
+                        })).collect());
+                    }
+                }
                 self.stage = if event["is_error"] == true {
                     "工具调用失败，正在整理回复"
                 } else {
@@ -297,7 +310,7 @@ pub(super) async fn observe(
         }
     }
     reply["run"] = json!({"id":id,"seq":run.seq,"question":run.question,"answer":run.answer,"steps":run.steps,
-        "stage":run.stage,"approvals":approvals,"local_only":local_only});
+        "coding_team":run.coding_team,"stage":run.stage,"approvals":approvals,"local_only":local_only});
     reply
 }
 
@@ -760,6 +773,25 @@ pub(super) async fn handle(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coding_team_resume_replaces_progress_without_changing_answers() {
+        let mut snapshot = Snapshot::default();
+        snapshot.apply(&mut json!({"type":"token","delta":"answer"}));
+        for stage in ["working", "reviewing"] {
+            let mut event = json!({"type":"coding_team","coding_team":{"stage":stage,"members":[]}});
+            snapshot.apply(&mut event);
+            assert_eq!(event["seq"], snapshot.seq);
+            assert_eq!(json!(snapshot)["coding_team"], event["coding_team"]);
+        }
+        assert_eq!(snapshot.seq, 3);
+        assert_eq!(snapshot.answer, "answer");
+        assert!(snapshot.steps.is_empty());
+        snapshot.apply(&mut json!({"type":"tool_call_result","tool":"update_plan","outcome":"succeeded",
+            "result":{"steps":[{"step":"Inspect sources","status":"in_progress","target":"private"}]}}));
+        snapshot.apply(&mut json!({"type":"tool_call_result","tool":"update_plan","outcome":"failed","result":{"steps":[]}}));
+        assert_eq!(json!(snapshot)["plan"], json!([{"step":"Inspect sources","status":"in_progress"}]));
+    }
 
     #[test]
     fn receipts_are_durable_scoped_and_never_redispatched() {

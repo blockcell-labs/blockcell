@@ -10,7 +10,7 @@ import {OutputPanel} from './OutputPanel'
 import {SessionSearch} from './SessionSearch'
 import {groupSessions,latestMatch,projectSessions,type Flag} from './library'
 import {followViewport,swipeClosed} from './mobile'
-import {runLabel} from '../../desktop/src/lib/web-run-state.ts'
+import {memberSummary, runLabel, teamSummary} from '../../desktop/src/lib/web-run-state.ts'
 import { approvalText, history, regeneration } from './session'
 import { Workspace, Chat, type Draft } from './workspace'
 import { Choices, Device, Settings, usePreferences } from './Settings'
@@ -143,6 +143,14 @@ function Thread({workspace, openFile, prepare, locate}: MessageActions & {worksp
       <div className="author row"><Mark/><b>BlockCell</b><span className="muted row"><LoaderCircle className="busy"/>{run.stage}</span></div>
       <div className="answer">
         <Steps steps={run.steps}/>
+        {!!run.plan?.length && <details className="toolSteps">
+          <summary>主 Agent 计划 · {run.plan.filter(step => step.status === 'completed').length}/{run.plan.length} 已完成</summary>
+          <ol>{run.plan.map(step => <li key={step.n}>{step.desc} · {step.title}</li>)}</ol>
+        </details>}
+        {run.coding_team && <details className="muted" open={run.coding_team.stage === 'incomplete'}>
+          <summary>{teamSummary(run.coding_team)}</summary>
+          {run.coding_team.members.map(member => <div key={member.name}>{memberSummary(member)}</div>)}
+        </details>}
         {run.resolution && run.stage !== run.resolution && <small className="muted">{run.resolution}</small>}
         {run.answer && !run.detached && <div className="streaming"><Reply text={run.answer} streaming/></div>}
         {run.detached && !run.ticket && <div className="muted">正在从会话历史核对结果。停止跟踪不会取消服务端任务。<button onClick={() => workspace.untrack()}>停止跟踪</button></div>}

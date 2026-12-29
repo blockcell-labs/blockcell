@@ -1,5 +1,5 @@
 import type { ChatRequest, ConnState, Gateway, GatewayEvent } from './types';
-import type { ConversationEvent } from './web-run-state';
+import { decodeCodingTeam, type ConversationEvent } from './web-run-state';
 
 import { isTauri } from './tauri';
 import { decodeTool } from './tool-events';
@@ -324,6 +324,13 @@ function decodeEvent(data: Record<string, unknown>): GatewayEvent | null {
   if (!chatId) return null;
 
   switch (type) {
+    case 'coding_team': {
+      const coding_team = decodeCodingTeam(data.coding_team);
+      const seq = data.seq;
+      if (!coding_team || !str(data.agent_id) || data.web_run ||
+          (seq !== undefined && (typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 1))) return null;
+      return { type, chatId, coding_team, seq };
+    }
     case 'permission_state':
       return { type, chatId, changeId: str(data.change_id) ?? '', mode: str(data.mode), error: str(data.error),
         approved: Array.isArray(data.approved) ? data.approved.filter(item => typeof item === 'string') : [] };

@@ -18,7 +18,7 @@ import { collectArtifacts } from '../lib/artifacts';
 import type { ChatMessage, ToolCall } from '../lib/types';
 import { WorkActivity } from './work-activity';
 import { ApprovalCard } from './approval-card';
-import { TeamActivity } from './team-activity';
+import { CodingTeamActivity, TeamActivity } from './team-activity';
 import { Delivery, TeamDelivery } from './delivery';
 import { ReviewFiles } from '../features/project/review/Review';
 import { ProjectPlugin, PluginProposal } from '../plugins/project-card';
@@ -176,6 +176,7 @@ export const MessageRow = memo(function MessageRow({ msg, compact, latest, proje
         </div>
 
         <div className="turn-activity">
+          {msg.coding_team && <CodingTeamActivity team={msg.coding_team} />}
           {delegated && <TeamActivity tools={msg.tools!} />}
           {working && <WorkActivity msg={msg} />}
         </div>

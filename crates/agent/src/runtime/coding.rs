@@ -122,6 +122,7 @@ impl AgentRuntime {
             return vec![];
         }
         let root = crate::desktop_project::workspace(&self.paths);
+        let channel = self.policy_channel(channel);
         self.turn.coding.rules(&root, paths, |path| {
             let args = json!({"path":path});
             self.path_policy.evaluate(path, PathOp::Read) != PolicyAction::Deny

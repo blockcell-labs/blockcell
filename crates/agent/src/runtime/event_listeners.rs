@@ -92,7 +92,7 @@ impl AgentEventObserver for WsToolEventListener {
         else {
             return Ok(());
         };
-        if tx.receiver_count() == 0 {
+        if tx.receiver_count() == 0 || ctx.channel == "coding_member" {
             return Ok(());
         }
         let mut payload = match event {
@@ -104,7 +104,10 @@ impl AgentEventObserver for WsToolEventListener {
                 arguments,
             } => {
                 let paths;
-                let params = if tool_name == "write_file" {
+                let params = if tool_name == "spawn_agent" || tool_name == "send_message" {
+                    paths = serde_json::json!({"name":arguments["name"],"agent":arguments["agent"]});
+                    &paths
+                } else if tool_name == "write_file" {
                     paths = if let Some(files) = arguments["files"].as_array() {
                         serde_json::json!({"files":files.iter().map(|file| serde_json::json!({"path":file["path"]})).collect::<Vec<_>>()})
                     } else {

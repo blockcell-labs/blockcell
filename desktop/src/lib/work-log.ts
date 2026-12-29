@@ -7,6 +7,7 @@ export const toolActions: ReadonlyMap<string, string> = new Map(Object.entries({
   write_file: '写入文件', edit_file: '修改文件', apply_patch: '修改文件', file_ops: '操作文件',
   lsp: '分析代码', code_intelligence: '分析代码', project_context: '检查项目', git_inspect: '检查变更',
   browse: '浏览网页', web_fetch: '读取网页', web_search: '搜索网页', agent: '分派任务', update_plan: '更新计划',
+  spawn_agent: '分派编程任务', send_message: '发送团队消息', list_agents: '查看团队', wait_agent: '等待成员汇报',
   memory_search: '检索记忆', memory_query: '检索记忆', knowledge_search: '检索知识', knowledge_query: '检索知识',
 }));
 const unsafe = /[\p{Cc}\p{Cf}]|password|passwd|secret|token\s*[:=]|api[_-]?key|authorization|bearer\s|cookie|credential|private[_-]?key|\b(?:sk-|gh[pousr]_|AKIA)[\w-]+|[\w-]{32,}/iu;

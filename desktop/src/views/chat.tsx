@@ -8,6 +8,7 @@ import { ApprovalCard } from '../components/approval-card';
 import { decodeApproval } from '../lib/approval';
 import { store } from '../lib/store';
 import type { RemoteTurn } from '../lib/web-run-state';
+import { CodingTeamActivity } from '../components/team-activity';
 import { CardMemory, type CardState } from '../components/chat-card';
 import type { ChatMessage, SessionSummary } from '../lib/types';
 import { decodePage, decodeRange, expandReply, readOutline } from '../lib/history';
@@ -183,6 +184,7 @@ export const ChatView = memo(function ChatView({ messages: saved, session, compa
           <div className="stopped" role="status">其他设备 · {remote.stage}
             <button className="btn" onClick={() => store.controlRemote('stop')}>停止执行</button>
           </div>
+          {remote.coding_team && <CodingTeamActivity team={remote.coding_team} />}
           {!!remote.steps.length && <details><summary>工具调用 · {remote.steps.length}</summary>{remote.steps.join(' → ')}</details>}
           {remote.approvals.map(request => <ApprovalCard key={request.request_id} remote approval={decodeApproval(request)} />)}
         </div>}

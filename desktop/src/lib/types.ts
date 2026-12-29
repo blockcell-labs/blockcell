@@ -91,6 +91,8 @@ export interface ArtifactRef {
 }
 
 export interface ChatMessage {
+  coding_team?: import('./web-run-state').CodingTeam;
+  codingTeamSeq?: number;
   compressedText?: Blob;
   preview?: { length: number; anchor?: string; question: string };
   history?: { turn: number; offset: number; id?: string; boundary: number; count?: number; generation?: string; remaining?: number };
@@ -180,6 +182,7 @@ export type DraftEvent = { id: string; chatId: string } & (
 );
 
 export type GatewayEvent = { agentId?: string } & (
+  | { type: 'coding_team'; chatId: string; coding_team: import('./web-run-state').CodingTeam; seq?:number }
   | { type: 'cron_inbox_changed' }
   | DraftEvent
   | { type: 'permission_state'; chatId: string; changeId: string; mode?: string; error?: string; approved: string[] }

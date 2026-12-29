@@ -576,7 +576,7 @@ impl AgentRuntime {
             let rules = self.coding_rules(&targets, &msg.channel);
             if inv.call.name == "read_file" {
                 let root = crate::desktop_project::workspace(&self.paths);
-                if self.one_shot_cli_auto_coding && !self.turn.coding.review && inv.args["view"] != "outline"
+                if (self.one_shot_cli_auto_coding || self.turn.agent_team.is_some()) && !self.turn.coding.review && inv.args["view"] != "outline"
                     && outcome.result_str.chars().count() <= self.response_cache.max_result_size_chars()
                 {
                     self.turn.coding.accept_reads(&outcome.result_json, &root);
@@ -619,7 +619,7 @@ impl AgentRuntime {
         if tracked_write && evidence.effect == blockcell_tool_api::evidence::WorkspaceEffect::Changed {
             self.turn.coding.tracked_writes += 1;
         }
-        if self.one_shot_cli_auto_coding && self.turn.coding.enabled && !self.turn.coding.review {
+        if (self.one_shot_cli_auto_coding || self.turn.agent_team.is_some()) && self.turn.coding.enabled && !self.turn.coding.review {
             use blockcell_tool_api::evidence::WorkspaceEffect;
             match inv.call.name.as_str() {
                 "write_file" | "edit_file" | "apply_patch" if !outcome.is_error() => {
@@ -708,6 +708,15 @@ impl AgentRuntime {
             );
         }
         if let Some(scope) = &self.turn.child_scope {
+            if self.turn.assignment.is_some() && matches!(inv.call.name.as_str(), "read_file" | "list_dir" | "grep" | "glob") {
+                let root = resolve_for_policy(&crate::desktop_project::workspace(&self.paths));
+                let outside = self.extract_path_accesses(&inv.call.name, &inv.args).iter().any(|access| {
+                    !resolve_for_policy(&self.resolve_path(&access.path)).starts_with(&root)
+                });
+                if outside || crate::desktop_project::current_grant().is_some_and(|grant| !grant.allows_child_read(&inv.call.name, &inv.args)) {
+                    return Err("Read outside delegated workspace".into());
+                }
+            }
             if matches!(
                 inv.call.name.as_str(),
                 "edit_file" | "write_file" | "apply_patch"
@@ -717,6 +726,9 @@ impl AgentRuntime {
                 let root = crate::desktop_project::workspace(&self.paths);
                 let canonical_root = resolve_for_policy(&root);
                 for file in files {
+                    if file.get("file_path").is_some() && file.get("path").is_some() {
+                        return Err("Ambiguous child write path".into());
+                    }
                     let path = file["path"].as_str().ok_or("Missing child write path")?;
                     let requested = self.resolve_path(path);
                     let relative = requested

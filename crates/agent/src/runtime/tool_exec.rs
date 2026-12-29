@@ -220,7 +220,7 @@ impl AgentRuntime {
         let eval = self.tool_policy.evaluate(&ToolCallContext {
             tool_name,
             tool_args,
-            channel: &msg.channel,
+            channel: self.policy_channel(&msg.channel),
         });
         self.audit_policy_decision(tool_name, &eval, msg).await;
 

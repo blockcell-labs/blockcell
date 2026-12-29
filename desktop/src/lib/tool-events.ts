@@ -80,7 +80,7 @@ function codeLocations(name: string, result: Fields): CodeLocation[] | undefined
   return locations.length ? locations : undefined;
 }
 
-function planSteps(steps: unknown): PlanStep[] | undefined {
+export function planSteps(steps: unknown): PlanStep[] | undefined {
   if (!Array.isArray(steps) || steps.length > 64) return;
   const plan: PlanStep[] = [];
   let active = false;

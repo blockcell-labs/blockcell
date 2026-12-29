@@ -138,7 +138,7 @@ export function TeamSettings({doc, disabled, change}: Props) {
     <b>协作设置</b>
     <div className="panel role-options">
       <SettingRow title="新会话默认模式" desc="可在聊天输入框单独切换，不影响已有会话" right={<Dropdown label="默认模式" value={team.defaultMode} items={modes} choose={defaultMode => change({...team, defaultMode})} disabled={disabled} />} />
-      <SettingRow title="最大并发数" desc="同一轮中同时执行的协作任务数，更多并行任务可能增加模型开销" right={<Dropdown label="并发数" disabled={disabled} value={String(team.maxParallel)} items={[1,2,3,4,5].map(count => ({value:String(count), label:`${count} 个任务`}))} choose={value => change({...team, maxParallel:Number(value)})} />} />
+      <SettingRow title="最大并发数" desc="自动编程使用通用成员，默认 3 人、最多 4 人，同时受此上限约束。指定角色请用 @。" right={<Dropdown label="并发数" disabled={disabled} value={String(team.maxParallel)} items={[1,2,3,4,5].map(count => ({value:String(count), label:`${count} 个任务`}))} choose={value => change({...team, maxParallel:Number(value)})} />} />
     </div>
     {draft && createPortal(draft === 'templates' ? <Modal title="新建智能体" sub="选择起点，下一步可调整全部配置" width={680} onClose={close}>
       <div className="role-templates">{templates.map(item => <button key={item.name} onClick={() => edit(copyMember(item,team))}><Avatar role={item} /><b>{item.name || '空白智能体'}</b><small>{item.description || '从头定义角色与职责'}</small></button>)}</div>

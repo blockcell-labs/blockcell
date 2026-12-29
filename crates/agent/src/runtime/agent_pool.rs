@@ -14,6 +14,18 @@ pub(super) struct Delivery {
     pub checks: usize,
 }
 
+impl Delivery {
+    pub fn status(&self) -> &'static str {
+        if self.failed {
+            "failed"
+        } else if self.files.is_empty() {
+            "no_confirmed_edits"
+        } else {
+            "reported"
+        }
+    }
+}
+
 pub(super) struct Assignment {
     pub name: String,
     pub goal: Value,
@@ -65,6 +77,7 @@ impl Assignment {
 }
 
 pub(super) struct MemberSession {
+    pub scope: Option<Vec<crate::forked::WorkspaceScopeEntry>>,
     pub parent: AgentRuntime,
     pub msg: InboundMessage,
     pub workspace: SharedWorkspace,
@@ -75,6 +88,14 @@ pub(super) struct MemberSession {
 }
 
 impl AgentRuntime {
+    pub(super) fn policy_channel<'channel>(&self, channel: &'channel str) -> &'channel str {
+        if self.turn.assignment.is_some() && self.turn.child_scope.is_some() {
+            "ws"
+        } else {
+            channel
+        }
+    }
+
     pub(super) fn team_session(&self) -> Self {
         let (steering, sender) = SteeringChannel::new(1);
         let mut session = self.fork_for_message_task(steering, sender, self.abort_token.child());
@@ -103,6 +124,7 @@ impl MemberSession {
     ) -> Option<Delivery> {
         let parent_key = persist_session_key_for(&self.msg);
         let mut child = self.parent.team_session();
+        child.turn.child_scope = self.scope.clone();
         child.turn.workspace = Some(self.workspace.clone());
         child.turn.agent_team = Some(team);
         child.turn.assignment = Some(Assignment {
@@ -115,6 +137,10 @@ impl MemberSession {
             delivery: Delivery::default(),
         });
         let mut msg = self.msg.clone();
+        if self.scope.is_some() {
+            msg.channel = "coding_member".into();
+            child.confirm_tx = None;
+        }
         msg.chat_id = session_id.to_owned();
         let key = msg.session_key();
         self.parent

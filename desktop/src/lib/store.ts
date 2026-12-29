@@ -3469,6 +3469,11 @@ class Store {
         this.patchStreaming(run, (msg) => ({ ...msg, plan: event.steps }));
         break;
 
+      case 'coding_team':
+        this.patchStreaming(run, msg => msg.codingTeamSeq !== undefined && (event.seq ?? 0) <= msg.codingTeamSeq
+          ? msg : { ...msg, coding_team: event.coding_team, codingTeamSeq: event.seq });
+        break;
+
       case 'artifact_start':
       case 'artifact_delta':
       case 'artifact_ready':

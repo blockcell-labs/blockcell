@@ -1,6 +1,7 @@
 use super::agent_pool::{Assignment, Delivery, MemberSession};
 use super::task_progress::TaskProgress;
 use super::*;
+use crate::forked::WorkspaceScopeEntry;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
@@ -29,7 +30,7 @@ pub(super) fn is_tool(name: &str) -> bool {
 pub(super) fn expose(
     tools: &mut Vec<Value>,
     names: &mut Vec<String>,
-    limit: usize,
+    team: &AgentTeam,
     allowed: impl Fn(&str) -> bool,
 ) {
     Assignment::simplify_plan(tools);
@@ -43,8 +44,18 @@ pub(super) fn expose(
         }
     };
     let text = json!({"type":"string","minLength":1});
-    add("spawn_agent", &format!("Start a named teammate asynchronously in this workspace (up to {limit}). Give a self-contained outcome and checks. No plan needed. Reuse an existing member via send_message."),
-        json!({"name":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,48}$"},"task":text}), &["name", "task"]);
+    let mut fields =
+        json!({"name":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,48}$"},"task":text});
+    let access = match team.gateway_writable {
+        Some(true) => {
+            fields["workspace_scope"] = json!({"type":"array","maxItems":64,"items":{"type":"string","minLength":1},
+                "description":"Disjoint project-relative files or directories for edits. Omit for read-only. Scope persists across follow-ups."});
+            " Members cannot run commands, move or delete files. Run checks yourself."
+        }
+        Some(false) => " Members are read-only. Implement changes and run checks yourself.",
+        None => "",
+    };
+    add("spawn_agent", &format!("Start a named teammate asynchronously in this workspace (up to {}). Give a self-contained outcome and checks. No plan needed. Reuse an existing member via send_message.{access}", team.limit), fields, &["name", "task"]);
     add("send_message", "Send a follow-up to lead or a named teammate. Running members receive it at the next step; idle members resume their original session.",
         json!({"agent":text,"message":text}), &["agent", "message"]);
     add(
@@ -73,6 +84,12 @@ struct Member {
     failed: bool,
     sent: u32,
     inbox: Vec<Value>,
+    scope: Vec<WorkspaceScopeEntry>,
+    round: u32,
+    tokens: u64,
+    tools: usize,
+    files: BTreeSet<String>,
+    last_status: &'static str,
 }
 
 #[derive(Default)]
@@ -88,6 +105,9 @@ struct State {
 pub(super) struct AgentTeam {
     state: Mutex<State>,
     changed: Notify,
+    limit: usize,
+    gateway_writable: Option<bool>,
+    progress: Option<(broadcast::Sender<String>, Value)>,
 }
 
 type ToolResult = std::result::Result<Value, String>;
@@ -101,7 +121,142 @@ fn field<'a>(args: &'a Value, key: &str) -> std::result::Result<&'a str, String>
 }
 
 impl AgentTeam {
+    pub(super) fn automatic(runtime: &AgentRuntime, msg: &InboundMessage) -> bool {
+        if runtime.turn.assignment.is_some()
+            || crate::desktop_project::plugin_project_active()
+            || msg.metadata.get("markdown_scope").is_some()
+            || msg.metadata["markdown_save"] == true
+            || msg.metadata["ghost"] == true
+            || msg.metadata.get("subagent_session_key").is_some()
+        {
+            return false;
+        }
+        match msg.channel.as_str() {
+            "cli" => runtime.turn.team.is_none(),
+            "ws" => matches!(msg.metadata["team_mode"].as_str(), None | Some("auto")),
+            _ => false,
+        }
+    }
+
+    pub(super) fn available(runtime: &AgentRuntime, msg: &InboundMessage) -> bool {
+        if runtime.runtime_handle.is_none() {
+            return false;
+        }
+        if msg.channel != "ws" {
+            return true;
+        }
+        let roles = Self::roles(runtime);
+        (runtime.turn.team.is_some() || roles.default_mode == "auto")
+            && roles.members.iter().any(|member| member.enabled)
+    }
+
+    fn roles(runtime: &AgentRuntime) -> &blockcell_core::config::TeamConfig {
+        runtime
+            .turn
+            .team
+            .as_ref()
+            .map_or(&runtime.config.agents.team, |team| &team.roles)
+    }
+
+    pub(super) fn new(runtime: &AgentRuntime, msg: &InboundMessage) -> Self {
+        let mut team = Self {
+            limit: runtime.config.agents.defaults.coding_worker_count(),
+            ..Default::default()
+        };
+        if msg.channel == "ws" {
+            let roles = Self::roles(runtime);
+            team.limit = team.limit.min(roles.max_parallel);
+            team.gateway_writable = Some(
+                crate::desktop_project::active()
+                    && roles
+                        .members
+                        .iter()
+                        .any(|role| role.enabled && role.writable),
+            );
+        }
+        team.progress = runtime.event_tx.clone().map(|sender| {
+            (
+                sender,
+                json!({
+                    "type":"coding_team", "channel":msg.channel, "chat_id":msg.chat_id,
+                    "agent_id":runtime.agent_id.as_deref().unwrap_or("default"),
+                    "ws_connection_id":msg.metadata["ws_connection_id"], "turn_id":runtime.turn.id,
+                }),
+            )
+        });
+        team
+    }
+
+    fn publish(&self, state: &State, stage: &str) {
+        let Some((sender, template)) = &self.progress else {
+            return;
+        };
+        if stage == "working" && template["channel"] == "cli" {
+            return;
+        }
+        let members: Vec<_> = state.members.iter().map(|(name, member)| json!({
+            "name": name, "status": if member.running { "running" } else { member.last_status },
+            "round": member.round, "tokens": member.tokens, "tools": member.tools, "files": member.files.len(),
+        })).collect();
+        let mut event = template.clone();
+        event["coding_team"] = json!({"stage":stage,"members":members});
+        let _ = sender.send(event.to_string());
+    }
+
+    pub(super) fn incomplete(&self) {
+        self.publish(&self.state.lock().unwrap(), "incomplete");
+    }
+
+    pub(super) fn observe(&self, name: &str, tokens: u64, tools: usize) {
+        if self.progress.is_none() {
+            return;
+        }
+        let mut state = self.state.lock().unwrap();
+        if let Some(member) = state.members.get_mut(name) {
+            member.tokens = member.tokens.saturating_add(tokens);
+            member.tools += tools;
+            self.publish(&state, "working");
+        }
+    }
+
+    fn member_scope(
+        &self,
+        args: &Value,
+    ) -> std::result::Result<Option<Vec<WorkspaceScopeEntry>>, String> {
+        let Some(writable) = self.gateway_writable else {
+            return Ok(None);
+        };
+        let Some(raw) = args.get("workspace_scope") else {
+            return Ok(Some(Vec::new()));
+        };
+        let paths: Vec<String> =
+            serde_json::from_value(raw.clone()).map_err(|_| "Expected a list of relative paths")?;
+        if paths.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        let grant = crate::desktop_project::current_grant()
+            .filter(|_| writable)
+            .ok_or("Members are read-only without an authorized writable project")?;
+        let root = grant
+            .checked_scope(&paths)
+            .map_err(|_| "Invalid project write scope")?;
+        Ok(Some(resolve_typed_workspace_scope(
+            &resolve_for_policy(&root),
+            &paths,
+        )))
+    }
+
+    #[cfg(test)]
     fn register(&self, name: &str, limit: usize) -> ToolResult {
+        self.register_scoped(name, limit, &[])
+    }
+
+    fn register_scoped(
+        &self,
+        name: &str,
+        limit: usize,
+        scope: &[WorkspaceScopeEntry],
+    ) -> ToolResult {
         if name == "lead"
             || name.is_empty()
             || name.len() > 48
@@ -117,13 +272,28 @@ impl AgentTeam {
                 "Name taken or team full ({limit}). Use send_message with an existing member."
             ));
         }
+        if state
+            .members
+            .values()
+            .flat_map(|member| &member.scope)
+            .any(|existing| {
+                scope
+                    .iter()
+                    .any(|entry| existing.allows(&entry.path) || entry.allows(&existing.path))
+            })
+        {
+            return Err("Write scope already assigned. Send a follow-up to the owner.".into());
+        }
         state.members.insert(
             name.to_owned(),
             Member {
                 running: true,
+                scope: scope.to_vec(),
+                round: 1,
                 ..Default::default()
             },
         );
+        self.publish(&state, "working");
         Ok(json!({"agent":name,"status":"running"}))
     }
 
@@ -150,7 +320,11 @@ impl AgentTeam {
                 .get_mut(to)
                 .ok_or("Unknown teammate. Use list_agents.")?;
             member.inbox.push(data);
-            member.running = true;
+            if !member.running {
+                member.round += 1;
+                member.running = true;
+                self.publish(&state, "working");
+            }
         }
         self.changed.notify_waiters();
         Ok(json!({"sent_to":to}))
@@ -180,12 +354,18 @@ impl AgentTeam {
         let member = state.members.get_mut(name).unwrap();
         member.running = !member.inbox.is_empty();
         member.failed = delivery.failed;
+        member.files.extend(delivery.files.iter().cloned());
+        member.last_status = delivery.status();
+        if member.running {
+            member.round += 1;
+        }
         state.source_pending_review |= delivery
             .files
             .iter()
             .any(|path| !coding_contract::test_path(Path::new(path)));
         state.inbox.push(report);
         state.deliveries.push(delivery);
+        self.publish(&state, "working");
         self.changed.notify_waiters();
     }
 
@@ -222,9 +402,13 @@ impl AgentTeam {
                 }
                 coding.written.append(&mut delivery.files);
             }
-            let check = !deliveries.is_empty()
+            let reviewing =
+                !deliveries.is_empty() && !state.members.values().any(|member| member.running);
+            if reviewing {
+                self.publish(&state, "reviewing");
+            }
+            let check = reviewing
                 && state.source_pending_review
-                && !state.members.values().any(|member| member.running)
                 && coding
                     .written
                     .iter()
@@ -315,6 +499,10 @@ impl AgentTeam {
         let session_id = format!("team-{}", uuid::Uuid::new_v4());
         let mut source = "spawn_agent";
         let mut goal = json!({"name":name,"task":task,"verification":session.msg.metadata["task_contract"]["verification"]});
+        if session.scope.is_some() {
+            goal["write_scope"] = session.msg.metadata["member_write_scope"].clone();
+            goal["permissions"] = json!("Only edit within write_scope; empty means read-only. Lead runs commands and verification.");
+        }
         loop {
             let Some(delivery) = session
                 .run_task(
@@ -328,13 +516,7 @@ impl AgentTeam {
             else {
                 return;
             };
-            let status = if delivery.failed {
-                "failed"
-            } else if delivery.files.is_empty() {
-                "no_confirmed_edits"
-            } else {
-                "reported"
-            };
+            let status = delivery.status();
             let report = json!({"from":name,"status":status,
                 "confirmed_files":delivery.files,"removed":delivery.removed,"checks":delivery.checks,
                 "tool_errors":delivery.errors,"summary":delivery.summary});
@@ -394,9 +576,16 @@ impl AgentTeam {
                 let slot = budget
                     .try_acquire_subagent()
                     .map_err(|error| error.to_string())?;
+                let scope = self.member_scope(args)?;
                 let result =
-                    self.register(name, runtime.config.agents.defaults.coding_worker_count())?;
+                    self.register_scoped(name, self.limit, scope.as_deref().unwrap_or_default())?;
                 let mut request = msg.clone();
+                if scope.is_some() {
+                    request.metadata["member_write_scope"] = args
+                        .get("workspace_scope")
+                        .cloned()
+                        .unwrap_or_else(|| json!([]));
+                }
                 request.metadata["task_contract"] =
                     json!({"verification":progress.contract.verification});
                 let mut session = MemberSession {
@@ -407,6 +596,7 @@ impl AgentTeam {
                     context: runtime.turn.coding.context.clone().unwrap(),
                     tools: tools.to_vec(),
                     names: names.to_vec(),
+                    scope,
                 };
                 session.tools.retain(|schema| {
                     !matches!(
@@ -417,15 +607,35 @@ impl AgentTeam {
                 session
                     .names
                     .retain(|name| !matches!(name.as_str(), "spawn_agent" | "wait_agent"));
+                if let Some(scope) = &session.scope {
+                    session.tools.retain(|schema| {
+                        matches!(
+                            schema["function"]["name"].as_str(),
+                            Some("list_agents" | "send_message" | "update_plan")
+                        )
+                    });
+                    session.tools.extend(session.context.worker_schemas(|tool| {
+                        matches!(tool, "read_file" | "grep" | "list_dir" | "glob")
+                            || !scope.is_empty()
+                    }));
+                    session.names = crate::forked::tool_names_from_schemas(&session.tools);
+                }
                 session.parent.set_parent_budget(Some(budget));
-                let run = self
-                    .clone()
-                    .run(session, name.into(), task.into(), call.id.clone());
+                let grant = crate::desktop_project::current_grant();
+                let run =
+                    Box::pin(
+                        self.clone()
+                            .run(session, name.into(), task.into(), call.id.clone()),
+                    );
                 workers.spawn(blockcell_tool_api::mcp::scope_disabled(
                     Vec::new(),
                     async move {
                         let _slot = slot;
-                        run.await;
+                        if let Some(grant) = grant {
+                            crate::desktop_project::scope((*grant).clone(), run).await;
+                        } else {
+                            run.await;
+                        }
                     },
                 ));
                 Ok(result)
@@ -498,6 +708,23 @@ impl AgentRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scoped_owners_keep_disjoint_paths_across_followups() {
+        let team = AgentTeam::default();
+        let src = WorkspaceScopeEntry::directory("src".into());
+        let file = WorkspaceScopeEntry::file("src/api.rs".into());
+        team.register_scoped("core", 2, &[src]).unwrap();
+        team.finish("core", json!({}), Delivery::default());
+        assert!(team.register_scoped("api", 2, &[file]).is_err());
+        team.register_scoped(
+            "tests",
+            2,
+            &[WorkspaceScopeEntry::directory("tests".into())],
+        )
+        .unwrap();
+        assert!(team.register("extra", 2).is_err());
+    }
 
     #[test]
     fn lead_refreshes_overlapping_reads_on_delivery_before_the_team_finishes() {

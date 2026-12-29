@@ -413,7 +413,7 @@ impl Grant {
         params
     }
 
-    fn allows_child_read(&self, name: &str, args: &serde_json::Value) -> bool {
+    pub(crate) fn allows_child_read(&self, name: &str, args: &serde_json::Value) -> bool {
         if ["path", "file_path", "dir_path", "paths"]
             .iter()
             .filter(|key| args.get(**key).is_some())
