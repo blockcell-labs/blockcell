@@ -135,6 +135,7 @@ impl Fixture {
         let mut config = Config::default();
         config.agents.defaults.model = "test/mock".into();
         config.agents.defaults.provider = Some("test".into());
+        config.agents.ghost.learning.capture_enabled = Some(true);
         config.agents.ghost.learning.turn_review_interval = 1;
         config.security.path_access.policy_file = paths.path_access_file().display().to_string();
         let pool = ProviderPool::from_single_provider("test/mock", "test", model.clone());

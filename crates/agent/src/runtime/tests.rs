@@ -5613,16 +5613,25 @@ fn test_runtime() -> AgentRuntime {
 
 #[test]
 fn shared_learning_coordinator_accumulates_turns_across_message_runtimes() {
-    let first = test_runtime();
+    let learning_runtime = || {
+        let mut config = Config::default();
+        config.memory.learning_system.enabled = Some(true);
+        test_runtime_with_provider_and_paths(
+            test_runtime_paths("shared-learning"),
+            Arc::new(TestProvider),
+            config,
+        )
+    };
+    let first = learning_runtime();
     let shared = Arc::clone(&first.learning_coordinator);
 
     first.learning_coordinator.on_turn_start(true);
 
-    let mut second = test_runtime();
+    let mut second = learning_runtime();
     second.install_shared_learning_coordinator(Arc::clone(&shared));
     second.learning_coordinator.on_turn_start(true);
 
-    let mut third = test_runtime();
+    let mut third = learning_runtime();
     third.install_shared_learning_coordinator(Arc::clone(&shared));
     third.learning_coordinator.on_turn_start(true);
 

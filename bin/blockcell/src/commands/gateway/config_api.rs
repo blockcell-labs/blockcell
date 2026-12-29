@@ -986,6 +986,55 @@ mod r4_config_tests {
     }
 
     #[tokio::test]
+    async fn background_switches_round_trip_from_desktop_to_shared_config() {
+        let fixture = ConfigFixture::new();
+        write_config(
+            &fixture,
+            &json!({"memory":{"learningSystem":{"enabled":false}}}),
+        );
+        for (ghost, memory, learning) in [
+            (true, false, false),
+            (false, true, true),
+            (true, true, true),
+            (false, false, false),
+        ] {
+            let (_, mut incoming) =
+                json(handle_config_get(State(fixture.state.clone())).await).await;
+            incoming["agents"]["ghost"]["enabled"] = ghost.into();
+            incoming["agents"]["ghost"]["learning"]["captureEnabled"] = ghost.into();
+            incoming["memory"]["memorySystem"]["autoMemoryEnabled"] = memory.into();
+            incoming["memory"]["learningSystem"]["enabled"] = if ghost && !learning {
+                Value::Null
+            } else {
+                learning.into()
+            };
+            incoming["selfImprove"]["nudge"]["enabled"] = learning.into();
+            incoming["selfImprove"]["review"]["enabled"] = learning.into();
+            let (_, reply) = json(
+                handle_config_update(
+                    State(fixture.state.clone()),
+                    Json(ConfigUpdateRequest { config: incoming }),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(reply["status"], "ok", "{reply}");
+            let saved = Config::load(&fixture.state.paths.config_file()).unwrap();
+            assert_eq!(saved.agents.ghost.enabled, ghost);
+            assert_eq!(
+                saved.ghost_memory_provider_enabled()
+                    && saved.agents.ghost.learning.capture_enabled(),
+                ghost
+            );
+            assert_eq!(saved.memory.memory_system.auto_memory_enabled, memory);
+            assert_eq!(saved.memory.learning_system.enabled(), learning);
+            assert_eq!(saved.self_improve.nudge.enabled, learning);
+            assert_eq!(saved.self_improve.review.enabled, learning);
+            assert!(saved.memory.memory_system.compact_enabled);
+        }
+    }
+
+    #[tokio::test]
     async fn c4_structured_save_and_reload_preserve_excluded_startup_assembly() {
         let fixture = ConfigFixture::with_excluded_data().await;
         let startup = StartupAssembly::capture(&fixture);

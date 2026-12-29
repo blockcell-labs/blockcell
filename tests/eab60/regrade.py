@@ -107,8 +107,8 @@ def main():
         else:
             delivery["replaced"] = False
         record.setdefault("extra", {})["delivery"] = delivery
-        if case_id == "J04":
-            record["extra"]["latency_stats"] = stats
+        # J04's oracle is the cohort frozen before its model turn. Whole-run
+        # statistics belong only in the report, never in the case's oracle.
         grade = grader(ctx)
         record["grade"] = grade
         record["regraded"] = True

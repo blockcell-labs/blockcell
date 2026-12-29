@@ -106,13 +106,15 @@ __pycache__/
 
 # 开发过程产物：review 复核对账报告与过程性设计稿，不进仓库
 /*-RECHECK-*.md
+/docs/reports/
+/docs/plans/
+/docs/design/
 /docs/design/*-review-*.md
 /docs/design/review-decomposition-*.md
 /docs/reviews/2026-07-24*
 /docs/design/hermes-memory-system-comparison.md
 /docs/design/per-message-runtime-rebuild-design.md
 # 过程性报告（验证记录、取舍说明、复核清单）：只在本地留存，不进仓库
-/docs/reports/
 # Added by code-review-graph
 .code-review-graph/
 .mcp.json
@@ -121,6 +123,7 @@ AGENTS.md
 .omc/
 .relaycat/
 docs/plans/
+docs/superpowers/
 docs/superpowers/plans/
 .DS_Store
 .workbuddy-ai
@@ -131,3 +134,10 @@ blockcell_realtask_bench/
 /webui/.test-dist/
 docs/reviews/
 update/
+/tests/
+/website
+/desktop/tests
+/design/
+.blockcell/
+webui-v2/tests
+webui/.test-dist

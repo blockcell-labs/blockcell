@@ -467,11 +467,12 @@ async fn spawned_independent_runtime_inherits_ghost_factory() {
 }
 
 #[test]
-fn compatibility_default_keeps_one_builtin_and_trait_identity() {
+fn enabled_ghost_keeps_one_builtin_and_trait_identity() {
     let root = tempfile::tempdir().unwrap();
     let paths = Paths::with_base(root.path().to_path_buf());
     paths.ensure_dirs().unwrap();
     let mut config = Config::default();
+    config.agents.ghost.learning.capture_enabled = Some(true);
     config.security.path_access.policy_file = paths.path_access_file().display().to_string();
     let runtime = AgentRuntime::with_services(
         config,

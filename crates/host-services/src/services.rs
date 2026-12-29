@@ -20,7 +20,7 @@ pub fn optional_ghost_memory_provider_factory(
     create: GhostMemoryProviderFactory,
 ) -> GhostMemoryProviderFactory {
     Arc::new(move |paths, config, index_factory| {
-        if !config.memory.learning_system.enabled() {
+        if !config.ghost_memory_provider_enabled() {
             return Ok(None);
         }
         create(paths, config, index_factory)
@@ -314,7 +314,9 @@ mod tests {
             observed.fetch_add(1, Ordering::SeqCst);
             Err(blockcell_core::Error::Storage("index unavailable".into()))
         });
-        let manager = local_ghost_memory_provider_factory()(&paths, &Config::default(), selected)
+        let mut config = Config::default();
+        config.agents.ghost.learning.recall_enabled = Some(true);
+        let manager = local_ghost_memory_provider_factory()(&paths, &config, selected)
             .unwrap()
             .unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 0);

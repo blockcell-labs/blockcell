@@ -4,7 +4,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Icon } from '../components/icons';
 import { SettingRow as Row, Switch } from '../components/fields';
 import { Busy, LoadError, Skeleton } from '../components/ui';
-import { configBool, configNumber, configString, configValue, modelSaveError, withConfigValue } from '../lib/config';
+import { backgroundSwitches, configBool, configNumber, configString, configValue, modelSaveError, withBackgroundSwitch, withConfigValue } from '../lib/config';
 import { ModelSettings } from './model-settings';
 import { TeamSettings } from './team-settings';
 import { teamConfig, teamError } from '../lib/team';
@@ -21,6 +21,12 @@ const MISSING_FILE_POLICY: Record<string, string> = {
   create_parent: '自动建父目录',
   ask: '先问我',
 };
+
+const BACKGROUND_SETTINGS = [
+  ['ghost', 'Ghost', '按计划维护工作区，并在会话中捕获经验、后台复盘。'],
+  ['memory', '自动记忆', '自动提取会话摘要、长期事实和偏好。关闭后仍可手动管理和检索记忆。'],
+  ['learning', '自动学习', '达到使用阈值后，自动发起技能和记忆审查（Nudge / Review）。'],
+] as const;
 
 function RetainedPanel({ active, children }: { active: boolean; children: ReactNode }) {
   const [visited, setVisited] = useState(active);
@@ -44,6 +50,7 @@ export function SettingsView() {
 
   const load = app.loads.config;
   const doc = draft ?? app.config;
+  const background = backgroundSwitches(doc);
   const budgetPath = ['agents', 'defaults', 'maxToolIterations'];
   const maxIterations = configValue(doc, budgetPath);
   const invalidBudget = maxIterations !== undefined && (typeof maxIterations !== 'number' || !Number.isInteger(maxIterations) || maxIterations < 1 || maxIterations > 0xffffffff);
@@ -106,7 +113,7 @@ export function SettingsView() {
       </div>}
 
       {shared && !dirty && app.savedRevision && app.savedRevision === app.config?._revision && (
-        <div className="setup-guide" role="status">配置已保存。智能体设置从下一条消息生效，自动路由等设置需重启网关生效。
+        <div className="setup-guide" role="status">配置已保存。智能体设置从下一条消息生效，进化与记忆、自动路由等设置需重启网关生效。
           <button className="btn" onClick={() => store.setView('chat')}>返回会话</button>
         </div>
       )}
@@ -282,18 +289,33 @@ export function SettingsView() {
           {section === 'memory' && <div className="panel" id="set-memory">
             <div className="panel-head">
               <b>进化与记忆</b>
-              <span>网关自动改进的开关</span>
+              <span>Desktop、Web V2 和 CLI 共用，保存后请重启网关和已运行的 CLI</span>
             </div>
             <div className="panel-body" style={{ paddingTop: 2 }}>
+              {BACKGROUND_SETTINGS.map(([name, title, desc]) => (
+                <Row key={name} title={title} desc={desc} right={
+                  <Switch
+                    label={title}
+                    on={background[name]}
+                    disabled={!doc || saving || !app.live}
+                    onToggle={() => {
+                      const current = store.getSnapshot().configDraft ?? doc;
+                      if (current && !saving && app.live) {
+                        store.setConfigDraft(withBackgroundSwitch(current, name, !backgroundSwitches(current)[name]));
+                      }
+                    }}
+                  />
+                } />
+              ))}
               <Row
                 title="技能进化"
                 desc="观察到重复失败后自动改技能实现"
                 right={
                   <Switch
-                    on={configBool(doc, ['evolution', 'enabled'], false)}
+                    on={configBool(doc, ['evolution', 'enabled'], true)}
                     disabled={!doc}
                     onToggle={() =>
-                      patch(['evolution', 'enabled'], !configBool(doc, ['evolution', 'enabled'], false))
+                      patch(['evolution', 'enabled'], !configBool(doc, ['evolution', 'enabled'], true))
                     }
                   />
                 }
@@ -317,32 +339,16 @@ export function SettingsView() {
                 }
               />
               <Row
-                title="自动记忆"
-                desc="从会话里抽取稳定事实与偏好"
-                right={
-                  <Switch
-                    on={configBool(doc, ['memory', 'memorySystem', 'autoMemoryEnabled'], false)}
-                    disabled={!doc}
-                    onToggle={() =>
-                      patch(
-                        ['memory', 'memorySystem', 'autoMemoryEnabled'],
-                        !configBool(doc, ['memory', 'memorySystem', 'autoMemoryEnabled'], false),
-                      )
-                    }
-                  />
-                }
-              />
-              <Row
                 title="会话压缩"
                 desc="长会话压成结论，丢弃过程"
                 right={
                   <Switch
-                    on={configBool(doc, ['memory', 'memorySystem', 'compactEnabled'], false)}
+                    on={configBool(doc, ['memory', 'memorySystem', 'compactEnabled'], true)}
                     disabled={!doc}
                     onToggle={() =>
                       patch(
                         ['memory', 'memorySystem', 'compactEnabled'],
-                        !configBool(doc, ['memory', 'memorySystem', 'compactEnabled'], false),
+                        !configBool(doc, ['memory', 'memorySystem', 'compactEnabled'], true),
                       )
                     }
                   />

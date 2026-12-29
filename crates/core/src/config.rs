@@ -776,6 +776,14 @@ fn detect_system_timezone() -> Option<String> {
 }
 
 impl Config {
+    pub fn ghost_memory_provider_enabled(&self) -> bool {
+        let ghost = &self.agents.ghost.learning;
+        self.memory
+            .learning_system
+            .enabled
+            .unwrap_or_else(|| ghost.capture_enabled() || ghost.recall_enabled())
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         let content = std::fs::read_to_string(path)?;
         validate_config_json5_file(path, &content)
@@ -1536,9 +1544,45 @@ mod tests {
     }
 
     #[test]
+    fn background_switches_default_off_for_new_and_partial_configs() {
+        for config in [
+            Config::default(),
+            json5::from_str("{}").unwrap(),
+            json5::from_str(
+                "{agents:{ghost:{learning:{}}},memory:{memorySystem:{},learningSystem:{}}}",
+            )
+            .unwrap(),
+        ] {
+            assert!(!config.agents.ghost.enabled);
+            assert!(!config.agents.ghost.learning.capture_enabled());
+            assert!(!config.memory.memory_system.auto_memory_enabled);
+            assert!(!config.memory.learning_system.enabled());
+            assert!(config.memory.memory_system.compact_enabled);
+            assert!(config.evolution.enabled);
+        }
+    }
+
+    #[test]
+    fn background_switches_preserve_explicit_settings_on_round_trip() {
+        let config: Config = json5::from_str(r#"{
+            agents: {ghost: {enabled: true, learning: {enabled: true, captureEnabled: false, recallEnabled: true}}},
+            memory: {memorySystem: {autoMemoryEnabled: true}, learningSystem: {enabled: true}},
+            selfImprove: {nudge: {enabled: false}, review: {enabled: true}}
+        }"#).unwrap();
+        let saved: Config = serde_json::from_value(serde_json::to_value(config).unwrap()).unwrap();
+        assert!(saved.agents.ghost.enabled);
+        assert!(!saved.agents.ghost.learning.capture_enabled());
+        assert!(saved.agents.ghost.learning.recall_enabled());
+        assert!(saved.memory.memory_system.auto_memory_enabled);
+        assert!(saved.memory.learning_system.enabled());
+        assert!(!saved.self_improve.nudge.enabled);
+        assert!(saved.self_improve.review.enabled);
+    }
+
+    #[test]
     fn test_embedded_ghost_learning_defaults_are_safe() {
         let cfg = GhostConfig::default();
-        assert!(cfg.learning.enabled);
+        assert!(!cfg.learning.enabled);
         assert!(cfg.learning.legacy_shadow_mode());
         assert_eq!(cfg.learning.recall_max_items, 4);
     }

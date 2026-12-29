@@ -136,12 +136,11 @@ impl InjectedServices {
 #[test]
 fn deployment_callback_releases_unrelated_runtime_factories() {
     let fixture = InjectedServices::new();
-    let callback = super::create_evolution_deploy_callback(
-        &Config::default(),
-        &fixture.runtime_paths,
-        fixture.services,
-    )
-    .expect("capture enabled");
+    let mut config = Config::default();
+    config.agents.ghost.learning.capture_enabled = Some(true);
+    let callback =
+        super::create_evolution_deploy_callback(&config, &fixture.runtime_paths, fixture.services)
+            .expect("capture enabled");
     assert_eq!(Arc::strong_count(&fixture.context_calls), 1);
     assert_eq!(Arc::strong_count(&fixture.session_calls), 1);
     assert_eq!(Arc::strong_count(&fixture.audit_calls), 1);

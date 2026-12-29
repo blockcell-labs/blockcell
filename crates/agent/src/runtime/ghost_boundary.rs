@@ -113,6 +113,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::with_base(dir.path().to_path_buf());
         let mut config = Config::default();
+        config.agents.ghost.learning.capture_enabled = Some(true);
         let capture = |config: &Config, msg: &InboundMessage| {
             capture_delegation_end_learning_boundary_with_config(
                 &blockcell_learning::DefaultLearningPolicy,

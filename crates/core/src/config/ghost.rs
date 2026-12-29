@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "camelCase")]
 pub struct GhostLearningConfig {
     /// 旧版总开关。未配置 captureEnabled 时作为捕获开关的兼容来源。
-    #[serde(default = "default_ghost_learning_enabled")]
+    #[serde(default)]
     pub enabled: bool,
     /// **Deprecated compatibility alias.** 新三开关未显式配置时等价于：
     /// 捕获开启、写入影子目录、召回关闭。请改用 `captureEnabled`、
@@ -35,10 +35,6 @@ pub struct GhostLearningConfig {
     pub recall_token_budget: u32,
 }
 
-fn default_ghost_learning_enabled() -> bool {
-    true
-}
-
 fn default_ghost_learning_shadow_mode() -> bool {
     true
 }
@@ -63,7 +59,7 @@ fn default_ghost_recall_token_budget() -> u32 {
 impl Default for GhostLearningConfig {
     fn default() -> Self {
         Self {
-            enabled: default_ghost_learning_enabled(),
+            enabled: false,
             shadow_mode: default_ghost_learning_shadow_mode(),
             capture_enabled: None,
             write_enabled: None,

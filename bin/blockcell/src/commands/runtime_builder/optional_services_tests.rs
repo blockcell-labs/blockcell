@@ -41,8 +41,8 @@ fn disabled_learning_skips_host_ghost_business_factory_before_construction() {
 }
 
 #[test]
-fn enabled_and_legacy_learning_construct_exactly_one_host_ghost_manager() {
-    for enabled in [None, Some(true)] {
+fn enabled_learning_or_explicit_capture_constructs_one_host_ghost_manager() {
+    for (enabled, capture) in [(None, true), (Some(true), false), (None, false)] {
         let directory = tempfile::tempdir().unwrap();
         let paths = Paths::with_base(directory.path().to_owned());
         let constructions = Arc::new(AtomicUsize::new(0));
@@ -50,7 +50,7 @@ fn enabled_and_legacy_learning_construct_exactly_one_host_ghost_manager() {
         let factory = optional_ghost_memory_provider_factory(Arc::new(
             move |actual_paths, config, index_factory| {
                 observed.fetch_add(1, Ordering::SeqCst);
-                assert!(config.memory.learning_system.enabled());
+                assert!(config.ghost_memory_provider_enabled());
                 Ok(Some(Arc::new(GhostMemoryProviderManager::new().with_provider(
                     Arc::new(blockcell_storage::local_ghost_memory_provider::LocalFileGhostMemoryProvider::new(
                         actual_paths.clone(), index_factory,
@@ -60,8 +60,13 @@ fn enabled_and_legacy_learning_construct_exactly_one_host_ghost_manager() {
         ));
         let mut config = Config::default();
         config.memory.learning_system.enabled = enabled;
-        assert!(factory(&paths, &config, unused_index()).unwrap().is_some());
-        assert_eq!(constructions.load(Ordering::SeqCst), 1);
+        config.agents.ghost.learning.enabled = capture;
+        let expected = enabled.unwrap_or(capture);
+        assert_eq!(
+            factory(&paths, &config, unused_index()).unwrap().is_some(),
+            expected
+        );
+        assert_eq!(constructions.load(Ordering::SeqCst), usize::from(expected));
     }
 }
 
@@ -91,9 +96,11 @@ fn enabled_learning_preserves_explicit_absent_backend_without_fallback() {
         Ok(None)
     }));
     let directory = tempfile::tempdir().unwrap();
+    let mut config = Config::default();
+    config.memory.learning_system.enabled = Some(true);
     assert!(factory(
         &Paths::with_base(directory.path().to_owned()),
-        &Config::default(),
+        &config,
         unused_index()
     )
     .unwrap()

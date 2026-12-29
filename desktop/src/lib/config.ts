@@ -41,6 +41,50 @@ export function configBool(doc: ConfigDocument | null, path: string[], fallback 
   return typeof value === 'boolean' ? value : fallback;
 }
 
+const ghostSchedule = ['agents', 'ghost', 'enabled'];
+const ghostLearning = ['agents', 'ghost', 'learning'];
+const ghostCapture = [...ghostLearning, 'captureEnabled'];
+const autoMemory = ['memory', 'memorySystem', 'autoMemoryEnabled'];
+const learningSystem = ['memory', 'learningSystem', 'enabled'];
+const nudge = ['selfImprove', 'nudge', 'enabled'];
+const review = ['selfImprove', 'review', 'enabled'];
+
+function ghostOptions(doc: ConfigDocument | null) {
+  const legacy = configBool(doc, [...ghostLearning, 'enabled']);
+  const shadow = configBool(doc, [...ghostLearning, 'shadowMode'], true);
+  return {
+    capture: configBool(doc, ghostCapture, legacy),
+    recall: configBool(doc, [...ghostLearning, 'recallEnabled'], legacy && !shadow),
+  };
+}
+
+export function backgroundSwitches(doc: ConfigDocument | null) {
+  const master = configValue(doc, learningSystem);
+  return {
+    ghost: configBool(doc, ghostSchedule) || (master !== false && ghostOptions(doc).capture),
+    memory: configBool(doc, autoMemory),
+    learning: master === true && configBool(doc, nudge, true) && configBool(doc, review, true),
+  };
+}
+
+export function withBackgroundSwitch(
+  doc: ConfigDocument,
+  name: keyof ReturnType<typeof backgroundSwitches>,
+  enabled: boolean,
+): ConfigDocument {
+  if (name === 'memory') return withConfigValue(doc, autoMemory, enabled);
+  const legacyExclusion = configValue(doc, learningSystem) === false;
+  if (name === 'ghost') {
+    const next = withConfigValue(withConfigValue(doc, ghostSchedule, enabled), ghostCapture, enabled);
+    return enabled && legacyExclusion ? withConfigValue(next, learningSystem, null) : next;
+  }
+  const next = withConfigValue(withConfigValue(doc, nudge, enabled), review, enabled);
+  const { capture, recall } = ghostOptions(doc);
+  const keepGhost = !legacyExclusion && (capture || recall);
+  const updated = withConfigValue(next, learningSystem, !enabled && keepGhost ? null : enabled);
+  return enabled && legacyExclusion && capture ? withConfigValue(updated, ghostCapture, false) : updated;
+}
+
 /** 返回一份新的文档，只改 path 指向的叶子节点。 */
 export function withConfigValue(
   doc: ConfigDocument,

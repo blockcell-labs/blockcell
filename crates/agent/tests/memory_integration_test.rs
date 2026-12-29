@@ -387,7 +387,7 @@ mod tests {
     fn test_memory_system_config_defaults() {
         let config = MemorySystemConfig::default();
 
-        assert!(config.auto_memory_enabled);
+        assert!(!config.auto_memory_enabled);
         assert!(config.compact_enabled);
         assert_eq!(config.layer4.compact_threshold_ratio, 0.8);
         assert_eq!(config.token_budget, 100_000);

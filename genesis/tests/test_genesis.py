@@ -98,7 +98,7 @@ class RepositoryCase(unittest.TestCase):
         self.log = self.base / 'calls.jsonl'
         body = 'LOG='+repr(str(self.log))+'\nFAULT='+repr(str(self.fault))+'\n'+AGENT
         build = self.base / 'build.py'
-        build.write_text("import os,sys\nfrom pathlib import Path\nif Path('crates/broken').exists(): sys.exit(1)\nlevel=Path('crates/level.txt').read_text()\np=Path(os.environ['CARGO_TARGET_DIR'])/'release/blockcell'\np.parent.mkdir(parents=True,exist_ok=True)\np.write_text('#!'+sys.executable+'\\nVERSION='+level+'\\n'+"+repr(body)+")\np.chmod(0o755)\n")
+        build.write_text("import os,sys\nfrom pathlib import Path\nif Path('crates/broken').exists(): sys.exit(1)\nlevel=Path('crates/level.txt').read_text()\np=Path(os.environ['CARGO_TARGET_DIR'])/'release/blockcell'\np.parent.mkdir(parents=True,exist_ok=True)\np.write_text('#!'+sys.executable+' -S\\nVERSION='+level+'\\n'+"+repr(body)+")\np.chmod(0o755)\n")
         evaluate = self.base / 'eval.py'
         evaluate.write_text("import json,sys,subprocess\nfrom pathlib import Path\nv=int(subprocess.check_output([sys.argv[1],'--score']))\nfault=Path("+repr(str(self.fault))+").read_text()\nrows=[{'task_id':f't{i}','passed':i<2+v*2,'input_tokens':10,'output_tokens':10,'duration_ms':10,'tool_calls':1} for i in range(12)]\nif fault=='regression' and v: \n for r in rows: r['passed']=False\nPath(sys.argv[2]).write_text(json.dumps({'status':'ok','results':rows}))\n")
         self.config = load()
@@ -106,11 +106,13 @@ class RepositoryCase(unittest.TestCase):
         self.config['_root'] = str(self.base / 'state')
         self.config['genesis'].update(repository=str(self.repo), base_sha=sha, genesis0_sha=sha)
         self.config['agent'].update(command=['{binary}','{prompt}'], require_bwrap=False, timeout=3)
-        self.config['build'].update(command=[sys.executable,str(build)], timeout=10)
-        self.config['benchmarks']['L0'] = [[sys.executable,'-c','pass']]
+        # These synthetic programs use only stdlib. Isolate every interpreter,
+        # including the generated binary, from host site-package startup hooks.
+        self.config['build'].update(command=[sys.executable,'-B','-S',str(build)], timeout=10)
+        self.config['benchmarks']['L0'] = [[sys.executable,'-B','-S','-c','pass']]
         self.config['benchmarks']['audit_command'] = []
         for name in ('coding_eval','eab60'):
-            self.config['benchmarks']['L3'][name]['command'] = [sys.executable,str(evaluate),'{binary}','{output}']
+            self.config['benchmarks']['L3'][name]['command'] = [sys.executable,'-B','-S',str(evaluate),'{binary}','{output}']
         self.config['selector'].update(exploit_probability=1,top_k=1)
         self.supervisor = Supervisor(self.config)
         self.addCleanup(self.supervisor.archive.db.close)
@@ -215,7 +217,7 @@ class RepositoryCase(unittest.TestCase):
                 "s=Supervisor(json.loads(Path("+repr(str(config_path))+").read_text()))\noriginal=s.source.promote\n"
                 "def interrupt(*args):\n result=original(*args)\n Path("+repr(str(checkpoint))+").write_text(result)\n time.sleep(60)\n return result\n"
                 "s.source.promote=interrupt\ns.run(1)\n")
-        proc=subprocess.Popen([sys.executable,'-c',script],start_new_session=True)
+        proc=subprocess.Popen([sys.executable,'-B','-S','-c',script],start_new_session=True)
         try:
             deadline=time.monotonic()+45
             while not checkpoint.exists() and time.monotonic()<deadline and proc.poll() is None:

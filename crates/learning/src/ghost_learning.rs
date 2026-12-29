@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 /// Runtime capture gate shared with host boundary hooks.
 #[doc(hidden)]
 pub fn ghost_capture_enabled(config: &blockcell_core::Config) -> bool {
-    config.memory.learning_system.enabled() && config.agents.ghost.learning.capture_enabled()
+    config.ghost_memory_provider_enabled() && config.agents.ghost.learning.capture_enabled()
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

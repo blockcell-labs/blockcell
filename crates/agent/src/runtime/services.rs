@@ -573,7 +573,8 @@ fn ghost_and_review_prefetch_use_only_the_selected_index() {
     let root = tempfile::tempdir().unwrap();
     let paths = Paths::with_base(root.path().to_owned());
     paths.ensure_dirs().unwrap();
-    let config = Config::default();
+    let mut config = Config::default();
+    config.agents.ghost.learning.recall_enabled = Some(true);
     let calls = Arc::new(AtomicUsize::new(0));
     let observed = calls.clone();
     let services =
@@ -712,7 +713,7 @@ impl AgentServiceBackends {
                 Arc::new(blockcell_storage::ChannelContacts::new(paths.clone()))
             }),
             ghost_memory_provider: Arc::new(|paths, config, index_factory| {
-                if !config.memory.learning_system.enabled() {
+                if !config.ghost_memory_provider_enabled() {
                     return Ok(None);
                 }
                 Ok(Some(Arc::new(GhostMemoryProviderManager::new().with_provider(Arc::new(blockcell_storage::local_ghost_memory_provider::LocalFileGhostMemoryProvider::new(paths.clone(), index_factory))))))

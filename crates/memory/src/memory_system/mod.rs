@@ -452,6 +452,9 @@ impl MemorySystem {
 
     /// 检查是否应该提取 Session Memory
     pub fn should_extract_session_memory(&self, messages: &[ChatMessage]) -> bool {
+        if !self.config.auto_memory_enabled {
+            return false;
+        }
         let key = ExtractionKey::Session(self.session_id.clone());
         if self.has_pending_extraction_marker() {
             if let Ok(Some(marker)) = self.memory_io.extraction_marker(&key) {
@@ -1191,7 +1194,7 @@ mod tests {
     #[test]
     fn test_memory_system_config_default() {
         let config = MemorySystemConfig::default();
-        assert!(config.auto_memory_enabled);
+        assert!(!config.auto_memory_enabled);
         assert!(config.compact_enabled);
         assert_eq!(config.layer4.compact_threshold_ratio, 0.8);
     }
@@ -1268,6 +1271,38 @@ mod tests {
 
         let actions = evaluate_memory_hooks(&mut memory_system, &messages, 100).await;
         assert!(actions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn background_switches_gate_both_extractions_but_not_compaction() {
+        let directory = tempfile::tempdir().unwrap();
+        let messages: Vec<_> = (0..20)
+            .flat_map(|index| {
+                [
+                    ChatMessage::user(&format!("message {index}")),
+                    ChatMessage::assistant("ok"),
+                ]
+            })
+            .collect();
+        for enabled in [false, true] {
+            let mut config = MemorySystemConfig {
+                token_budget: 100,
+                auto_memory_enabled: enabled,
+                ..Default::default()
+            };
+            config.layer3.minimum_message_tokens_to_init = 1;
+            config.layer3.minimum_tokens_between_update = 1;
+            let mut system = local_memory_system(
+                config,
+                directory.path().join("work"),
+                directory.path().join("config"),
+                format!("test-{enabled}"),
+            );
+            let actions = evaluate_memory_hooks(&mut system, &messages, 100).await;
+            assert_eq!(actions.session_memory, enabled);
+            assert_eq!(!actions.auto_memory_types.is_empty(), enabled);
+            assert!(actions.compact);
+        }
     }
 
     #[tokio::test]

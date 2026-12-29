@@ -259,7 +259,7 @@ impl LearningCoordinator {
     pub fn with_policy(config: &blockcell_core::Config, policy: Arc<dyn LearningPolicy>) -> Self {
         let mut coordinator = Self::for_runtime_with(
             crate::ghost_learning::ghost_capture_enabled(config),
-            config.self_improve.review.enabled,
+            config.memory.learning_system.enabled() && config.self_improve.review.enabled,
             || {
                 (
                     SkillNudgeEngine::new(policy.nudge_config(&config.self_improve.nudge)),
@@ -855,6 +855,27 @@ mod tests {
     use crate::skill_nudge::NudgeConfig;
 
     #[test]
+    fn background_switches_do_not_enable_reviews_when_only_ghost_is_requested() {
+        let mut config = blockcell_core::Config::default();
+        assert!(LearningCoordinator::for_config(&config)
+            .algorithms
+            .is_none());
+        config.agents.ghost.learning.capture_enabled = Some(true);
+        let coordinator = LearningCoordinator::for_config(&config);
+        assert!(coordinator.ghost_learning_enabled);
+        assert!(!coordinator.is_self_improve_enabled());
+        config.memory.learning_system.enabled = Some(false);
+        assert!(LearningCoordinator::for_config(&config)
+            .algorithms
+            .is_none());
+        config.memory.learning_system.enabled = Some(true);
+        config.agents.ghost.learning.capture_enabled = Some(false);
+        let coordinator = LearningCoordinator::for_config(&config);
+        assert!(!coordinator.ghost_learning_enabled);
+        assert!(coordinator.is_self_improve_enabled());
+    }
+
+    #[test]
     fn config_factory_preserves_independent_runtime_gates() {
         for learning_enabled in [false, true] {
             for legacy_enabled in [false, true] {
@@ -871,8 +892,9 @@ mod tests {
                         let ghost_enabled =
                             learning_enabled && capture_enabled.unwrap_or(legacy_enabled);
                         assert_eq!(coord.ghost_learning_enabled, ghost_enabled);
-                        assert_eq!(coord.is_self_improve_enabled(), review_enabled);
-                        assert_eq!(coord.algorithms.is_some(), ghost_enabled || review_enabled);
+                        let review_active = learning_enabled && review_enabled;
+                        assert_eq!(coord.is_self_improve_enabled(), review_active);
+                        assert_eq!(coord.algorithms.is_some(), ghost_enabled || review_active);
                         for _ in 0..20 {
                             coord.on_turn_start(true);
                             coord.record_iteration();

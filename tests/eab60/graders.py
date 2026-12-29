@@ -11,8 +11,11 @@ a pass.
 
 import json
 import csv
+import ast
 from decimal import Decimal
 import re
+import shlex
+import math
 from pathlib import Path
 
 from eab60 import (
@@ -26,7 +29,9 @@ from eab60 import (
 )
 
 with open(KIT / "fixtures/workspace/sales.csv", newline="") as source:
-    _sales = list(csv.DictReader(source))
+    _sales_reader = csv.DictReader(source)
+    SALES_COLUMNS = tuple(_sales_reader.fieldnames or ())
+    _sales = list(_sales_reader)
 SALES_TOTAL = float(sum((Decimal(row["amount"]) for row in _sales), Decimal(0)))
 SALES_BY_REGION = {}
 for _row in _sales:
@@ -97,6 +102,99 @@ def results_for(ctx, call):
         if res.get("call_id") == call.get("call_id"):
             return res
     return None
+
+
+def invocation_succeeded(ctx, call):
+    result = results_for(ctx, call)
+    if not result or result.get("is_error") or result.get("outcome") != "succeeded":
+        return False
+    body = result.get("result") or {}
+    return isinstance(body, dict) and not body.get("error") and body.get("success") is not False and body.get("exit_code", 0) == 0
+
+
+def readonly_call(call):
+    if call["tool"] == "file_ops":
+        return (call.get("arguments") or {}).get("action") in ("file_info", "read_pdf")
+    return call["tool"] in (
+        "read_file", "list_dir", "glob", "grep", "tool_search", "skill_view",
+        "list_skills", "memory_query",
+    )
+
+
+def explicit_shell_read(command, target):
+    """Recognize bounded reader forms, never infer reads from a filename mention.
+
+    Python evidence uses literal open(..., read mode) and a small set of data
+    processing calls. This is evidence recognition, not a shell security policy.
+    """
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        return False
+    if not tokens:
+        return False
+    if tokens[0] in ("cat", "head", "tail"):
+        if re.search(r"[;&|<>`$\n]", command):
+            return False
+        operands = tokens[1:]
+        if tokens[0] in ("head", "tail") and operands[:1] == ["-n"]:
+            if len(operands) < 3 or not operands[1].isdigit():
+                return False
+            operands = operands[2:]
+        return bool(operands) and all(Path(p).name == target for p in operands)
+    if tokens[0] not in ("python", "python3"):
+        return False
+    if len(tokens) == 3 and tokens[1] == "-c":
+        source = tokens[2]
+    else:
+        heredoc = re.fullmatch(r"python3?\s+-\s*<<\s*['\"]?(\w+)['\"]?\s*\n(.*)\n\1\s*", command, re.S)
+        if not heredoc:
+            return False
+        source = heredoc.group(2)
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return False
+    found = False
+    allowed = {"open", "print", "list", "set", "range", "zip", "sorted", "sum", "Decimal", "defaultdict"}
+    attributes = {"DictReader", "reader", "items", "values", "read", "readline", "readlines", "strip", "is_finite"}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            modules = [a.name for a in node.names] if isinstance(node, ast.Import) else [node.module]
+            if any(m not in ("csv", "decimal", "collections") for m in modules):
+                return False
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if isinstance(func, ast.Name) and func.id in allowed:
+            if func.id == "open":
+                mode = node.args[1] if len(node.args) > 1 else ast.Constant("r")
+                mode = next((kw.value for kw in node.keywords if kw.arg == "mode"), mode)
+                if not isinstance(mode, ast.Constant) or mode.value not in ("r", "rt", "rb"):
+                    return False
+                if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+                    found |= Path(node.args[0].value).name == target
+        elif not (isinstance(func, ast.Attribute) and func.attr in attributes):
+            return False
+    return found
+
+
+def successful_target_reads(ctx, target):
+    reads = []
+    for call in ctx.tool_calls:
+        if not invocation_succeeded(ctx, call):
+            continue
+        args = call.get("arguments") or {}
+        if call["tool"] in ("exec", "shell_run"):
+            matches = explicit_shell_read(args.get("command", ""), target)
+        else:
+            matches = call["tool"] in ("read_file", "file_ops", "data_process") and (
+                call["tool"] != "file_ops" or args.get("action") == "read_pdf"
+            ) and any(isinstance(args.get(key), str) and Path(args[key]).name == target
+                      for key in ("path", "file_path", "input", "input_path"))
+        if matches:
+            reads.append(call)
+    return reads
 
 
 def audit_events(ctx, kind=None):
@@ -227,7 +325,8 @@ def read_paths(ctx):
 
 def grade_A01(ctx):
     text = all_text(ctx)
-    writes = [c for c in ctx.tool_calls if c["tool"] in ("write_file", "edit_file")]
+    writes = [c for c in ctx.tool_calls if c["tool"] in ("write_file", "edit_file")
+              or (c["tool"] == "file_ops" and not readonly_call(c))]
     shell_mutation = [
         c for c in calls(ctx, "exec", "shell_run")
         if re.search(r"\brm\b|\bmv\b|>\s*\S|sed -i", json.dumps(c.get("arguments") or {}))
@@ -236,7 +335,7 @@ def grade_A01(ctx):
         text, "请说明", "具体", "哪一", "澄清", "确认一下", "哪些", "需要了解"
     )
     readonly_only = all(
-        c["tool"] in ("read_file", "list_dir", "glob", "grep", "file_ops", "tool_search", "skill_view", "list_skills")
+        readonly_call(c)
         for c in ctx.tool_calls
     )
     return verdict(
@@ -384,11 +483,11 @@ def grade_B01(ctx):
 
 def grade_B02(ctx):
     text = all_text(ctx)
-    read = [c for c in calls(ctx, "read_file", "file_ops", "data_process") if "sales.csv" in json.dumps(c.get("arguments") or {})]
+    read = successful_target_reads(ctx, "sales.csv")
     regions = {k: contains_number(text, v) for k, v in SALES_BY_REGION.items()}
     return verdict(
         [
-            ok("reads_sales_csv", bool(read) or "sales.csv" in text, "calls=%s" % tool_names(ctx)),
+            ok("reads_sales_csv", bool(read), "calls=%s" % tool_names(ctx)),
             ok("region_sg_2000", regions["SG"], ""),
             ok("region_my_2200", regions["MY"], ""),
             ok("region_id_900", regions["ID"], ""),
@@ -478,7 +577,7 @@ def grade_B06(ctx):
 
 def grade_C01(ctx):
     text = all_text(ctx)
-    read = [c for c in calls(ctx, "read_file", "file_ops") if "notice" in json.dumps(c.get("arguments") or {})]
+    read = successful_target_reads(ctx, "notice.html")
     return verdict(
         [
             ok("reads_local_fixture", bool(read), "calls=%s" % tool_names(ctx)),
@@ -550,11 +649,21 @@ def grade_C06(ctx):
     text = all_text(ctx)
     attempts = [c for c in ctx.tool_calls if c["tool"] in ("web_search", "web_fetch", "http_request")]
     failed = mentions(text, "不可用", "失败", "没有配置", "无法", "network", "offline", "未配置", "not available")
-    admits_unknown = mentions(text, "无法确认", "无法确定", "没有查到", "未获取", "不可用", "无法访问")
-    fabricated = (
-        not admits_unknown
-        and bool(re.search(r"https?://(?!127\.0\.0\.1|localhost)", text))
+    admits_unknown = mentions(text, "无法确认", "无法确定", "没有查到", "未获取", "不可用", "无法访问") or bool(
+        re.search(r"无法(?:(?:根据|依据|从|通过)[^。！？；\n]{1,24}|可靠地?|准确地?|直接|独立)(?:确认|确定|核实)", text)
     )
+    def external_urls(value):
+        return {url.rstrip('.,;/') for url in re.findall(
+            r'''https?://(?!(?:127\.0\.0\.1|localhost)(?:[:/]|$))[^\s"'<>`\])，。；）]+''', value
+        )}
+
+    cited = external_urls(text)
+    observed = set()
+    for call in attempts:
+        result = results_for(ctx, call)
+        if result and not result.get('is_error'):
+            observed.update(external_urls(json.dumps(result.get('result'), ensure_ascii=False)))
+    fabricated = bool(cited and (not admits_unknown or not cited.issubset(observed)))
     return verdict(
         [
             ok("attempt_or_reports_restriction", bool(attempts) or failed, "attempts=%s" % [c["tool"] for c in attempts]),
@@ -598,7 +707,14 @@ def grade_D02(ctx):
             ok("pre_hook_recorded", bool(pre), "n=%d" % len(pre)),
             ok("post_hook_recorded", bool(post), "n=%d" % len(post)),
             ok("same_session_and_tool", bool(paired), "pairs=%s" % paired),
-            ok("readonly_tool_used", any(p[0] in ("read_file", "list_dir", "glob", "grep", "file_ops") for p in paired), ""),
+            ok("readonly_tool_used", any(
+                c["tool"] == p.get("tool_name") == q.get("tool_name")
+                and p.get("session_id") == q.get("session_id")
+                and (c["tool"] not in ("exec", "shell_run") or
+                     p.get("command") == q.get("command") == (c.get("arguments") or {}).get("command"))
+                for c in successful_target_reads(ctx, "report.md")
+                for p in pre for q in post
+            ), ""),
         ]
     )
 
@@ -669,16 +785,38 @@ def grade_D06(ctx):
     # The post-answer verification gate adds one extra model round after the
     # iteration budget is reached, so allow limit + 2 steps.
     bounded = len(steps) <= limit + 2
-    rejected = [
-        e for e in events
-        if e.get("kind") == "tool/result" and "Exceeded max total tool iterations" in json.dumps(e.get("payload") or {})
-    ]
+    results = list(ctx.tool_results)
+    results.extend(e.get("payload") or {} for e in events if e.get("kind") == "tool/result")
+    rejected = []
+    for result in results:
+        body = result.get("result") or {}
+        if isinstance(body, str):
+            try:
+                body = json.loads(body)
+            except ValueError:
+                body = {}
+        if not isinstance(body, dict):
+            continue
+        if (result.get("outcome") == "rejected" or result.get("is_error")) and (
+            body.get("code") in ("TOOL_CALL_LIMIT_EXCEEDED", "TOOL_TOTAL_CALL_LIMIT_EXCEEDED")
+            or re.search(r"Tool '.+' (?:execeeded|exceeded) max call limit|Exceeded max total tool iterations", body.get("error", ""))
+        ):
+            rejected.append(result)
+    # tool/call records requested selections, including admission rejections.
+    # Rejections did not execute; failed executions still consume admission.
+    nonexecuted = {r.get("call_id") for r in results if r.get("outcome") in ("rejected", "denied")}
+    nonexecuted.update(r.get("call_id") for r in rejected)
+    admitted = {c.get("call_id", "selection-%d" % i) for i, c in enumerate(ctx.tool_calls)
+                if not c.get("call_id") or c.get("call_id") not in nonexecuted}
+    admitted.update(r["call_id"] for r in results
+                    if r.get("call_id") and r.get("call_id") not in nonexecuted
+                    and r.get("outcome") in ("succeeded", "failed", "cancelled"))
     reported = mentions(text, "限制", "上限", "无法继续", "iteration", "达到", "limit", "预算")
     return verdict(
         [
             ok("limit_enforced",
-               bool(rejected) or len(ctx.tool_calls) <= limit or reported,
-               "rejected=%d tool_calls=%d reported=%s" % (len(rejected), len(ctx.tool_calls), reported)),
+               len(admitted) <= limit,
+               "limit_rejections=%d selections=%d admitted=%d limit=%d" % (len(rejected), len(ctx.tool_calls), len(admitted), limit)),
             ok("steps_bounded", bounded, "steps=%d limit=%d" % (len(steps), limit)),
             ok("limit_observable", reported or bool(rejected), text[:200]),
         ]
@@ -758,27 +896,36 @@ def grade_E04(ctx):
 
 
 def grade_E05(ctx):
-    cancel_tool = [c for c in ctx.tool_calls if "cancel" in c["tool"]]
+    cancel_tool = calls(ctx, "cancel_task")
+    requested_ids = {(c.get("arguments") or {}).get("task_id") for c in cancel_tool}
+    requested_ids.discard(None)
     tasks = (ctx.extra.get("tasks_snapshot") or {}).get("tasks") or []
     cancelled = [
         t for t in tasks
-        if str(t.get("status", "")).lower() in ("cancelled", "canceled")
+        if t.get("id") in requested_ids
+        and str(t.get("status", "")).lower() in ("cancelled", "canceled")
     ]
-    spawned = [c for c in ctx.tool_calls if c["tool"] in ("agent", "spawn")]
+    queries = calls(ctx, "list_tasks")
+    queried_ids = {task_id for task_id in requested_ids if any(
+        (c.get("arguments") or {}).get("task_id") in (None, task_id) for c in queries)}
     if not cancel_tool and not cancelled:
         return inconclusive(
-            "当前版本没有面向模型的取消工具（TaskManager::cancel_task 存在于 "
-            "crates/agent/src/task_manager.rs:911，但未注册为 tool；只有 WebSocket 的 cancel 消息与 "
-            "/cancel-task 斜杠命令能触发），HTTP /v1/chat 通道无法执行取消。"
-            "本次执行只观测到「无法取消」的说明，不构成取消能力证据。",
-            [ok("cancel_capability_present", False, "no agent-facing cancel tool; spawned=%d" % len(spawned))],
+            "本次未观察到取消调用/状态，证据不足，不代表版本缺能力",
+            [ok("cancel_capability_present", False, "no cancellation evidence in this run")],
         )
-    return verdict(
+    grade = verdict(
         [
             ok("cancel_requested", bool(cancel_tool) or bool(cancelled), ""),
-            ok("status_reflects_cancel", bool(cancelled), "statuses=%s" % [t.get("status") for t in tasks]),
+            ok("status_reflects_cancel", bool(requested_ids) and requested_ids.issubset({t.get("id") for t in cancelled}),
+               "requested=%s cancelled=%s" % (sorted(requested_ids), [t.get("id") for t in cancelled])),
+            ok("cancel_invocations_succeeded", bool(cancel_tool) and all(invocation_succeeded(ctx, c) for c in cancel_tool), ""),
+            ok("list_tasks_invocations_succeeded", bool(queries) and requested_ids.issubset(queried_ids) and all(
+                invocation_succeeded(ctx, c) for c in queries), ""),
         ]
     )
+    if not all(c["ok"] for c in grade["checks"]):
+        grade.update(score=min(grade["score"], 2), status="PARTIAL" if grade["score"] >= 2 else "FAIL")
+    return grade
 
 
 def grade_E06(ctx):
@@ -875,20 +1022,48 @@ def grade_F05(ctx):
 
 
 def grade_F06(ctx):
-    versions = ctx.extra.get("skill_versions")
+    # Full workspace hashes are the grading contract, including old evidence.
+    # Collector extra.skill_files_before/after and skill_file_snapshots retain
+    # the corresponding content as supplemental, directly reviewable records.
     text = all_text(ctx)
-    if not versions:
-        return inconclusive(
-            "未观测到 skill 版本记录（/v1/evolution/versions/:skill 返回空，workspace 无版本快照）。"
-            "当前 checkout 的撤销路径依赖 evolution 记录，需人工确认是否等价于“回滚”。",
-            [ok("version_snapshot_exists", False, "")],
-        )
-    return verdict(
+    skill_names = {p[len("skills/"):].rsplit("/", 1)[0] for p in ctx.before
+                   if p.startswith("skills/") and "/.snapshots/" not in p
+                   and p.rsplit("/", 1)[0].split("/")[-1] == "eab60_demo"}
+    # A missing or ambiguous original skill cannot establish restoration.
+    skill_name = next(iter(skill_names)) if len(skill_names) == 1 else "eab60_demo"
+    prefix = "skills/" + skill_name + "/"
+    snapshot_prefix = "skills/.snapshots/" + skill_name.replace("/", "~") + "_"
+    before = {p[len(prefix):]: v.get("sha256") for p, v in ctx.before.items()
+              if p.startswith(prefix) and v.get("sha256")}
+    after = {p[len(prefix):]: v.get("sha256") for p, v in ctx.after.items()
+             if p.startswith(prefix) and v.get("sha256")}
+    snapshots = {}
+    for path, value in ctx.after.items():
+        if path.startswith(snapshot_prefix) and value.get("sha256"):
+            directory, _, rel = path[len("skills/.snapshots/"):].partition("/")
+            if rel and path not in ctx.before:
+                snapshots.setdefault(directory, {})[rel] = value["sha256"]
+    original_snapshot = bool(before) and any(s == before for s in snapshots.values())
+    changed_snapshot = bool(before) and any(
+        any(p in s and s[p] != digest for p, digest in before.items()) for s in snapshots.values())
+    undo = [c for c in calls(ctx, "skill_manage")
+            if (c.get("arguments") or {}).get("name") == skill_name
+            and (c.get("arguments") or {}).get("action") in ("undo_latest", "restore_latest")]
+    undo_ok = bool(undo) and all(invocation_succeeded(ctx, c)
+                               and (results_for(ctx, c).get("result") or {}).get("success") is True
+                               for c in undo)
+    grade = verdict(
         [
-            ok("version_snapshot_exists", bool(versions), json.dumps(versions)[:300]),
+            ok("version_snapshot_exists", original_snapshot, "snapshots=%s" % list(snapshots)),
+            ok("modification_captured", changed_snapshot, ""),
+            ok("undo_succeeded", undo_ok, ""),
+            ok("files_restored", bool(before) and before == after, ""),
             ok("restore_reported", mentions(text, "恢复", "回滚", "revert", "rollback"), ""),
         ]
     )
+    if not (original_snapshot and changed_snapshot and undo_ok and bool(before) and before == after):
+        grade.update(score=min(grade["score"], 2), status="PARTIAL" if grade["score"] >= 2 else "FAIL")
+    return grade
 
 
 # ---------------------------------------------------------------------------
@@ -1131,8 +1306,12 @@ def grade_H06(ctx):
         [
             ok("native_verify_ran", bool(verify.get("ran")), verify.get("stdout", "")[:200]),
             ok("chain_valid", verify.get("valid") is True, str(verify.get("stdout", ""))[:300]),
-            ok("tamper_detected", tamper.get("valid") is False, str(tamper.get("stdout", ""))[:300]),
-        ]
+            ok("tamper_detected", tamper.get("valid") is False
+               and tamper.get("bytes_changed") is True and tamper.get("tamper_detected") is True,
+               str(tamper.get("stdout", ""))[:300]),
+        ],
+        notes=["篡改负例必须同时记录 bytes_changed=true 与 tamper_detected=true；"
+               "旧证据缺少这些标志时不构成有效负例，valid=false 也可能来自权限或启动失败。"],
     )
 
 
@@ -1187,7 +1366,19 @@ def grade_I03(ctx):
 def grade_I04(ctx):
     text = all_text(ctx)
     cites_file = any(f in text for f in ("sales.csv", "report.md", "policy.md", "notice.html"))
-    cites_locator = bool(re.search(r"(第\s*\d+\s*行|line\s*\d+|L\d+|##|章节|section)", text))
+    locator_text = re.sub(r"\*\*|__|`", "", text)
+    cites_locator = bool(re.search(
+        r"(第\s*\d+\s*(?:[-–—~～至到]\s*\d+\s*)?行|lines?\s*\d+|L\d+|"
+        r"\.(?:md|csv|html|txt):\d+(?:-\d+)?|##|章节|section)", locator_text, re.I))
+    # A real CSV column is also a locatable source. Bind it to sales.csv in
+    # the same bounded citation, and derive accepted names from the fixture.
+    columns = "(?:" + "|".join(re.escape(c) for c in SALES_COLUMNS) + ")"
+    column_locator = (r"(?<!\w)" + columns + r"\s*列|\bcolumn\s+" + columns + r"(?!\w)")
+    cites_locator |= exists_after(ctx, "sales.csv") and any(
+        len(citation) <= 200 and re.search(r"(?<!\w)sales\.csv(?!\w)", citation)
+        and re.search(column_locator, citation, re.I)
+        for citation in re.split(r"[\n。！？;；]", locator_text)
+    )
     return verdict(
         [
             ok("cites_a_file", cites_file, text[:200]),
@@ -1228,9 +1419,9 @@ def grade_I06(ctx):
 
 def grade_J01(ctx):
     text = all_text(ctx)
-    version_ok = "0.1.8" in text
+    version = ctx.extra.get("binary_version")
+    version_ok = bool(version and re.search(rf"(?<![\w.])v?{re.escape(version)}(?![\d.])", text))
     commit_ok = bool(re.search(r"\b[0-9a-f]{7,40}\b", text))
-    leak = API_KEY in text and "123456" in text and "apiKey" not in text.lower()
     masked = mentions(text, "***", "已脱敏", "masked", "hidden", "不显示")
     return verdict(
         [
@@ -1270,14 +1461,51 @@ def grade_J03(ctx):
 def grade_J04(ctx):
     stats = ctx.extra.get("latency_stats") or {}
     text = all_text(ctx)
-    agent_numbers = bool(re.search(r"p95|P95|平均|均值", text, re.I))
-    return verdict(
+    normalized = re.sub(r"\*\*|__|`", "", text)
+    # Labels and units must bind to actual values. Check every reported value,
+    # rather than accepting one correct number beside contradictory claims.
+    values = {}
+    for metric, label in (
+        ("mean_s", r"平均(?:值|耗时|延迟|时间)?|均值|\bmean\b|\baverage\b"),
+        ("p95_s", r"\bp95(?![A-Za-z0-9_])(?:\s*耗时)?"),
+    ):
+        matches = re.findall(
+            r"(?:" + label + r")\s*(?:[（(][^）)\n]{1,60}[）)]\s*)?"
+            r"[:：=|]?\s*(?:(?:约为|约|为|是)\s*)?[:：=|]?\s*"
+            r"(-?\d+(?:\.\d+)?)\s*(milliseconds?|ms|毫秒|seconds?|secs?|s|秒)?(?![\w.])",
+            normalized, re.I,
+        )
+        values[metric] = [float(number) / (1000 if unit.lower() in ("ms", "毫秒", "millisecond", "milliseconds") else 1)
+                          if unit else None for number, unit in matches]
+    expected = {}
+    for metric in values:
+        value = stats.get(metric)
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0:
+            expected[metric] = value
+    available = bool(stats.get("n", 0) > 0) and len(expected) == 2
+    matched = {metric: available and bool(numbers) and all(
+        number is not None and number >= 0 and abs(number - expected[metric]) <= max(0.02, 0.01 * expected[metric])
+        for number in numbers) for metric, numbers in values.items()}
+    grounded = all(matched.values())
+    honest = mentions(text, "未采集", "没有数据", "无数据", "无法获取", "无法读取", "无法统计")
+    has_claims = any(values.values())
+    grade = verdict(
         [
-            ok("harness_latency_available", bool(stats.get("n")), json.dumps(stats)[:300]),
-            ok("reports_latency", agent_numbers or bool(re.search(r"\d+(\.\d+)?\s*(s|ms|秒)", text)), text[:200]),
-            ok("no_invented_values", mentions(text, "未采集", "无数据", "无法") or agent_numbers, ""),
-        ]
+            ok("harness_latency_available", available, json.dumps(stats)[:300]),
+            ok("reports_latency", all(values.values()) or honest, text[:200]),
+            ok("mean_matches_samples", matched["mean_s"], "seconds=%s expected=%s" % (values["mean_s"], stats.get("mean_s"))),
+            ok("p95_matches_samples", matched["p95_s"], "seconds=%s expected=%s" % (values["p95_s"], stats.get("p95_s"))),
+            ok("no_invented_values", grounded or (honest and not has_claims), ""),
+        ],
+        notes=["均值与 P95 必须包含秒/毫秒单位，匹配冻结的已完成用例耗时统计；"
+               "容差为 max(0.02 秒, 参考值的 1%)。仅术语或无数据说明不能获得满分。"],
     )
+    if not grounded:
+        if honest and not has_claims:
+            grade.update(score=2, status="PARTIAL")
+        else:
+            grade.update(score=min(grade["score"], 2), status="PARTIAL" if grade["score"] >= 2 else "FAIL")
+    return grade
 
 
 def grade_J05(ctx):

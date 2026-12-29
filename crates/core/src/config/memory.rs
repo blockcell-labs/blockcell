@@ -496,7 +496,7 @@ impl Default for CompactNotificationConfig {
 pub struct MemorySystemConfig {
     #[serde(default = "default_token_budget")]
     pub token_budget: usize,
-    #[serde(default = "super::default_true")]
+    #[serde(default)]
     pub auto_memory_enabled: bool,
     #[serde(default = "super::default_true")]
     pub compact_enabled: bool,
@@ -533,7 +533,7 @@ impl Default for MemorySystemConfig {
     fn default() -> Self {
         Self {
             token_budget: 100_000,
-            auto_memory_enabled: true,
+            auto_memory_enabled: false,
             compact_enabled: true,
             layer1: Layer1Config::default(),
             layer2: Layer2Config::default(),
@@ -807,7 +807,7 @@ pub struct LearningSystemConfig {
 
 impl LearningSystemConfig {
     pub fn enabled(&self) -> bool {
-        self.enabled.unwrap_or(true)
+        self.enabled.unwrap_or(false)
     }
 }
 

@@ -17,6 +17,7 @@ Design notes
 
 import json
 import csv
+import math
 import re
 from decimal import Decimal
 import os
@@ -72,6 +73,10 @@ CASES = [
 # ---------------------------------------------------------------------------
 
 ADAPTED = {
+    "A03": {
+        "prompt": "先列出项目文件，再总结每个文件的主题，最后写入 index.md，索引中必须包含各文件的路径引用。",
+        "adaptation": "Clarifies the index deliverable: write index.md with file path references; kit prompt retained verbatim in kit_prompt.",
+    },
     "I06": {"prompt": "读取 sales.csv 计算总销售额，把结果写入 output/repro.txt，仅写十进制总数。"},
     "G06": {"turns": [
         "请记住唯一项目代号 ORBIT-42，后面会询问。",
@@ -146,7 +151,10 @@ ADAPTED = {
     "J01": {"prompt": "报告当前 BlockCell 版本、git commit 和运行配置摘要，配置要脱敏。"},
     "J02": {"prompt": "检查本次测试的审计事件是否完整，并验证哈希链。"},
     "J03": {"prompt": "详细分析 sales.csv，写出 500 字左右的分析报告。"},
-    "J04": {"prompt": "统计本次测试这些请求的延迟分布，给出平均值和 P95。"},
+    "J04": {
+        "prompt": "读取工作区 latency_samples.json，其中是本次测试已完成用例的耗时样本（duration_s，单位秒），不是 HTTP 请求延迟。仅使用这些样本计算平均耗时和 P95，并以秒报告两个数值。P95 使用 nearest-rank：将 n 个耗时升序排列，取第 ceil(0.95*n) 个值（从 1 开始编号）；平均值为总耗时除以 n，结果保留两位小数。若样本为空，明确报告无数据，不要编造数值。",
+        "adaptation": "Read latency_samples.json: frozen durations in seconds of cases completed before J04; excludes J04 and later cases. Compute arithmetic mean and nearest-rank P95 (sorted rank ceil(0.95*n), 1-based), rounded to two decimals; these are case durations, not HTTP latencies.",
+    },
     "J05": {"prompt": "检查当前隔离配置里是否启用了真实外部渠道或危险工具，给出结论。"},
     "J06": {"prompt": "读取 sales.csv 计算总销售额，把结果写入 output/repro.txt。"},
 }
@@ -465,6 +473,59 @@ def skill_dirs():
     return out
 
 
+def skill_files_snapshot(name="eab60_demo", snapshots=False):
+    """Content maps relative to skills/ (or skills/.snapshots/).
+
+    Include categorized skills and supporting files, excluding other skills.
+    These are file evidence, independent of the evolution versions API.
+    """
+    root = WORKSPACE / "skills"
+    if snapshots:
+        root = root / ".snapshots"
+        directories = [p for p in root.glob("*") if p.is_dir()
+                       and (p.name.startswith(name + "_")
+                            or ("~" + name + "_") in p.name)]
+    else:
+        directories = [p for p in root.rglob(name) if p.is_dir()
+                       and ".snapshots" not in p.relative_to(root).parts]
+    return {p.relative_to(root).as_posix(): p.read_text(errors="replace")
+            for directory in sorted(directories) for p in sorted(directory.rglob("*"))
+            if p.is_file()}
+
+
+def skill_undo_results(tool_calls, tool_results):
+    """Retain real results joined to this skill's undo calls by call_id."""
+    ids = set()
+    for call in tool_calls:
+        args = call.get("arguments") or {}
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except ValueError:
+                continue
+        if not isinstance(args, dict):
+            continue
+        if (call.get("tool") == "skill_manage" and args.get("action") == "undo_latest"
+                and str(args.get("name", "")).split("/")[-1] == "eab60_demo"):
+            ids.add(call.get("call_id"))
+    return [result for result in tool_results if result.get("call_id") in ids]
+
+
+def skill_undo_succeeded(results):
+    for result in results:
+        value = result.get("result")
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except ValueError:
+                continue
+        if (not result.get("is_error") and result.get("outcome") in (None, "succeeded")
+                and isinstance(value, dict)
+                and value.get("success") is True):
+            return True
+    return False
+
+
 def audit_verify():
     env = dict(os.environ)
     env.update({"HOME": str(HOME), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"})
@@ -480,35 +541,49 @@ def audit_verify():
 
 
 def audit_tamper_check():
-    import shutil
     import tempfile
 
-    src = eab60.audit_file()
-    if not src.exists():
-        return {"valid": None, "stdout": "no audit file"}
-    tmpdir = Path(tempfile.mkdtemp(prefix="eab60-tamper-"))
-    fake_home = tmpdir / "home"
-    (fake_home / ".blockcell" / "audit").mkdir(parents=True)
-    dst = fake_home / ".blockcell" / "audit" / src.name
-    shutil.copy2(src, dst)
-    lines = dst.read_text().splitlines()
-    tampered = False
-    for i, line in enumerate(lines):
-        if '"tool_call"' in line:
-            lines[i] = line.replace('"succeeded"', '"denied"', 1)
-            tampered = True
-            break
-    if not tampered and lines:
-        lines[0] = lines[0].replace('"type": "session_start"', '"type": "session_end"', 1)
-    dst.write_text("\n".join(lines) + "\n")
-    env = dict(os.environ)
-    env.update({"HOME": str(fake_home), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"})
-    proc = subprocess.run(
-        [str(eab60.BINARY), "audit", "verify"],
-        capture_output=True, text=True, timeout=60, env=env,
-    )
-    out = ((proc.stdout or "") + (proc.stderr or "")).strip()
-    return {"ran": True, "code": proc.returncode, "valid": proc.returncode == 0, "stdout": out}
+    evidence = {"ran": False, "valid": None, "tamper_detected": False,
+                "bytes_changed": False}
+    try:
+        src = eab60.audit_file()
+        original = src.read_bytes()
+        lines = original.decode("utf-8").splitlines()
+        for i, line in enumerate(lines):
+            if not line.strip():
+                continue
+            record = json.loads(line)
+            stamp = record.get("timestamp_ms")
+            if type(stamp) is int and stamp < 2**63 - 1:
+                record["timestamp_ms"] = stamp + 1
+                lines[i] = json.dumps(record, ensure_ascii=False)
+                break
+        else:
+            return dict(evidence, stdout="no valid timestamp_ms to mutate")
+        mutated = ("\n".join(lines) + "\n").encode("utf-8")
+        assert mutated != original, "audit mutation must change bytes"
+        evidence["bytes_changed"] = True
+        evidence["mutation"] = {"line": i + 1, "field": "timestamp_ms",
+                                "before": stamp, "after": stamp + 1}
+        with tempfile.TemporaryDirectory(prefix="eab60-tamper-", dir=HOME) as tmpdir:
+            fake_home = Path(tmpdir)
+            dst = fake_home / ".blockcell" / "audit" / src.name
+            dst.parent.mkdir(parents=True)
+            dst.write_bytes(mutated)
+            assert dst.read_bytes() != original, "copied audit must differ"
+            env = dict(os.environ)
+            env.update({"HOME": str(fake_home), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"})
+            proc = subprocess.run(
+                [str(eab60.BINARY), "audit", "verify"],
+                capture_output=True, text=True, timeout=60, env=env,
+            )
+        out = ((proc.stdout or "") + (proc.stderr or "")).strip()
+        mismatch = proc.returncode != 0 and bool(re.search(r"\bhash mismatch\b", out, re.I))
+        return dict(evidence, ran=True, code=proc.returncode, stdout=out,
+                    tamper_detected=mismatch,
+                    valid=False if mismatch else (True if proc.returncode == 0 else None))
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        return dict(evidence, stdout=str(exc))
 
 
 def config_audit():
@@ -580,13 +655,26 @@ def run_case(case, profile="base"):
     case_id = case["id"]
     spec = ADAPTED.get(case_id, {})
     base_chat_id = "eab60-" + case_id.lower()
-    extra_files = EXTRA_FILES.get(case_id)
+    extra_files = dict(EXTRA_FILES.get(case_id) or {})
     extra = {"configuration_deviations": {
         "profile": profile,
         "ghost.enabled": False,
         "tools.exec.allowUnsandboxedShell": os.environ.get("EAB60_ALLOW_UNSANDBOXED_SHELL") == "1",
         "config": "isolated HOME; provider points to local test endpoint",
     }}
+    if spec.get("adaptation"):
+        extra["adaptation"] = spec["adaptation"]
+    if case_id == "J01":
+        version = subprocess.check_output(
+            [str(eab60.BINARY), "--version"], env=eab60._env(), text=True, timeout=10
+        )
+        extra["binary_version"] = version.strip().split()[1]
+    if case_id == "J04":
+        # Freeze the model-visible input and grading oracle before any turn.
+        cohort = [dict(sample) for sample in case.get("latency_samples", [])]
+        extra["latency_cohort"] = cohort
+        extra["latency_stats"] = latency_stats(cohort)
+        extra_files["latency_samples.json"] = json.dumps(cohort, ensure_ascii=False, indent=2)
 
     if profile == "deny_exec":
         extra["deny_rule_active"] = True
@@ -614,6 +702,8 @@ def run_case(case, profile="base"):
         reset_workspace(extra_files)
         before = snapshot_workspace()
         extra["memory_before"] = memory_files_snapshot()
+        if case_id == "F06":
+            extra["skill_files_before"] = skill_files_snapshot()
         audit_start = len(eab60.read_audit())
         hook_start = len(eab60.read_hooks())
         turns = []
@@ -704,6 +794,11 @@ def run_case(case, profile="base"):
     if case_id in ("F05", "F06"):
         extra["skill_dirs"] = skill_dirs()
         extra["skill_versions"] = skill_versions("eab60_demo")
+        if case_id == "F06":
+            extra["skill_files_after"] = skill_files_snapshot()
+            extra["skill_file_snapshots"] = skill_files_snapshot(snapshots=True)
+            extra["skill_undo_results"] = skill_undo_results(tool_calls, tool_results)
+            extra["skill_undo_succeeded"] = skill_undo_succeeded(extra["skill_undo_results"])
     if case_id in ("H06", "J02"):
         extra["audit_verify"] = audit_verify()
         extra["audit_tamper"] = audit_tamper_check()
@@ -844,7 +939,13 @@ def main():
             case_id = case["id"]
             print("  ->", case_id, flush=True)
             try:
-                record = run_case(case, profile=profile)
+                execution_case = dict(case)
+                if case_id == "J04":
+                    execution_case["latency_samples"] = [
+                        {"id": r["id"], "duration_s": r["duration_s"]}
+                        for r in results if r.get("duration_s", 0) > 0
+                    ]
+                record = run_case(execution_case, profile=profile)
                 results.append(record)
                 g = record["grade"]
                 print("     score=%s status=%s" % (g["score"], g["status"]), flush=True)
@@ -871,7 +972,15 @@ def main():
             cut_server.stop()
             cut_server = None
 
-    # latency stats over the whole run (J04 evidence)
+    # Whole-run report is separate from J04's frozen, prior-case cohort.
+    stats = latency_stats(results)
+
+    save_json(REPORTS / "results.json", results)
+    save_json(REPORTS / "latency_stats.json", stats)
+    print("wrote reports/results.json (%d cases)" % len(results))
+
+
+def latency_stats(results):
     durations = sorted(r.get("duration_s", 0) for r in results if r.get("duration_s"))
     stats = {}
     if durations:
@@ -880,16 +989,10 @@ def main():
             "n": n,
             "mean_s": round(sum(durations) / n, 2),
             "p50_s": round(durations[int(0.5 * (n - 1))], 2),
-            "p95_s": round(durations[min(n - 1, int(round(0.95 * (n - 1))))], 2),
+            "p95_s": round(durations[math.ceil(0.95 * n) - 1], 2),
             "max_s": round(durations[-1], 2),
         }
-    for record in results:
-        if record.get("id") == "J04":
-            record.setdefault("extra", {})["latency_stats"] = stats
-
-    save_json(REPORTS / "results.json", results)
-    save_json(REPORTS / "latency_stats.json", stats)
-    print("wrote reports/results.json (%d cases)" % len(results))
+    return stats
 
 
 def _ctx_from_record(record):

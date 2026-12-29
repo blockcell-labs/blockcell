@@ -2583,13 +2583,6 @@ function notifySystemEvent(title, body, priority) {
     { tag: `system-event-${Date.now()}` }
   );
 }
-function notifyTaskCompleted(taskLabel, success) {
-  sendNotification(
-    success ? "Task Completed" : "Task Failed",
-    taskLabel,
-    { tag: `task-${taskLabel}` }
-  );
-}
 var init_notifications = __esm({
   "src/lib/notifications.ts"() {
   }
@@ -2606,9 +2599,6 @@ __export(store_exports, {
   useSystemEventsStore: () => useSystemEventsStore,
   useThemeStore: () => useThemeStore
 });
-function normalizeSessionId(id) {
-  return id.replace(/:/g, "_");
-}
 function looksLikeBackgroundDeliveryMessage(content) {
   if (!content) return false;
   return content.startsWith("\u23F0") || content.includes("\u63D0\u9192") || content.includes("\u5B9A\u65F6\u4EFB\u52A1") || content.includes("\u6267\u884C\u5931\u8D25") || content.includes("\u65B0\u95FB");
@@ -2660,15 +2650,16 @@ function deriveSessionNameFromMessages(messages) {
 }
 function isFallbackSessionName(name, sessionIds) {
   if (!name) return true;
-  return sessionIds.some((sessionId) => sessionId && normalizeSessionId(name) === normalizeSessionId(sessionId));
+  return sessionIds.some((sessionId) => sessionId && name === sessionId);
 }
-function promoteSession(state, sessionId, name) {
+function promoteSession(state, sessionId, name, identity2) {
   const existing = state.sessions.find((s) => s.id === sessionId);
-  const next = existing ? { ...existing, name: name || existing.name, updated_at: (/* @__PURE__ */ new Date()).toISOString() } : {
+  const next = existing ? { ...existing, ...identity2, name: name || existing.name, updated_at: (/* @__PURE__ */ new Date()).toISOString() } : {
     id: sessionId,
     name: name || sessionId,
     message_count: 0,
-    updated_at: (/* @__PURE__ */ new Date()).toISOString()
+    updated_at: (/* @__PURE__ */ new Date()).toISOString(),
+    ...identity2
   };
   return [next, ...state.sessions.filter((s) => s.id !== sessionId)];
 }
@@ -2682,6 +2673,19 @@ function resolveInitialSessionId(agentId) {
   if (typeof window === "undefined") return "";
   const saved = localStorage.getItem(sessionStorageKey(agentId));
   return saved || "";
+}
+function selectedAgentId() {
+  return typeof window === "undefined" ? "default" : localStorage.getItem("blockcell_selected_agent") || "default";
+}
+function currentEventChatId(state) {
+  return currentSessionScope(state)?.chat_id ?? (state.currentSessionId.startsWith("sid~") ? void 0 : state.currentSessionId);
+}
+function currentSessionScope(state) {
+  return state.sessions.find((session) => session.id === state.currentSessionId) ?? (state.currentSessionScope?.id === state.currentSessionId ? state.currentSessionScope : void 0);
+}
+function eventMatchesCurrentSession(state, event, agentId) {
+  const session = currentSessionScope(state);
+  return !!event.chat_id && event.chat_id === currentEventChatId(state) && (event.agent_id || "default") === agentId && (!session?.agent_id || session.agent_id === agentId) && (event.channel || "ws") === (session?.channel || "ws") && event.account_id === session?.account_id;
 }
 function resolveInitialTheme() {
   const saved = localStorage.getItem("blockcell_theme");
@@ -2731,7 +2735,17 @@ var init_store = __esm({
       isLoading: false,
       pendingFocusSessionId: void 0,
       pendingFocusText: void 0,
-      setSessions: (sessions) => set({ sessions }),
+      setSessions: (sessions) => set((state) => {
+        const current = sessions.find((session) => session.id === state.currentSessionId);
+        if (!state.currentSessionId || current) {
+          return { sessions, currentSessionScope: current };
+        }
+        const compatible = sessions.filter((session) => session.legacy_id === state.currentSessionId);
+        if (compatible.length !== 1) return { sessions };
+        const id = compatible[0].id;
+        if (typeof window !== "undefined") localStorage.setItem(sessionStorageKey(selectedAgentId()), id);
+        return { sessions, currentSessionId: id, currentSessionScope: compatible[0] };
+      }),
       setCurrentSession: (id) => {
         if (typeof window !== "undefined") {
           const agentId = localStorage.getItem("blockcell_selected_agent") || "default";
@@ -2741,7 +2755,13 @@ var init_store = __esm({
             localStorage.removeItem(sessionStorageKey(agentId));
           }
         }
-        set({ currentSessionId: id, messages: [] });
+        set({ currentSessionId: id, currentSessionScope: get().sessions.find((session) => session.id === id), messages: [], isLoading: false });
+      },
+      getCurrentChatId: () => {
+        const state = get();
+        const session = currentSessionScope(state);
+        if (!session || session.channel !== "ws" || session.account_id || session.agent_id && session.agent_id !== selectedAgentId()) return void 0;
+        return session.chat_id;
       },
       setMessages: (messages) => set({ messages }),
       addMessage: (msg) => set((s) => ({ messages: [...s.messages, msg] })),
@@ -2760,19 +2780,25 @@ var init_store = __esm({
       setPendingReminderFocus: (sessionId, text) => set({ pendingFocusSessionId: sessionId, pendingFocusText: text }),
       handleWsEvent: (event) => {
         const state = get();
-        const selectedAgentId = typeof window === "undefined" ? "default" : localStorage.getItem("blockcell_selected_agent") || "default";
+        const agentId = selectedAgentId();
         if (event.type === "message_done" && event.chat_id) {
-          if (event.agent_id && event.agent_id !== selectedAgentId) {
+          if ((event.agent_id || "default") !== agentId || (event.channel || "ws") !== "ws") {
             return;
           }
-          const normalizedEventChatId = normalizeSessionId(event.chat_id);
-          const normalizedCurrentSessionId = normalizeSessionId(state.currentSessionId);
-          if (normalizedEventChatId !== normalizedCurrentSessionId) {
+          if (!eventMatchesCurrentSession(state, event, agentId)) {
             if ((isCronBackgroundDelivery(event) || looksLikeBackgroundDeliveryMessage(event.content)) && isValidReminderSessionId(event.chat_id)) {
+              const sessionId = event.session_id || state.sessions.find((session) => session.chat_id === event.chat_id && session.channel === "ws" && (!session.agent_id || session.agent_id === agentId) && session.account_id === event.account_id)?.id;
+              if (!sessionId) return;
+              set((innerState) => ({ sessions: promoteSession(innerState, sessionId, void 0, {
+                channel: "ws",
+                chat_id: event.chat_id,
+                agent_id: agentId,
+                account_id: event.account_id
+              }) }));
               useReminderAlertsStore.getState().pushAlert({
                 id: `reminder-${event.chat_id}-${Date.now()}`,
-                sessionId: normalizedEventChatId,
-                agentId: selectedAgentId,
+                sessionId,
+                agentId,
                 preview: buildReminderPreview(event.content),
                 content: event.content || "\u70B9\u51FB\u67E5\u770B\u63D0\u9192",
                 timestamp: Date.now()
@@ -2781,58 +2807,72 @@ var init_store = __esm({
             return;
           }
         }
-        const chatEventTypes = ["message_done", "token", "tool_call_start", "tool_call_result", "thinking"];
-        if (chatEventTypes.includes(event.type) && event.chat_id) {
-          if (event.agent_id && event.agent_id !== selectedAgentId) {
-            return;
-          }
-          if (normalizeSessionId(event.chat_id) !== normalizeSessionId(state.currentSessionId)) {
-            return;
-          }
+        const chatEventTypes = ["message_done", "token", "tool_call_start", "tool_call_result", "thinking", "stream_reset", "error"];
+        if (event.type === "error" && !event.chat_id) {
+          useSystemEventsStore.getState().addEvent({
+            id: nextMsgId(),
+            kind: "notification",
+            priority: "Normal",
+            title: "Connection error",
+            body: event.message || "",
+            timestamp: Date.now(),
+            agentId: event.agent_id
+          });
+          return;
+        }
+        if (chatEventTypes.includes(event.type) && !eventMatchesCurrentSession(state, event, agentId)) {
+          return;
         }
         switch (event.type) {
           case "session_bound": {
-            if (!event.chat_id) {
+            if (!event.chat_id || !event.session_id) {
               break;
             }
-            if (event.agent_id && event.agent_id !== selectedAgentId) {
+            if ((event.agent_id || "default") !== agentId || (event.channel || "ws") !== "ws" || event.account_id) {
               break;
             }
-            const normalizedRealId = normalizeSessionId(event.chat_id);
-            const normalizedClientId = normalizeSessionId(event.client_chat_id || "");
+            const realId = event.session_id;
+            const clientChatId = event.client_chat_id || "";
             set((innerState) => {
-              const existingClientSession = normalizedClientId ? innerState.sessions.find((s) => s.id === normalizedClientId) : void 0;
-              const existingRealSession = innerState.sessions.find((s) => s.id === normalizedRealId);
+              const existingClientSession = clientChatId ? innerState.sessions.find((s) => s.chat_id === clientChatId && s.channel === "ws" && !s.account_id && (!s.agent_id || s.agent_id === agentId)) : void 0;
+              const existingRealSession = innerState.sessions.find((s) => s.id === realId);
+              const currentScope = currentSessionScope(innerState);
+              const shouldSwitchCurrent = currentEventChatId(innerState) === clientChatId && (currentScope?.channel || "ws") === "ws" && !currentScope?.account_id && (!currentScope?.agent_id || currentScope.agent_id === agentId);
               const preferredName = (() => {
                 const existingName = existingClientSession?.name || existingRealSession?.name;
-                if (!isFallbackSessionName(existingName, [normalizedClientId, normalizedRealId])) {
+                if (!isFallbackSessionName(existingName, [clientChatId, realId, event.chat_id])) {
                   return existingName;
                 }
-                return deriveSessionNameFromMessages(innerState.messages);
+                return shouldSwitchCurrent ? deriveSessionNameFromMessages(innerState.messages) : void 0;
               })();
-              const sessionsWithoutClient = normalizedClientId ? innerState.sessions.filter((s) => s.id !== normalizedClientId && s.id !== normalizedRealId) : innerState.sessions.filter((s) => s.id !== normalizedRealId);
+              const sessionsWithoutClient = innerState.sessions.filter((s) => s.id !== existingClientSession?.id && s.id !== realId);
               const promoted = promoteSession(
                 { ...innerState, sessions: sessionsWithoutClient },
-                normalizedRealId,
-                preferredName
+                realId,
+                preferredName,
+                { channel: "ws", chat_id: event.chat_id, agent_id: agentId }
               );
-              const shouldSwitchCurrent = !innerState.currentSessionId || !normalizedClientId || normalizeSessionId(innerState.currentSessionId) === normalizedClientId;
+              if (shouldSwitchCurrent && typeof window !== "undefined") {
+                localStorage.setItem(sessionStorageKey(agentId), realId);
+              }
               return {
                 sessions: promoted,
-                currentSessionId: shouldSwitchCurrent ? normalizedRealId : innerState.currentSessionId
+                currentSessionId: shouldSwitchCurrent ? realId : innerState.currentSessionId,
+                currentSessionScope: shouldSwitchCurrent ? promoted[0] : innerState.currentSessionScope
               };
             });
             break;
           }
           case "session_renamed": {
             if (event.chat_id && event.name) {
-              if (event.agent_id && event.agent_id !== selectedAgentId) {
+              if ((event.agent_id || "default") !== agentId || (event.channel || "ws") !== "ws") {
                 break;
               }
-              const normalizedId = normalizeSessionId(event.chat_id);
+              const sessionId = event.session_id || state.sessions.find((session) => session.chat_id === event.chat_id && session.channel === "ws" && (!session.agent_id || session.agent_id === agentId) && session.account_id === event.account_id)?.id;
+              if (!sessionId) break;
               set((state2) => {
                 return {
-                  sessions: promoteSession(state2, normalizedId, event.name)
+                  sessions: promoteSession(state2, sessionId, event.name)
                 };
               });
             }
@@ -2980,18 +3020,13 @@ var init_store = __esm({
             break;
           }
           case "tool_call_result": {
+            const nextStatus = event.is_error ? "error" : "done";
             state.updateLastAssistantMessage((m) => ({
               ...m,
               toolCalls: (m.toolCalls || []).map(
-                (tc) => tc.id === event.call_id ? { ...tc, result: event.result, durationMs: event.duration_ms, status: "done" } : tc
+                (tc) => tc.id === event.call_id ? { ...tc, result: event.result, durationMs: event.duration_ms, status: nextStatus } : tc
               )
             }));
-            break;
-          }
-          case "task_update": {
-            if (event.status === "Completed" || event.status === "Failed") {
-              notifyTaskCompleted(event.label || event.task_id || "Task", event.status === "Completed");
-            }
             break;
           }
           case "alert_triggered": {
@@ -3137,6 +3172,253 @@ var init_store = __esm({
   }
 });
 
+// src/lib/auth.ts
+function browserSessionStorage() {
+  return typeof window === "undefined" ? void 0 : window.sessionStorage;
+}
+function browserLocalStorage() {
+  return typeof window === "undefined" ? void 0 : window.localStorage;
+}
+function getAuthToken(session = browserSessionStorage(), local = browserLocalStorage()) {
+  const current = session?.getItem(TOKEN_KEY) ?? null;
+  if (current) return current;
+  const legacy = local?.getItem(TOKEN_KEY) ?? null;
+  if (legacy && session) session.setItem(TOKEN_KEY, legacy);
+  if (legacy) local?.removeItem(TOKEN_KEY);
+  return legacy;
+}
+function clearAuthToken(session = browserSessionStorage(), local = browserLocalStorage()) {
+  session?.removeItem(TOKEN_KEY);
+  local?.removeItem(TOKEN_KEY);
+}
+function authProtocol(token) {
+  const encoded = [...new TextEncoder().encode(token)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+  return `blockcell-auth.${encoded}`;
+}
+var TOKEN_KEY;
+var init_auth = __esm({
+  "src/lib/auth.ts"() {
+    TOKEN_KEY = "blockcell_token";
+  }
+});
+
+// src/lib/ws-connection.ts
+function forCurrentSocket(current, socket, callback) {
+  return (...args) => {
+    if (current() === socket) callback(...args);
+  };
+}
+function sendJson(socket, data, openState = 1) {
+  if (!socket || socket.readyState !== openState) return false;
+  socket.send(JSON.stringify(data));
+  return true;
+}
+var init_ws_connection = __esm({
+  "src/lib/ws-connection.ts"() {
+  }
+});
+
+// src/lib/ws.ts
+var ws_exports = {};
+__export(ws_exports, {
+  wsManager: () => wsManager
+});
+function resolveWsUrl() {
+  if (typeof window !== "undefined" && window.BLOCKCELL_WS_URL) return window.BLOCKCELL_WS_URL;
+  const runtimeBase = typeof window !== "undefined" && window.BLOCKCELL_API_BASE;
+  if (!runtimeBase && import.meta.env.VITE_WS_URL) return import.meta.env.VITE_WS_URL;
+  const base = runtimeBase || import.meta.env.VITE_API_BASE || "http://localhost:18790";
+  return `${base.replace(/^http/, "ws").replace(/\/+$/, "")}/v1/ws`;
+}
+var WebSocketManager, wsManager;
+var init_ws = __esm({
+  "src/lib/ws.ts"() {
+    init_auth();
+    init_ws_connection();
+    WebSocketManager = class {
+      ws = null;
+      listeners = /* @__PURE__ */ new Map();
+      connectionListeners = /* @__PURE__ */ new Set();
+      reconnectTimer = null;
+      reconnectDelay = 1e3;
+      maxReconnectDelay = 3e4;
+      maxReconnectAttempts = 20;
+      url;
+      shouldReconnect = true;
+      _reconnectAttempt = 0;
+      _reason = "none";
+      _wasConnected = false;
+      _emitTimer = null;
+      _emitScheduled = false;
+      constructor() {
+        this.url = resolveWsUrl();
+      }
+      connect() {
+        if (this.ws?.readyState === WebSocket.OPEN || this.ws?.readyState === WebSocket.CONNECTING) return;
+        if (this._reason === "reconnect_exhausted") return;
+        this.shouldReconnect = true;
+        this._reason = "connecting";
+        this.emitConnectionState();
+        try {
+          const token = getAuthToken();
+          const socket = token ? new WebSocket(this.url, [authProtocol(token)]) : new WebSocket(this.url);
+          this.ws = socket;
+          socket.onopen = forCurrentSocket(() => this.ws, socket, () => {
+            this.reconnectDelay = 1e3;
+            this._reconnectAttempt = 0;
+            this._reason = "none";
+            this._wasConnected = true;
+            this.emitInternal("_connected");
+            this.emitConnectionState();
+          });
+          socket.onmessage = forCurrentSocket(() => this.ws, socket, (event) => {
+            try {
+              const data = JSON.parse(event.data);
+              this.emit(data.type, data);
+              this.emit("*", data);
+            } catch {
+            }
+          });
+          socket.onclose = forCurrentSocket(() => this.ws, socket, (event) => {
+            if (event.code === 4401) {
+              this._reason = "auth_failed";
+              this.shouldReconnect = false;
+              if (this.reconnectTimer) {
+                clearTimeout(this.reconnectTimer);
+                this.reconnectTimer = null;
+              }
+            } else {
+              this._reason = this._wasConnected ? "network_error" : "server_down";
+            }
+            this._wasConnected = false;
+            this.emitInternal("_disconnected");
+            this.emitConnectionState();
+            if (this.shouldReconnect && this._reason !== "auth_failed") {
+              this.scheduleReconnect();
+            }
+          });
+          socket.onerror = forCurrentSocket(() => this.ws, socket, () => {
+            if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) {
+              socket.close();
+            }
+          });
+        } catch {
+          this._reason = "network_error";
+          this.emitConnectionState();
+          this.scheduleReconnect();
+        }
+      }
+      disconnect() {
+        this.shouldReconnect = false;
+        if (this.reconnectTimer) {
+          clearTimeout(this.reconnectTimer);
+          this.reconnectTimer = null;
+        }
+        this.ws?.close();
+        this.ws = null;
+        this._reason = "none";
+        this._reconnectAttempt = 0;
+        this.emitConnectionState();
+      }
+      /** Force reconnect — used by the overlay's "Retry" button */
+      forceReconnect() {
+        if (this.reconnectTimer) {
+          clearTimeout(this.reconnectTimer);
+          this.reconnectTimer = null;
+        }
+        this.shouldReconnect = true;
+        this.ws?.close();
+        this.ws = null;
+        this.reconnectDelay = 1e3;
+        this._reconnectAttempt = 0;
+        this._reason = "connecting";
+        this._wasConnected = false;
+        this.emitConnectionState();
+        this.connect();
+      }
+      /** Re-login: clear token and signal auth_failed so App shows login */
+      relogin() {
+        this.disconnect();
+        clearAuthToken();
+        window.location.reload();
+      }
+      scheduleReconnect() {
+        if (this.reconnectTimer) return;
+        if (this._reconnectAttempt >= this.maxReconnectAttempts) {
+          this.shouldReconnect = false;
+          this._reason = "reconnect_exhausted";
+          this.emitConnectionState();
+          return;
+        }
+        this._reconnectAttempt++;
+        const delay = this.reconnectDelay;
+        this.emitConnectionState();
+        this.reconnectTimer = setTimeout(() => {
+          this.reconnectTimer = null;
+          this.reconnectDelay = Math.min(this.reconnectDelay * 2, this.maxReconnectDelay);
+          this.connect();
+        }, delay);
+      }
+      send(data) {
+        return sendJson(this.ws, data, WebSocket.OPEN);
+      }
+      sendChat(content, chatId, media = [], agentId) {
+        return this.send({ type: "chat", content, chat_id: chatId, media, agent_id: agentId });
+      }
+      sendCancel(chatId = "default", agentId) {
+        return this.send({ type: "cancel", chat_id: chatId, agent_id: agentId });
+      }
+      sendConfirmResponse(requestId, approved) {
+        return this.send({ type: "confirm_response", request_id: requestId, approved });
+      }
+      on(event, listener) {
+        if (!this.listeners.has(event)) {
+          this.listeners.set(event, /* @__PURE__ */ new Set());
+        }
+        this.listeners.get(event).add(listener);
+        return () => this.off(event, listener);
+      }
+      off(event, listener) {
+        this.listeners.get(event)?.delete(listener);
+      }
+      onConnectionChange(listener) {
+        this.connectionListeners.add(listener);
+        return () => this.connectionListeners.delete(listener);
+      }
+      emit(event, data) {
+        this.listeners.get(event)?.forEach((fn) => fn(data));
+      }
+      /** Emit internal events (like _connected/_disconnected) without triggering '*' wildcard */
+      emitInternal(event) {
+        this.listeners.get(event)?.forEach((fn) => fn({ type: "token" }));
+      }
+      emitConnectionState() {
+        if (this._emitScheduled) return;
+        this._emitScheduled = true;
+        if (this._emitTimer) clearTimeout(this._emitTimer);
+        this._emitTimer = setTimeout(() => {
+          this._emitTimer = null;
+          this._emitScheduled = false;
+          const state = this.connectionState;
+          this.connectionListeners.forEach((fn) => fn(state));
+        }, 100);
+      }
+      get connected() {
+        return this.ws?.readyState === WebSocket.OPEN;
+      }
+      get connectionState() {
+        return {
+          connected: this.ws?.readyState === WebSocket.OPEN,
+          reason: this._reason,
+          reconnectAttempt: this._reconnectAttempt,
+          nextRetryMs: this.reconnectDelay
+        };
+      }
+    };
+    wsManager = new WebSocketManager();
+  }
+});
+
 // src/lib/store.test.ts
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -3208,6 +3490,7 @@ function resetStore(currentSessionId = "chat-1") {
   useChatStore2.setState({
     sessions: [],
     currentSessionId,
+    currentSessionScope: void 0,
     messages: [],
     isConnected: false,
     isLoading: false,
@@ -3234,6 +3517,31 @@ test("stream_reset drops the current streaming assistant message", () => {
   store.handleWsEvent({ type: "stream_reset", chat_id: "chat-1" });
   const { messages } = useChatStore2.getState();
   assert.equal(messages.length, 0);
+});
+test("literal underscores do not receive colon session tokens", () => {
+  resetStore("a_b");
+  useChatStore2.getState().handleWsEvent({ type: "token", agent_id: "default", chat_id: "a:b", delta: "foreign" });
+  assert.equal(useChatStore2.getState().messages.length, 0);
+});
+test("old subscriptions cannot reset or error the current session", () => {
+  resetStore("chat-B");
+  const store = useChatStore2.getState();
+  store.handleWsEvent({ type: "token", agent_id: "default", chat_id: "chat-B", delta: "keep" });
+  store.setLoading(true);
+  for (const agent_id of ["default", "ops"]) {
+    store.handleWsEvent({ type: "stream_reset", agent_id, chat_id: "chat-A" });
+    store.handleWsEvent({ type: "error", agent_id, chat_id: "chat-A", message: "foreign error" });
+  }
+  assert.equal(useChatStore2.getState().messages.length, 1);
+  assert.equal(useChatStore2.getState().messages[0].content, "keep");
+  assert.equal(useChatStore2.getState().isLoading, true);
+});
+test("unscoped connection errors do not change a chat", () => {
+  resetStore("chat-B");
+  useChatStore2.getState().setLoading(true);
+  useChatStore2.getState().handleWsEvent({ type: "error", message: "connection failure" });
+  assert.equal(useChatStore2.getState().messages.length, 0);
+  assert.equal(useChatStore2.getState().isLoading, true);
 });
 test("message_done still appends a new assistant reply when content changes", () => {
   resetStore();
@@ -3299,15 +3607,101 @@ test("session_bound names a new session from the first user message before refre
   });
   useChatStore2.getState().handleWsEvent({
     type: "session_bound",
+    session_id: "sid~ws_default_1777350000000",
     chat_id: "default:1777350000000",
     client_chat_id: "",
     agent_id: "default"
   });
   const { sessions, currentSessionId } = useChatStore2.getState();
-  assert.equal(currentSessionId, "default_1777350000000");
+  assert.equal(currentSessionId, "sid~ws_default_1777350000000");
   assert.equal(sessions.length, 1);
-  assert.equal(sessions[0].id, "default_1777350000000");
+  assert.equal(sessions[0].id, "sid~ws_default_1777350000000");
   assert.equal(sessions[0].name, "\u67E5\u770B\u6DF1\u5733\u660E\u5929\u5929\u6C14");
+  assert.equal(useChatStore2.getState().getCurrentChatId(), "default:1777350000000");
+});
+test("session handles send and cancel using the original chat ID without conversion", async () => {
+  const { wsManager: wsManager2 } = await Promise.resolve().then(() => (init_ws(), ws_exports));
+  const transport = wsManager2;
+  const previousSocket = transport.ws;
+  const previousWebSocket = globalThis.WebSocket;
+  Object.assign(globalThis, { WebSocket: { OPEN: 1 } });
+  const sent = [];
+  transport.ws = { readyState: 1, send: (value) => sent.push(JSON.parse(value)) };
+  try {
+    for (const [id, chat_id] of [["sid~ws_a_b", "a:b"], ["sid~s~ws~3Aa_b", "a_b"], ["sid~ws_default_123", "default:123"]]) {
+      resetStore(id);
+      useChatStore2.getState().setSessions([{ id, chat_id, channel: "ws", agent_id: "default", name: chat_id, message_count: 0, updated_at: "" }]);
+      const originalChatId = useChatStore2.getState().getCurrentChatId();
+      assert.equal(originalChatId, chat_id);
+      assert.equal(wsManager2.sendChat("hello", originalChatId, [], "default"), true);
+      assert.equal(wsManager2.sendCancel(originalChatId, "default"), true);
+      assert.deepEqual(sent.splice(0).map((message) => message.chat_id), [chat_id, chat_id]);
+      useChatStore2.getState().handleWsEvent({ type: "token", agent_id: "default", chat_id, delta: "own" });
+      assert.equal(useChatStore2.getState().messages[0].content, "own");
+    }
+  } finally {
+    transport.ws = previousSocket;
+    Object.assign(globalThis, { WebSocket: previousWebSocket });
+  }
+});
+test("a delayed binding cannot switch an unrelated active session", () => {
+  resetStore("a_b");
+  useChatStore2.getState().addMessage({ id: "user_other", role: "user", content: "unrelated title", timestamp: 1 });
+  useChatStore2.getState().handleWsEvent({ type: "session_bound", session_id: "sid~ws_a_b", agent_id: "default", chat_id: "a:b", client_chat_id: "" });
+  const state = useChatStore2.getState();
+  assert.equal(state.currentSessionId, "a_b");
+  assert.equal(state.messages[0].content, "unrelated title");
+  assert.notEqual(state.sessions[0].name, "unrelated title");
+});
+test("a list refresh before first persistence preserves the bound conversation scope", () => {
+  resetStore("");
+  const store = useChatStore2.getState();
+  store.handleWsEvent({ type: "session_bound", session_id: "sid~s~ws~3Aa_b", channel: "ws", agent_id: "default", chat_id: "a_b", client_chat_id: "" });
+  useChatStore2.getState().setSessions([]);
+  assert.equal(useChatStore2.getState().getCurrentChatId(), "a_b");
+  useChatStore2.getState().handleWsEvent({ type: "token", channel: "ws", agent_id: "default", chat_id: "a_b", delta: "first reply" });
+  assert.equal(useChatStore2.getState().messages[0]?.content, "first reply");
+});
+test("a delayed WebSocket binding cannot switch the same chat ID in another channel or account", () => {
+  for (const scope of [{ id: "sid~s~telegram~3Aa_b", channel: "telegram", account_id: void 0 }, { id: "sid~s~ws~3Aaccount~3A4~3Aworka_b", channel: "ws", account_id: "work" }]) {
+    resetStore(scope.id);
+    useChatStore2.getState().setSessions([{ ...scope, chat_id: "a_b", agent_id: "default", name: "other scope", message_count: 0, updated_at: "" }]);
+    useChatStore2.getState().handleWsEvent({ type: "session_bound", session_id: "sid~s~ws~3Aa_b", channel: "ws", agent_id: "default", chat_id: "a_b", client_chat_id: "a_b" });
+    assert.equal(useChatStore2.getState().currentSessionId, scope.id);
+  }
+});
+test("background reminders keep server-provided scope for later sending", () => {
+  resetStore("sid~ws_other");
+  useChatStore2.getState().handleWsEvent({ type: "message_done", channel: "ws", agent_id: "default", session_id: "sid~s~ws~3Aremind_123", chat_id: "remind_123", content: "\u23F0 reminder", background_delivery: true, delivery_kind: "cron" });
+  useChatStore2.getState().setCurrentSession("sid~s~ws~3Aremind_123");
+  assert.equal(useChatStore2.getState().getCurrentChatId(), "remind_123");
+});
+test("only server-provided unique legacy aliases migrate cached session IDs", () => {
+  resetStore("default_123");
+  const session = { id: "sid~ws_default_123", chat_id: "default:123", legacy_id: "default_123", channel: "ws", agent_id: "default", name: "default", message_count: 0, updated_at: "" };
+  useChatStore2.getState().setSessions([session]);
+  assert.equal(useChatStore2.getState().currentSessionId, session.id);
+  assert.equal(useChatStore2.getState().getCurrentChatId(), "default:123");
+  resetStore("a_b");
+  useChatStore2.getState().setSessions([{ ...session, id: "sid~ws_a_b", legacy_id: "a_b" }, { ...session, id: "sid~s~ws~3Aa_b", legacy_id: "a_b" }]);
+  assert.equal(useChatStore2.getState().currentSessionId, "a_b");
+  assert.equal(useChatStore2.getState().getCurrentChatId(), void 0);
+});
+test("reset and error require the current channel and Agent, and own errors stop loading", () => {
+  resetStore("sid~s~ws~3Aa_b");
+  useChatStore2.getState().setSessions([{ id: "sid~s~ws~3Aa_b", chat_id: "a_b", channel: "ws", agent_id: "default", name: "B", message_count: 0, updated_at: "" }]);
+  const store = useChatStore2.getState();
+  store.handleWsEvent({ type: "token", channel: "ws", agent_id: "default", chat_id: "a_b", delta: "keep" });
+  store.setLoading(true);
+  for (const scope of [{ channel: "telegram", agent_id: "default" }, { channel: "ws", agent_id: "ops" }]) {
+    store.handleWsEvent({ type: "stream_reset", chat_id: "a_b", ...scope });
+    store.handleWsEvent({ type: "error", chat_id: "a_b", message: "foreign", ...scope });
+  }
+  assert.equal(useChatStore2.getState().messages.length, 1);
+  assert.equal(useChatStore2.getState().isLoading, true);
+  store.handleWsEvent({ type: "error", channel: "ws", agent_id: "default", chat_id: "a_b", message: "own failure" });
+  assert.equal(useChatStore2.getState().messages[1].content, "\u274C Error: own failure");
+  assert.equal(useChatStore2.getState().isLoading, false);
 });
 test("thinking event creates streaming assistant message when no assistant exists", () => {
   resetStore();
@@ -3343,6 +3737,49 @@ test("message_done preserves reasoning and ends streaming after thinking-first f
   assert.equal(messages[0].streaming, false);
   assert.equal(messages[0].reasoning, "\u6211\u5728\u601D\u8003");
   assert.equal(messages[0].content, "\u4F60\u597D\uFF01");
+});
+test("tool_call_result marks tool card as error when is_error is true and done otherwise", () => {
+  resetStore();
+  const store = useChatStore2.getState();
+  store.handleWsEvent({
+    type: "tool_call_start",
+    chat_id: "chat-1",
+    call_id: "call_ok",
+    tool: "read_file",
+    params: { path: "README.md" }
+  });
+  store.handleWsEvent({
+    type: "tool_call_start",
+    chat_id: "chat-1",
+    call_id: "call_err",
+    tool: "exec",
+    params: { command: "rm -rf /" }
+  });
+  store.handleWsEvent({
+    type: "tool_call_result",
+    chat_id: "chat-1",
+    call_id: "call_ok",
+    tool: "read_file",
+    result: "ok content",
+    is_error: false,
+    outcome: "succeeded",
+    duration_ms: 12
+  });
+  store.handleWsEvent({
+    type: "tool_call_result",
+    chat_id: "chat-1",
+    call_id: "call_err",
+    tool: "exec",
+    result: { error: "Policy denied", policy: "tool_policy" },
+    is_error: true,
+    outcome: "rejected",
+    duration_ms: 1
+  });
+  const { messages } = useChatStore2.getState();
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0].toolCalls?.length, 2);
+  assert.equal(messages[0].toolCalls?.[0].status, "done");
+  assert.equal(messages[0].toolCalls?.[1].status, "error");
 });
 /*! Bundled license information:
 

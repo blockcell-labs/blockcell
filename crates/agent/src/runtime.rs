@@ -3272,7 +3272,7 @@ pub fn create_evolution_deploy_callback(
     paths: &Paths,
     services: AgentServices,
 ) -> Option<Arc<dyn Fn(&str) + Send + Sync>> {
-    if !config.agents.ghost.learning.capture_enabled() {
+    if !blockcell_learning::ghost_learning::ghost_capture_enabled(config) {
         return None;
     }
 
