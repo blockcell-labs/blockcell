@@ -131,217 +131,243 @@ pub(super) fn merge_verification_answer(
         format!("Verification scope: {reason}; the earlier attempt is retained in the audit log, not a current delivered conclusion.")
     }
 }
-fn is_runtime_owned(path: &std::path::Path, owned: &[std::path::PathBuf]) -> bool {
-    owned.iter().any(|root| path.starts_with(root))
-}
-
-fn is_runtime_owned_status_line(
-    line: &str,
-    workspace: &std::path::Path,
-    owned: &[std::path::PathBuf],
-) -> bool {
-    let Some(paths) = line.get(3..) else {
+fn snapshot_path_allowed(relative: &str) -> bool {
+    if relative.contains(['<', '>', '\\'])
+        || relative.chars().any(char::is_control)
+        || !blockcell_change_review::eligible(relative)
+    {
         return false;
-    };
-    // A rename out of the project into a runtime directory still changes a user
-    // file. Hide a status entry only when every involved path belongs to us.
-    // Keep quoted Git paths visible rather than guessing their decoding.
-    paths.split(" -> ").all(|path| {
-        !path.is_empty() && !path.starts_with('"') && is_runtime_owned(&workspace.join(path), owned)
-    })
+    }
+    let lower = relative.to_ascii_lowercase();
+    !lower.split('/').any(|name| {
+        matches!(
+            name,
+            ".git"
+                | "__pycache__"
+                | "node_modules"
+                | "target"
+                | ".blockcell"
+                | ".tool_results"
+                | ".venv"
+                | "dist"
+                | "build"
+                | ".secrets"
+                | "secrets"
+        ) || name.starts_with("secrets.")
+            || name.starts_with("secret.")
+    }) && !matches!(
+        lower.as_str(),
+        "agents/code-reviewer.md" | "agents/doc-writer.md" | "agents/test-runner.md"
+    ) && !lower.starts_with("logs/agent.log")
 }
 
-async fn coding_workspace_snapshot(paths: &blockcell_core::Paths, request: &str) -> (String, Vec<String>) {
-    let workspace_root = paths.workspace();
-    let workspace = workspace_root.as_path();
-    let owned = paths.runtime_owned_paths();
-    const SKIP_DIRS: &[&str] = &[
-        ".git",
-        "__pycache__",
-        "node_modules",
-        "target",
-        ".blockcell",
-        ".venv",
-        "dist",
-        "build",
-    ];
-    const SOURCE_EXTENSIONS: &[&str] = &[
-        "rs", "py", "go", "js", "ts", "tsx", "java", "c", "cpp", "h", "rb", "php", "swift", "kt",
-        "sh",
-    ];
-    const TEXT_EXTENSIONS: &[&str] = &["toml", "md", "txt", "json", "yaml", "yml", "ini", "cfg"];
+fn snapshot_manifest(name: &str) -> Option<&'static str> {
+    match name {
+        "Cargo.toml" => Some("Rust"),
+        "go.mod" | "go.work" => Some("Go"),
+        "package.json" => Some("JavaScript/TypeScript"),
+        "tsconfig.json" => Some("TypeScript"),
+        "pyproject.toml" | "setup.py" | "requirements.txt" => Some("Python"),
+        "pom.xml" | "build.gradle" | "build.gradle.kts" => Some("JVM"),
+        _ => None,
+    }
+}
+
+async fn coding_workspace_snapshot(
+    paths: &blockcell_core::Paths,
+    request: &str,
+    baseline: &serde_json::Value,
+) -> String {
+    let grant = crate::desktop_project::current_grant();
+    let paths = paths.clone();
     let terms: std::collections::HashSet<_> = request
         .split(|ch: char| !ch.is_alphanumeric() && !matches!(ch, '_' | '-' | '.'))
         .map(|term| term.trim_matches('.').to_ascii_lowercase())
         .filter(|term| term.len() > 1)
         .collect();
-    let mut pending = vec![(workspace.to_path_buf(), 0usize)];
-    let mut listed = Vec::new();
-    let mut text_files = Vec::new();
-    let mut scanned = 0usize;
-    let mut complete = true;
-    while let Some((directory, depth)) = pending.pop() {
-        if scanned >= 200 {
-            complete = false;
-            break;
-        }
-        let Ok(entries) = std::fs::read_dir(&directory) else {
-            complete = false;
-            continue;
+    let baseline = baseline.clone();
+    blockcell_core::blocking::spawn_blocking(move || {
+        use std::path::Path;
+        let root = match &grant {
+            Some(grant) => match grant.checked_scope(&[]) {
+                Ok(root) => root,
+                Err(_) => return String::new(),
+            },
+            None => paths.workspace(),
         };
-        for (index, entry) in entries.enumerate() {
-            if scanned >= 200 || (depth > 0 && index >= 40 && !pending.is_empty()) {
-                complete = false;
+        let owned = paths.runtime_owned_paths();
+        let allowed = |relative: &str| {
+            let absolute = root.join(relative);
+            snapshot_path_allowed(relative)
+                && !owned.iter().any(|entry| absolute.starts_with(entry))
+        };
+        let mut pending = vec![String::new()];
+        let mut listed = Vec::new();
+        let mut languages = std::collections::BTreeSet::new();
+        let mut truncated = false;
+        while let Some(directory) = pending.pop() {
+            if listed.len() >= 200 {
+                truncated = true;
                 break;
             }
-            let Ok(entry) = entry else {
-                complete = false;
-                continue;
-            };
-            let path = entry.path();
-            let Ok(file_type) = entry.file_type() else {
-                complete = false;
-                continue;
-            };
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if is_runtime_owned(&path, &owned) {
-                continue;
-            }
-            scanned += 1;
-            if file_type.is_dir() && SKIP_DIRS.contains(&name.as_str()) {
-                continue;
-            }
-            let relative = path
-                .strip_prefix(workspace)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .into_owned();
-            listed.push(if file_type.is_dir() {
-                format!("{relative}/")
-            } else {
-                relative.clone()
-            });
-            if file_type.is_dir() && depth < 1 {
-                pending.push((path.clone(), depth + 1));
-            } else if file_type.is_file() && !name.eq_ignore_ascii_case("AGENTS.md")
-                && path
-                    .extension()
-                    .and_then(|extension| extension.to_str())
-                    .is_some_and(|extension| {
-                        SOURCE_EXTENSIONS.contains(&extension) || TEXT_EXTENSIONS.contains(&extension)
-                    })
+            let path = root.join(&directory);
+            if !directory.is_empty()
+                && (!path.symlink_metadata().is_ok_and(|meta| meta.is_dir())
+                    || grant.as_ref().is_some_and(|grant| {
+                        grant
+                            .checked_scope(std::slice::from_ref(&directory))
+                            .is_err()
+                    }))
             {
-                text_files.push(path);
+                continue;
             }
-        }
-        if depth == 0 {
-            pending.sort_by_cached_key(|(path, _)| {
-                let name = path.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
-                (terms.contains(&name), std::cmp::Reverse(name))
-            });
-        }
-    }
-
-    if listed.len() > 60 {
-        let mut positions = std::collections::HashMap::<String, usize>::new();
-        listed.sort_by_cached_key(|name| {
-            let path = std::path::Path::new(name);
-            let file = path.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
-            let source = path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| SOURCE_EXTENSIONS.contains(&ext));
-            (!terms.contains(&file), !source, !name.ends_with('/'), name.clone())
-        });
-        let mut ranked = Vec::with_capacity(listed.len());
-        for name in listed {
-            let directory = name.trim_end_matches('/').split_once('/').map_or("", |(dir, _)| dir);
-            let position = positions.entry(directory.to_owned()).or_default();
-            let file = name.trim_end_matches('/').rsplit('/').next().unwrap_or_default();
-            let priority = if terms.contains(&file.to_ascii_lowercase()) && !name.ends_with('/') {
-                0
-            } else if terms.contains(&directory.to_ascii_lowercase()) && *position < 12 {
-                1
-            } else {
-                2
+            let Ok(entries) = std::fs::read_dir(path) else {
+                continue;
             };
-            ranked.push((priority, *position, name));
-            *position += 1;
-        }
-        ranked.sort_unstable();
-        listed = ranked.into_iter().map(|(_, _, name)| name).collect();
-    }
-    let mut snapshot = String::from("## Workspace snapshot\nFiles (depth ≤2):\n");
-    for path in listed.iter().take(60) {
-        snapshot.push_str("- ");
-        snapshot.push_str(path);
-        snapshot.push('\n');
-    }
-    if listed.len() > 60 {
-        snapshot.push_str("- ...\n");
-    }
-    if workspace.join(".git").exists() {
-        let status = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            tokio::process::Command::new("git")
-                .args(["status", "--short"])
-                .current_dir(workspace)
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await;
-        if let Ok(Ok(output)) = status {
-            if output.status.success() {
-                let status_output = String::from_utf8_lossy(&output.stdout);
-                let lines = status_output
-                    .lines()
-                    .filter(|line| !is_runtime_owned_status_line(line, workspace, &owned))
-                    .take(30)
-                    .collect::<Vec<_>>();
-                snapshot.push_str("\nGit status --short:\n");
-                if lines.is_empty() {
-                    snapshot.push_str("(clean)\n");
-                } else {
-                    for line in lines {
-                        snapshot.push_str(line);
-                        snapshot.push('\n');
-                    }
+            let mut candidates = Vec::new();
+            for (index, entry) in entries.take(513).enumerate() {
+                if index == 512 {
+                    truncated = true;
+                    break;
                 }
+                let Ok(entry) = entry else { continue };
+                let Ok(kind) = entry.file_type() else {
+                    continue;
+                };
+                if !kind.is_file() && !kind.is_dir() {
+                    continue;
+                }
+                let Ok(name) = entry.file_name().into_string() else {
+                    continue;
+                };
+                let relative = if directory.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{directory}/{name}")
+                };
+                if !allowed(&relative) {
+                    continue;
+                }
+                if kind.is_dir() && matches!(relative.as_str(), "agents" | "logs") {
+                    pending.push(relative);
+                    continue;
+                }
+                let lower = name.to_ascii_lowercase();
+                let manifest = if kind.is_file() {
+                    snapshot_manifest(&name)
+                } else {
+                    None
+                };
+                let priority = if kind.is_file() && terms.contains(&lower) {
+                    0
+                } else if manifest.is_some() || terms.contains(&lower) {
+                    1
+                } else if terms.contains(&directory.to_ascii_lowercase())
+                    || coding_contract::test_path(Path::new(&relative))
+                {
+                    2
+                } else if kind.is_dir()
+                    || matches!(
+                        Path::new(&lower).extension().and_then(|ext| ext.to_str()),
+                        Some(
+                            "rs" | "py"
+                                | "go"
+                                | "js"
+                                | "jsx"
+                                | "ts"
+                                | "tsx"
+                                | "java"
+                                | "c"
+                                | "cpp"
+                                | "h"
+                                | "rb"
+                                | "php"
+                                | "swift"
+                                | "kt"
+                                | "sh"
+                        )
+                    )
+                {
+                    3
+                } else {
+                    4
+                };
+                candidates.push((priority, relative, kind.is_dir(), manifest));
             }
-        }
-    }
-
-    let mut contents = Vec::new();
-    let mut total_chars = 0usize;
-    let mut include_contents = complete && text_files.len() <= 8;
-    if include_contents {
-        for path in &text_files {
-            let Ok(content) = std::fs::read_to_string(path) else {
-                include_contents = false;
-                break;
+            candidates.sort_unstable();
+            if directory.is_empty() {
+                pending.sort_unstable();
+            } else if matches!(directory.as_str(), "agents" | "logs") && !candidates.is_empty() {
+                listed.push((2, 0, 3, format!("{directory}/")));
+            }
+            let limit = if directory.is_empty() || pending.is_empty() {
+                200
+            } else {
+                40
             };
-            let header = format!(
-                "\n### {}\n",
-                path.strip_prefix(workspace).unwrap_or(path).display()
+            let limit = limit.min(200 - listed.len());
+            truncated |= candidates.len() > limit;
+            for (position, (priority, mut relative, is_dir, manifest)) in
+                candidates.into_iter().take(limit).enumerate()
+            {
+                if let Some(language) = manifest {
+                    languages.insert(language);
+                }
+                if is_dir {
+                    if directory.is_empty() {
+                        pending.push(relative.clone());
+                    }
+                    relative.push('/');
+                }
+                listed.push((priority.min(2), position, priority, relative));
+            }
+            if directory.is_empty() {
+                pending.reverse();
+            }
+        }
+        listed.sort_unstable();
+        let mut snapshot = String::from("## Workspace snapshot\n");
+        if !languages.is_empty() {
+            snapshot.push_str(&format!(
+                "Project: {}\n",
+                languages.into_iter().collect::<Vec<_>>().join(", ")
+            ));
+        }
+        snapshot.push_str("Files (depth ≤2):\n");
+        for (_, _, _, relative) in listed.iter().take(60) {
+            snapshot.push_str(&format!("- {relative}\n"));
+        }
+        if listed.len() > 60 || truncated {
+            snapshot.push_str("- ...\n");
+        }
+        if let Some(entries) = baseline["dirty_sample"].as_array() {
+            let visible = entries
+                .iter()
+                .filter_map(|entry| entry.as_str())
+                .filter(|line| {
+                    line.trim_start().split_once(' ').is_some_and(|(_, paths)| {
+                        paths
+                            .trim_start()
+                            .split(" -> ")
+                            .all(|path| !path.starts_with('"') && allowed(path))
+                    })
+                })
+                .collect::<Vec<_>>();
+            if !visible.is_empty() {
+                snapshot.push_str(&format!("\nGit status --short:\n{}\n", visible.join("\n")));
+            }
+        }
+        if blockcell_memory::token::estimate_tokens(&snapshot) > 1200 {
+            let short = blockcell_memory::prompt::truncate_to_token_budget(&snapshot, 1190);
+            snapshot = format!(
+                "{}\n- ...\n",
+                short.rsplit_once('\n').map_or("", |(lines, _)| lines)
             );
-            total_chars += header.chars().count() + content.chars().count();
-            if total_chars > 12_000 {
-                include_contents = false;
-                break;
-            }
-            contents.push((path.clone(), header, content));
         }
-    }
-    let mut observed = Vec::new();
-    if include_contents && !contents.is_empty() {
-        snapshot.push_str("\nFile contents: only the files below are already read.\n");
-        for (path, header, content) in contents {
-            snapshot.push_str(&header);
-            snapshot.push_str(&content);
-            if !content.ends_with('\n') {
-                snapshot.push('\n');
-            }
-            observed.push(path.to_string_lossy().into_owned());
-        }
-    }
-    (snapshot, observed)
+        snapshot
+    })
+    .await
+    .unwrap_or_default()
 }
 
 fn should_auto_add_activate_skill(mode: InteractionMode, active_skill: bool) -> bool {
@@ -1112,18 +1138,6 @@ impl AgentRuntime {
             let root = crate::desktop_project::workspace(&self.paths);
             repository_rules = self.coding_rules(&[root.join("AGENTS.md")], &msg.channel);
         }
-        if !crate::desktop_project::active()
-            && decision.mode == InteractionMode::Coding
-            && tools.iter().any(|tool| tool["function"]["name"] == "read_file")
-            && !history.iter().any(|message| message.role == "user")
-        {
-            let (snapshot, observed) = coding_workspace_snapshot(&self.paths, &msg.content).await;
-            self.record_file_observations(&persist_session_key, &observed);
-            project_context.push_str("\n\n");
-            project_context.push_str(snapshot.split("\nFile contents:").next().unwrap_or_default());
-            user_content.push_str("\n\n");
-            user_content.push_str(&snapshot);
-        }
         let mut messages = self
             .context_builder
             .build_messages_for_session_mode_with_channel(
@@ -1173,6 +1187,17 @@ impl AgentRuntime {
                 project_context,
                 self.turn.coding.baseline.clone(),
             );
+            if !crate::desktop_project::plugin_project_active()
+                && (decision.mode == InteractionMode::Coding || crate::desktop_project::active())
+                && !history.iter().any(|message| message.role == "user")
+                && ["read_file", "list_dir"]
+                    .iter()
+                    .all(|name| tools.iter().any(|tool| tool["function"]["name"] == *name))
+            {
+                let snapshot =
+                    coding_workspace_snapshot(&self.paths, &msg.content, &context.baseline).await;
+                context.install_snapshot(&mut messages, snapshot);
+            }
             if decision.active_skill.is_none() && !disabled_tools.contains(ACTIVATE_SKILL_TOOL_NAME)
             {
                 if (!crate::desktop_project::active() || team_coding)
@@ -3590,19 +3615,13 @@ mod tests {
             .expect("write test module");
         std::fs::write(workspace.path().join("agents/runtime.md"), "runtime agent")
             .expect("write runtime agent");
-        let git_status = std::process::Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(workspace.path())
-            .status()
-            .expect("initialize test repository");
-        assert!(git_status.success());
-
-        let (snapshot, observed) = coding_workspace_snapshot(&paths, "").await;
+        let baseline = serde_json::json!({"dirty_sample":[" M cache.py", "?? .env", " M .env.local", "R  cache.py -> credentials.json", "?? evo_workflow.db-wal"]});
+        let snapshot = coding_workspace_snapshot(&paths, "", &baseline).await;
         let files_section = snapshot
             .split_once("Files (depth ≤2):\n")
             .expect("file section")
             .1
-            .split("\nFile contents:")
+            .split("\nGit status --short:")
             .next()
             .expect("file listing");
         let mut listed = files_section
@@ -3613,12 +3632,12 @@ mod tests {
         assert!(listed.contains(&"cache.py"));
         assert!(listed.contains(&"test_cache.py"));
         assert!(listed.contains(&"agents/"));
-        assert!(snapshot.contains("CACHE_CONTENT"));
-        assert!(snapshot.contains("TEST_CONTENT"));
-        assert!(observed.iter().any(|path| path.ends_with("/cache.py")));
-        assert!(observed.iter().any(|path| path.ends_with("/test_cache.py")));
+        assert!(!snapshot.contains("CACHE_CONTENT"));
+        assert!(!snapshot.contains("TEST_CONTENT"));
+        assert!(!snapshot.contains(".env"));
+        assert!(!snapshot.contains("credentials.json"));
         assert!(!snapshot.contains("Suggested test command:"));
-        assert!(snapshot.contains("Git status --short:"));
+        assert!(snapshot.contains("Git status --short:\n M cache.py"));
         assert!(snapshot.contains("agents/"));
         assert!(!snapshot.contains("evo_workflow.db-wal"));
         assert!(!snapshot.contains("evo_workflow.db-shm"));
@@ -3627,10 +3646,136 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn coding_snapshot_keeps_only_safe_project_metadata() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        let paths = blockcell_core::Paths::with_base_and_workspace(
+            root.join(".blockcell"),
+            root.to_owned(),
+        );
+        for directory in ["agents", "logs", "src", ".ssh"] {
+            std::fs::create_dir(root.join(directory)).unwrap();
+        }
+        for name in [
+            "Cargo.toml",
+            "src/lib.rs",
+            "agents/model.rs",
+            "logs/parser.rs",
+            "config.json",
+            "agents/code-reviewer.md",
+            "logs/agent.log.2026-01-01",
+            "credentials.json",
+            ".env.local",
+            "secret.yaml",
+            "client.key",
+            ".ssh/config",
+        ] {
+            std::fs::write(root.join(name), "DO_NOT_PRELOAD_725").unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("src"), root.join("redirect")).unwrap();
+        let snapshot =
+            coding_workspace_snapshot(&paths, "Change lib.rs", &serde_json::Value::Null).await;
+        for safe in [
+            "Rust",
+            "Cargo.toml",
+            "src/lib.rs",
+            "agents/model.rs",
+            "logs/parser.rs",
+        ] {
+            assert!(snapshot.contains(safe), "{safe}: {snapshot}");
+        }
+        for private in [
+            "DO_NOT_PRELOAD_725",
+            "code-reviewer.md",
+            "agent.log",
+            "credentials",
+            ".env",
+            "secret.yaml",
+            "client.key",
+            ".ssh",
+            "redirect",
+        ] {
+            assert!(!snapshot.contains(private), "{private}: {snapshot}");
+        }
+    }
+
+    #[tokio::test]
+    async fn coding_snapshot_runtime_directories_do_not_displace_project_entries() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        let paths = blockcell_core::Paths::with_base_and_workspace(
+            root.join(".blockcell"),
+            root.to_owned(),
+        );
+        for directory in ["docs", "src", "tests"] {
+            let folder = root.join(directory);
+            std::fs::create_dir(&folder).unwrap();
+            for index in 0..28 {
+                std::fs::write(folder.join(format!("mod{index}.rs")), "").unwrap();
+            }
+        }
+        let baseline = serde_json::Value::Null;
+        let expected = coding_workspace_snapshot(&paths, "", &baseline).await;
+        for name in ["agents/test-runner.md", "logs/agent.log.2026-01-01", ".tool_results/out"] {
+            let path = root.join(name);
+            std::fs::create_dir(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+        }
+        assert_eq!(
+            coding_workspace_snapshot(&paths, "", &baseline).await,
+            expected
+        );
+    }
+
+    #[tokio::test]
+    async fn coding_snapshot_caps_long_names_at_whole_lines() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        let paths = blockcell_core::Paths::with_base_and_workspace(
+            root.join(".blockcell"),
+            root.to_owned(),
+        );
+        for index in 0..60 {
+            let filename = format!("module_{index}_{}.rs", "long_name_".repeat(15));
+            std::fs::write(root.join(filename), "").unwrap();
+        }
+        let snapshot = coding_workspace_snapshot(&paths, "", &serde_json::Value::Null).await;
+        assert!(blockcell_memory::token::estimate_tokens(&snapshot) <= 1200);
+        assert!(snapshot.ends_with(".rs\n- ...\n"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn coding_snapshot_does_not_fall_back_after_grant_root_replacement() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        let paths =
+            blockcell_core::Paths::with_base_and_workspace(root.join(".blockcell"), root.clone());
+        let project = root.join("project");
+        std::fs::create_dir(&project).unwrap();
+        let grant = crate::desktop_project::WebProject::open(&project, "default").unwrap();
+        let token = grant.issue("default", "test", &root, "snapshot").unwrap();
+        let grant = crate::desktop_project::claim(&token, "default", "test")
+            .await
+            .unwrap();
+        std::fs::rename(&project, root.join("moved")).unwrap();
+        std::fs::create_dir(&project).unwrap();
+        std::fs::write(project.join("private.rs"), "").unwrap();
+        let snapshot = crate::desktop_project::scope(
+            grant,
+            coding_workspace_snapshot(&paths, "", &serde_json::Value::Null),
+        )
+        .await;
+        assert!(snapshot.is_empty());
+    }
+
+    #[tokio::test]
     async fn coding_snapshot_balances_source_directories_and_prioritizes_named_files() {
         let workspace = tempfile::tempdir().unwrap();
         let paths = blockcell_core::Paths::with_base_and_workspace(
-            workspace.path().join(".blockcell"), workspace.path().to_path_buf(),
+            workspace.path().join(".blockcell"),
+            workspace.path().to_path_buf(),
         );
         for directory in ["docs", "examples", "lib", "service"] {
             let folder = workspace.path().join(directory);
@@ -3640,12 +3785,27 @@ mod tests {
             }
         }
         std::fs::write(workspace.path().join("service/entry.rs"), "body").unwrap();
-        let (snapshot, observed) = coding_workspace_snapshot(&paths, "Change `service/entry.rs`").await;
-        assert!(snapshot.starts_with("## Workspace snapshot\nFiles (depth ≤2):\n- service/entry.rs\n"));
+        let snapshot = coding_workspace_snapshot(
+            &paths,
+            "Change `service/entry.rs`",
+            &serde_json::Value::Null,
+        )
+        .await;
+        assert!(
+            snapshot.starts_with("## Workspace snapshot\nFiles (depth ≤2):\n- service/entry.rs\n")
+        );
         for directory in ["lib", "service", "docs", "examples"] {
             assert!(snapshot.contains(&format!("- {directory}/mod")));
         }
-        assert!(observed.is_empty());
+        assert_eq!(
+            snapshot,
+            coding_workspace_snapshot(
+                &paths,
+                "Change `service/entry.rs`",
+                &serde_json::Value::Null
+            )
+            .await
+        );
     }
 
     #[tokio::test]
@@ -3656,9 +3816,8 @@ mod tests {
             workspace.path().to_path_buf(),
         );
         std::fs::write(workspace.path().join("large.rs"), "x".repeat(12_001)).unwrap();
-        let (snapshot, observed) = coding_workspace_snapshot(&paths, "").await;
+        let snapshot = coding_workspace_snapshot(&paths, "", &serde_json::Value::Null).await;
         assert!(snapshot.contains("- large.rs"));
-        assert!(observed.is_empty());
         assert!(!snapshot.contains("already read"));
         assert!(!snapshot.contains("File contents:"));
     }
@@ -3677,7 +3836,7 @@ mod tests {
             workspace.path().join(".blockcell"),
             workspace.path().to_path_buf(),
         );
-        let (snapshot, _) = coding_workspace_snapshot(&paths, "").await;
+        let snapshot = coding_workspace_snapshot(&paths, "", &serde_json::Value::Null).await;
 
         assert!(snapshot.contains("- skills/\n"));
         assert!(snapshot.contains("- skills/foo.py\n"));

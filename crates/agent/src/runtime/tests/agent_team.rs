@@ -74,6 +74,11 @@ async fn coding_gateway_members_keep_project_scope_review_and_progress_on_resume
                 .join("\n");
             let has = |name: &str| tools.iter().any(|tool| tool["function"]["name"] == name);
             assert!(!transcript.contains("Wait via list_tasks"));
+            assert_eq!(transcript.matches("## Workspace snapshot").count(), 1);
+            assert!(transcript.contains("- src/entry.rs"));
+            assert!(!transcript.contains("outside-grant.rs"));
+            assert!(!transcript.contains("PROJECT_BODY_742"));
+            assert!(!transcript.contains("- api.rs\n"));
             let calls = if transcript.contains("<team-task>") {
                 assert!(has("read_file") && has("write_file") && has("send_message"));
                 assert!(!has("spawn_agent") && !has("exec_command") && !has("agent"));
@@ -152,6 +157,9 @@ async fn coding_gateway_members_keep_project_scope_review_and_progress_on_resume
         let project = tempfile::tempdir_in(runtime.paths.workspace()).unwrap();
         let archive = tempfile::tempdir().unwrap();
         let root = project.path().canonicalize().unwrap();
+        std::fs::write(runtime.paths.workspace().join("outside-grant.rs"), "").unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("src/entry.rs"), "PROJECT_BODY_742").unwrap();
         let grant = crate::desktop_project::WebProject::open(&root, "default").unwrap();
         let mut msg = test_main_session_inbound("ws", "coding-project");
         msg.content = "Implement an API and its model.".into();

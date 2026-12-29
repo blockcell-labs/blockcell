@@ -39,6 +39,7 @@ pub(super) struct CodingContext {
     schemas: Vec<Value>,
     workspace: PathBuf,
     project: String,
+    snapshot: String,
     guidance: Option<ChatMessage>,
     system: ChatMessage,
     can_spawn: bool,
@@ -91,6 +92,7 @@ impl CodingContext {
                 .cloned()
                 .collect(),
             project,
+            snapshot: String::new(),
             guidance: None,
             system: messages[0].clone(),
             runtime: runtime
@@ -287,8 +289,22 @@ impl CodingContext {
         section
     }
 
+    pub(super) fn install_snapshot(&mut self, messages: &mut Vec<ChatMessage>, snapshot: String) {
+        if snapshot.is_empty() {
+            return;
+        }
+        append_ephemeral_user_context(messages, &snapshot);
+        if let Some(runtime) = messages.iter().rev().nth(1) {
+            self.runtime = runtime.clone();
+        }
+        self.snapshot = snapshot;
+    }
+
     pub(super) fn worker_project(&self) -> String {
-        let mut project = format!("Workspace: {}\n{}", self.workspace.display(), self.project);
+        let mut project = format!(
+            "Workspace: {}\n{}{}",
+            self.workspace.display(), self.snapshot, self.project
+        );
         if let Some(record) = &self.guidance {
             project.push('\n');
             project.push_str(&chat_message_text(record));

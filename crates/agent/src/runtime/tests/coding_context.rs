@@ -497,7 +497,12 @@ async fn coding_context_shares_authorized_schemas_rules_and_project_documents() 
         assert!(rules.starts_with("<repository-guidance>"));
         assert!(rules.contains("AGENTS.md") && rules.contains("upstream"));
         assert!(!rules.contains("Rename the type") && !rules.contains("<team-task>"));
-        assert!(!rules.contains("## Workspace snapshot") && text.contains("## Workspace snapshot"));
+        assert!(!rules.contains("## Workspace snapshot"));
+        assert_eq!(text.matches("## Workspace snapshot").count(), 1);
+        assert!(messages.iter().any(|message| {
+            let content = chat_message_text(message);
+            content.starts_with("<runtime-context>") && content.contains("## Workspace snapshot")
+        }));
         assert!(text.contains(&format!("Workspace: {}", root.display())));
         assert_eq!(text.matches("TEAM_BODY_817").count(), 1);
         assert_eq!(text.matches("API_BODY_634").count(), usize::from(index > 0));
