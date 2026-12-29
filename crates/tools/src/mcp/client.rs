@@ -437,7 +437,7 @@ impl McpClient {
             "capabilities": {},
             "clientInfo": {
                 "name": "blockcell",
-                "version": "0.1.0"
+                "version": env!("CARGO_PKG_VERSION")
             }
         });
         self.call("initialize", Some(params)).await?;

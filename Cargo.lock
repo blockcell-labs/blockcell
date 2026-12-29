@@ -446,7 +446,7 @@ dependencies = [
 
 [[package]]
 name = "blockcell"
-version = "0.1.9"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -506,7 +506,7 @@ dependencies = [
 
 [[package]]
 name = "blockcell-agent"
-version = "0.1.9"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -549,7 +549,7 @@ dependencies = [
 
 [[package]]
 name = "blockcell-change-review"
-version = "0.1.9"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -559,7 +559,7 @@ dependencies = [
 
 [[package]]
 name = "blockcell-channel-api"
-version = "0.1.9"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "blockcell-core",
@@ -570,7 +570,7 @@ dependencies = [
 
 [[package]]
 name = "blockcell-channels"
-version = "0.1.9"
+version = "0.2.0"
 dependencies = [
  "aes",
  "async-trait",
@@ -600,7 +600,7 @@ dependencies = [
 
 [[package]]
 name = "blockcell-core"
-version = "0.1.9"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -629,7 +629,7 @@ dependencies = [
 
 [[package]]
 name = "blockcell-dream"
-version = "0.1.9"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "blockcell-core",
@@ -650,7 +650,7 @@ dependencies = [
 
 [[package]]
 name = "blockcell-file-preview"
-version = "0.1.9"
+version = "0.2.0"
 dependencies = [
  "calamine",
  "flate2",
@@ -664,7 +664,7 @@ dependencies = [
 
 [[package]]
 name = "blockcell-host-services"
-version = "0.1.9"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -687,7 +687,7 @@ dependencies = [
 
 [[package]]
 name = "blockcell-jsonl"
-version = "0.1.9"
+version = "0.2.0"
 dependencies = [
  "crc32fast",
  "fs2",
@@ -699,7 +699,7 @@ dependencies = [
 
 [[package]]
 name = "blockcell-kernel"
-version = "0.1.9"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "blockcell-core",
@@ -712,7 +712,7 @@ dependencies = [
 
 [[package]]
 name = "blockcell-knowledge"
-version = "0.1.9"
+version = "0.2.0"
 dependencies = [
  "blockcell-core",
  "blockcell-memory",
@@ -724,7 +724,7 @@ dependencies = [
 
 [[package]]
 name = "blockcell-learning"
-version = "0.1.9"
+version = "0.2.0"
 dependencies = [
  "blockcell-core",
  "blockcell-memory",
@@ -740,7 +740,7 @@ dependencies = [
 
 [[package]]
 name = "blockcell-markdown-library"
-version = "0.1.9"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "blockcell-core",
@@ -755,7 +755,7 @@ dependencies = [
 
 [[package]]
 name = "blockcell-memory"
-version = "0.1.9"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "blockcell-core",
@@ -777,7 +777,7 @@ dependencies = [
 
 [[package]]
 name = "blockcell-model-api"
-version = "0.1.9"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -790,7 +790,7 @@ dependencies = [
 
 [[package]]
 name = "blockcell-providers"
-version = "0.1.9"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -810,7 +810,7 @@ dependencies = [
 
 [[package]]
 name = "blockcell-runtime-api"
-version = "0.1.9"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "blockcell-core",
@@ -825,7 +825,7 @@ dependencies = [
 
 [[package]]
 name = "blockcell-scheduler"
-version = "0.1.9"
+version = "0.2.0"
 dependencies = [
  "blockcell-core",
  "blockcell-runtime-api",
@@ -845,7 +845,7 @@ dependencies = [
 
 [[package]]
 name = "blockcell-security"
-version = "0.1.9"
+version = "0.2.0"
 dependencies = [
  "blockcell-core",
  "regex",
@@ -856,7 +856,7 @@ dependencies = [
 
 [[package]]
 name = "blockcell-skills"
-version = "0.1.9"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "blockcell-core",
@@ -883,7 +883,7 @@ dependencies = [
 
 [[package]]
 name = "blockcell-storage"
-version = "0.1.9"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "blockcell-core",
@@ -913,7 +913,7 @@ dependencies = [
 
 [[package]]
 name = "blockcell-tool-api"
-version = "0.1.9"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "blockcell-core",
@@ -926,7 +926,7 @@ dependencies = [
 
 [[package]]
 name = "blockcell-tools"
-version = "0.1.9"
+version = "0.2.0"
 dependencies = [
  "aes",
  "async-imap",
@@ -988,7 +988,7 @@ dependencies = [
 
 [[package]]
 name = "blockcell-updater"
-version = "0.1.9"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "blockcell-core",

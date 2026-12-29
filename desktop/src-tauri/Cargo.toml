@@ -1,6 +1,6 @@
 [package]
 name = "blockcell-desktop"
-version = "0.1.0"
+version = "0.2.0"
 description = "BlockCell Desktop shell (Tauri 2)"
 edition = "2021"
 rust-version = "1.96"

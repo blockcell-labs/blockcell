@@ -278,7 +278,7 @@ impl DingTalkChannel {
                     "topic": "/v1.0/im/bot/messages/get"
                 }),
             ],
-            ua: "blockcell/1.0",
+            ua: concat!("blockcell/", env!("CARGO_PKG_VERSION")),
         };
 
         let resp = self

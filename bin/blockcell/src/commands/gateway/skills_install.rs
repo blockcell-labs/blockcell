@@ -286,6 +286,7 @@ pub(super) struct DownloadedFile {
 const EXTERNAL_MAX_DOWNLOAD_BYTES: usize = 5 * 1024 * 1024; // 5MB
 const EXTERNAL_MAX_FILES: usize = 200;
 const EXTERNAL_MAX_GITHUB_DEPTH: usize = 6;
+const EXTERNAL_USER_AGENT: &str = concat!("blockcell-agent/", env!("CARGO_PKG_VERSION"));
 const HUB_MAX_METADATA_BYTES: usize = 1024 * 1024;
 const HUB_MAX_DOWNLOAD_BYTES: usize = 10 * 1024 * 1024;
 const HUB_MAX_ARCHIVE_FILES: usize = 500;
@@ -797,7 +798,7 @@ async fn fetch_github_directory_recursive(
         let client = build_external_client(&parsed_url).await?;
         let resp = client
             .get(&url)
-            .header("User-Agent", "blockcell-agent/1.0")
+            .header("User-Agent", EXTERNAL_USER_AGENT)
             .header("Accept", "application/vnd.github.v3+json")
             .send()
             .await
@@ -897,7 +898,7 @@ async fn fetch_github_directory_recursive(
             let download_client = build_external_client(&download_parsed).await?;
             match download_client
                 .get(&download_url)
-                .header("User-Agent", "blockcell-agent/1.0")
+                .header("User-Agent", EXTERNAL_USER_AGENT)
                 .send()
                 .await
             {

@@ -7,6 +7,8 @@
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-29
+
 ### 网关与客户端
 
 - `blockcell gateway` 默认只托管 [WebUI V2](docs/08_gateway_mode.md)，`/` 跳转到 `/v2/`。旧页面与 `/v1/auth/login` 改为仅兼容构建提供，后续版本可能移除。`--no-webui` 仍可关闭页面监听。

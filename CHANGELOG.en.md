@@ -7,6 +7,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-29
+
 ### Gateway and clients
 
 - `blockcell gateway` now serves only [WebUI V2](docs/en/08_gateway_mode.md) by default. `/` redirects to `/v2/`. The old client and `/v1/auth/login` require a compatibility build and may be removed in a future release. `--no-webui` still skips the web listener.
