@@ -1,21 +1,30 @@
-use crate::sandbox::{prepare_sandboxed, NativeSandboxProvider, SandboxPolicy, SandboxRequest};
+mod pool;
+mod session;
+
 use crate::{Tool, ToolContext, ToolSchema};
 use blockcell_core::{Error, Result};
 use serde_json::{json, Value};
 use std::{
     path::{Path, PathBuf},
-    process::Stdio,
+    sync::LazyLock,
     time::Duration,
 };
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::time::{timeout_at, Instant};
 use url::Url;
 
-pub(crate) struct LspTool;
+const QUERY_BUDGET: Duration = Duration::from_secs(15);
+const QUEUE_LIMIT: Duration = Duration::from_secs(3);
+
+#[derive(Default)]
+pub(crate) struct LspTool {
+    pool: pool::Pool,
+}
 
 #[async_trait::async_trait]
 impl Tool for LspTool {
     fn schema(&self) -> ToolSchema {
-        ToolSchema{name:"lsp".into(),description:"Query an installed language server in a read-only sandbox. Rust, C/C++, Python, JS/TS. Positions are 1-based UTF-16. Results may be incomplete while indexing. Fall back to grep or read_file(view=outline) if unavailable.".into(),parameters:json!({"type":"object","properties":{
+        ToolSchema{name:"lsp".into(),description:"Query an installed language server in a read-only sandbox. Rust, C/C++, Python, JS/TS. Use 1-based UTF-16 positions on an identifier. Results may be incomplete while indexing. If semantic=false, candidates are file-local text matches only; verify with find_references or grep instead of retrying.".into(),parameters:json!({"type":"object","properties":{
             "path":{"type":"string","minLength":1},"action":{"type":"string","enum":["definition","implementation","references","hover","diagnostics"]},
             "line":{"type":"integer","minimum":1},"column":{"type":"integer","minimum":1}
         },"required":["path","action"],"additionalProperties":false})}
@@ -53,7 +62,7 @@ impl Tool for LspTool {
     }
     async fn execute(&self, ctx: ToolContext, args: Value) -> Result<Value> {
         self.validate(&args)?;
-        query(&ctx.workspace.canonicalize()?, &args).await
+        query(&self.pool, &ctx.workspace.canonicalize()?, &args).await
     }
 }
 
@@ -141,25 +150,37 @@ async fn receive(reader: &mut (impl AsyncRead + Unpin)) -> Result<Value> {
     Ok(serde_json::from_slice(&body)?)
 }
 
+enum Expected<'request> {
+    Reply(u64),
+    Diagnostics { uri: &'request str, version: u64 },
+}
+
 async fn response(
     reader: &mut (impl AsyncRead + Unpin),
     writer: &mut (impl AsyncWrite + Unpin),
-    id: u64,
-    uri: &str,
+    expected: Expected<'_>,
 ) -> Result<Value> {
     for _ in 0..256 {
         let frame = receive(reader).await?;
         if let Some(method) = frame["method"].as_str() {
             if frame.get("id").is_some() {
                 send(writer,json!({"jsonrpc":"2.0","id":frame["id"],"error":{"code":-32601,"message":"Unsupported client request"}})).await?;
-            } else if id == 0
-                && method == "textDocument/publishDiagnostics"
-                && frame["params"]["uri"] == uri
-                && frame["params"]["diagnostics"].is_array()
-            {
-                return Ok(frame["params"]["diagnostics"].clone());
+            } else if let Expected::Diagnostics { uri, version } = expected {
+                let params = &frame["params"];
+                if method != "textDocument/publishDiagnostics"
+                    || params["uri"] != uri
+                    || !params["diagnostics"].is_array()
+                {
+                    continue;
+                }
+                if params["version"].is_null() && version > 1 {
+                    return Ok(Value::Null);
+                }
+                if params["version"].is_null() || params["version"] == version {
+                    return Ok(params["diagnostics"].clone());
+                }
             }
-        } else if frame["id"] == id && id != 0 {
+        } else if matches!(expected, Expected::Reply(id) if frame["id"] == id) {
             return frame.get("result").cloned().ok_or_else(|| {
                 Error::Tool(format!(
                     "LSP request failed: {}",
@@ -176,7 +197,67 @@ async fn response(
     Err(Error::Tool("LSP response limit exceeded".into()))
 }
 
-async fn query(root: &Path, args: &Value) -> Result<Value> {
+fn text_fallback(text: &str, args: &Value, path: &Path, reason: &str) -> Result<Value> {
+    static IDENTIFIER: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"\b[\p{L}_]\w*\b").unwrap());
+    let unavailable = || {
+        Error::Tool(format!(
+            "LSP {reason}; use find_references or grep instead of retrying"
+        ))
+    };
+    if !matches!(
+        args["action"].as_str(),
+        Some("definition" | "implementation" | "references")
+    ) {
+        return Err(unavailable());
+    }
+    let row = args["line"].as_u64().unwrap_or_default() as usize;
+    let column = args["column"].as_u64().unwrap_or_default() as usize;
+    let line = text
+        .lines()
+        .nth(row.saturating_sub(1))
+        .ok_or_else(unavailable)?;
+    let mut offset = 1;
+    let (byte, _) = line
+        .char_indices()
+        .find(|(_, ch)| {
+            let found = offset == column;
+            offset += ch.len_utf16();
+            found
+        })
+        .ok_or_else(unavailable)?;
+    let symbol = IDENTIFIER
+        .find_iter(line)
+        .find(|token| token.range().contains(&byte) && token.len() <= 128)
+        .ok_or_else(unavailable)?
+        .as_str();
+    let mut candidates = Vec::new();
+    'lines: for (index, line) in text.lines().enumerate() {
+        for token in IDENTIFIER
+            .find_iter(line)
+            .filter(|token| token.as_str() == symbol)
+        {
+            candidates.push(
+                json!({"line":index+1,"column":line[..token.start()].encode_utf16().count()+1}),
+            );
+            if candidates.len() > 20 {
+                break 'lines;
+            }
+        }
+    }
+    let truncated = candidates.len() > 20;
+    candidates.truncate(20);
+    Ok(
+        json!({"action":args["action"],"path":path,"semantic":false,"fallback":"file_text",
+        "reason":reason,"symbol":symbol,"one_based":true,"position_encoding":"utf-16",
+        "candidates":candidates,"truncated":truncated,
+        "hint":"Text matches only, not resolved locations. Use find_references(view=impact) or grep for project-wide results."}),
+    )
+}
+
+async fn query(pool: &pool::Pool, root: &Path, args: &Value) -> Result<Value> {
+    let started = Instant::now();
+    let deadline = started + QUERY_BUDGET;
     let path = root
         .join(args["path"].as_str().unwrap_or_default())
         .canonicalize()?;
@@ -220,20 +301,30 @@ async fn query(root: &Path, args: &Value) -> Result<Value> {
             "{name} unavailable; use grep or read_file(view=outline)"
         ))
     })?;
+    let slot = timeout_at(started + QUEUE_LIMIT, pool.checkout(root, &program))
+        .await
+        .ok()
+        .transpose()?;
+    if path.canonicalize()? != path || !path.is_file() {
+        return Err(Error::Validation(
+            "LSP workspace file changed while queued".into(),
+        ));
+    }
     let mut text = String::new();
-    tokio::fs::File::open(&path)
-        .await?
-        .take(1_048_577)
-        .read_to_string(&mut text)
-        .await?;
+    timeout_at(deadline, async {
+        tokio::fs::File::open(&path)
+            .await?
+            .take(1_048_577)
+            .read_to_string(&mut text)
+            .await
+    })
+    .await
+    .map_err(|_| Error::Tool("LSP workspace read timed out".into()))??;
     if text.len() > 1_048_576 {
         return Err(Error::Validation("LSP file exceeds 1 MiB".into()));
     }
     let uri = Url::from_file_path(&path)
         .map_err(|_| Error::Validation("Invalid LSP path".into()))?
-        .to_string();
-    let root_uri = Url::from_directory_path(root)
-        .map_err(|_| Error::Validation("Invalid workspace".into()))?
         .to_string();
     let action = args["action"].as_str().unwrap_or_default();
     let mut params = json!({"textDocument":{"uri":uri}});
@@ -247,59 +338,49 @@ async fn query(root: &Path, args: &Value) -> Result<Value> {
     if action == "references" {
         params["context"] = json!({"includeDeclaration":true});
     }
-    let mut handle = prepare_sandboxed(
-        &NativeSandboxProvider,
-        SandboxRequest {
-            agent_id: "lsp".into(),
-            session_id: uuid::Uuid::new_v4().to_string(),
-            policy: SandboxPolicy::ReadOnly,
-            writable_roots: vec![],
-            readonly_roots: vec![],
-            program: program.to_string_lossy().into_owned(),
-            args: flags.into_iter().map(str::to_owned).collect(),
-        },
-    )
-    .await?;
-    let command = &mut handle.command;
-    command.env_clear();
-    for key in [
-        "PATH",
-        "HOME",
-        "LANG",
-        "RUSTUP_HOME",
-        "CARGO_HOME",
-        "TMPDIR",
-    ] {
-        if let Some(value) = std::env::var_os(key) {
-            command.env(key, value);
-        }
+    let relative = path.strip_prefix(root).unwrap();
+    let fallback = |reason| text_fallback(&text, args, relative, reason);
+    let Some(mut slot) = slot else {
+        return fallback("server busy");
+    };
+    if slot.cooling_down() {
+        return fallback("cooling down after repeated failures");
     }
-    let mut child = command
-        .current_dir(root)
-        .kill_on_drop(true)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let mut reader = BufReader::new(child.stdout.take().unwrap());
-    let mut writer = child.stdin.take().unwrap();
-    let result=tokio::time::timeout(Duration::from_secs(15),async {
-        send(&mut writer,json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"processId":null,"rootUri":root_uri,"capabilities":{"general":{"positionEncodings":["utf-16"]}},"initializationOptions":{"cargo":{"buildScripts":{"enable":false}},"procMacro":{"enable":false},"checkOnSave":false}}})).await?;
-        let init=response(&mut reader,&mut writer,1,&uri).await?;
-        if action == "implementation" && !matches!(&init["capabilities"]["implementationProvider"], Value::Bool(true) | Value::Object(_)) {
-            return Err(Error::Tool("Server does not advertise implementation lookup; use find_references(view=impact) or grep(view=symbols) and inspect candidates".into()));
+    let mut cached = slot.server.take();
+    let value = loop {
+        let reused = cached.is_some();
+        let result = timeout_at(deadline, async {
+            let mut server = match cached.take() {
+                Some(server) => server,
+                None => session::Server::start(root, &program, &flags).await?,
+            };
+            let value = server
+                .request(action, &uri, language, &text, &params)
+                .await?;
+            Ok((server, value))
+        })
+        .await;
+        let Ok(result) = result else {
+            slot.failed();
+            drop(slot);
+            return fallback("request timed out");
+        };
+        match result {
+            Err(Error::Io(_)) if reused => continue,
+            Err(error @ Error::Io(_)) => {
+                slot.failed();
+                return Err(error);
+            }
+            Ok((_, Value::Null)) if reused && action == "diagnostics" => continue,
+            Ok((server, value)) => {
+                slot.store(server);
+                break value;
+            }
+            Err(error) => return Err(error),
         }
-        if init["capabilities"]["positionEncoding"].as_str().is_some_and(|encoding|encoding!="utf-16"){return Err(Error::Tool("LSP requires UTF-16 positions".into()));}
-        send(&mut writer,json!({"jsonrpc":"2.0","method":"initialized","params":{}})).await?;
-        send(&mut writer,json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"version":1,"languageId":language,"text":text}}})).await?;
-        if action=="diagnostics" {return response(&mut reader,&mut writer,0,&uri).await;}
-        send(&mut writer,json!({"jsonrpc":"2.0","id":2,"method":format!("textDocument/{action}"),"params":params})).await?;
-        response(&mut reader,&mut writer,2,&uri).await
-    }).await;
-    let _ = child.kill().await;
-    let value = result
-        .map_err(|_| Error::Tool(format!("{name} timed out; no semantic result available")))??;
-    let mut output = json!({"server":name,"action":action,"path":path.strip_prefix(root).unwrap(),"position_encoding":"utf-16","one_based":true});
+    };
+    drop(slot);
+    let mut output = json!({"server":name,"action":action,"path":relative,"position_encoding":"utf-16","one_based":true});
     match action {
         "hover" => {
             let contents = &value["contents"];
@@ -318,7 +399,9 @@ async fn query(root: &Path, args: &Value) -> Result<Value> {
                 .collect::<String>());
         }
         "diagnostics" => {
-            let items = value.as_array().unwrap();
+            let items = value
+                .as_array()
+                .ok_or_else(|| Error::Tool("Invalid LSP diagnostics".into()))?;
             output["truncated"] = json!(items.len() > 32);
             output["diagnostics"]=json!(items.iter().take(32).filter_map(|item|{
                 let start=&item["range"]["start"];
@@ -353,15 +436,17 @@ async fn query(root: &Path, args: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::BufReader;
 
     #[test]
     fn reliability_implementation_requires_valid_position_and_confirmation() {
         let mut args = json!({"path":"lib.rs","action":"implementation"});
-        assert!(LspTool.validate(&args).is_err());
+        let tool = LspTool::default();
+        assert!(tool.validate(&args).is_err());
         args["line"] = json!(1);
         args["column"] = json!(8);
-        LspTool.validate(&args).unwrap();
-        assert!(LspTool.requires_confirmation(&args));
+        tool.validate(&args).unwrap();
+        assert!(tool.requires_confirmation(&args));
     }
 
     #[test]
@@ -401,6 +486,171 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ignores_diagnostics_for_an_older_document_version() {
+        let uri = "file:///workspace/main.cpp";
+        let mut frames = Vec::new();
+        for version in [0, 1] {
+            send(
+                &mut frames,
+                json!({
+                    "jsonrpc":"2.0", "method":"textDocument/publishDiagnostics",
+                    "params":{"uri":uri,"version":version,"diagnostics":[{"message":version}]}
+                }),
+            )
+            .await
+            .unwrap();
+        }
+        let result = response(
+            &mut frames.as_slice(),
+            &mut tokio::io::sink(),
+            Expected::Diagnostics { uri, version: 1 },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result[0]["message"], 1);
+    }
+
+    #[tokio::test]
+    async fn stale_replies_and_unversioned_pushes_cannot_complete_a_new_request() {
+        let mut frames = Vec::new();
+        for id in [2, 3] {
+            send(&mut frames, json!({"id":id,"result":id}))
+                .await
+                .unwrap();
+        }
+        let result = response(
+            &mut frames.as_slice(),
+            &mut tokio::io::sink(),
+            Expected::Reply(3),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, 3);
+        let uri = "file:///workspace/main.cpp";
+        frames.clear();
+        send(
+            &mut frames,
+            json!({
+                "method":"textDocument/publishDiagnostics", "params":{"uri":uri,"diagnostics":[]}
+            }),
+        )
+        .await
+        .unwrap();
+        for version in [1, 2] {
+            let result = response(
+                &mut frames.as_slice(),
+                &mut tokio::io::sink(),
+                Expected::Diagnostics { uri, version },
+            )
+            .await
+            .unwrap();
+            assert_eq!(result.is_array(), version == 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn busy_server_falls_back_to_scoped_text_without_claiming_semantic_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let Some(program) = executable("clangd", &root) else {
+            return;
+        };
+        std::fs::write(
+            root.join("demo.cpp"),
+            "int value;\n/*😀*/ value = value2;\n",
+        )
+        .unwrap();
+        let pool = pool::Pool::default();
+        let _active = pool.checkout(&root, &program).await.unwrap();
+        let args = json!({"path":"demo.cpp","action":"references","line":2,"column":10});
+        let result = tokio::time::timeout(Duration::from_secs(5), query(&pool, &root, &args))
+            .await
+            .expect("a busy server must not consume the full execution budget")
+            .unwrap();
+        assert_eq!(result["semantic"], false);
+        assert_eq!(result["symbol"], "value");
+        assert!(result.get("locations").is_none());
+        assert_eq!(
+            result["candidates"],
+            json!([{"line":1,"column":5},{"line":2,"column":8}])
+        );
+    }
+
+    #[tokio::test]
+    async fn cooldown_never_fabricates_diagnostics_or_bypasses_position_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let Some(program) = executable("clangd", &root) else {
+            return;
+        };
+        let pool = pool::Pool::default();
+        let mut slot = pool.checkout(&root, &program).await.unwrap();
+        slot.failed();
+        slot.failed();
+        drop(slot);
+        std::fs::write(root.join("demo.cpp"), "int value;\n".repeat(30)).unwrap();
+        let mut args = json!({"path":"demo.cpp","action":"diagnostics"});
+        assert!(query(&pool, &root, &args)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("cooling down"));
+        args = json!({"path":"demo.cpp","action":"definition","line":1,"column":200});
+        assert!(matches!(
+            query(&pool, &root, &args).await,
+            Err(Error::Validation(_))
+        ));
+        args["column"] = json!(5);
+        let result = query(&pool, &root, &args).await.unwrap();
+        assert_eq!(result["fallback"], "file_text");
+        assert_eq!(result["truncated"], true);
+        assert_eq!(result["candidates"].as_array().unwrap().len(), 20);
+        assert!(pool
+            .checkout(&root, &program)
+            .await
+            .unwrap()
+            .server
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn pyright_loads_project_imports_and_refreshes_diagnostics_when_available() {
+        if std::env::var_os("BLOCKCELL_CODING_SMOKE").is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        if executable("pyright-langserver", &root).is_none() {
+            return;
+        }
+        std::fs::create_dir(root.join("vendor")).unwrap();
+        std::fs::write(root.join("vendor/local_widget.py"), "value = 1\n").unwrap();
+        std::fs::write(
+            root.join("pyrightconfig.json"),
+            r#"{"extraPaths":["vendor"],"reportMissingImports":"error"}"#,
+        )
+        .unwrap();
+        let pool = pool::Pool::default();
+        let args = json!({"path":"demo.py","action":"diagnostics"});
+        let source = root.join("demo.py");
+        std::fs::write(&source, "from local_widget import value\nprint(value)\n").unwrap();
+        let clean = query(&pool, &root, &args).await.unwrap();
+        assert_eq!(clean["diagnostics"], json!([]), "{clean}");
+        std::fs::write(
+            &source,
+            "from local_widget import value\nprint(missing_name)\n",
+        )
+        .unwrap();
+        let broken = query(&pool, &root, &args).await.unwrap();
+        assert!(
+            broken["diagnostics"].to_string().contains("missing_name"),
+            "{broken}"
+        );
+        std::fs::write(&source, "from local_widget import value\nprint(value)\n").unwrap();
+        assert_eq!(query(&pool, &root, &args).await.unwrap(), clean);
+    }
+
+    #[tokio::test]
     async fn clangd_local_definition_when_available() {
         if std::env::var_os("BLOCKCELL_CODING_SMOKE").is_none() {
             return;
@@ -412,12 +662,84 @@ mod tests {
             "int value;\nint main(){return value;}\n",
         )
         .unwrap();
-        let result = query(
-            &root,
-            &json!({"path":"demo.cpp","action":"definition","line":2,"column":20}),
-        )
-        .await
-        .unwrap();
+        let args = json!({"path":"demo.cpp","action":"definition","line":2,"column":20});
+        let start = std::time::Instant::now();
+        let pool = pool::Pool::default();
+        let result = query(&pool, &root, &args).await.unwrap();
         assert_eq!(result["locations"][0]["line"], 1, "{result}");
+        let first = start.elapsed();
+        let program = executable("clangd", &root).unwrap();
+        let pid = pool
+            .checkout(&root, &program)
+            .await
+            .unwrap()
+            .server
+            .as_ref()
+            .unwrap()
+            .child
+            .id()
+            .unwrap();
+        let start = std::time::Instant::now();
+        for _ in 0..5 {
+            assert_eq!(query(&pool, &root, &args).await.unwrap(), result);
+        }
+        eprintln!(
+            "clangd: first={first:?}, mean repeat={:?}",
+            start.elapsed() / 5
+        );
+        std::fs::write(
+            root.join("demo.cpp"),
+            "\nint value;\nint main(){return value;}\n",
+        )
+        .unwrap();
+        let mut moved = args;
+        moved["line"] = json!(3);
+        let updated = query(&pool, &root, &moved).await.unwrap();
+        assert_eq!(updated["locations"][0]["line"], 2, "{updated}");
+        std::fs::write(
+            root.join("other.cpp"),
+            "int other;\nint main(){return other;}\n",
+        )
+        .unwrap();
+        let other = json!({"path":"other.cpp","action":"definition","line":2,"column":20});
+        let (left, right) = tokio::join!(query(&pool, &root, &moved), query(&pool, &root, &other));
+        assert_eq!(left.unwrap()["locations"][0]["path"], "demo.cpp");
+        assert_eq!(right.unwrap()["locations"][0]["path"], "other.cpp");
+        let mut slot = pool.checkout(&root, &program).await.unwrap();
+        let child = &mut slot.server.as_mut().unwrap().child;
+        assert_eq!(child.id(), Some(pid));
+        child.kill().await.unwrap();
+        drop(slot);
+        assert_eq!(query(&pool, &root, &moved).await.unwrap(), updated);
+        let mut slot = pool.checkout(&root, &program).await.unwrap();
+        assert_ne!(slot.server.as_ref().unwrap().child.id(), Some(pid));
+        slot.last_used -= Duration::from_secs(301);
+        drop(slot);
+        assert!(pool
+            .checkout(&root, &program)
+            .await
+            .unwrap()
+            .server
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn clangd_diagnostics_refresh_after_fix_when_available() {
+        if std::env::var_os("BLOCKCELL_CODING_SMOKE").is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let pool = pool::Pool::default();
+        let args = json!({"path":"demo.cpp","action":"diagnostics"});
+        std::fs::write(root.join("demo.cpp"), "int value = ;\n").unwrap();
+        let broken = query(&pool, &root, &args).await.unwrap();
+        assert!(
+            !broken["diagnostics"].as_array().unwrap().is_empty(),
+            "{broken}"
+        );
+        std::fs::write(root.join("demo.cpp"), "int value = 42;\n").unwrap();
+        let fixed = query(&pool, &root, &args).await.unwrap();
+        assert_eq!(fixed["diagnostics"], json!([]), "{fixed}");
     }
 }

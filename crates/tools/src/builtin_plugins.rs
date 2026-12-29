@@ -405,7 +405,7 @@ fn execution(context: &BuiltinToolContext) -> Vec<Arc<dyn Tool>> {
         Arc::new(ShellActionTool::poll()),
         Arc::new(ShellActionTool::input()),
         Arc::new(ShellActionTool::close()),
-        Arc::new(crate::lsp::LspTool),
+        Arc::new(crate::lsp::LspTool::default()),
         execution.local.clone(),
         execution.script.clone(),
     ]
