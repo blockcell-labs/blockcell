@@ -3,6 +3,7 @@ use super::*;
 // Embedded WebUI static files
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "webui-legacy")]
 #[derive(Embed)]
 #[folder = "../../webui/dist"]
 struct WebUiAssets;
@@ -12,16 +13,20 @@ struct WebUiAssets;
 #[folder = "../../webui-v2/dist"]
 struct WebUiV2Assets;
 
-pub(super) fn router(config: &Config, api_port: u16) -> Router {
-    let script = axum::body::Bytes::from(webui_env_js(
-        api_port,
-        config
-            .gateway
-            .public_api_base
-            .as_deref()
-            .unwrap_or_default(),
-    ));
-    let env = get(move || {
+#[cfg(any(feature = "webui-v2", feature = "webui-legacy"))]
+fn env_route(
+    api_port: u16,
+    public_base: &str,
+    same_origin_https: bool,
+) -> axum::routing::MethodRouter {
+    let mut script = webui_env_js(api_port, public_base);
+    if same_origin_https && public_base.trim().is_empty() {
+        script.push_str(
+            "\nif (location.protocol === 'https:') window.BLOCKCELL_API_BASE = location.origin;",
+        );
+    }
+    let script = axum::body::Bytes::from(script);
+    get(move || {
         let script = script.clone();
         async move {
             (
@@ -35,16 +40,28 @@ pub(super) fn router(config: &Config, api_port: u16) -> Router {
                 script,
             )
         }
-    });
-    let app = Router::new().route("/env.js", env.clone());
-    #[cfg(feature = "webui-v2")]
-    let env = if config.gateway.public_api_base.as_deref().unwrap_or_default().trim().is_empty() {
-        let script = format!("{}\nif (location.protocol === 'https:') window.BLOCKCELL_API_BASE = location.origin;", webui_env_js(api_port, ""));
-        get(move || {
-            let script = script.clone();
-            async move { ([(header::CONTENT_TYPE, "application/javascript"), (header::CACHE_CONTROL, "no-store")], script) }
-        })
-    } else { env };
+    })
+}
+
+pub(super) fn router(config: &Config, api_port: u16) -> Router {
+    #[cfg(not(any(feature = "webui-v2", feature = "webui-legacy")))]
+    let _ = api_port;
+    #[cfg(any(feature = "webui-v2", feature = "webui-legacy"))]
+    let public_base = config
+        .gateway
+        .public_api_base
+        .as_deref()
+        .unwrap_or_default();
+    let app = Router::new();
+    #[cfg(feature = "webui-legacy")]
+    let app = app
+        .route("/env.js", env_route(api_port, public_base, false))
+        .fallback(handle_webui_static);
+    #[cfg(all(feature = "webui-v2", not(feature = "webui-legacy")))]
+    let app = app.route(
+        "/",
+        get(|| async { axum::response::Redirect::temporary("/v2/") }),
+    );
     #[cfg(feature = "webui-v2")]
     let app = app
         .route(
@@ -52,10 +69,9 @@ pub(super) fn router(config: &Config, api_port: u16) -> Router {
             get(|| async { axum::response::Redirect::permanent("/v2/") }),
         )
         .route("/v2/", get(handle_v2_static))
-        .route("/v2/env.js", env)
+        .route("/v2/env.js", env_route(api_port, public_base, true))
         .route("/v2/*path", get(handle_v2_static));
-    app.fallback(handle_webui_static)
-        .layer(build_webui_cors_layer(config))
+    app.layer(build_webui_cors_layer(config))
 }
 
 #[cfg(feature = "webui-v2")]
@@ -77,13 +93,17 @@ pub(super) async fn handle_v2_static(uri: axum::http::Uri) -> axum::response::Re
             (header::CACHE_CONTROL, cache),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
             (header::X_FRAME_OPTIONS, "DENY"),
-            (header::CONTENT_SECURITY_POLICY, "frame-ancestors 'none'; base-uri 'none'; object-src 'none'; script-src 'self'"),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "frame-ancestors 'none'; base-uri 'none'; object-src 'none'; script-src 'self'",
+            ),
         ],
         content.data,
     )
         .into_response()
 }
 
+#[cfg(feature = "webui-legacy")]
 async fn handle_webui_static(uri: axum::http::Uri) -> impl IntoResponse {
     let path = uri.path().trim_start_matches('/');
     // Try the exact path first, then fall back to index.html for SPA routing
@@ -150,6 +170,7 @@ async fn handle_webui_static(uri: axum::http::Uri) -> impl IntoResponse {
     }
 }
 
+#[cfg(feature = "webui-legacy")]
 fn inject_env_js_into_index_html(html: &str) -> String {
     let tag = "<script src=\"/env.js\"></script>";
     if html.contains(tag) {
@@ -165,6 +186,7 @@ fn inject_env_js_into_index_html(html: &str) -> String {
     format!("{}{}", tag, html)
 }
 
+#[cfg(any(test, feature = "webui-v2", feature = "webui-legacy"))]
 fn webui_env_js(api_port: u16, public_base: &str) -> String {
     // JS runs in browser, can compute hostname dynamically.
     // If publicApiBase is provided, use it as-is.

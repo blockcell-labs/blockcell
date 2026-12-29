@@ -76,12 +76,12 @@ jobs:
       - name: Install Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
-          node-version: "20"
+          node-version: "22"
           cache: npm
-          cache-dependency-path: webui/package-lock.json
+          cache-dependency-path: webui-v2/package-lock.json
 
       - name: Test and build WebUI
-        working-directory: webui
+        working-directory: webui-v2
         run: |
           npm ci
           npm test
@@ -91,7 +91,7 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: webui-dist
-          path: webui/dist
+          path: webui-v2/dist
           if-no-files-found: error
 
   build:
@@ -145,17 +145,15 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
 
-      # The Rust binary embeds webui/dist. Use the tested build produced from the
-      # same release commit instead of trusting committed build output.
-      - name: Remove committed WebUI build
+      - name: Prepare WebUI V2 directory
         shell: bash
-        run: rm -rf webui/dist && mkdir -p webui/dist
+        run: mkdir -p webui-v2/dist
 
       - name: Download WebUI build
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: webui-dist
-          path: webui/dist
+          path: webui-v2/dist
 
       # ── Rust toolchain ────────────────────────────────────────────────────
       - name: Install Rust toolchain

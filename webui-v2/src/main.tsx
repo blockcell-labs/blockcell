@@ -5,7 +5,7 @@ import {
   Activity, Archive, ArrowDown, ArrowUp, Bot, Check, ChevronDown, Ellipsis, FileText, FolderOpen, LoaderCircle, Pin, Trash2,
   Maximize2, MessageSquare, PanelLeft, Paperclip, RotateCcw, Search, Settings2, ShieldCheck, Square, SquarePen, X,
 } from 'lucide-react'
-import { authenticated, base, login, prefix } from './api'
+import { authenticated, base, login, loginCaptcha, prefix, type Captcha } from './api'
 import {OutputPanel} from './OutputPanel'
 import {SessionSearch} from './SessionSearch'
 import {groupSessions,latestMatch,projectSessions,type Flag} from './library'
@@ -29,18 +29,40 @@ function Mark() {
 }
 
 function Login({done}: {done:()=>void}) {
-  const [busy, setBusy] = useState(false)
+  const [busy, setBusy] = useState(true)
   const [error, setError] = useState('')
+  const [captcha, setCaptcha] = useState<Captcha | null>(null)
+  const loadCaptcha = useCallback(async (refresh?: string) => {
+    setBusy(true)
+    try { setCaptcha(await loginCaptcha(refresh)); setError('') }
+    catch (reason) { setError(reason instanceof Error ? reason.message : String(reason)) }
+    finally { setBusy(false) }
+  }, [])
+  useEffect(() => { void loadCaptcha() }, [loadCaptcha])
   return <div className="login"><form onSubmit={async event => {
     event.preventDefault()
+    if (busy) return
+    const fields = new FormData(event.currentTarget)
     setBusy(true)
-    try { await login(String(new FormData(event.currentTarget).get('password'))); done() }
-    catch (reason) { setError(reason instanceof TypeError ? '无法连接，请检查网络和访问地址' : String(reason)); setBusy(false) }
+    try {
+      const failure = await login(String(fields.get('password')), captcha?.id, captcha ? String(fields.get('captcha')) : undefined)
+      if (!failure) return done()
+      setCaptcha(failure.captcha ?? null)
+      setError(failure.message)
+    } catch (reason) { setError(reason instanceof TypeError ? '无法连接，请检查网络和访问地址' : reason instanceof Error ? reason.message : String(reason)) }
+    finally { setBusy(false) }
   }}>
     <div className="brand row"><Mark/>BlockCell</div>
     <h2>登录远程工作台</h2><p className="muted">{new URL(base).host}</p>
     {(connectionType(base) === 'plain' || connectionType(location.origin) === 'plain') && <p className="negative">远程 HTTP 连接未加密，建议改用 HTTPS 后再输入密码。</p>}
-    <input className="field" name="password" type="password" aria-label="登录密码" autoComplete="current-password" placeholder="输入 登录密码" required autoFocus />
+    <input className="field" name="password" type="password" aria-label="登录密码" autoComplete="current-password" placeholder="输入登录密码" required autoFocus />
+    {captcha && <div className="row captcha">
+      <input key={captcha.id} className="field grow" name="captcha" inputMode="numeric" autoComplete="off" pattern="[0-9]{5}" maxLength={5} aria-label="图形验证码" placeholder="5 位验证码" required />
+      <button type="button" title="换一张验证码" aria-label="换一张验证码" disabled={busy} onClick={() => void loadCaptcha(captcha.id)}>
+        <img src={captcha.image} width="120" height="40" alt="请输入图中的五位数字"/>
+      </button>
+    </div>}
+    {captcha && <p className="muted">验证码 2 分钟内有效，点击图片可换一张。</p>}
     {error && <p role="alert" className="negative">{error}</p>}
     <button className="primary" disabled={busy}>{busy ? '正在连接…' : '登录'}</button>
   </form></div>

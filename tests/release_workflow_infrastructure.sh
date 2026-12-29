@@ -28,8 +28,10 @@ grep -F 'npm test' "$WORKFLOW" >/dev/null \
   || fail "release workflow does not test WebUI sources"
 grep -F 'npm run build' "$WORKFLOW" >/dev/null \
   || fail "release workflow does not rebuild embedded WebUI assets"
-grep -F 'rm -rf webui/dist' "$WORKFLOW" >/dev/null \
-  || fail "release build does not remove committed WebUI assets before artifact download"
+grep -F 'working-directory: webui-v2' "$WORKFLOW" >/dev/null \
+  || fail "release build does not build the default WebUI V2"
+test "$(grep -Fc 'path: webui-v2/dist' "$WORKFLOW")" = 2 \
+  || fail "release build does not upload and download the tested WebUI V2 bundle"
 
 if grep -E '^[[:space:]]*cp README\.md LICENSE([[:space:]]|$)' "$WORKFLOW" >/dev/null; then
   fail "Unix packaging overwrites LICENSE with README.md"

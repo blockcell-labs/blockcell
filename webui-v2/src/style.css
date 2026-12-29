@@ -224,6 +224,9 @@ dialog:not(.drawer) { margin: auto auto 0; width: 100%; max-width: 100%; border-
 .login .brand { height:auto; padding:0; margin-bottom:30px }
 .login p { margin:5px 0 18px }
 .login .primary { width:100%; min-height:42px }
+.login .captcha { margin-bottom:12px }
+.login .captcha .field { margin:0 }
+.login .captcha button { padding:0; overflow:hidden; flex:none }
 .large { --chat:17px }
 .message + .message > .user { margin-top:30px }
 .earlier { display:flex; margin:0 auto 20px }

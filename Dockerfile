@@ -3,16 +3,19 @@
 # ============================================
 # Stage 1: Build WebUI
 # ============================================
-FROM node:20-alpine AS webui-builder
+FROM node:22-alpine AS webui-builder
 
-WORKDIR /webui
+WORKDIR /app/webui-v2
 
 # Copy package files first for better layer caching
-COPY webui/package.json webui/package-lock.json ./
+COPY webui-v2/package.json webui-v2/package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm \
     npm ci --prefer-offline
 
-COPY webui ./
+COPY webui-v2 ./
+COPY desktop/chat-ui /app/desktop/chat-ui
+COPY desktop/src /app/desktop/src
+COPY desktop/plugin-sdk /app/desktop/plugin-sdk
 RUN npm run build
 
 # ============================================
@@ -40,7 +43,7 @@ COPY bin ./bin
 COPY skills ./skills
 
 # Copy webui dist (required for rust-embed)
-COPY --from=webui-builder /webui/dist ./webui/dist
+COPY --from=webui-builder /app/webui-v2/dist ./webui-v2/dist
 
 # Build with caching
 RUN --mount=type=cache,target=/usr/local/cargo/registry \

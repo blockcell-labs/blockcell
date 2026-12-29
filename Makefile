@@ -1,7 +1,7 @@
 .PHONY: release reload test test-rust test-python test-infra test-webui webui-dist hooks
 
 release:
-	cd webui && npm ci && npm test && npm run build
+	cd webui-v2 && npm ci && npm test && npm run build
 	cargo build --release --locked
 	@set -eu; \
 	install_dir="$(HOME)/.local/bin"; \
@@ -29,11 +29,9 @@ reload:
 # ---------------------------------------------------------------------------
 test: test-rust test-python test-infra test-eab60
 
-# Rust tests embed webui/dist and bin/blockcell/build.rs asserts its hash
-# matches webui/src, so rebuild the bundle first when it has gone stale.
 webui-dist:
-	@node webui/scripts/source-hashes.mjs --check >/dev/null 2>&1 \
-		|| (echo "webui dist is stale — rebuilding" && cd webui && npm run build)
+	@test -x webui-v2/node_modules/.bin/vite || npm --prefix webui-v2 ci
+	npm --prefix webui-v2 run build
 
 test-rust: webui-dist
 	cargo fmt --all --check
@@ -53,12 +51,12 @@ test-infra:
 # channel configuration and asserts it stays up. This is the only automated
 # guard for the "disabled channel kills the gateway" regression, so it runs on
 # every `make test` (debug binary keeps it cheap).
-test-eab60:
+test-eab60: webui-dist
 	cargo build -p blockcell
 	EAB60_BIN=$(CURDIR)/target/debug/blockcell python3 tests/eab60/startup.py
 
 test-webui:
-	cd webui && npm ci && npm test
+	cd webui-v2 && npm ci && npm test
 
 # Install the tracked git hooks (pre-push runs `make test`).
 hooks:

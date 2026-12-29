@@ -12,8 +12,8 @@ type Remote = {
   share?:{address:string;image:string};
 };
 
-async function readPassword() {
-  const result = await desktopWeb<{password:string}>('reveal');
+async function readPassword(action = 'reveal') {
+  const result = await desktopWeb<{password:string}>(action);
   if (!result.password) throw new Error('暂时无法读取密码，请重新启动 Desktop。');
   return result.password;
 }
@@ -62,13 +62,13 @@ export function WebPanel() {
     return () => { window.clearTimeout(timer); window.removeEventListener('blur',hide); };
   },[visible,edit]);
 
-  async function reveal(open = false) {
+  async function reveal(open?:'enable'|'password') {
     const request = ++sequence.current;
     setBusy(true); setError('');
     try {
-      const value = await readPassword();
+      const value = await readPassword(open === 'password' ? 'generate' : 'reveal');
       if (request !== sequence.current) return;
-      if (open) setEdit('enable');
+      if (open) setEdit(open);
       setPassword(value); setVisible(true);
     } catch (reason) {
       if (request === sequence.current) setError(String(reason));
@@ -80,9 +80,8 @@ export function WebPanel() {
     close(); setLan(info.lan); setPort(String(info.port));
     setSelected(info.projects.filter(project => !info.configured || project.shared).map(project => project.id));
     setAutomatic(info.automatic);
-    if (action === 'enable' && !info.configured) return void reveal(true);
+    if (action === 'password' || (action === 'enable' && !info.configured)) return void reveal(action);
     setEdit(action);
-    if (action === 'password') { setPassword(`bc-${crypto.randomUUID().replaceAll('-','')}`); setVisible(true); }
   }
 
   async function copyPassword() {

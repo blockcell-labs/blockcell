@@ -21,6 +21,7 @@ use axum::{
     routing::{delete, get, post, put},
     Json, Router,
 };
+#[cfg(any(feature = "webui-v2", feature = "webui-legacy"))]
 use rust_embed::Embed;
 use serde::{Deserialize, Serialize};
 
@@ -52,6 +53,7 @@ mod failure_tests;
 mod files;
 mod hub;
 mod inbound;
+mod login;
 mod markdown_library;
 pub(crate) mod mcp;
 mod memory;
@@ -87,6 +89,7 @@ use confirmation::{ChannelConfirms, ConfirmationService, PendingWsConfirmScope, 
 use cors::*;
 use cron::*;
 use files::*;
+use login::*;
 use memory::*;
 use outbound::*;
 use sessions::*;
@@ -595,6 +598,7 @@ pub(super) async fn run_with_plan(
     default_agent_selection: Selection<'_>,
     no_webui: bool,
 ) -> anyhow::Result<()> {
+    let no_webui = no_webui || !cfg!(any(feature = "webui-v2", feature = "webui-legacy"));
     let mut paths = Paths::new();
     let web_projects = Arc::new(web_projects::Catalog::Configured(Arc::new(web_projects::load()?)));
     let _host_activity = blockcell_core::host_activity::HostActivityGuard::shared(&paths)?;
@@ -1089,10 +1093,19 @@ pub(super) async fn run_with_plan(
         response_caches: response_caches.clone(),
     };
 
-    let app = Router::new()
-        // Auth
-        .route("/v1/auth/login", post(handle_login))
-        .route("/v1/auth/web-login", post(handle_login).layer(DefaultBodyLimit::max(8192)))
+    let app = Router::new();
+    #[cfg(feature = "webui-legacy")]
+    let app = app.route(
+        "/v1/auth/login",
+        post(handle_login).layer(DefaultBodyLimit::max(8192)),
+    );
+    let app = app
+        .route(
+            "/v1/auth/web-login",
+            get(login_challenge)
+                .post(handle_login)
+                .layer(DefaultBodyLimit::max(8192)),
+        )
         .route("/v1/web-access", get(web_access::list).post(web_access::revoke))
         .route("/v1/web-agents", get(web_access::agents))
         // P0: Core

@@ -118,38 +118,23 @@ impl Sharing {
     }
 }
 
-#[derive(Deserialize)]
-struct Login {
-    password: String,
-    device: Option<String>,
-}
-
 async fn login(
     State(state): State<GatewayState>,
     axum::Extension(sharing): axum::Extension<Sharing>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    Json(body): Json<Login>,
+    Json(body): Json<LoginRequest>,
 ) -> Response {
-    let Ok(mut limiter) = state.login_rate_limiter.try_lock() else {
-        return StatusCode::TOO_MANY_REQUESTS.into_response();
-    };
-    if !limiter.is_allowed(peer.ip(), Instant::now()) {
-        return StatusCode::TOO_MANY_REQUESTS.into_response();
-    }
+    let mut limiter = state.login_rate_limiter.lock().await;
     let mut sessions = state.web_access.lock().await;
     let Ok(settings) = sharing.options.read() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    if !settings.enabled
-        || !settings
-            .password
-            .as_deref()
-            .is_some_and(|password| secure_eq(&body.password, password))
-    {
-        limiter.record_failure(peer.ip(), Instant::now());
-        return StatusCode::UNAUTHORIZED.into_response();
+    let Some(password) = settings.password.as_deref().filter(|_| settings.enabled) else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    if let Err(response) = limiter.verify(peer.ip(), Instant::now(), &body, password) {
+        return response;
     }
-    limiter.record_success(peer.ip());
     let token = sessions.issue(body.device.unwrap_or_default());
     (
         [(header::CACHE_CONTROL, "no-store")],
@@ -163,7 +148,12 @@ fn remote_router(mut state: GatewayState, sharing: Sharing) -> Router {
     state.login_rate_limiter = Default::default();
     state.web_projects = Arc::new(web_projects::Catalog::Desktop(sharing.clone()));
     Router::new()
-        .route("/v1/auth/web-login",post(login).layer(DefaultBodyLimit::max(8192)))
+        .route(
+            "/v1/auth/web-login",
+            get(login_challenge)
+                .post(login)
+                .layer(DefaultBodyLimit::max(8192)),
+        )
         .route("/v1/health", get(handle_health))
         .route("/v1/ws", get(handle_ws_upgrade))
         .route("/v1/web-access", get(web_access::list).post(web_access::revoke))
@@ -337,6 +327,9 @@ impl Controller {
                     .collect::<rusqlite::Result<HashMap<_,_>>>()?;
                 Ok(json!({"bindings":bindings}))
             }).await?;
+        }
+        if action == "generate" {
+            return Ok(json!({"password":generate_temp_password()}));
         }
         if action == "reveal" {
             return Ok(

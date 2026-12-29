@@ -15,17 +15,37 @@ export function logout() {
   location.reload()
 }
 
-export async function login(password: string) {
+export type Captcha = {id:string; image:string}
+const loginUrl = base + '/v1/auth/web-login'
+const locked = '登录尝试过多，请 5 分钟后再试'
+
+export async function loginCaptcha(refresh?: string): Promise<Captcha | null> {
+  const response = await fetch(loginUrl + (refresh ? '?refresh=' + encodeURIComponent(refresh) : ''), {
+    cache: 'no-store', signal: AbortSignal.timeout(5000),
+  })
+  if (response.status === 429) throw new Error(locked)
+  if (response.status === 404 || response.status === 405) return null
+  if (!response.ok) throw new Error(`验证码加载失败（${response.status}）`)
+  return (await response.json()).captcha ?? null
+}
+
+export async function login(password: string, captcha_id?:string, captcha?:string) {
   const ua = navigator.userAgent
   const system = /iPhone|iPad|Android|Windows|Macintosh|Linux/.exec(ua)?.[0] || '设备'
   const browser = /Edg\//.test(ua) ? 'Edge' : /Firefox|FxiOS/.test(ua) ? 'Firefox' : /Chrome|CriOS/.test(ua) ? 'Chrome' : /Safari/.test(ua) ? 'Safari' : '浏览器'
-  const response = await fetch(base + '/v1/auth/web-login', {
+  const response = await fetch(loginUrl, {
     method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({password,device:`${system} · ${browser}`}), signal: AbortSignal.timeout(12000),
+    body: JSON.stringify({password,device:`${system} · ${browser}`,captcha_id,captcha}), signal: AbortSignal.timeout(12000),
   })
-  if (response.status === 429) throw new Error('登录尝试过多，请稍后再试')
+  if (response.status === 429) return {message: locked, captcha: null}
   if (response.status === 404) throw new Error('当前版本不支持安全登录，请更新电脑端的 BlockCell')
-  if (!response.ok) throw new Error(response.status === 401 ? '登录密码不正确' : `服务暂不可用（${response.status}）`)
+  if (response.status === 401) {
+    const failure = await response.json().catch(() => ({}))
+    const message = failure.error === 'Invalid captcha' ? '验证码错误或已过期，请重新输入'
+      : failure.captcha ? '登录密码不正确，请输入密码和图形验证码' : '登录密码不正确'
+    return {message, captcha: failure.captcha as Captcha | undefined}
+  }
+  if (!response.ok) throw new Error(`服务暂不可用（${response.status}）`)
   const {token} = await response.json()
   if (typeof token !== 'string' || !token.startsWith('web2_')) throw new Error('当前版本不支持安全登录，请更新电脑端的 BlockCell')
   sessionStorage.setItem(tokenKey, token)

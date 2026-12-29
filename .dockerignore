@@ -6,6 +6,10 @@ target/
 # Node / webui
 webui/node_modules/
 webui/dist/
+webui-v2/node_modules/
+webui-v2/dist/
+desktop/node_modules/
+desktop/src-tauri/target/
 
 # Logs
 *.log

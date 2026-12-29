@@ -168,7 +168,9 @@ install_from_source() {
   git clone --depth 1 --branch "$source_ref" "https://github.com/$REPO.git" "$TMP_DIR/blockcell" || return 1
 
   echo "Testing and building WebUI..."
-  (cd "$TMP_DIR/blockcell/webui" && npm ci && npm test && npm run build) || return 1
+  ui_dir="$TMP_DIR/blockcell/webui-v2"
+  if [ ! -d "$ui_dir" ]; then ui_dir="$TMP_DIR/blockcell/webui"; fi
+  (cd "$ui_dir" && npm ci && npm test && npm run build) || return 1
 
   echo "Building Rust binary (release)..."
   os=$(detect_os) || return 1

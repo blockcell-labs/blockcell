@@ -19,7 +19,19 @@ mod ansi {
 }
 
 pub(super) fn generate_temp_password() -> String {
-    format!("bc-{}", uuid::Uuid::new_v4().simple())
+    use rand::{distributions::Alphanumeric, rngs::OsRng, Rng};
+    loop {
+        let password: String = OsRng
+            .sample_iter(Alphanumeric)
+            .take(12)
+            .map(char::from)
+            .collect();
+        if password.bytes().any(|byte| byte.is_ascii_digit())
+            && password.bytes().any(|byte| byte.is_ascii_alphabetic())
+        {
+            return password;
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -159,7 +171,7 @@ pub(super) fn print_startup_banner(
     // ── Security warning ──
     if is_exposed && webui_pass_is_temp {
         eprintln!(
-            "  {}{}⚠  SECURITY: Binding to {} with an auto-generated token.{}",
+            "  {}{}⚠  SECURITY: Binding to {} with a temporary WebUI password.{}",
             ansi::BG_YELLOW,
             ansi::BOLD,
             host,
@@ -253,18 +265,24 @@ pub(super) fn print_startup_banner(
             ansi::RESET,
         );
     } else {
-        eprintln!(
-            "  {}WebUI:{}   http://{}:{}/",
-            ansi::CYAN,
-            ansi::RESET,
-            webui_host,
-            webui_port,
-        );
-        #[cfg(feature = "webui-v2")]
-        eprintln!(
-            "  {}WebUI V2:{} http://{}:{}/v2/",
-            ansi::CYAN, ansi::RESET, webui_host, webui_port,
-        );
+        if cfg!(feature = "webui-legacy") {
+            eprintln!(
+                "  {}Legacy WebUI:{} http://{}:{}/",
+                ansi::CYAN,
+                ansi::RESET,
+                webui_host,
+                webui_port,
+            );
+        }
+        if cfg!(feature = "webui-v2") {
+            eprintln!(
+                "  {}WebUI V2:{} http://{}:{}/v2/",
+                ansi::CYAN,
+                ansi::RESET,
+                webui_host,
+                webui_port,
+            );
+        }
     }
 
     let api_base = config
@@ -327,12 +345,15 @@ mod tests {
     use super::generate_temp_password;
 
     #[test]
-    fn temporary_webui_password_has_high_entropy_shape() {
+    fn temporary_webui_password_is_twelve_random_letters_and_digits() {
         let first = generate_temp_password();
-        let second = generate_temp_password();
-
-        assert!(first.starts_with("bc-"));
-        assert!(first.len() >= 35);
-        assert_ne!(first, second);
+        for _ in 0..64 {
+            let password = generate_temp_password();
+            assert_eq!(password.len(), 12);
+            assert!(password.bytes().all(|byte| byte.is_ascii_alphanumeric()));
+            assert!(password.bytes().any(|byte| byte.is_ascii_digit()));
+            assert!(password.bytes().any(|byte| byte.is_ascii_alphabetic()));
+            assert_ne!(first, password);
+        }
     }
 }
