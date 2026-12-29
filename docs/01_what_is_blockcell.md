@@ -1,6 +1,9 @@
 # 第01篇：什么是 blockcell？一个会自我进化的 AI 智能体框架
 
-> 系列文章：《blockcell 开源项目深度解析》第 1 篇
+[开发者目录](./00_index.md) · [English](./en/01_what_is_blockcell.md)
+
+第一次使用可从[安装与初始化](./02_quickstart.md)开始。用 `blockcell agent` 在终端交互，或用 `blockcell gateway` 启动 [WebUI V2](./08_gateway_mode.md)。Ghost、自动记忆和自动学习是可选功能，新配置默认关闭。
+
 ---
 
 ## 先说一个场景
@@ -162,10 +165,7 @@ blockcell 选择 Rust 有几个原因：
 curl -fsSL https://raw.githubusercontent.com/blockcell-labs/blockcell/refs/heads/main/install.sh | sh
 
 # 初始化
-blockcell onboard
-
-# 编辑配置，填入你的 API Key
-# ~/.blockcell/config.json5
+blockcell setup
 
 # 启动对话
 blockcell agent

@@ -1,6 +1,8 @@
 # blockcell Technical Article Series: “A Self-Evolving AI Agent Framework”
 
-> The English series index for blockcell currently contains 23 articles, all aligned to the real codebase and current product behavior. The Chinese documentation includes additional advanced skill tutorials and the Ghost Native learning design.
+Choose an entry point: `blockcell agent` runs in the terminal; `blockcell gateway` serves [WebUI V2](./08_gateway_mode.md). Desktop can host remote access separately. All three share the coding runtime. Ghost, automatic memory and automatic learning default to off.
+
+> [中文](../00_index.md) · [Single-agent quick start](../../QUICKSTART.md) · [Multi-agent quick start](../../QUICKSTART.multi-agent.md) · [Changelog](../../CHANGELOG.en.md)
 
 ---
 
@@ -32,22 +34,29 @@ For the naming story, see:
 | 05 | [Memory system](./05_memory_system.md) | SQLite + FTS5, persistent memory, and automatic injection | Intermediate |
 | 06 | [Multi-channel access](./06_channels.md) | Telegram, Slack, Discord, Feishu, DingTalk, and WeCom | Intermediate |
 | 07 | [Browser automation](./07_browser_automation.md) | CDP, accessibility tree, and web automation workflows | Intermediate |
-| 08 | [Gateway mode](./08_gateway_mode.md) | HTTP API, WebSocket, and server deployment | Intermediate |
+| 08 | [Gateway mode](./08_gateway_mode.md) | WebUI V2, authentication, HTTP, WebSocket and reverse proxy | Intermediate |
 | 09 | [Self-evolution](./09_self_evolution.md) | error-triggered upgrades, repair loops, and rollout ideas | Advanced |
 | 10 | [Finance in practice](./10_finance_use_case.md) | stock and crypto monitoring, alerts, and report workflows | Hands-on |
-| 11 | [Subagents and task concurrency](./11_subagents.md) | `agent` / `spawn`, Typed Agents, task decomposition, and concurrency | Advanced |
+| 11 | [Subagents and task concurrency](./11_subagents.md) | AgentTeam, integration review and standalone background tasks | Advanced |
 | 12 | [Architecture deep dive](./12_architecture.md) | Rust crate layout, system boundaries, and core modules | Advanced |
 | 13 | [Message processing & evolution lifecycle](./13_message_processing_and_evolution.md) | the full path from input message to tools, memory, and evolution | Advanced |
 | 14 | [Name origin](./14_name_origin.md) | why the project is called blockcell | Appendix |
 | 15 | [Ghost Agent](./15_ghost_agent.md) | background maintenance, memory gardening, and community sync | Advanced |
 | 16 | [Agent2Agent Community (Blockcell Hub)](./16_hub_community.md) | node discovery, skill distribution, and the autonomous-network direction | Advanced |
 | 17 | [CLI Reference](./17_cli_reference.md) | current command surface, options, shortcuts, and operator workflows | Intermediate |
-| 18 | [Proxy and Provider Configuration](./18_proxy_and_provider_config.md) | `config.json5`, provider resolution, proxy precedence, and the WebUI raw editor | Intermediate |
+| 18 | [Proxy and Provider Configuration](./18_proxy_and_provider_config.md) | `config.json5`, provider resolution, proxy precedence, and administrative configuration revisions | Intermediate |
+| 18 supplement | [Static plugins](./18_static_plugins.md) | selection, host wiring, extension points and checks | Advanced |
 | 19 | [MCP Server Integration](./19_mcp_servers.md) | standalone `mcp.json` / `mcp.d`, template-based setup, and agent visibility binding | Intermediate |
 | 20 | [Provider Pool — Multi-Model High Availability](./20_provider_pool.md) | `modelPool`, priority, weight, failover, and CLI overrides | Advanced |
 | 21 | [intentRouter Multi-Agent Configuration Guide](./21_intent_router_profiles.md) | agent profile binding, intentRouter profiles, tool composition, and examples | Advanced |
 | 22 | [Path Access Policy](./22_path_access_policy.md) | `path_access.json5`, allow/confirm/deny rules, built-in sensitive path protection | Intermediate |
 | 23 | [Weixin Integration Guide](./23_weixin_integration.md) | Weixin QR-code login, owner binding, and multi-account routing | Intermediate |
+| 24 | [Your first Skill](./24_skill_beginner.md) | metadata, instructions and validation | Beginner |
+| 25 | [Hybrid Skills](./25_skill_intermediate.md) | local assets and execution contracts | Intermediate |
+| 26 | [Testing and releasing Skills](./26_skill_advanced.md) | fixtures, compatibility and rollout | Advanced |
+| 27 | [Ghost Native learning](./27_ghost_learning_design.md) | capture, write, recall and review boundaries | Advanced |
+| 28 | [ModelRouter](./28_model_router.md) | routing strategies and connection fallback | Advanced |
+| 29 | [Lifecycle hooks](./29_hook_system.md) | events, matchers, timeouts and audit | Advanced |
 
 ---
 
@@ -61,7 +70,9 @@ For the naming story, see:
 
 **Want the internal architecture:** 11 → 12 → 13 → 15 → 16
 
-**Need the latest Ghost Native learning design:** read the Chinese design note [Article 27](../27_ghost_learning_design.md).
+**Building Skills:** 04 → 24 → 25 → 26
+
+**Working on the coding runtime:** 03 → 11 → 12 → 21 → 22 → 29
 
 ---
 

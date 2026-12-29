@@ -1,6 +1,9 @@
 # Article 10: Finance in Practice — Monitoring Stocks and Crypto with blockcell
 
-> Series: *In-Depth Analysis of the Open Source Project “blockcell”* — Article 10
+[Developer index](./00_index.md) · [中文](../10_finance_use_case.md)
+
+Test fields, time zones and thresholds with fixtures before connecting live data. The quotes and outputs here are illustrative, not availability guarantees. Scheduled delivery needs a running [Gateway](./08_gateway_mode.md) and [channel ownership](./06_channels.md). Closing the page does not cancel the job.
+
 ---
 
 ## Why finance is a great fit for AI agents

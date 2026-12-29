@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Gateway and clients
+
+- `blockcell gateway` now serves only [WebUI V2](docs/en/08_gateway_mode.md) by default. `/` redirects to `/v2/`. The old client and `/v1/auth/login` require a compatibility build and may be removed in a future release. `--no-webui` still skips the web listener.
+- CLI and Desktop generate 12-character web passwords with letters and digits and no prefix. Existing passwords and API tokens are unchanged. After five failed passwords from an IP, the sixth attempt requires a server-verified image CAPTCHA. Further failures remain rate-limited.
+- Run `npm --prefix webui-v2 ci` and `npm --prefix webui-v2 run build` before a default source build. Release, container and installation workflows now use V2 assets.
+- CLI, Desktop and WebUI V2 share coding context, delegation and project inspection. Ghost, automatic memory and automatic learning start disabled in new configurations and can be managed in Desktop settings.
+
 ## [0.1.8] - 2026-10-22
 
 This release runs on two tracks: the **Agent Runtime architecture evolution** (absorbing the composable / observable / interceptable / replayable design of a next-generation Agent Runtime while preserving Self-Evolution and Ghost Learning), and a **repo-wide security and correctness close-out** (multiple review passes across every crate, converging tool admission, sandbox boundaries, and path/credential handling onto shared primitives). The goal is to move from "it runs" to "explainable, replayable, auditable".

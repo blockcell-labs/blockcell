@@ -1,5 +1,7 @@
 # CLI 命令参考
 
+[开发者目录](./00_index.md) · [English](./en/17_cli_reference.md)
+
 blockcell 命令行工具的完整参数说明。
 
 ## 验证续轮策略
@@ -27,6 +29,10 @@ blockcell 命令行工具的完整参数说明。
 每个任务最多触发一次验证续轮；禁止或延后验证的契约仍受尊重。仅文件写入/编辑工具的全部目标扩展名都在 `ignoreExtensions` 中时豁免，未知 shell 效果仍按原规则处理。
 
 `commands` 是项目可信命令前缀，按 shell 单词匹配（允许额外参数及已有的 env、timeout、cd 前缀）；`kind` 默认 `test`，可选 `test/build/lint/syntax/artifact`。自定义命令不允许通过管道取得证据。内置检查可使用 `pytest 2>&1 | tail -n 20` 等纯数字 head/tail 过滤；仅执行器实际使用 `bash -o pipefail -c` 且返回 `pipefail: true` 时有效，bash 不可用则退回原执行方式、不计为证据。设置 `pipedOutputFilters: false` 可禁用此类证据。其他管道、文件重定向、展开与状态包装仍被拒绝。退出码必须为 0，PASS 文本或模型声明的 kind 均不能作为成功证据。
+
+## 单次编程任务
+
+`blockcell agent --mode coding -m "检查解析器并修复空输入"` 在当前项目发起单次编程任务。主 Agent 可直接完成，也可通过 `spawn_agent` 派工。`update_plan` 是清单，不创建执行队列。`agents.defaults.codingWorkers` 默认为 3，范围 1–4。见[团队协作与验收](./11_subagents.md)。
 
 ## 全局选项
 
@@ -83,7 +89,7 @@ blockcell setup [OPTIONS]
 - `lark` - Lark
 - `qq` - QQ 官方机器人
 - `napcat` - NapCatQQ / OneBot 11
-- `none` / `skip` - 跳过渠道配置（仅使用 WebUI）
+- `none` / `skip` - 跳过渠道配置（可使用 CLI 或 WebUI V2）
 
 **示例：**
 ```bash
@@ -162,6 +168,8 @@ blockcell agent [OPTIONS]
 | `--session <ID>` | `-s` | `cli:<agent>` | 会话 ID |
 | `--model <MODEL>` | — | — | 临时覆盖 LLM 模型 |
 | `--provider <NAME>` | — | — | 临时覆盖 LLM provider |
+| `--mode <MODE>` | — | `auto` | `auto`、`coding` 或 `general` |
+| `--background` | — | 关闭 | 单次运行时允许后台学习与复盘，仍受功能配置约束 |
 
 **示例：**
 ```bash
@@ -196,7 +204,7 @@ blockcell agent --agent ops --model gpt-6.1-sol --provider openai
 | `/compact` | 手动触发会话历史压缩 |
 | `/clear-skills` | 清理技能学习/进化记录 |
 | `/forget-skill <名称>` | 删除指定技能的学习/进化记录 |
-| `/session-metrics [--json|--reset|--layer N]` | 查看或重置 7 层记忆系统指标 |
+| `/session-metrics [--json|--reset|--layer N]` | 查看 7 层记忆指标；`--reset` 同时清零进程计数器并复位所有会话共享的记忆熔断器 |
 | `/log status|level <LEVEL>|filter <TEXT>|console on/off|file on/off|clear` | 动态控制日志系统 |
 | `/exit` 或 `/quit` | 退出 |
 
@@ -216,6 +224,9 @@ blockcell gateway [OPTIONS]
 |------|------|--------|------|
 | `--port <PORT>` | `-p` | 18790 | API 监听端口（覆盖配置中的 `gateway.port`） |
 | `--host <HOST>` | — | `localhost` | 绑定地址（覆盖配置中的 `gateway.host`） |
+| `--no-webui` | — | 关闭 | 跳过网页监听；保留 API 和渠道 |
+
+默认网页为 [WebUI V2](http://localhost:18791/v2/)，API 与网页端口分开配置。登录方式、5 次失败后的验证码和部署说明见 [Gateway 模式](./08_gateway_mode.md)。
 
 **示例：**
 ```bash
@@ -523,7 +534,7 @@ blockcell cron list [--all] [--agent <ID>]
 | `--all` | false | 显示所有任务，包括已禁用的 |
 | `--agent <ID>` | `default` | 指定要查看的 agent |
 
-> 当前 CLI 只提供查看入口；创建、暂停、恢复、删除等操作需要通过 WebUI 或对话/工具链完成。
+> 当前 CLI 只提供查看入口；创建、暂停、恢复、删除等操作需要通过管理 API 或对话/工具链完成。
 
 ---
 

@@ -1,6 +1,13 @@
 # 第12篇：blockcell 架构深度解析 —— 为什么用 Rust 写 AI 框架
 
-> 系列文章：《blockcell 开源项目深度解析》第 12 篇
+[开发者目录](./00_index.md) · [English](./en/12_architecture.md)
+
+**当前结构（2026-12-11）**：workspace 共 19 个成员，包含独立的 Memory、Learning 领域 crate。Agent 使用纯领域策略及 kernel/API/security，具体后端由宿主通过 host-services 显式装配；scheduler 默认依赖图不引入 Dream/Agent。下方整体架构与 Crate 结构描述本批工作区，其余章节保留既有设计和历史示例，不能作为当前依赖或验收结论。
+
+本批计划见 [Agent 宿主装配迁移](design/2026-12-11-agent-host-services-migration.md)，批38实现与验收见 [Memory/Learning 领域边界](design/2026-12-11-memory-learning-domain-boundaries.md)，前批边界与验收见 [Agent 运行时解耦复审](design/2026-12-11-agent-runtime-decoupling-review.md) 和 [最终边界审计](design/2026-12-11-agent-runtime-final-boundary-audit.md)。前序设计见 [内核与实现拆分记录](design/2026-12-10-static-plugin-kernel-split.md)、[AgentServices 构造注入](design/2026-12-10-static-plugin-agent-services.md) 与 [工具体执行端口](design/2026-12-10-static-plugin-tool-execution.md)。
+
+**本批状态：Memory/Learning领域与scheduler默认链已完成，当前macOS范围M1–M5为5/5。** 完整Rust工作区3458通过、0失败、17既有ignored，实际进程及最终产物证据见上方批38记录；精简/全feature另做编译和图验证。跨平台验证按用户要求暂缓，不宣称Linux/Windows或其他未运行平台完成。
+
 ---
 
 ## 开篇：一个反直觉的选择
@@ -15,41 +22,24 @@ blockcell 选择了 Rust。
 
 ## 整体架构图
 
+此图表示**运行时装配与消息流**，不是 Cargo 依赖图。宿主选择具体实现，通过 API 契约向 Agent 注入句柄与工厂。
+
+```mermaid
+flowchart TD
+    entry["CLI / Desktop / WebUI V2 / Gateway"] --> host["bin/blockcell：宿主装配"]
+    channels["渠道消息"] --> router["AgentRouter / RuntimePool"]
+    router --> agent["Agent：回合执行、上下文与任务编排"]
+    host --> services["host-services：选择工具、存储、技能等后端"]
+    host --> provider["选择 Provider 实现"]
+    services -. "经 runtime-api / tool-api 注入服务" .-> agent
+    provider -. "经 model-api 注入模型接口" .-> agent
+    host --> router
+    host --> scheduler["scheduler：通用后台调度"]
+    host --> dream["Dream：宿主业务插件"]
+    agent --> outbound["响应与出站消息"]
 ```
-┌─────────────────────────────────────────────────────────────┐
-│                    用户接口层                                │
-│  CLI (agent/gateway)  │  HTTP API  │  WebSocket  │  WebUI   │
-└─────────────────────────────────────────────────────────────┘
-                              ↕
-┌─────────────────────────────────────────────────────────────┐
-│                    消息路由层                                │
-│  InboundMessage → AgentRouter/RuntimePool → OutboundMessage │
-│  渠道：Telegram │ Slack │ Discord │ 飞书 │ WhatsApp         │
-└─────────────────────────────────────────────────────────────┘
-                              ↕
-┌─────────────────────────────────────────────────────────────┐
-│                    Agent 核心层（TCB）                       │
-│  RuntimePool │ ContextBuilder │ IntentToolResolver         │
-│  AgentRuntime │ TaskManager │ EvolutionService │ Registry  │
-└─────────────────────────────────────────────────────────────┘
-                              ↕
-┌──────────────────────┐    ┌────────────────────────────────┐
-│    工具层（Tools）    │    │      技能层（Skills）           │
-│  50+ 内置工具         │    │  Rhai 脚本引擎                  │
-│  ToolRegistry        │    │  SkillManager                  │
-│  JSON Schema 验证     │    │  SkillDispatcher               │
-└──────────────────────┘    └────────────────────────────────┘
-                              ↕
-┌─────────────────────────────────────────────────────────────┐
-│                    存储层（Storage）                         │
-│  SQLite（记忆/工作流/账本） │ RabitQ（可选向量） │ 文件系统   │
-└─────────────────────────────────────────────────────────────┘
-                              ↕
-┌─────────────────────────────────────────────────────────────┐
-│                    Provider 层                              │
-│  OpenAI │ Anthropic │ Gemini │ Ollama │ DeepSeek │ Kimi     │
-└─────────────────────────────────────────────────────────────┘
-```
+
+Memory/Learning 提供独立领域策略，Agent 负责运行时调用与编排；文件、数据库、工具执行和技能目录等具体后端由宿主显式选择。运行时调用某个已注入的工具或存储端口，并不表示 Agent crate 依赖 tools/storage 的具体实现。
 
 ---
 
@@ -96,33 +86,56 @@ blockcell 现在多了一条结构化的后台事件链路，用来承接“系�
 
 ## Crate 结构
 
-blockcell 是一个 Cargo workspace，由 9 个 crate 组成：
+当前 Cargo workspace 有 **19 个成员**：1 个可执行宿主与 18 个库 crate。
 
 ```
 blockcell/
-├── bin/blockcell/          # 可执行文件入口
+├── bin/blockcell/          # CLI/Gateway 入口，显式选择插件与装配运行时
 └── crates/
     ├── core/               # 配置、路径、共享类型、错误
-    ├── agent/              # Agent 运行时、上下文、意图分类
+    ├── kernel/             # 事件总线、作用域、Waterfall 等运行时机制
+    ├── model-api/          # 模型调用契约
+    ├── runtime-api/        # 运行时服务、持久化等端口与 DTO
+    ├── tool-api/           # 工具契约、目录与执行端口
+    ├── security/           # 共享安全规则与受限扫描机制
+    ├── memory/             # 独立 Memory 领域：记忆提取、注入与恢复策略
+    ├── learning/           # 独立 Learning 领域：学习决策、协调、去重与节流
+    ├── agent/              # Agent 回合执行、上下文、意图与任务编排
+    ├── host-services/      # 宿主默认服务装配，显式绑定具体后端
+    ├── dream/              # Dream 业务插件，显式使用 Agent 与宿主服务
     ├── tools/              # 50+ 内置工具 + 工具注册表
     ├── skills/             # Rhai 引擎、技能管理、进化服务
     ├── storage/            # SQLite 记忆、会话、工作流、账本与 RabitQ 向量索引
     ├── channels/           # 消息渠道适配器
     ├── providers/          # LLM Provider 客户端
-    ├── scheduler/          # Cron 调度器
+    ├── scheduler/          # 通用后台调度，Dream 兼容入口按 feature 启用
     └── updater/            # 自升级工具
 ```
 
-每个 crate 职责单一，依赖关系清晰：
+以下是**关键 workspace crate 的 normal 依赖边**，箭头从使用方指向被依赖方；省略第三方依赖与部分共享契约边，不表示运行时消息流：
 
 ```
-bin → agent → tools → core
-           → skills → core
-           → storage → core
-           → channels → core
-           → providers → core
-           → scheduler → core
+bin/blockcell → agent / host-services / dream / scheduler
+              → tools / storage / skills / providers / channels / updater
+
+agent → memory / learning
+      → core / kernel / model-api / runtime-api / tool-api / security
+memory → core / runtime-api / model-api / security
+learning → memory / core / runtime-api / model-api / tool-api
+
+host-services → agent / memory / tools / storage / skills
+              → core / model-api / runtime-api / tool-api
+dream → agent / host-services / storage / core / model-api
+
+scheduler（默认）→ core / runtime-api / skills / storage
+scheduler（显式 dream feature）→ dream
 ```
+
+Agent 的 normal/build 依赖不包含 tools、storage、skills 或 host-services；集成测试使用这些实现的 dev-dependency 不属于生产依赖边。Memory/Learning 的领域算法归各自 crate，Agent 保留运行时编排与必要的兼容转发，不保留一份旧领域算法副本。
+
+`host-services` 依赖具体实现并构造服务，再由可执行宿主注入 Agent。`bin/blockcell → dream → agent/host-services` 是正常的宿主业务装配路径；它不意味着 scheduler 默认也依赖 Dream 或 Agent。
+
+scheduler 的 `dream` 兼容 feature 仍显式启用 `dep:blockcell-dream`，保留旧公共导入路径。默认 feature 为 `napcat`，其中 `blockcell-dream?/napcat` 仅在 Dream 已被启用时转发 feature，不会自行启用 Dream；因此默认 scheduler 的 workspace 依赖仅为 core/runtime-api/skills/storage。此处描述声明与边界，最终解析图及 Rust 回归结果由主线程验证后统一记录。
 
 ---
 
@@ -201,18 +214,11 @@ pub trait Provider: Send + Sync {
         -> Result<ChatResponse>;
 }
 
-// 具体实现
-struct OpenAIProvider { ... }
-struct AnthropicProvider { ... }
-struct GeminiProvider { ... }
-struct OllamaProvider { ... }
-
-// 运行时根据配置选择
-let provider: Box<dyn Provider> = match model_prefix {
-    "claude-" => Box::new(AnthropicProvider::new(...)),
-    "gemini-" => Box::new(GeminiProvider::new(...)),
-    "ollama/" => Box::new(OllamaProvider::new(...)),
-    _ => Box::new(OpenAIProvider::new(...)),
+let provider: Box<dyn Provider> = match config.api_type {
+    ApiType::OpenAI => openai(&context)?,
+    ApiType::OpenAIResponses => responses(&context)?,
+    ApiType::Anthropic => anthropic(&context)?,
+    ApiType::Ollama => ollama(&context)?,
 };
 ```
 
@@ -268,33 +274,9 @@ pub trait Tool: Send + Sync {
 
 ---
 
-## 意图分类优化 Token 消耗
+## 工具能力与发现
 
-这是一个很有意思的工程优化。
-
-每次对话都需要把工具列表发给 LLM，但 50+ 个工具的 schema 加起来有 ~20,000 tokens，成本很高。
-
-blockcell 实现了一个**意图分类器**，根据用户输入只发送相关工具：
-
-```rust
-// 14 个意图类别
-enum IntentCategory {
-    Chat,           // 闲聊 → 0 个工具
-    FileOps,        // 文件操作 → ~8 个工具
-    WebSearch,      // 网络搜索 → ~5 个工具
-    Finance,        // 金融 → ~19 个工具
-    Blockchain,     // 区块链 → ~8 个工具
-    // ...
-}
-```
-
-Token 节省效果：
-
-| 场景 | 优化前 | 优化后 | 节省 |
-|------|--------|--------|------|
-| "你好" | ~20K | ~800 | -96% |
-| 文件操作 | ~20K | ~4K | -80% |
-| 金融查询 | ~20K | ~8K | -60% |
+默认 `intentRouter.toolSelection: "rank"` 使用当前 profile 的静态能力集，合并 `coreTools` 与各 `intentTools` 组。短回复或切换话题不会自动移除编辑工具。`tool_search` 用于发现已授权能力，不绕过 `denyTools`、路径策略或审批。仅兼容模式 `"gate"` 按本轮意图裁剪。详见[配置示例](./21_intent_router_profiles.md)。
 
 ---
 
@@ -364,20 +346,7 @@ authorized_dirs: HashSet<PathBuf>
 
 ### Gateway 认证
 
-```rust
-// Bearer Token 中间件
-async fn auth_middleware(
-    State(state): State<AppState>,
-    req: Request,
-    next: Next,
-) -> Response {
-    if req.uri().path() == "/v1/health" {
-        return next.run(req).await;  // 健康检查不需要认证
-    }
-    // 检查 Authorization header 或 ?token= 参数
-    // ...
-}
-```
+健康检查和网页登录无需预先持有令牌。受保护的 HTTP API 校验 Bearer；WebSocket 使用认证子协议或握手认证头。WebUI V2 的 `web2_` 凭据有独立的路径限制、过期和撤销机制，不能替代长期管理令牌。详见[认证与部署](./08_gateway_mode.md)。
 
 ---
 
@@ -437,34 +406,15 @@ if self.config.auto_upgrade.require_signature {
 
 ---
 
-## 开源贡献指南
+## 扩展与验证
 
-如果你想为 blockcell 贡献代码，这里是快速入门：
+新增工具或渠道时，先确认所属领域及宿主装配位置。工具实现、插件注册、Agent 授权是三件事；只加一条系统提示不会让工具获得权限。渠道除了收发消息，还要处理账户归属、启动失败回滚及关闭。参见[静态插件开发](./18_static_plugins.md)和[贡献指南](../CONTRIBUTING.md)。
 
-### 添加一个新工具
-
-1. 在 `crates/tools/src/` 创建新文件，如 `my_tool.rs`
-2. 实现 `Tool` trait
-3. 在 `crates/tools/src/lib.rs` 添加 `pub mod my_tool;`
-4. 在 `crates/tools/src/registry.rs` 注册工具
-5. 在 `crates/agent/src/runtime.rs` 添加到子智能体注册表
-6. 在 `crates/skills/src/service.rs` 添加到 `BUILTIN_TOOLS`
-7. 在 `crates/agent/src/context.rs` 添加系统提示词规则
-
-### 添加一个新渠道
-
-1. 在 `crates/channels/src/` 创建新文件
-2. 实现消息接收循环（轮询或 WebSocket）
-3. 实现 `send_message()` 函数
-4. 在 `crates/core/src/config.rs` 添加配置结构
-5. 在 `bin/blockcell/src/commands/gateway.rs` 添加启动逻辑
-
-### 运行测试
+从仓库根目录构建默认网页并验证网关：
 
 ```bash
-cd blockcell
-cargo test
-# 应该看到 350+ 测试全部通过
+make webui-dist
+cargo test --locked -p blockcell commands::gateway::
 ```
 
 ---

@@ -1,5 +1,9 @@
 # Article 05: The Memory System — Letting AI Remember What You Said
 
+[Developer index](./00_index.md) · [中文](../05_memory_system.md)
+
+Automatic memory is off in new configurations. The Desktop memory switch controls `memory.memorySystem.autoMemoryEnabled`. Turning it off does not delete sessions or files or undo manual edits. Recall sources and permissions are separate. The `learningSystem.enabled: true` example below is an opt-in, not the default.
+
 > Series: *In-Depth Analysis of the Open Source Project “blockcell”* — Article 5
 
 ---
@@ -24,10 +28,13 @@ Recommended configuration:
 
 ```json5
 memory: {
+  storeBackend: "sqlite",
+  vector: { enabled: false, indexBackend: "rabitq", embeddingBackend: "openai-compatible" },
   contextManagement: {
     forkedAgent: { enabled: true, maxTurns: 10, timeoutSecs: 120 }
   },
   knowledgeSystem: {
+    sources: ["user-profile", "knowledge", "session", "short-term", "skill-index"],
     promptBudget: {
       total: 12000,
       rules: 2000,
@@ -42,8 +49,21 @@ memory: {
 }
 ```
 
-The legacy `memory.memorySystem.layer7` key is supported for one compatibility
-version and maps to `memory.contextManagement.forkedAgent`; explicit new keys win.
+**Before upgrading**, move the following values in `config.json5` and remove the old keys. Old keys are rejected even when the new ones are present. Resolve conflicting values before starting the application.
+
+| Removed | Current path |
+|---|---|
+| `memory.memorySystem.layer7` | `memory.contextManagement.forkedAgent` |
+| `memory.promptBudget` | `memory.knowledgeSystem.promptBudget` |
+| `memory.memoryRecall` | `memory.knowledgeSystem.memoryRecall` |
+
+Omitted settings use defaults. The `memory`, `memorySystem`, `contextManagement`, and `knowledgeSystem` objects reject unknown direct children. Layer 7 remains a metrics label. Memory files, databases, and vector indexes need no migration.
+
+Omitting `sources` selects the five sources shown above. An explicit `[]` disables unified turn retrieval, not writes, Ghost, or Dream. Assembly rejects unknown and duplicate IDs. Session snapshots take precedence over a shared index lookup. Session files and short-term records require a session key. Results retain source-local order and are deduplicated by source priority. An unavailable source does not discard other results.
+
+To opt in to `knowledge-graph`, also allow `tools.knowledge` and the `knowledge_graph` tool for the agent. Recall only reads the workspace's `knowledge_graphs/default.db`; it neither creates a missing database nor scans other named graphs. Graph entities are maintained separately and are not deleted by `knowledge_forget`.
+
+`blockcell memory stats` reports configured choices, not per-turn permissions. Disabled vector search skips initialization. If initialization fails, SQLite text retrieval remains available. Check `vector.enabled` in the statistics for runtime status. Backend IDs select statically registered implementations.
 
 blockcell uses **files as the durable source of truth, with SQLite for rebuildable indexes, short-term storage, and audit**:
 
@@ -52,7 +72,7 @@ blockcell uses **files as the durable source of truth, with SQLite for rebuildab
 ├── USER.md                         # user preferences and durable constraints
 └── memory/
     ├── MEMORY.md                   # project, feedback, and reference knowledge
-    ├── knowledge_index.db          # disposable/rebuildable FTS and vector index
+    ├── knowledge_index.db          # search index and forget tombstones; back up this file
     └── memory.db                   # TTL-based short-term memory and migration source
 
 ~/.blockcell/workspace/ghost/
@@ -63,7 +83,7 @@ blockcell uses **files as the durable source of truth, with SQLite for rebuildab
 |------|------|------------------|
 | `USER.md` | stable user preferences, constraints, and explicit statements | Yes |
 | `memory/MEMORY.md` | project, environment, feedback, and reference knowledge | Yes |
-| `knowledge_index.db` | FTS5, metadata, and optional vector index over the files | No; rebuildable |
+| `knowledge_index.db` | FTS5, metadata and forget tombstones | Only the search entries are rebuildable from files |
 | `memory.db` | short-term, expiring memory for the current work | No |
 | `GhostLedger` | audit trail for automatic learning and forgetting | No |
 
@@ -171,7 +191,7 @@ This tool queries structured short-term entries in `memory.db`. Durable file kno
 
 This retains the existing SQLite soft-delete and restore semantics, mainly for short-term and compatibility data.
 
-### `knowledge_forget` — forget across all knowledge sources
+### `knowledge_forget` — forget across supported memory sources
 
 Unified forgetting uses a two-phase confirmation flow across canonical files, current-session files, and SQLite short-term memory.
 
@@ -338,7 +358,7 @@ The knowledge and memory system follows four rules:
 
 - `USER.md` and `memory/MEMORY.md` are the only durable sources of truth.
 - `memory_upsert` writes only short-term memory; `memory_manage` owns durable knowledge.
-- `KnowledgeIndex` provides incremental retrieval and conflict resolution but is always rebuildable.
+- `KnowledgeIndex` provides incremental retrieval and conflict resolution. Preserve forget tombstones; do not delete the database to refresh search entries.
 - `knowledge_forget` provides real cross-source forgetting through preview, confirmation, tombstones, and audit.
 
 ---

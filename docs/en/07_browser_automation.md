@@ -1,6 +1,9 @@
 # Article 07: Browser Automation — Let AI Control the Web for You
 
-> Series: *In-Depth Analysis of the Open Source Project “blockcell”* — Article 7
+[Developer index](./00_index.md) · [中文](../07_browser_automation.md)
+
+Browser automation runs on the agent host, not on the phone displaying WebUI V2. A web password is not permission to control a browser. Keep debugging ports on loopback and use a separate browser profile.
+
 ---
 
 ## Why browser automation?
@@ -12,7 +15,7 @@ A lot of information can only be obtained through a browser:
 
 A normal `web_fetch` tool can only retrieve static HTML, so it cannot handle these cases.
 
-blockcell’s `browse` tool solves this by controlling a real browser via **CDP (Chrome DevTools Protocol)** — Chrome/Edge/Firefox — directly.
+blockcell’s `browse` tool solves this by controlling a real browser via **CDP (Chrome DevTools Protocol)** — Chrome/Edge — directly.
 
 ---
 

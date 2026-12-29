@@ -1,5 +1,7 @@
 # ModelRouter 智能路由与自动降级
 
+[开发者目录](./00_index.md) · [English](./en/28_model_router.md)
+
 > 适合读者：已经了解 Provider Pool，想在多个模型之间做成本优化、质量优先或高可用降级的用户。
 
 ---
@@ -90,7 +92,7 @@ ModelRouter 使用 Provider Pool 的条目，但选择方式不再只有“最�
 
 - `Dead` 条目不会被选择
 - `Cooling` 条目默认跳过
-- 如果所有非 Dead 条目都在冷却中，会临时解除冷却作为保底
+- 普通选择找不到健康条目时返回 `None`；仅显式探测路径可尝试最早开始冷却的条目
 
 ---
 
@@ -273,7 +275,7 @@ blockcell agent --model gpt-6.1-sol --provider openai -m "分析这个项目"
 | 文件 | 说明 |
 |------|------|
 | `crates/core/src/config.rs` | `RoutingStrategy`、`AgentDefaults.routing_strategy`、per-agent override |
-| `crates/providers/src/pool.rs` | `RoutingContext`、`ProviderPoolEntry`、`acquire_with_strategy*` |
+| `crates/model-api/src/pool.rs` | `RoutingContext`、`ProviderPoolEntry`、`acquire_with_strategy*` |
 | `crates/agent/src/runtime.rs` | 主 LLM 调用接入 routing strategy 和连接阶段 fallback |
 | `bin/blockcell/src/commands/config_cmd.rs` | 配置 schema 中暴露 `routingStrategy` |
 

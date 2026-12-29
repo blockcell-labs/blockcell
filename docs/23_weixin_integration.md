@@ -1,5 +1,8 @@
 # 23. 微信接入使用说明
 
+[开发者目录](./00_index.md) · [English](./en/23_weixin_integration.md)
+
+微信扫码获取的是渠道令牌，与 WebUI V2 登录密码、图形验证码和 `gateway.apiToken` 不通用。扫码后还需绑定 owner；只使用微信时可以通过 `blockcell gateway --no-webui` 跳过网页服务。
 
 `blockcell` 现在已经支持微信接入了。你可以把它理解成：
 
@@ -156,4 +159,3 @@ blockcell gateway
 - 先 `login weixin`
 - 再 `owner set`
 - 最后 `gateway`
-

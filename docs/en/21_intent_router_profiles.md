@@ -1,6 +1,8 @@
 # Article 21: Multi-Agent Configuration Guide for `intentRouter`
 
-> Series: *In-Depth Analysis of the Open Source Project “blockcell”* — Article 21
+[Developer index](./00_index.md) · [中文](../21_intent_router_profiles.md)
+
+Configured agents are identities selected by channel and account routing. Teammates created by `spawn_agent` belong to a [coding team](./11_subagents.md) within one task. They do not need individual channel owners.
 
 `intentRouter` is now the **configuration entry point** for agent tool capabilities in blockcell. If you want different agents to expose different capabilities, keep “which agent gets which profile” separate from “which tools each profile can expose”.
 

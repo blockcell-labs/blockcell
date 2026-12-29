@@ -1,6 +1,7 @@
 # 第04篇：技能（Skill）系统 —— 当前技能调用链路与运行形态
 
-> 系列文章：《blockcell 开源项目深度解析》第 4 篇
+[开发者目录](./00_index.md) · [English](./en/04_skill_system.md)
+
 ---
 
 ## 工具 vs 技能，有什么区别？
@@ -106,8 +107,8 @@ Hybrid 不是一个新的执行器，而是“Prompt Tool + Local Script”的�
 ### 4) Rhai orchestration
 
 `SKILL.rhai` 是独立的确定性编排路径：
-- 通过 `SkillDispatcher` 执行
-- 通过 `call_tool` 直接调用宿主工具
+- 活动技能可用 `exec_skill_script` 显式指定顶层或子目录的 `.rhai` 文件，由 `SkillDispatcher` 执行
+- `call_tool` 回调受技能声明与嵌套准入检查限制，不继承 Agent 的 MCP 目录
 - 适合做强约束、多步骤、可测试的流程控制
 
 但它不是普通聊天入口的默认选择。
@@ -120,7 +121,7 @@ Hybrid 不是一个新的执行器，而是“Prompt Tool + Local Script”的�
 
 ### 1) 启动时装载技能
 
-`ContextBuilder::new()` 会创建 `SkillManager`，并通过 `load_from_paths()` 扫描两类根目录：
+本轮默认装配由`blockcell_host_services::context_builder(&paths, &config)`创建并注入技能catalog；Agent的`ContextBuilder::with_skill_catalog`接收所选契约，不扫描本地技能目录。宿主的skills适配通过`load_from_paths()`扫描两类根目录（本轮接线后的完整运行验证仍待完成）：
 - 内置技能目录：先加载，优先级低
 - workspace 技能目录：后加载，可覆盖内置技能
 
@@ -206,7 +207,7 @@ SKILL.md 指导模型
 当前这条旁路主要被这些场景使用：
 - subagent：`spawn` 把任务编码成 `__SKILL_EXEC__:<skill>:<query>`
 - cron：定时任务把 `skill_name` 写入 `forced_skill_name`
-- WebUI test：测试技能时直接指定 `forced_skill_name`
+- 旧版 WebUI test：测试技能时直接指定 `forced_skill_name`
 
 ### 7) Cron 和 Test 都是在同一套 runtime 上跑
 
@@ -505,21 +506,23 @@ AI 会调用 `community_hub` 工具搜索并下载技能。
 
 ---
 
-## 从社区获取技能：Blockcell Hub / OpenClaw GitHub 导入（WebUI）
+## 从社区获取技能：Blockcell Hub / OpenClaw GitHub 导入（旧版 WebUI）
+
+这些是旧控制台和管理 API 的入口，不属于默认 WebUI V2。开发自定义技能时从[初级教程](./24_skill_beginner.md)开始，使用 `blockcell skills` 在本地验证。
 
 blockcell 目前支持两条“社区分发”路径：
 
-### 1) Blockcell Hub（Agent 侧 + WebUI）
+### 1) Blockcell Hub（Agent 侧 + 旧版 WebUI）
 
 Agent 侧通过内置工具 `community_hub` 完成技能发现与安装。
 
-WebUI 的“Community”页签则通过 Gateway 提供的代理接口一键安装：
+旧版 WebUI 的“Community”页签则通过 Gateway 提供的代理接口一键安装：
 - `GET /v1/hub/skills`：拉取 Hub 上的 trending 列表
 - `POST /v1/hub/skills/:name/install`：下载 zip 并解压到 `~/.blockcell/workspace/skills/<name>/`
 
-### 2) 从 OpenClaw 社区 GitHub/Zip 导入（WebUI External）
+### 2) 从 OpenClaw 社区 GitHub/Zip 导入（旧版 WebUI External）
 
-WebUI 的“External”页签调用：
+旧版 WebUI 的“External”页签调用：
 - `POST /v1/skills/install-external`，参数：`{ "url": "..." }`
 
 该导入接口支持 3 种 URL 形态：
@@ -528,7 +531,7 @@ WebUI 的“External”页签调用：
 - **Zip 包**：任意可下载的 `.zip` URL（解压后读取其中文本文件）
 
 导入/加载逻辑概览：
-- WebUI External 导入会先写入“导入暂存目录（staging）”，再按当前策略规范化为 blockcell workspace skill。
+- 旧版 WebUI External 导入会先写入“导入暂存目录（staging）”，再按当前策略规范化为 blockcell workspace skill。
 - v0.1.6 的运行时加载器也能在 `openclawSkillEnabled` 开启后直接解析 OpenClaw `SKILL.md` YAML frontmatter，并从中生成运行时 metadata。
 - gbrain skills 会通过兼容路径加载，不需要打开 `openclawSkillEnabled`。
 - 对只有文档或只有 metadata 的技能，系统会优先读取 `meta.yaml` / `meta.json` 的短描述，再回退到 `SKILL.md` frontmatter 和正文摘要。

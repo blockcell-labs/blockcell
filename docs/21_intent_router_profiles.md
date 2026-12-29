@@ -1,5 +1,9 @@
 # intentRouter 多智能体配置指南
 
+[开发者目录](./00_index.md) · [English](./en/21_intent_router_profiles.md)
+
+这里的多 Agent 是配置中的独立身份，按渠道和账户路由。编程任务内由 `spawn_agent` 创建的协作成员属于[同一编程团队](./11_subagents.md)，无需为每名成员配置一个渠道 owner。
+
 `intentRouter` 是 blockcell 中 **agent 工具能力范围的配置入口**。如果你想让不同的 agent 拥有不同的能力范围，推荐把“agent 归属”和“工具编排”拆开配置：
 
 - 在 `agents.list[].intentProfile` 上绑定每个 agent 使用的 profile

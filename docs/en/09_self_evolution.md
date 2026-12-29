@@ -1,6 +1,9 @@
 # Article 09: Self-Evolution — How AI Automatically Writes Code to Upgrade Itself
 
-> Series: *In-Depth Analysis of the Open Source Project “blockcell”* — Article 9
+[Developer index](./00_index.md) · [中文](../09_self_evolution.md)
+
+This article covers repair and observation after a Skill fails, not [experience capture](./27_ghost_learning_design.md) or [scheduled maintenance](./15_ghost_agent.md). Distinguish Skill failures from model connectivity or policy denials before changing a Skill.
+
 ---
 
 ## A bold idea

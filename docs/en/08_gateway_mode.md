@@ -1,6 +1,7 @@
 # Article 08: Gateway Mode — Turning AI into a Service
 
-> Series: *In-Depth Analysis of the Open Source Project “blockcell”* — Article 8
+[Developer index](./00_index.md) · [中文](../08_gateway_mode.md)
+
 ---
 
 ## Two runtime modes
@@ -30,21 +31,14 @@ This article introduces Gateway mode.
 blockcell gateway
 ```
 
-After it starts, you’ll see logs like:
+The only browser client in a default build is [WebUI V2](http://localhost:18791/v2/). A request to `/` receives a 307 redirect to `/v2/`. The old page, root-level `/env.js` and legacy login route are absent.
 
-```
-[2025-02-18 08:00:00] Gateway starting...
-[2025-02-18 08:00:00] API server: http://localhost:18790
-[2025-02-18 08:00:00] WebUI: http://localhost:18791
-[2025-02-18 08:00:00] Telegram: connected (polling)
-[2025-02-18 08:00:00] Discord: connected (WebSocket)
-[2025-02-18 08:00:00] Cron: 3 jobs scheduled
-[2025-02-18 08:00:00] Gateway ready.
-```
+| Service | Default address | Settings |
+|---|---|---|
+| HTTP API / WebSocket | `http://localhost:18790` | `gateway.host`, `gateway.port` |
+| WebUI V2 assets | `http://localhost:18791/v2/` | `gateway.webuiHost`, `gateway.webuiPort` |
 
-Default ports:
-- **18790**: API server (HTTP)
-- **18791**: WebUI (browser UI)
+`--host` and `--port` change only the API. `blockcell gateway --no-webui` skips the web listener without disabling APIs. Interactive `blockcell agent` does not start Gateway. Check readiness from a second terminal with `curl -fsS http://localhost:18790/v1/health`.
 
 Default routing rules:
 - Internal requests from CLI / WebSocket / WebUI go to the `default` agent
@@ -97,6 +91,8 @@ Built-in commands include:
 
 ## HTTP API
 
+The examples assume the client environment provides `BLOCKCELL_API_TOKEN` matching the administrative credential configured on the gateway.
+
 Gateway provides a concise REST API:
 
 ### `POST /v1/chat` — send a message
@@ -104,7 +100,7 @@ Gateway provides a concise REST API:
 ```bash
 curl -X POST http://localhost:18790/v1/chat \
   -H "Content-Type: application/json" \
-  -H "Authorization: Bearer YOUR_TOKEN" \
+  -H "Authorization: Bearer $BLOCKCELL_API_TOKEN" \
   -d '{
     "content": "Check Moutai’s stock price today",
     "chat_id": "finance-demo"
@@ -134,7 +130,7 @@ curl http://localhost:18790/v1/health
   "status": "ok",
   "model": "deepseek-v4-pro",
   "uptime_secs": 3600,
-  "version": "0.1.8"
+  "version": "0.1.9"
 }
 ```
 
@@ -144,7 +140,7 @@ This endpoint does not require auth and is meant for Kubernetes/load balancer he
 
 ```bash
 curl http://localhost:18790/v1/tasks \
-  -H "Authorization: Bearer YOUR_TOKEN"
+  -H "Authorization: Bearer $BLOCKCELL_API_TOKEN"
 ```
 
 ```json
@@ -157,41 +153,23 @@ curl http://localhost:18790/v1/tasks \
 }
 ```
 
-### `GET /v1/ws` — WebSocket
+### WebSocket authentication
 
-The WebSocket endpoint supports real-time, bidirectional communication:
+Non-browser clients can send a Bearer header during the handshake. Browser clients use the `blockcell-auth.` subprotocol followed by the hexadecimal UTF-8 bytes of the token. Pass the session token obtained at login to this local example, never a hard-coded administrative credential. Wait for the open event before sending messages.
 
 ```javascript
-const token = 'YOUR_TOKEN';
-const tokenHex = Array.from(new TextEncoder().encode(token), byte =>
-  byte.toString(16).padStart(2, '0')
-).join('');
-const ws = new WebSocket(
-  'ws://localhost:18790/v1/ws',
-  [`blockcell-auth.${tokenHex}`],
-);
-
-// send a message
-ws.send(JSON.stringify({
-  type: 'chat',
-  content: 'Check Bitcoin price',
-  chat_id: 'finance-demo',
-}));
-
-// receive streaming replies
-ws.onmessage = (event) => {
-  const data = JSON.parse(event.data);
-  if (data.type === 'token') {
-    process.stdout.write(data.delta);
-  } else if (data.type === 'message_done') {
-    console.log('\nDone');
-  } else if (data.type === 'skills_updated') {
-    console.log('Skills updated:', data.new_skills);
-  }
-};
+function connect(token) {
+  const hex = Array.from(new TextEncoder().encode(token), byte =>
+    byte.toString(16).padStart(2, '0')
+  ).join('');
+  const socket = new WebSocket('ws://localhost:18790/v1/ws', ['blockcell-auth.' + hex]);
+  socket.onmessage = event => console.log(JSON.parse(event.data).type);
+  socket.onclose = event => console.log('close', event.code);
+  return socket;
+}
 ```
 
-WebSocket supports **streaming output**, so the AI’s reply arrives chunk by chunk for a smoother experience.
+Invalid credentials close the connection with code `4401`. Hex encoding is not encryption. Use `wss://` remotely and do not log the protocol header.
 
 Gateway also exposes:
 
@@ -204,67 +182,26 @@ Gateway also exposes:
 
 ---
 
-## WebUI
+## WebUI V2 login and API permissions
 
-Visit `http://localhost:18791` to access the Web dashboard.
+Use the browser for conversations, tasks, approvals and authorized projects. A web session cannot read the full configuration, but users of the same workspace can operate its agents and see sessions. This is not tenant isolation. Share access only with trusted users.
 
-```
-┌─────────────────────────────────────────────────────┐
-│  blockcell Dashboard                           [Logout]│
-├──────────┬──────────────────────────────────────────┤
-│          │                                          │
-│ Sidebar  │  Main Content                            │
-│          │                                          │
-│ 💬 Chat  │  [Chat / Tasks / Skills / ...]           │
-│ 📋 Tasks │                                          │
-│ 🔧 Tools │                                          │
-│ 🧠 Skills│                                          │
-│ 📊 Evo   │                                          │
-│ ⚙️ Settings │                                       │
-└──────────┴──────────────────────────────────────────┘
-```
+| Credential | Source | Use |
+|---|---|---|
+| Web password | A non-empty `gateway.webuiPass`, otherwise a new random 12-character mix of letters and digits printed at startup, without a prefix | Browser login only; not a Bearer token |
+| Web session | A `web2_` token issued at login | Scoped workbench APIs, up to 7 days, at most 64 in memory; lost on restart |
+| Administrative token | `gateway.apiToken`, then `BLOCKCELL_API_TOKEN` if empty; otherwise Gateway generates a `bc_` token and attempts to persist it | Protected HTTP APIs require `Authorization: Bearer <token>`, not a URL parameter |
 
-Main features:
-- Chat UI in the browser
-- Task monitoring
-- Skill management (enable/disable)
-- Evolution history
-- Real-time events via WebSocket (e.g., skills updates)
+### Implementing browser login
 
----
+1. Call `GET /v1/auth/web-login` on the **API port**. If `captcha` is `null`, ask only for a password. Otherwise display `captcha.image` (a PNG data URL) and retain `captcha.id`.
+2. Send `POST /v1/auth/web-login` with JSON `{"password":"…","device":"browser"}`. Success returns `{"token":"web2_…"}`. Failure returns `401`; the fifth consecutive wrong password also returns a challenge.
+3. Starting with attempt six, send `{"password":"…","captcha_id":"…","captcha":"01234"}`. Keep the code as a **five-digit string** to preserve leading zeroes. It expires after two minutes and is single-use. Use the replacement image after each failure. To switch images call `GET /v1/auth/web-login?refresh=<current-id>` at least one second apart.
+4. Counters track the TCP peer IP and survive page reloads. Success or five minutes without a new failure resets them. Five further failures within 60 seconds during the challenge stage return `429`; wait five minutes. Users behind a proxy may share a counter. Apply additional limits at the proxy.
 
-## API authentication
+Desktop can also host V2 under Settings → Web remote access. It is off by default, serves the page and API on one origin and stores the initial password after confirmation. Avoid port collisions with a standalone Gateway.
 
-In the current implementation, if `gateway.apiToken` is empty, Gateway **auto-generates one on first startup and persists it to `config.json5`**. That means the API is not left fully open by default, but for public deployments you should still set a deliberate long-lived token yourself.
-
-```json
-{
-  "gateway": {
-    "apiToken": "a long random string (at least 32 chars)",
-    "webuiPass": "optional dedicated WebUI password"
-  }
-}
-```
-
-Include the token in the `Authorization` header:
-
-```bash
-curl -H "Authorization: Bearer YOUR_TOKEN" http://YOUR_HOST:18790/v1/tasks
-```
-
-Browser WebSockets cannot set an arbitrary Authorization header. Encode the token as UTF-8 hexadecimal and carry it in the negotiated WebSocket subprotocol:
-
-```
-blockcell-auth.<UTF-8 hexadecimal token>
-```
-
-See the complete JavaScript connection example in the WebSocket section above. Non-browser clients may instead send the standard `Authorization: Bearer ...` header in the upgrade request. Do not put the token in the URL query: Gateway does not read it, and URLs are commonly recorded in access logs.
-
-WebUI authentication is now separate from the API token:
-
-- if `gateway.webuiPass` is set, WebUI uses that stable password
-- otherwise Gateway prints a temporary password at startup
-- `apiToken` continues to protect API and WebSocket access
+**Migration**: Only if you need the old console, follow the [source build prerequisites](./02_quickstart.md) and build with `cargo build -p blockcell --features webui-legacy`. This restores the old root page and `/v1/auth/login`, which can return a long-lived token. Do not expose them publicly. This compatibility option may be removed.
 
 ---
 
@@ -334,64 +271,45 @@ sudo systemctl start blockcell
 sudo systemctl status blockcell
 ```
 
-### With Docker
+### Docker
 
-```dockerfile
-FROM --platform=linux/amd64 ubuntu:22.04
-RUN apt-get update && apt-get install -y curl ca-certificates tar \
-    && rm -rf /var/lib/apt/lists/*
-RUN curl -fsSL https://raw.githubusercontent.com/blockcell-labs/blockcell/refs/heads/main/install.sh \
-    | BLOCKCELL_INSTALL_METHOD=release BLOCKCELL_INSTALL_DIR=/usr/local/bin sh
-EXPOSE 18790 18791
-CMD ["blockcell", "gateway"]
-```
-
-The container's `~/.blockcell/config.json5` must bind both services to all container interfaces; otherwise Docker port publishing cannot reach them:
+Build at the repository root. Prepare a dedicated `blockcell-data/config.json5` and give the container user `blockcell` read/write access to the data directory. Bind to all interfaces **inside** the container but publish only on the host loopback address. Do not reuse these bindings on a bare host.
 
 ```json5
 {
-  gateway: {
-    host: "0.0.0.0",
-    port: 18790,
-    webuiHost: "0.0.0.0",
-    webuiPort: 18791,
-  },
+  gateway: { host: "0.0.0.0", port: 18790, webuiHost: "0.0.0.0", webuiPort: 18791 }
 }
 ```
 
 ```bash
 docker build -t blockcell .
-# The host ~/.blockcell/config.json5 must contain the container binding settings above
-docker run -d \
-  -p 18790:18790 \
-  -p 18791:18791 \
-  -v ~/.blockcell:/root/.blockcell \
-  blockcell
+docker run --rm -it \
+  -p 127.0.0.1:18790:18790 -p 127.0.0.1:18791:18791 \
+  -v "$PWD/blockcell-data:/home/blockcell/.blockcell" \
+  blockcell gateway
 ```
 
-### With Nginx reverse proxy
+### HTTPS reverse proxy
+
+Place this example in a TLS-enabled Nginx `server` on a trusted network. It assumes both upstreams are reachable over IPv4 loopback. Preserve the `/v2/` prefix and forward only workbench routes, not the whole management API.
 
 ```nginx
-server {
-    listen 443 ssl;
-    server_name ai.yourdomain.com;
-
-    ssl_certificate /path/to/cert.pem;
-    ssl_certificate_key /path/to/key.pem;
-
-    location /v1/ {
-        proxy_pass http://localhost:18790;
-        proxy_http_version 1.1;
-        proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection "upgrade";
-        proxy_set_header Host $host;
-    }
-
-    location / {
-        proxy_pass http://localhost:18791;
-    }
+location = / { return 307 /v2/; }
+location /v2/ { proxy_pass http://127.0.0.1:18791; }
+location = /v1/ws {
+    proxy_pass http://127.0.0.1:18790;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_set_header Sec-WebSocket-Protocol $http_sec_websocket_protocol;
 }
+location ~ ^/v1/(auth/web-login|health|web-access|web-agents|pool/status|sessions|web-sessions/(search|remove)|web-projects|web-runs|web-push|tasks|files/upload|files/download)(/|$) {
+    proxy_pass http://127.0.0.1:18790;
+}
+location /v1/ { return 404; }
 ```
+
+Under HTTPS the embedded page uses the same origin. Under HTTP it uses the browser hostname and actual API port. An explicit `gateway.publicApiBase` overrides both; use a browser-reachable URL without `/v1`. Exclude credentials and request bodies from proxy logs.
 
 ---
 
@@ -402,12 +320,13 @@ Gateway mode turns blockcell into a standard HTTP service, making integration st
 ### Call from Python
 
 ```python
+import os
 import requests
 
 def enqueue_ai(question: str, session_id: str) -> dict:
     response = requests.post(
         "http://localhost:18790/v1/chat",
-        headers={"Authorization": "Bearer YOUR_TOKEN"},
+        headers={"Authorization": "Bearer " + os.environ["BLOCKCELL_API_TOKEN"]},
         json={"content": question, "chat_id": session_id}
     )
     response.raise_for_status()
@@ -421,14 +340,12 @@ print(accepted["session_id"])
 ### Call from Node.js
 
 ```javascript
-const fetch = require('node-fetch');
-
 async function enqueueAI(question, sessionId) {
   const response = await fetch('http://localhost:18790/v1/chat', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      'Authorization': 'Bearer YOUR_TOKEN'
+      'Authorization': 'Bearer ' + process.env.BLOCKCELL_API_TOKEN
     },
     body: JSON.stringify({ content: question, chat_id: sessionId })
   });
@@ -449,7 +366,7 @@ The HTTP endpoint only confirms that the message was queued. Use the WebSocket p
 | Interaction | CLI | HTTP API / WebSocket / message channels |
 | Scheduled tasks | ❌ | ✅ |
 | Message channels | ❌ | ✅ |
-| Path safety | prompts for confirmation | denies outside-workspace access |
+| Path safety | prompts for confirmation | subject to project grants and path policy |
 | Best for | development/debugging | production deployment |
 | WebUI | ❌ | ✅ |
 
@@ -461,7 +378,7 @@ Gateway mode turns blockcell from a CLI tool into a complete AI service:
 
 - **HTTP API**: standard REST interfaces
 - **WebSocket**: real-time streaming output
-- **WebUI**: browser dashboard
+- **WebUI V2**: browser workbench
 - **Scheduled tasks**: Cron scheduling for automation
 - **Message channels**: Telegram/Slack/Discord
 - **Security**: token auth + path isolation

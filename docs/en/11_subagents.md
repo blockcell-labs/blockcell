@@ -1,6 +1,7 @@
 # Article 11: Subagents and Task Concurrency — Let AI Do Multiple Things at Once
 
-> Series: *In-Depth Analysis of the Open Source Project “blockcell”* — Article 11
+[Developer index](./00_index.md) · [中文](../11_subagents.md)
+
 ---
 
 ## The problem: AI can only do one thing at a time
@@ -61,9 +62,30 @@ Parameters:
 
 ---
 
+## AgentTeam in coding mode
+
+CLI, Desktop and WebUI V2 share the coding runtime. The lead owns the user’s end goal and chooses direct work or delegation. Named teammates work in separate sessions in the same authorized project. Shared context includes project rules, not every conversation or additional privileges.
+
+| Action | Interface | Semantics |
+|---|---|---|
+| Plan | `update_plan` | Replace a checklist of `step` and `status` entries, at most one `in_progress`. Planning does not assign work. |
+| Delegate | `spawn_agent` | The lead sends a unique `name` and a self-contained `task` with an outcome, scope and checks. No plan is required. |
+| Coordinate or revise | `send_message` | Supply an interface or counterexample. Busy members receive it on their next step; idle members resume their own session. |
+| Inspect or wait | `list_agents`, `wait_agent` | The lead can keep working on independent changes and wait for one or all members when results are needed. |
+
+For example, agree that zero and missing input are different. A teammate can implement parsing while the lead updates the renderer. These are tool arguments, not a CLI command:
+
+```json
+{"name":"parser","task":"Parse quantities. Keep zero distinct from missing or invalid values. Preserve the existing error type, run parser tests and report files and results."}
+```
+
+`agents.defaults.codingWorkers` defaults to 3, clamped to 1–4. This is a ceiling, not a required headcount. Serialize conflicting edits and settle shared interfaces first. Members cannot recursively delegate. The lead checks the actual diff, existing callers, test discovery, edge cases and cross-module behavior. Report unrun checks explicitly. A member’s handoff is not an integration verdict.
+
+Standalone background `spawn` and `agent` calls have separate authorization and lifecycles. They are not AgentTeam dispatch tools.
+
 ## The `agent` Tool: Fork Mode and Typed Agents
 
-Since v0.1.6, complex multi-step work should usually use the newer `agent` tool. It serves a different role from `spawn`:
+It serves a different role from `spawn`:
 
 - omit `subagent_type`: run in **Fork mode**, inheriting the parent conversation context and prompt cache, then return the result synchronously
 - set `subagent_type`: run a **Typed Agent** in the background, return a `task_id`, and expose progress through `/tasks`
@@ -256,7 +278,7 @@ This means you can:
 
 ---
 
-## Tool restrictions for subagents
+## Tool restrictions for standalone background subagents
 
 Subagents run with a restricted toolset and cannot use certain “dangerous” tools.
 

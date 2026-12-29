@@ -1,5 +1,9 @@
 # Path Access Policy
 
+[Developer index](./00_index.md) · [中文](../22_path_access_policy.md)
+
+Project sharing and file authorization are separate. Desktop publishes selected trusted projects to WebUI V2. Login, delegation and tool visibility do not grant arbitrary path access. When revoking sharing, review already running tasks; existing session content is not erased.
+
 Blockcell includes a configurable **filesystem access policy system** that lets you precisely control which paths the AI agent can read, write, list, or execute — without requiring manual confirmation every time.
 
 ---

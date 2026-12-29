@@ -21,10 +21,13 @@ By default, this installs `blockcell` to `~/.local/bin`.
 
 ### Option B: Build from source
 
-Prereqs: Rust 1.96+
+Prereqs: Rust 1.96+, Node.js 22.6+ and npm
 
 ```bash
-cargo build -p blockcell --release
+npm --prefix webui-v2 ci
+npm --prefix webui-v2 run build
+cargo build --locked -p blockcell --release
+export PATH="$PWD/target/release:$PATH"
 ```
 
 The binary will be at `target/release/blockcell`.
@@ -96,8 +99,8 @@ Optional single Telegram channel example:
     "telegram": "default"
   },
   "gateway": {
-    "apiToken": "YOUR_STABLE_API_TOKEN",
-    "webuiPass": "YOUR_WEBUI_PASSWORD"
+    "host": "localhost",
+    "webuiHost": "localhost"
   }
 }
 ```
@@ -115,34 +118,16 @@ Tips:
 - Type `/tasks` to see background tasks.
 - Type `/quit` to exit.
 
-## 4) Run (daemon + WebUI)
-
-Start the gateway:
+## 4) Start Gateway and WebUI V2
 
 ```bash
 blockcell gateway
 ```
 
-Default ports:
+Open [WebUI V2](http://localhost:18791/v2/). Default builds serve only V2 and redirect `/` to `/v2/`. Run `blockcell gateway --no-webui` to skip the web listener.
 
-- API server: `http://localhost:18790`
-- WebUI: `http://localhost:18791`
+- If `gateway.webuiPass` is unset, use the random 12-character password (letters and digits) printed on startup. It changes on restart. A configured password is neither replaced nor printed.
+- After five consecutive password failures from one IP, the sixth attempt requires an image CAPTCHA. Success or five minutes without a failure clears the counter.
+- The web password is separate from `gateway.apiToken`. Never paste the API token into the login form or a URL.
 
-If `gateway.apiToken` is set, use it as:
-
-- HTTP: `Authorization: Bearer <token>`
-- WebSocket: `?token=<token>` also works
-
-WebUI authentication is now separate from the API token:
-
-- if `gateway.webuiPass` is set, WebUI uses that stable password
-- otherwise Gateway prints a temporary password at startup
-- if `gateway.apiToken` is empty, Gateway auto-generates and persists one
-
-## Screenshots
-
-![Start gateway](screenshot/start-gateway.png)
-
-![WebUI login](screenshot/webui-login.png)
-
-![WebUI chat](screenshot/webui-chat.png)
+The API listens at `http://localhost:18790` by default. Before adding clients or a reverse proxy, read [Gateway authentication and deployment](docs/en/08_gateway_mode.md).

@@ -1,6 +1,7 @@
 # 第15篇：Ghost 后台维护 —— 定时维护与社区同步
 
-> 系列文章：《blockcell 开源项目深度解析》第 15 篇
+[开发者目录](./00_index.md) · [English](./en/15_ghost_agent.md)
+
 ---
 
 ## 为什么需要 Ghost 后台维护
@@ -23,11 +24,11 @@ Ghost Maintenance 是一个**按计划运行**的后台例行维护服务：
 
 - 它不会像主智能体一样“实时响应用户聊天”
 - 它会定期向系统投递一条内部消息（channel=`ghost`），触发一次维护循环
-- 维护循环的结果会写入会话日志（session jsonl），用于在 WebUI/Gateway API 中查看
+- 维护循环的结果会写入会话日志（session jsonl），可通过 Gateway 管理接口查看
 
 在代码中，它的核心实现位于：
 
-- `crates/scheduler/src/ghost.rs` 的 `GhostMaintenanceService`
+- `bin/blockcell/src/commands/runtime_jobs/ghost.rs` 的 `GhostMaintenanceService`
 
 ---
 
@@ -41,7 +42,7 @@ BlockCell 现在有两条不同的 Ghost 相关路径：
 这两个路径不是同一个开关：
 
 - `agents.ghost.enabled` 只控制 **定时后台维护**。
-- 嵌入式自学习由 `agents.ghost.learning.enabled` 控制，并在正常助手使用过程中自动运行。
+- Desktop 的 Ghost 开关同时管理定时维护与 `agents.ghost.learning.captureEnabled`。后者控制会话经验捕获；旧字段 `agents.ghost.learning.enabled` 仅作兼容回退。新配置默认关闭，写入与召回权限仍分别判断。见[学习闭环](./27_ghost_learning_design.md)。
 - 嵌入式学习的完整技术设计见 [第 27 篇：Ghost Native 学习闭环技术设计](./27_ghost_learning_design.md)。
 
 这个边界是刻意保留的：自学习必须贴近用户对话和任务结果；定时维护只做后台卫生工作，不应该成为学习闭环的入口。

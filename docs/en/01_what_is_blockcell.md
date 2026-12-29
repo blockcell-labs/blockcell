@@ -1,6 +1,9 @@
 # Article 01: What Is blockcell? A Self-Evolving AI Agent Framework
 
-> Series: *In-Depth Analysis of the Open Source Project “blockcell”* — Article 1
+[Developer index](./00_index.md) · [中文](../01_what_is_blockcell.md)
+
+Start with [installation and setup](./02_quickstart.md). Run `blockcell agent` in a terminal or `blockcell gateway` for [WebUI V2](./08_gateway_mode.md). Ghost, automatic memory and automatic learning are optional and off in new configurations.
+
 ---
 
 ## Start with a scenario
@@ -163,10 +166,7 @@ blockcell chose Rust for a few reasons:
 curl -fsSL https://raw.githubusercontent.com/blockcell-labs/blockcell/refs/heads/main/install.sh | sh
 
 # Initialize
-blockcell onboard
-
-# Edit config and add your API key
-# ~/.blockcell/config.json5
+blockcell setup
 
 # Start chatting
 blockcell agent

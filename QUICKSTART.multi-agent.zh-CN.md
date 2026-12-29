@@ -20,10 +20,13 @@ curl -fsSL https://raw.githubusercontent.com/blockcell-labs/blockcell/refs/heads
 
 ### 方式 B：源码编译
 
-必需：Rust 1.96+
+必需：Rust 1.96+、Node.js 22.6+ 和 npm
 
 ```bash
-cargo build -p blockcell --release
+npm --prefix webui-v2 ci
+npm --prefix webui-v2 run build
+cargo build --locked -p blockcell --release
+export PATH="$PWD/target/release:$PATH"
 ```
 
 二进制在 `target/release/blockcell`。
@@ -61,8 +64,7 @@ blockcell setup
         "id": "ops",
         "enabled": true,
         "name": "Operations Assistant",
-        "intentProfile": "ops",
-        "maxToolIterations": 12
+        "intentProfile": "ops"
       }
     ]
   },
@@ -94,8 +96,8 @@ blockcell setup
     }
   },
   "gateway": {
-    "apiToken": "YOUR_STABLE_API_TOKEN",
-    "webuiPass": "YOUR_WEBUI_PASSWORD"
+    "host": "localhost",
+    "webuiHost": "localhost"
   }
 }
 ```
@@ -110,7 +112,7 @@ blockcell setup
 
 路由顺序：
 
-- CLI / WebUI / WebSocket 请求默认进入 `default`，除非你显式指定别的 agent。
+- CLI / WebUI V2 / WebSocket 请求默认进入 `default`，除非你显式指定别的 agent。
 - 外部渠道先检查 `channelAccountOwners.<channel>.<accountId>`。
 - 若没有账号级命中，则回退到 `channelOwners.<channel>`。
 - 每个已启用的外部渠道必须配置渠道级 owner，或为所有已启用账号配置完整的账号级 owner；否则 Gateway 会在启动时拒绝该配置。
@@ -141,21 +143,19 @@ blockcell agent -a ops
 - 使用 `-a <agent_id>` 进入指定 agent 的交互模式。
 - CLI 默认 session id 形如 `cli:<agent>`。
 
-## 6）启动守护进程 + WebUI
+## 6）启动网关与 WebUI V2
 
 ```bash
 blockcell gateway
 ```
 
-默认端口：
+打开 [WebUI V2](http://localhost:18791/v2/)。默认构建只提供 V2，旧书签 `/` 会跳转到 `/v2/`。只需 API 时运行 `blockcell gateway --no-webui`。
 
-- API 服务：`http://localhost:18790`
-- WebUI：`http://localhost:18791`
+- 未设置 `gateway.webuiPass` 时，使用启动终端显示的 12 位随机字母数字密码，重启后更换。已有固定密码继续生效，不会打印。
+- 同一来源连续输错 5 次后，第 6 次起须填写图形验证码。登录成功或 5 分钟没有新失败后恢复普通登录。
+- 网页密码不是 `gateway.apiToken`。请勿把 API 令牌贴进登录页或 URL。
 
-如果配置了 `gateway.apiToken`，调用方式是：
-
-- HTTP：`Authorization: Bearer <token>`
-- WebSocket：也支持 `?token=<token>`
+默认 API 地址为 `http://localhost:18790`。接入客户端或部署反向代理前，请先读 [Gateway 认证与部署](docs/08_gateway_mode.md)。
 
 ## 推荐上线顺序
 

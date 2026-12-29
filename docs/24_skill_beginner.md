@@ -1,6 +1,6 @@
 # 第24篇：Skill 开发初级教程 —— 从 0 写出第一个能跑的 Skill
 
-> 系列文章：《blockcell 开源项目深度解析》—— 技能开发入门篇
+[开发者目录](./00_index.md) · [English](./en/24_skill_beginner.md)
 
 ---
 
@@ -242,4 +242,3 @@ blockcell skills reload
 - 改 `SKILL.md` 后可以快速迭代
 
 如果你已经做到这一步，下一篇就该开始学：**如何把 Prompt Skill 变成更稳的 Hybrid Skill**。
-

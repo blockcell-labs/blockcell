@@ -1,6 +1,9 @@
 # 第07篇：浏览器自动化 —— 让 AI 帮你操控网页
 
-> 系列文章：《blockcell 开源项目深度解析》第 7 篇
+[开发者目录](./00_index.md) · [English](./en/07_browser_automation.md)
+
+浏览器自动化运行在 Agent 所在的机器上，而非登录 WebUI V2 的手机上。网页密码不授予浏览器控制权限。调试端口仅在本机监听，自动化请使用独立的浏览器配置目录。
+
 ---
 
 ## 为什么需要浏览器自动化
@@ -12,7 +15,7 @@
 
 普通的 `web_fetch` 工具只能抓取静态 HTML，对这些场景无能为力。
 
-blockcell 的 `browse` 工具通过 **CDP（Chrome DevTools Protocol）** 协议，直接控制真实的 Chrome/Edge/Firefox 浏览器，解决了这个问题。
+blockcell 的 `browse` 工具通过 **CDP（Chrome DevTools Protocol）** 协议，直接控制真实的 Chrome/Edge 浏览器，解决了这个问题。
 
 ---
 

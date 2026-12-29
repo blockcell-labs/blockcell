@@ -1,10 +1,14 @@
 # Article 17: CLI Reference
 
-> Series: *In-Depth Analysis of the Open Source Project “blockcell”* — Article 17
+[Developer index](./00_index.md) · [中文](../17_cli_reference.md)
 
 This article is a code-aligned reference for the current `blockcell` CLI.
 
 For the latest machine-readable truth, use `blockcell --help` and `blockcell <subcommand> --help`. The sections below describe the current behavior implemented in `bin/blockcell/src/main.rs` and related command handlers.
+
+## One-shot coding tasks
+
+`blockcell agent --mode coding -m "Fix empty input in the parser"` starts a one-shot coding task in the current project. The lead can work directly or delegate via `spawn_agent`. `update_plan` maintains a checklist, not a work queue. `agents.defaults.codingWorkers` defaults to 3, range 1–4. See [teamwork and review](./11_subagents.md).
 
 ## Global options
 
@@ -101,6 +105,8 @@ Starts an agent session. If `--message` is omitted, blockcell enters interactive
 | `--session <ID>` | `-s` | `cli:<agent>` | Session ID |
 | `--model <MODEL>` | — | — | Temporary model override |
 | `--provider <NAME>` | — | — | Temporary provider override |
+| `--mode <MODE>` | — | `auto` | `auto`, `coding` or `general` |
+| `--background` | — | off | Allow background learning and review in one-shot mode, subject to feature settings |
 
 **Examples:**
 
@@ -127,7 +133,7 @@ In interactive CLI mode, inputs starting with `/` go through the unified slash-c
 | `/compact` | Manually trigger conversation-history compression |
 | `/clear-skills` | Clear skill learning/evolution records |
 | `/forget-skill <name>` | Delete learning/evolution records for one skill |
-| `/session-metrics [--json|--reset|--layer N]` | Show or reset 7-layer memory-system metrics |
+| `/session-metrics [--json|--reset|--layer N]` | Show 7-layer memory metrics; `--reset` clears process-wide counters and resets the memory circuit breakers shared by all sessions |
 | `/log status|level <LEVEL>|filter <TEXT>|console on/off|file on/off|clear` | Control the logging system at runtime |
 | `/exit` or `/quit` | Exit |
 
@@ -147,6 +153,9 @@ Starts the HTTP / WebSocket gateway and connects all configured channels.
 |------|------|--------|------|
 | `--port <PORT>` | `-p` | `18790` | Override `gateway.port` |
 | `--host <HOST>` | — | `localhost` | Override `gateway.host` |
+| `--no-webui` | — | off | Skip the web listener; keep APIs and channels |
+
+The default client is [WebUI V2](http://localhost:18791/v2/). The API and web ports are separate. See [Gateway mode](./08_gateway_mode.md) for credentials, the CAPTCHA after five failures and deployment.
 
 **Examples:**
 
@@ -467,7 +476,7 @@ blockcell cron list [--all] [--agent <ID>]
 | `--all` | Include disabled jobs |
 | `--agent <ID>` | Query one agent; defaults to `default` |
 
-The current CLI is read-only for Cron. Create, pause, resume, run, or delete jobs through the WebUI or the conversational/tool workflow.
+The current CLI is read-only for Cron. Create, pause, resume, run, or delete jobs through the administrative APIs or the conversational/tool workflow.
 
 ---
 

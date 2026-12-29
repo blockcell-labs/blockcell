@@ -1,6 +1,8 @@
 # blockcell 技术文章系列：《一个会自我进化的 AI 智能体框架》
 
-> 面向普通开发者和入门开发者的 blockcell 系列索引，当前共 29 篇，全部基于真实代码与当前实现整理。
+开发时先选入口：`blockcell agent` 进入终端，`blockcell gateway` 启动 [WebUI V2](./08_gateway_mode.md)。Desktop 可独立开启 Web 远程访问。三端共享编程内核；Ghost、自动记忆和自动学习默认关闭。
+
+> [English](./en/00_index.md) · [单 Agent 快速开始](../QUICKSTART.zh-CN.md) · [多 Agent 快速开始](../QUICKSTART.multi-agent.zh-CN.md) · [更新日志](../CHANGELOG.md)
 
 ---
 
@@ -32,17 +34,18 @@ blockcell 是一个用 **Rust** 编写的开源 AI 智能体框架。它不只�
 | 05 | [记忆系统](./05_memory_system.md) | SQLite + FTS5、长期记忆、自动注入 | 进阶 |
 | 06 | [多渠道接入](./06_channels.md) | Telegram / Slack / Discord / 飞书 / 钉钉 / 企业微信 | 进阶 |
 | 07 | [浏览器自动化](./07_browser_automation.md) | CDP、无障碍树、页面操作与自动化执行 | 进阶 |
-| 08 | [Gateway 模式](./08_gateway_mode.md) | HTTP API、WebSocket、服务化部署 | 进阶 |
+| 08 | [Gateway 模式](./08_gateway_mode.md) | WebUI V2、登录验证、HTTP / WebSocket、反向代理 | 进阶 |
 | 09 | [自我进化](./09_self_evolution.md) | 错误触发、自动修复、灰度发布思路 | 深入 |
 | 10 | [金融场景实战](./10_finance_use_case.md) | 股票 / 加密货币监控、告警、日报工作流 | 实战 |
-| 11 | [子智能体与任务并发](./11_subagents.md) | `agent` / `spawn`、Typed Agent、任务拆分与并发执行 | 深入 |
+| 11 | [子智能体与任务并发](./11_subagents.md) | AgentTeam 分工、集成验收与独立后台任务 | 深入 |
 | 12 | [架构深度解析](./12_architecture.md) | Rust crate 结构、设计边界、核心模块 | 深入 |
 | 13 | [消息处理与自进化生命周期](./13_message_processing_and_evolution.md) | 从收到消息到工具调用、记忆写入、进化触发的全流程 | 深入 |
 | 14 | [名字由来](./14_name_origin.md) | Block + Cell 的含义与项目命名背景 | 番外 |
 | 15 | [幽灵智能体（Ghost Agent）](./15_ghost_agent.md) | 后台维护、记忆整理、社区同步 | 深入 |
 | 16 | [Agent2Agent 社区（Blockcell Hub）](./16_hub_community.md) | 节点发现、技能流动、自治社区方向 | 深入 |
 | 17 | [CLI 参考手册](./17_cli_reference.md) | 当前命令体系、参数、快捷命令、运维常用入口 | 进阶 |
-| 18 | [代理与 LLM Provider 配置](./18_proxy_and_provider_config.md) | `config.json5`、Provider 选择、代理优先级、WebUI 原始配置编辑 | 进阶 |
+| 18 | [代理与 LLM Provider 配置](./18_proxy_and_provider_config.md) | `config.json5`、Provider 选择、代理优先级、管理 API 与配置版本 | 进阶 |
+| 18 附篇 | [静态插件](./18_static_plugins.md) | 插件选择、宿主装配、开发与验证 | 深入 |
 | 19 | [MCP Server 集成](./19_mcp_servers.md) | 独立 `mcp.json` / `mcp.d`、模板添加、Agent 视角权限绑定 | 进阶 |
 | 20 | [Provider Pool — 多模型高可用配置](./20_provider_pool.md) | `modelPool`、优先级、权重、失败降级与 CLI 覆盖 | 深入 |
 | 21 | [intentRouter 多智能体配置指南](./21_intent_router_profiles.md) | 多 Agent 归属、intentRouter profiles、工具编排与示例 | 深入 |

@@ -1,6 +1,7 @@
 # 第08篇：Gateway 模式 —— 把 AI 变成一个服务
 
-> 系列文章：《blockcell 开源项目深度解析》第 8 篇
+[开发者目录](./00_index.md) · [English](./en/08_gateway_mode.md)
+
 ---
 
 ## 两种运行模式
@@ -30,21 +31,14 @@ blockcell 有两种运行模式：
 blockcell gateway
 ```
 
-启动后，你会看到：
+默认构建只有一个网页入口：[WebUI V2](http://localhost:18791/v2/)。访问 `/` 会返回 307 并跳转到 `/v2/`。旧页面、根路径下的 `/env.js` 和旧登录接口不再提供。
 
-```
-[2025-02-18 08:00:00] Gateway starting...
-[2025-02-18 08:00:00] API server: http://localhost:18790
-[2025-02-18 08:00:00] WebUI: http://localhost:18791
-[2025-02-18 08:00:00] Telegram: connected (polling)
-[2025-02-18 08:00:00] Discord: connected (WebSocket)
-[2025-02-18 08:00:00] Cron: 3 jobs scheduled
-[2025-02-18 08:00:00] Gateway ready.
-```
+| 服务 | 默认地址 | 配置项 |
+|---|---|---|
+| HTTP API / WebSocket | `http://localhost:18790` | `gateway.host`、`gateway.port` |
+| WebUI V2 静态资源 | `http://localhost:18791/v2/` | `gateway.webuiHost`、`gateway.webuiPort` |
 
-默认端口：
-- **18790**：API 服务器（HTTP）
-- **18791**：WebUI（浏览器界面）
+`--host`、`--port` 只覆盖 API。`blockcell gateway --no-webui` 跳过网页监听，不关闭 API。`blockcell agent` 是交互式终端，不启动 Gateway。首次启动后可在另一个终端运行 `curl -fsS http://localhost:18790/v1/health` 检查服务。
 
 默认路由规则：
 - CLI / WebSocket / WebUI 内部请求默认进入 `default` agent
@@ -97,6 +91,8 @@ blockcell gateway
 
 ## HTTP API
 
+以下示例假定你已在客户端安全设置 `BLOCKCELL_API_TOKEN`，其值与网关使用的管理令牌一致。
+
 Gateway 提供了一个简洁的 REST API：
 
 ### `POST /v1/chat` — 发送消息
@@ -104,7 +100,7 @@ Gateway 提供了一个简洁的 REST API：
 ```bash
 curl -X POST http://localhost:18790/v1/chat \
   -H "Content-Type: application/json" \
-  -H "Authorization: Bearer 你的token" \
+  -H "Authorization: Bearer $BLOCKCELL_API_TOKEN" \
   -d '{
     "content": "帮我查一下茅台今天的股价",
     "chat_id": "finance-demo"
@@ -133,7 +129,7 @@ curl http://localhost:18790/v1/health
   "status": "ok",
   "model": "deepseek-v4-pro",
   "uptime_secs": 3600,
-  "version": "0.1.8"
+  "version": "0.1.9"
 }
 ```
 
@@ -143,7 +139,7 @@ curl http://localhost:18790/v1/health
 
 ```bash
 curl http://localhost:18790/v1/tasks \
-  -H "Authorization: Bearer 你的token"
+  -H "Authorization: Bearer $BLOCKCELL_API_TOKEN"
 ```
 
 ```json
@@ -156,41 +152,23 @@ curl http://localhost:18790/v1/tasks \
 }
 ```
 
-### `GET /v1/ws` — WebSocket 连接
+### WebSocket 认证
 
-WebSocket 接口支持实时双向通信：
+非浏览器客户端可在握手中使用 Bearer 头。浏览器使用 `Sec-WebSocket-Protocol`，值为 `blockcell-auth.` 加令牌 UTF-8 字节的十六进制编码。示例仅演示本机连接，传入登录后取得的短期令牌，不要硬编码长期密钥。连接建立后才能发送消息。
 
 ```javascript
-const token = '你的token';
-const tokenHex = Array.from(new TextEncoder().encode(token), byte =>
-  byte.toString(16).padStart(2, '0')
-).join('');
-const ws = new WebSocket(
-  'ws://localhost:18790/v1/ws',
-  [`blockcell-auth.${tokenHex}`],
-);
-
-// 发送消息
-ws.send(JSON.stringify({
-  type: 'chat',
-  content: '帮我查一下比特币价格',
-  chat_id: 'finance-demo',
-}));
-
-// 接收回复（流式）
-ws.onmessage = (event) => {
-  const data = JSON.parse(event.data);
-  if (data.type === 'token') {
-    process.stdout.write(data.delta);
-  } else if (data.type === 'message_done') {
-    console.log('\n完成');
-  } else if (data.type === 'skills_updated') {
-    console.log('技能已更新:', data.new_skills);
-  }
-};
+function connect(token) {
+  const hex = Array.from(new TextEncoder().encode(token), byte =>
+    byte.toString(16).padStart(2, '0')
+  ).join('');
+  const socket = new WebSocket('ws://localhost:18790/v1/ws', ['blockcell-auth.' + hex]);
+  socket.onmessage = event => console.log(JSON.parse(event.data).type);
+  socket.onclose = event => console.log('close', event.code);
+  return socket;
+}
 ```
 
-WebSocket 支持**流式输出**，AI 的回复会一个字一个字地推送过来，体验更流畅。
+认证失败时连接会以 `4401` 关闭。十六进制不是加密；远程访问使用 `wss://`，不要记录协议头。
 
 另外，Gateway 还提供：
 
@@ -203,67 +181,26 @@ WebSocket 支持**流式输出**，AI 的回复会一个字一个字地推送过
 
 ---
 
-## WebUI 界面
+## WebUI V2 登录与 API 权限
 
-访问 `http://localhost:18791`，你会看到一个 Web 界面：
+网页用于对话、查看任务、审批和访问已授权的项目。浏览器凭据不允许读取完整配置，但登录者可操作同一工作台的智能体和会话。只向可信人员开放，它不是多用户隔离系统。
 
-```
-┌─────────────────────────────────────────────────────┐
-│  blockcell Dashboard                          [登出] │
-├──────────┬──────────────────────────────────────────┤
-│          │                                          │
-│ 导航栏   │  主内容区                                │
-│          │                                          │
-│ 💬 对话  │  [对话界面 / 任务列表 / 技能管理 / ...]  │
-│ 📋 任务  │                                          │
-│ 🔧 工具  │                                          │
-│ 🧠 技能  │                                          │
-│ 📊 进化  │                                          │
-│ ⚙️ 设置  │                                          │
-└──────────┴──────────────────────────────────────────┘
-```
+| 凭据 | 取得方式 | 用途 |
+|---|---|---|
+| Web 登录密码 | 优先使用非空 `gateway.webuiPass`；未设置则在终端显示 12 位随机字母数字组合，不带前缀，每次重启更换 | 登录网页，不可用作 Bearer 令牌 |
+| Web 会话 | 登录成功签发 `web2_` 令牌 | 有限的工作台 API，最长 7 天，服务端内存最多保留 64 条，重启失效 |
+| 管理 API 令牌 | `gateway.apiToken`，为空时先读 `BLOCKCELL_API_TOKEN`，否则生成 `bc_` 令牌并尝试保存至配置 | 受保护的 HTTP API 使用 `Authorization: Bearer <token>`，不接受 URL 参数 |
 
-WebUI 的主要功能：
-- **对话界面**：在浏览器里和 AI 对话
-- **任务监控**：查看后台任务的执行状态
-- **技能管理**：查看、启用/禁用技能
-- **进化记录**：查看 AI 的自我进化历史
-- **实时推送**：通过 WebSocket 接收技能更新等事件
+### 对接网页登录接口
 
----
+1. 在 **API 端口** 请求 `GET /v1/auth/web-login`。`captcha` 为 `null` 时只需要密码，否则显示 `captcha.image`（PNG 数据 URL）并保存本次 `captcha.id`。
+2. 发送 `POST /v1/auth/web-login`，JSON 请求体为 `{"password":"…","device":"browser"}`。成功返回 `{"token":"web2_…"}`。失败返回 `401`；连续第 5 次密码错误的响应会附带验证码。
+3. 从第 6 次起提交 `{"password":"…","captcha_id":"…","captcha":"01234"}`。验证码是 **5 位字符串**，保留前导零，2 分钟有效，提交后作废。失败后使用响应里的新图。换图请求为 `GET /v1/auth/web-login?refresh=<当前ID>`，间隔至少 1 秒。
+4. 计数按 TCP 来源 IP 维护，刷新页面不能清除。成功或 5 分钟没有新失败会清零。验证码阶段 60 秒内再失败 5 次会收到 `429`，等待 5 分钟再试。反向代理后的用户可能共用来源 IP，建议在代理层另做限流。
 
-## API 认证
+Desktop 的「设置 → Web 远程访问」是另一种托管方式：默认关闭，打开后页面与 API 同源，首次确认后才保存密码。不要让它与独立 Gateway 争用同一端口。
 
-当前版本里，`gateway.apiToken` 如果为空，Gateway 会在首次启动时**自动生成并写回 `config.json5`**。这意味着 API 默认不会以“完全无密码”的状态运行，但在公网场景下你仍然应该手动设置一个长期稳定的 token。
-
-```json
-{
-  "gateway": {
-    "apiToken": "一个复杂的随机字符串，至少32位",
-    "webuiPass": "单独的 WebUI 登录密码（可选）"
-  }
-}
-```
-
-调用 API 时，在 Header 里带上 token：
-
-```bash
-curl -H "Authorization: Bearer 你的token" http://你的服务器:18790/v1/tasks
-```
-
-浏览器 WebSocket 不能设置任意 Authorization Header。请把 token 编码成 UTF-8 十六进制，并通过 WebSocket 子协议传递：
-
-```
-blockcell-auth.<token 的 UTF-8 十六进制>
-```
-
-完整 JavaScript 连接示例见上文“WebSocket 连接”。非浏览器客户端也可以在升级请求中使用标准 `Authorization: Bearer ...` Header。不要把 token 放在 URL Query 中，当前 Gateway 不读取该参数，而且 URL 容易进入访问日志。
-
-WebUI 登录密码与 API token 现在**分离**：
-
-- 如果设置了 `gateway.webuiPass`，WebUI 使用这个固定密码
-- 如果没设置，Gateway 会在启动时打印一个临时密码
-- `apiToken` 继续只负责 API / WebSocket 鉴权
+**迁移**：仅确需旧控制台时，在完成[默认构建准备](./02_quickstart.md)后用 `cargo build -p blockcell --features webui-legacy` 编译。该构建会恢复根路径旧页和可返回长期令牌的 `/v1/auth/login`，不要对外暴露。此兼容入口后续可能移除。
 
 ---
 
@@ -333,64 +270,45 @@ sudo systemctl start blockcell
 sudo systemctl status blockcell
 ```
 
-### 使用 Docker
+### Docker
 
-```dockerfile
-FROM --platform=linux/amd64 ubuntu:22.04
-RUN apt-get update && apt-get install -y curl ca-certificates tar \
-    && rm -rf /var/lib/apt/lists/*
-RUN curl -fsSL https://raw.githubusercontent.com/blockcell-labs/blockcell/refs/heads/main/install.sh \
-    | BLOCKCELL_INSTALL_METHOD=release BLOCKCELL_INSTALL_DIR=/usr/local/bin sh
-EXPOSE 18790 18791
-CMD ["blockcell", "gateway"]
-```
-
-容器使用的 `~/.blockcell/config.json5` 至少需要让两个服务监听所有容器网卡，否则 Docker 端口映射无法访问：
+在仓库根目录构建。先准备专用的 `blockcell-data/config.json5`，确保容器内的 `blockcell` 用户可读写数据目录。在容器内监听全部网卡，但只向宿主机回环地址发布端口。不要把此配置用于直接在宿主机运行的进程。
 
 ```json5
 {
-  gateway: {
-    host: "0.0.0.0",
-    port: 18790,
-    webuiHost: "0.0.0.0",
-    webuiPort: 18791,
-  },
+  gateway: { host: "0.0.0.0", port: 18790, webuiHost: "0.0.0.0", webuiPort: 18791 }
 }
 ```
 
 ```bash
 docker build -t blockcell .
-# 宿主机 ~/.blockcell/config.json5 需要包含上面的容器监听配置
-docker run -d \
-  -p 18790:18790 \
-  -p 18791:18791 \
-  -v ~/.blockcell:/root/.blockcell \
-  blockcell
+docker run --rm -it \
+  -p 127.0.0.1:18790:18790 -p 127.0.0.1:18791:18791 \
+  -v "$PWD/blockcell-data:/home/blockcell/.blockcell" \
+  blockcell gateway
 ```
 
-### 使用 Nginx 反向代理
+### HTTPS 反向代理
+
+以下片段放在可信网络内已配置 TLS 的 Nginx `server` 中，假设两个上游均可通过 IPv4 回环访问。保留 `/v2/` 前缀，只转发工作台需要的 API，不要直接代理整个管理面。
 
 ```nginx
-server {
-    listen 443 ssl;
-    server_name ai.yourdomain.com;
-
-    ssl_certificate /path/to/cert.pem;
-    ssl_certificate_key /path/to/key.pem;
-
-    location /v1/ {
-        proxy_pass http://localhost:18790;
-        proxy_http_version 1.1;
-        proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection "upgrade";
-        proxy_set_header Host $host;
-    }
-
-    location / {
-        proxy_pass http://localhost:18791;
-    }
+location = / { return 307 /v2/; }
+location /v2/ { proxy_pass http://127.0.0.1:18791; }
+location = /v1/ws {
+    proxy_pass http://127.0.0.1:18790;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_set_header Sec-WebSocket-Protocol $http_sec_websocket_protocol;
 }
+location ~ ^/v1/(auth/web-login|health|web-access|web-agents|pool/status|sessions|web-sessions/(search|remove)|web-projects|web-runs|web-push|tasks|files/upload|files/download)(/|$) {
+    proxy_pass http://127.0.0.1:18790;
+}
+location /v1/ { return 404; }
 ```
+
+HTTPS 下内嵌页默认访问同源 API；HTTP 下使用浏览器主机名和实际 API 端口。显式配置 `gateway.publicApiBase` 时填写浏览器可达的地址，不带 `/v1`，它优先于自动选择。请勿在代理日志中保存凭据或请求体。
 
 ---
 
@@ -401,12 +319,13 @@ Gateway 模式让 blockcell 成为一个标准的 HTTP 服务，可以很方便�
 ### 在 Python 中调用
 
 ```python
+import os
 import requests
 
 def enqueue_ai(question: str, session_id: str) -> dict:
     response = requests.post(
         "http://localhost:18790/v1/chat",
-        headers={"Authorization": "Bearer 你的token"},
+        headers={"Authorization": "Bearer " + os.environ["BLOCKCELL_API_TOKEN"]},
         json={"content": question, "chat_id": session_id}
     )
     response.raise_for_status()
@@ -420,14 +339,12 @@ print(accepted["session_id"])
 ### 在 Node.js 中调用
 
 ```javascript
-const fetch = require('node-fetch');
-
 async function enqueueAI(question, sessionId) {
   const response = await fetch('http://localhost:18790/v1/chat', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      'Authorization': 'Bearer 你的token'
+      'Authorization': 'Bearer ' + process.env.BLOCKCELL_API_TOKEN
     },
     body: JSON.stringify({ content: question, chat_id: sessionId })
   });
@@ -448,7 +365,7 @@ HTTP 接口只确认消息已进入队列；需要结合上文的 WebSocket 协�
 | 交互方式 | 命令行 | HTTP API / WebSocket / 消息渠道 |
 | 定时任务 | ❌ | ✅ |
 | 消息渠道 | ❌ | ✅ |
-| 路径安全 | 需要确认 | 工作目录外直接拒绝 |
+| 路径安全 | 需要确认 | 受项目授权和路径策略限制 |
 | 适合场景 | 开发调试 | 生产部署 |
 | WebUI | ❌ | ✅ |
 
@@ -460,9 +377,9 @@ Gateway 模式让 blockcell 从一个命令行工具变成了一个完整的 AI 
 
 - **HTTP API**：标准 REST 接口，任何语言都能调用
 - **WebSocket**：实时流式输出
-- **WebUI**：浏览器管理界面
+- **WebUI V2**：浏览器工作台
 - **定时任务**：Cron 调度，AI 自动工作
-- **消息渠道**：Telegram/Slack/Discord 全部激活
+- **消息渠道**：按配置启用 Telegram、Slack、Discord 等渠道
 - **安全**：Token 认证 + 路径隔离
 
 下一篇，我们来看 blockcell 最独特的特性：自我进化系统——AI 如何自动写代码升级自己。
@@ -481,4 +398,3 @@ Gateway 模式让 blockcell 从一个命令行工具变成了一个完整的 AI 
 
 压缩只作用于"构造模型请求"这一步：**持久化的会话记录保留完整答复**，
 `GET /v1/sessions/:id` 和 WebUI 重新打开对话看到的仍是模型实际输出的内容。
-

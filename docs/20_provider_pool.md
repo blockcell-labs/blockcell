@@ -1,5 +1,9 @@
 # Provider Pool — 多模型高可用配置
 
+[开发者目录](./00_index.md) · [English](./en/20_provider_pool.md)
+
+排查选模时先看 [ModelRouter 策略](./28_model_router.md)，再看模型池健康状态。网页的 `429` 如果来自 `/v1/auth/web-login`，表示登录限流，与模型池的 Provider 限流不同。
+
 > 版本要求：blockcell ≥ 0.1.3
 
 ## 概述
@@ -12,7 +16,7 @@ Provider Pool 允许你在配置文件中声明一个**模型+供应商列表**�
 
 - **加权随机选取**：同优先级条目按 weight 随机分发，分散请求压力
 - **优先级分层**：priority 小的条目优先；主力模型不可用时才降级到备用
-- **熔断冷却**：连续失败 3 次或收到 429/5xx 后自动冷却 60 秒，到期后自动恢复
+- **熔断冷却**：连续失败 3 次或收到 429 后自动冷却 60 秒，到期后自动恢复
 - **永久标记死亡**：401/403 认证错误直接标记 Dead，不再重试
 - **向后兼容**：不配置 `modelPool` 时，继续使用旧的 `model` + `provider` 字段
 
@@ -99,7 +103,7 @@ Healthy ──[3次连续失败]──► Cooling(60s) ──[冷却到期]─�
    │                           │
    │──[401/403]───────────────► Dead（永久）
    │
-   │──[429/5xx]──────────────► Cooling(60s)
+   │──[429]──────────────► Cooling(60s)
 ```
 
 每次调用结束后，调用方上报结果：
@@ -191,10 +195,10 @@ blockcell agent --model gpt-6.1-sol --provider openai -m "分析这个文件"
 | 文件 | 说明 |
 |------|------|
 | `crates/core/src/config.rs` | `ModelEntry` 结构体、`AgentDefaults.model_pool` 字段 |
-| `crates/providers/src/pool.rs` | `ProviderPool` 核心逻辑：健康管理、加权随机、熔断 |
+| `crates/model-api/src/pool.rs` | `ProviderPool` 核心逻辑：健康管理、加权随机、熔断 |
 | `crates/providers/src/lib.rs` | 导出 `ProviderPool`、`CallResult`、`PoolEntryStatus` |
 | `crates/agent/src/runtime.rs` | `AgentRuntime` 持有 `Arc<ProviderPool>`，每次 LLM 调用 acquire + report |
-| `bin/blockcell/src/commands/agent.rs` | `build_pool_with_overrides()` 构建 pool，替代旧 `create_provider_with_overrides()` |
+| `bin/blockcell/src/commands/agent/setup.rs` | `build_pool_with_overrides()` 构建 pool，替代旧 `create_provider_with_overrides()` |
 | `bin/blockcell/src/commands/gateway.rs` | Gateway 模式同样使用 `ProviderPool` |
 
 ## 流式完成的判定契约
@@ -209,4 +213,3 @@ blockcell agent --model gpt-6.1-sol --provider openai -m "分析这个文件"
 
 因此"provider 只发 chunk 不发 `[DONE]`"不再被静默接受；自定义 provider 必须发送完成标记
 （`StreamChunk::Done`）或在 `finish_reason` 出现后正常结束。
-

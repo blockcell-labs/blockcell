@@ -1,6 +1,7 @@
 # Article 03: blockcell’s Tool System — Enabling AI to Really Execute Tasks
 
-> Series: *In-Depth Analysis of the Open Source Project “blockcell”* — Article 3
+[Developer index](./00_index.md) · [中文](../03_tools_system.md)
+
 ---
 
 ## What is a tool?
@@ -38,6 +39,19 @@ This is **tool calling**, the foundational mechanism behind modern AI agents.
 Each tool exposes a **JSON Schema** describing its parameters. The LLM uses that schema to generate correct tool-call arguments.
 
 ---
+
+## Coding mode: project context and tool choice
+
+CLI, Desktop and WebUI V2 use the same coding runtime. The workspace snapshot is initial context, not a backup. Re-read files after concurrent edits.
+
+| Goal | Tool | Check |
+|---|---|---|
+| Inspect changes | `git_inspect` | Distinguish `status`, `diff` and `staged`. Available operations depend on policy; inspection does not stage or commit. |
+| Navigate symbols | `lsp` | Use one-based lines and UTF-16 columns. If `semantic: false`, verify text candidates with reference search or `grep`. |
+| Edit source | `read_file` → `edit_file` or `apply_patch` | Use unique context. Inspect the resulting diff and run relevant project tests; a write receipt is not a test result. |
+| Coordinate work | `update_plan`, `spawn_agent` | Planning is separate from delegation. See [AgentTeam](./11_subagents.md). |
+
+Agent grants, plugins, project scope and execution policy determine which tools are available. The catalog below is not a promise of availability in every session.
 
 ## Tool categories in detail
 

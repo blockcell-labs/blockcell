@@ -1,6 +1,6 @@
 # 第26篇：Skill 开发高级教程 —— 把 Skill 设计成可测试、可发布的 CLI 工作流
 
-> 系列文章：《blockcell 开源项目深度解析》—— 技能开发高级篇
+[开发者目录](./00_index.md) · [English](./en/26_skill_advanced.md)
 
 ---
 

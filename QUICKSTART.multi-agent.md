@@ -20,10 +20,13 @@ By default, this installs `blockcell` to `~/.local/bin`.
 
 ### Option B: Build from source
 
-Prereqs: Rust 1.96+
+Prereqs: Rust 1.96+, Node.js 22.6+ and npm
 
 ```bash
-cargo build -p blockcell --release
+npm --prefix webui-v2 ci
+npm --prefix webui-v2 run build
+cargo build --locked -p blockcell --release
+export PATH="$PWD/target/release:$PATH"
 ```
 
 The binary will be at `target/release/blockcell`.
@@ -61,8 +64,7 @@ Then edit `~/.blockcell/config.json5` into a multi-agent layout like this:
         "id": "ops",
         "enabled": true,
         "name": "Operations Assistant",
-        "intentProfile": "ops",
-        "maxToolIterations": 12
+        "intentProfile": "ops"
       }
     ]
   },
@@ -94,8 +96,8 @@ Then edit `~/.blockcell/config.json5` into a multi-agent layout like this:
     }
   },
   "gateway": {
-    "apiToken": "YOUR_STABLE_API_TOKEN",
-    "webuiPass": "YOUR_WEBUI_PASSWORD"
+    "host": "localhost",
+    "webuiHost": "localhost"
   }
 }
 ```
@@ -110,7 +112,7 @@ Then edit `~/.blockcell/config.json5` into a multi-agent layout like this:
 
 Routing order:
 
-- CLI / WebUI / WebSocket requests go to `default` unless you explicitly choose another agent.
+- CLI / WebUI V2 / WebSocket requests go to `default` unless you explicitly choose another agent.
 - External channels first check `channelAccountOwners.<channel>.<accountId>`.
 - If no account-level match exists, they fall back to `channelOwners.<channel>`.
 - Every enabled external channel must have either a channel-level owner or owner mappings for all enabled accounts. Otherwise, the Gateway rejects the configuration at startup.
@@ -141,21 +143,19 @@ Tips:
 - Use `-a <agent_id>` to enter a specific agent in interactive mode.
 - The default CLI session id is `cli:<agent>`.
 
-## 6) Run the daemon + WebUI
+## 6) Start Gateway and WebUI V2
 
 ```bash
 blockcell gateway
 ```
 
-Default ports:
+Open [WebUI V2](http://localhost:18791/v2/). Default builds serve only V2 and redirect `/` to `/v2/`. Run `blockcell gateway --no-webui` to skip the web listener.
 
-- API server: `http://localhost:18790`
-- WebUI: `http://localhost:18791`
+- If `gateway.webuiPass` is unset, use the random 12-character password (letters and digits) printed on startup. It changes on restart. A configured password is neither replaced nor printed.
+- After five consecutive password failures from one IP, the sixth attempt requires an image CAPTCHA. Success or five minutes without a failure clears the counter.
+- The web password is separate from `gateway.apiToken`. Never paste the API token into the login form or a URL.
 
-If `gateway.apiToken` is set, use it as:
-
-- HTTP: `Authorization: Bearer <token>`
-- WebSocket: `?token=<token>` also works
+The API listens at `http://localhost:18790` by default. Before adding clients or a reverse proxy, read [Gateway authentication and deployment](docs/en/08_gateway_mode.md).
 
 ## Recommended rollout order
 

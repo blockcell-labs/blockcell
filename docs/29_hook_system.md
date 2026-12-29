@@ -1,5 +1,7 @@
 # Hook 生命周期事件系统
 
+[开发者目录](./00_index.md) · [English](./en/29_hook_system.md)
+
 > 适合读者：想在工具调用、用户输入或 agent 完成时接入审计、格式化、通知、外部日志系统的用户。
 
 ---
@@ -80,7 +82,7 @@ matcher: "write_file|edit_file|file_ops"
 |------|----------|----------|
 | `session_start` | 当前持久化会话历史为空，收到第一条消息时 | `{session_id}`、`{cwd}` |
 | `user_prompt` | 每次用户消息进入主处理流程时 | `{session_id}`、`{cwd}`、`{result}` |
-| `pre_tool_use` | 工具通过禁用、策略、路径检查后，实际执行前 | `{tool_name}`、`{command}`、`{file_path}`、`{path}` |
+| `pre_tool_use` | 工具未被禁用、进入执行管线后，策略和路径检查前 | `{tool_name}`、`{command}`、`{file_path}`、`{path}` |
 | `post_tool_use` | 工具执行完成并得到结果后 | `{tool_name}`、`{result}`、`{command}`、`{file_path}`、`{path}` |
 | `agent_stop` | 主响应持久化和投递前 | `{session_id}`、`{cwd}`、`{result}` |
 

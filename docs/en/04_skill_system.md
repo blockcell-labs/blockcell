@@ -1,6 +1,7 @@
 # Article 04: The Skill System — Current Invocation Flow and Runtime Shapes
 
-> Series: *In-Depth Analysis of the Open Source Project “blockcell”* — Article 4
+[Developer index](./00_index.md) · [中文](../04_skill_system.md)
+
 ---
 
 ## Tools vs skills — what’s the difference?
@@ -89,7 +90,7 @@ This is the actual flow implemented today in `runtime.rs`, `context.rs`, and `ma
 
 ### 1) Skills are loaded at startup
 
-`ContextBuilder::new()` creates a `SkillManager`, then `load_from_paths()` scans two root classes:
+Default assembly now uses `blockcell_host_services::context_builder(&paths, &config)` to inject the selected skill catalog. Agent's `ContextBuilder::with_skill_catalog` accepts that contract without scanning local skill directories. The host skills adapter uses `load_from_paths()` to scan two root classes; full runtime validation of this refactor is still pending:
 - built-in skills first, lower priority
 - workspace skills second, higher priority and allowed to override built-ins
 
@@ -177,11 +178,11 @@ If the inbound message metadata already contains `forced_skill_name`, the runtim
 Today that path is mainly used by:
 - subagents: `spawn` encodes tasks as `__SKILL_EXEC__:<skill>:<query>`
 - cron jobs: schedulers populate `forced_skill_name`
-- WebUI skill tests: tests specify `forced_skill_name` directly
+- legacy WebUI skill tests: tests specify `forced_skill_name` directly
 
 ### 7) Cron and tests still mostly reuse the unified skill kernel
 
-The repository still contains direct script helpers such as `SkillDispatcher` and `run_rhai_script_with_context()`, but the mainstream gateway / scheduler path still does:
+Gateway skill tests and scheduled skill messages select a skill rather than running its script directly:
 
 ```text
 construct InboundMessage(metadata.forced_skill_name = ...)
@@ -273,7 +274,7 @@ The advantage: **you can shape LLM behavior by editing a Markdown file — witho
 
 Current status:
 - standalone `SKILL.rhai` execution support still exists in the codebase, but the main chat runtime does not auto-run it in the normal user flow
-- `AgentRuntime::run_rhai_script_with_context()` is currently a retained helper without a mainline call site
+- In an active skill, `exec_skill_script` can run a top-level or nested `.rhai` asset through `SkillDispatcher`. Its `call_tool` callback checks the skill's declarations and nested admission rules; it does not inherit the Agent's MCP catalog.
 - `blockcell skills test` does “compile + mock run” for `SKILL.rhai`, while `SKILL.py` only gets a `py_compile` syntax check, so the current validation paths are not symmetrical
 
 Rhai is an embedded scripting language with a JavaScript/Rust-like syntax, designed for embedding into Rust programs.
@@ -434,21 +435,23 @@ Common actions:
 
 ---
 
-## Getting skills from communities: Blockcell Hub / OpenClaw GitHub import (WebUI)
+## Getting skills from communities: Blockcell Hub / OpenClaw GitHub import (legacy WebUI)
+
+These are legacy console and administrative API actions, not features of the default WebUI V2. Begin with [your first Skill](./24_skill_beginner.md) and validate locally with `blockcell skills`.
 
 blockcell currently supports two “community distribution” paths.
 
-### 1) Blockcell Hub (Agent side + WebUI)
+### 1) Blockcell Hub (Agent side + legacy WebUI)
 
 On the agent side, the built-in `community_hub` tool is used for discovery and installation.
 
-In the WebUI, the “Community” tab is backed by Gateway proxy APIs:
+In the legacy WebUI, the “Community” tab is backed by Gateway proxy APIs:
 - `GET /v1/hub/skills`: fetch trending list from Hub
 - `POST /v1/hub/skills/:name/install`: download zip and extract into `~/.blockcell/workspace/skills/<name>/`
 
-### 2) Import from OpenClaw community (WebUI External)
+### 2) Import from OpenClaw community (legacy WebUI External)
 
-The WebUI “External” tab calls:
+The legacy WebUI “External” tab calls:
 - `POST /v1/skills/install-external` with body `{ "url": "..." }`
 
 Supported URL formats:
@@ -457,7 +460,7 @@ Supported URL formats:
 - **Zip bundle**: any downloadable `.zip` URL
 
 Import/load behavior (high-level):
-- WebUI External import downloads into an import **staging** directory first, then normalizes the result into a workspace skill according to the current import policy.
+- legacy WebUI External import downloads into an import **staging** directory first, then normalizes the result into a workspace skill according to the current import policy.
 - The v0.1.6 runtime loader can also parse OpenClaw `SKILL.md` YAML frontmatter directly when `openclawSkillEnabled` is enabled, generating runtime metadata from it.
 - gbrain skills are loaded through the compatibility path without requiring `openclawSkillEnabled`.
 - For docs-only or metadata-only skills, description loading prefers `meta.yaml` / `meta.json`, then `SKILL.md` frontmatter, then a body summary.

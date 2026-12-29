@@ -1,6 +1,7 @@
 # Article 06: Multi-Channel Access — Telegram/Slack/Discord/Feishu/DingTalk/WeCom and more
 
-> Series: *In-Depth Analysis of the Open Source Project “blockcell”* — Article 6
+[Developer index](./00_index.md) · [中文](../06_channels.md)
+
 ---
 
 ## Why multi-channel matters
@@ -456,9 +457,9 @@ In Gateway mode (`blockcell gateway`), the AI cannot access files outside the wo
 
 ### 3) API token and WebUI password
 
-If `gateway.apiToken` is empty, Gateway now auto-generates one on startup and persists it to `config.json5`, so the API is not left completely open.
+If `gateway.apiToken` is empty, Gateway checks `BLOCKCELL_API_TOKEN` first. If neither is set, it generates a long-lived token and attempts to persist it.
 
-If you want a stable WebUI password, set `gateway.webuiPass`; otherwise Gateway prints a temporary password at startup.
+The fixed WebUI V2 password, `gateway.webuiPass`, is separate from channel secrets and API tokens. If unset, the terminal shows a 12-character temporary password. Five failed attempts trigger an [image CAPTCHA](./08_gateway_mode.md).
 
 If your Gateway is exposed publicly, you should still set a deliberate long-lived `apiToken`:
 

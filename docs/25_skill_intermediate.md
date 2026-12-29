@@ -1,6 +1,6 @@
 # 第25篇：Skill 开发中级教程 —— 从 Prompt Skill 走向 CLI 化 Skill
 
-> 系列文章：《blockcell 开源项目深度解析》—— 技能开发进阶篇
+[开发者目录](./00_index.md) · [English](./en/25_skill_intermediate.md)
 
 ---
 

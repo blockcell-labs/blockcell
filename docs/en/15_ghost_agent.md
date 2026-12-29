@@ -1,6 +1,7 @@
 # Article 15: Ghost Maintenance — Scheduled Maintenance and Community Sync
 
-> Series: *In-Depth Analysis of the Open Source Project “blockcell”* — Article 15
+[Developer index](./00_index.md) · [中文](../15_ghost_agent.md)
+
 ---
 
 ## Why Ghost Maintenance
@@ -23,11 +24,11 @@ Ghost Maintenance is a background service that runs on a schedule:
 
 - It does not respond to user chat messages in real time
 - It periodically dispatches an internal message (channel=`ghost`) to trigger a routine cycle
-- The routine’s activity is stored in session logs (`ghost_*.jsonl`), which can be viewed via WebUI/Gateway APIs
+- The routine’s activity is stored in session logs (`ghost_*.jsonl`), which can be viewed via Gateway management APIs
 
 Core implementation:
 
-- `GhostMaintenanceService` in `crates/scheduler/src/ghost.rs`
+- `GhostMaintenanceService` in `bin/blockcell/src/commands/runtime_jobs/ghost.rs`
 
 ---
 
@@ -38,11 +39,10 @@ BlockCell now has two different Ghost-related paths:
 - **Embedded Ghost learning** runs inside `AgentRuntime` during normal assistant turns and extracts durable learning into `USER.md` and `MEMORY.md`. Ghost Background Review does not use `skill_manage`; skills are created by the main agent or the separate Skill Learning channel.
 - **Ghost Maintenance** runs from Gateway scheduling and handles low-frequency hygiene work such as memory gardening, temporary file cleanup, and Community Hub sync.
 
-These paths do not share the same switch:
+The runtime distinguishes these controls:
 
 - `agents.ghost.enabled` controls only **scheduled background maintenance**.
-- Embedded learning is controlled by `agents.ghost.learning.enabled` and runs during normal assistant use.
-- For the full embedded-learning design, see the Chinese design note: [Article 27: Ghost Native learning loop](../27_ghost_learning_design.md).
+- The Desktop Ghost switch manages scheduled maintenance and `agents.ghost.learning.captureEnabled` together. The latter controls capture, falling back to legacy `agents.ghost.learning.enabled`. New configurations default to off. Write and recall are separate; see [learning boundaries](./27_ghost_learning_design.md).
 
 This separation is intentional. Learning must stay close to real conversations and task outcomes; scheduled maintenance should remain a hygiene loop, not the entry point for the learning loop.
 
@@ -103,7 +103,7 @@ On each run, Ghost Maintenance builds a routine prompt and dispatches it into th
 
 ---
 
-## Gateway APIs and WebUI support
+## Gateway administration APIs
 
 Gateway exposes endpoints for Ghost Maintenance configuration and activity:
 

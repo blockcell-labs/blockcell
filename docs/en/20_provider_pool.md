@@ -1,6 +1,8 @@
 # Article 20: Provider Pool — Multi-Model High Availability
 
-> Series: *In-Depth Analysis of the Open Source Project “blockcell”* — Article 20
+[Developer index](./00_index.md) · [中文](../20_provider_pool.md)
+
+Check the [ModelRouter strategy](./28_model_router.md) and then pool health. A `429` from `/v1/auth/web-login` is browser login throttling, not a provider rate limit.
 
 ## Overview
 
@@ -75,7 +77,7 @@ For each LLM call:
 1. filter out entries in `Cooling` or `Dead`
 2. find the healthy entries with the smallest `priority`
 3. pick one entry from that top group using `weight`
-4. if everything is cooling (but not dead), temporarily relax cooling as a fallback
+4. return `None` if no eligible entry is healthy; the explicit probe path may try the earliest cooling entry
 
 ## Health state machine
 
@@ -84,7 +86,7 @@ Healthy ──[3 consecutive failures]──► Cooling(60s) ──[cooldown exp
    │
    ├──[401/403]────────────────────► Dead
    │
-   └──[429/5xx]───────────────────► Cooling(60s)
+   └──[429]───────────────────► Cooling(60s)
 ```
 
 Each completed call reports one of these outcomes back to the pool:
@@ -164,10 +166,10 @@ If you do not configure them, evolution tasks use the main pool.
 | File | Role |
 |------|------|
 | `crates/core/src/config.rs` | `ModelEntry` and `AgentDefaults.model_pool` |
-| `crates/providers/src/pool.rs` | `ProviderPool` core logic: health, weighting, cooling, fallback |
+| `crates/model-api/src/pool.rs` | `ProviderPool` core logic: health, weighting, cooling, fallback |
 | `crates/providers/src/lib.rs` | exports `ProviderPool`, `CallResult`, `PoolEntryStatus` |
 | `crates/agent/src/runtime.rs` | reports LLM outcomes back to the pool during runtime |
-| `bin/blockcell/src/commands/agent.rs` | builds the pool for CLI agent mode |
+| `bin/blockcell/src/commands/agent/setup.rs` | builds the pool for CLI agent mode |
 | `bin/blockcell/src/commands/gateway.rs` | uses the same pool model in Gateway mode |
 
 ---

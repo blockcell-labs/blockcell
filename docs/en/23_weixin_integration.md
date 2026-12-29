@@ -1,5 +1,9 @@
 # 23. Weixin Integration Guide
 
+[Developer index](./00_index.md) · [中文](../23_weixin_integration.md)
+
+The Weixin QR code grants a channel token, not a WebUI V2 password, CAPTCHA or `gateway.apiToken`. Bind an owner after login. For a channel-only service use `blockcell gateway --no-webui` to skip the web listener.
+
 `blockcell` now supports Weixin integration. You can think of it as:
 
 - QR-code login for a Weixin bot

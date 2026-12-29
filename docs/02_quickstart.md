@@ -1,6 +1,7 @@
 # 第02篇：5分钟上手 blockcell —— 从安装到第一次对话
 
-> 系列文章：《blockcell 开源项目深度解析》第 2 篇
+[开发者目录](./00_index.md) · [English](./en/02_quickstart.md)
+
 ---
 
 ## 前言
@@ -20,7 +21,13 @@
 1. 安装：运行安装脚本
 2. 配置：`blockcell setup`（交互式向导，自动完成初始化和基础校验）
 3. 启动：`blockcell agent`，随便发一句话测试
-4. 启动：`blockcell gateway`，浏览器打开 `http://127.0.0.1:18791` 查看 WebUI
+4. 启动：`blockcell gateway`
+
+打开 [WebUI V2](http://localhost:18791/v2/)。默认构建只提供 V2，旧书签 `/` 会跳转到 `/v2/`。只需 API 时运行 `blockcell gateway --no-webui`。
+
+- 未设置 `gateway.webuiPass` 时，使用启动终端显示的 12 位随机字母数字密码，重启后更换。已有固定密码继续生效，不会打印。
+- 同一来源连续输错 5 次后，第 6 次起须填写图形验证码。登录成功或 5 分钟没有新失败后恢复普通登录。
+- 网页密码不是 `gateway.apiToken`。请勿把 API 令牌贴进登录页或 URL。
 
 后面的内容会更详细（多 Provider 选择、多 Agent、常用命令、FAQ、部署建议），你可以在跑通后再慢慢看。
 
@@ -43,12 +50,15 @@ source ~/.zshrc
 
 ### 方式二：从源码编译
 
-如果你想自己编译（需要 Rust 1.96+）：
+如果你想自己编译（需要 Rust 1.96+、Node.js 22.6+ 和 npm）：
 
 ```bash
 git clone https://github.com/blockcell-labs/blockcell.git
-cd blockcell/blockcell
-cargo build --release
+cd blockcell
+npm --prefix webui-v2 ci
+npm --prefix webui-v2 run build
+cargo build --locked -p blockcell --release
+mkdir -p ~/.local/bin
 cp target/release/blockcell ~/.local/bin/
 ```
 
@@ -429,10 +439,10 @@ blockcell doctor
     "tickIntervalSecs": 30
   },
   "gateway": {
-    "host": "0.0.0.0",
+    "host": "localhost",
     "port": 18790,
-    "webuiPort": 18791,
-    "apiToken": "你的访问令牌（可选）"
+    "webuiHost": "localhost",
+    "webuiPort": 18791
   },
   "channelOwners": {
     "telegram": "default"

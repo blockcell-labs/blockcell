@@ -1,6 +1,8 @@
 # 第 27 篇：Ghost Native 学习闭环技术设计
 
-> 本文档描述 BlockCell 当前 Ghost 学习系统的工程设计。
+[开发者目录](./00_index.md) · [English](./en/27_ghost_learning_design.md)
+
+> 本文描述显式开启后的学习流程，并非每次对话都会运行。CLI、Desktop、WebUI V2 的新配置默认关闭 Ghost、自动记忆和自动学习。Desktop 设置统一管理这三个选项。
 > 重点不是旧式“自进化资产流水线”，而是 runtime 内嵌的学习闭环：在对话边界捕获经验，通过受限工具写入文件化长期知识，并在后续 session 中稳定召回。
 
 ---
@@ -34,7 +36,7 @@ skill candidate 请求。后台提供方调用总预算最多为 2 次（一次�
 - 不做默认人工审批队列。
 - 不把学习结果先生成中间草稿再发布。
 - 不把 SQLite 作为长期知识源头。
-- 不让 WebUI 的 Ghost Maintenance 开关控制嵌入式学习。
+- 区分定时维护与嵌入式经验捕获，允许上层客户端组合设置。
 - 不把普通任务进度、日志流水、临时 TODO 写入长期知识。
 
 ---
@@ -582,7 +584,7 @@ Ghost learning 受 `config.agents.ghost.learning` 控制。
 - `recall_token_budget`：recall token 预算。
 - review interval / policy 参数：控制周期性复盘。
 
-WebUI 的 Ghost 页面当前表示 scheduled maintenance，不是嵌入式学习开关。也就是说，用户关闭定时维护，不应影响正常对话中的 Ghost-native 学习闭环。
+Desktop 的 Ghost 开关同时管理 `agents.ghost.enabled`（定时维护）和 `agents.ghost.learning.captureEnabled`（经验捕获）。直接修改前者不会自动修改后者。自动记忆对应 `memory.memorySystem.autoMemoryEnabled`；自动学习涉及 `memory.learningSystem.enabled` 和 `selfImprove.nudge.enabled`、`selfImprove.review.enabled`。显式关闭学习总开关也会限制 Ghost 学习，不要把省略与 `false` 混为一谈。
 
 ---
 
@@ -706,7 +708,7 @@ git diff --check
 - Ghost Background Review 更新文件化 memory；主 Agent 或独立 Skill Learning 通道更新 skill。
 - 下一轮自然生效。
 
-WebUI 中 Ghost Maintenance 的命名调整，就是为了避免把 scheduled maintenance 和 embedded learning 混为一谈。
+排查时请分别检查定时维护、经验捕获、正式写入和召回的生效条件。默认 WebUI V2 不是这些开关的管理入口。
 
 ---
 

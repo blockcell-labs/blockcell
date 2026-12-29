@@ -1,6 +1,7 @@
 # Article 02: Get Started with blockcell in 5 Minutes — From Installation to Your First Chat
 
-> Series: *In-Depth Analysis of the Open Source Project “blockcell”* — Article 2
+[Developer index](./00_index.md) · [中文](../02_quickstart.md)
+
 ---
 
 ## Preface
@@ -20,7 +21,13 @@ If you only want the quickest successful run, do these 4 steps:
 1. Install: run the installer script
 2. Configure: `blockcell setup` (interactive wizard; creates config and validates it)
 3. Start: `blockcell agent` and send a test message
-4. Start: `blockcell gateway`, then open `http://127.0.0.1:18791` for the WebUI
+4. Start: `blockcell gateway`
+
+Open [WebUI V2](http://localhost:18791/v2/). Default builds serve only V2 and redirect `/` to `/v2/`. Run `blockcell gateway --no-webui` to skip the web listener.
+
+- If `gateway.webuiPass` is unset, use the random 12-character password (letters and digits) printed on startup. It changes on restart. A configured password is neither replaced nor printed.
+- After five consecutive password failures from one IP, the sixth attempt requires an image CAPTCHA. Success or five minutes without a failure clears the counter.
+- The web password is separate from `gateway.apiToken`. Never paste the API token into the login form or a URL.
 
 The rest of this article goes deeper (provider choices, multi-agent layout, common commands, FAQ, deployment suggestions).
 
@@ -43,12 +50,15 @@ source ~/.zshrc
 
 ### Option B: Build from source
 
-If you want to compile it yourself (requires Rust 1.96+):
+If you want to compile it yourself (requires Rust 1.96+, Node.js 22.6+ and npm):
 
 ```bash
 git clone https://github.com/blockcell-labs/blockcell.git
-cd blockcell/blockcell
-cargo build --release
+cd blockcell
+npm --prefix webui-v2 ci
+npm --prefix webui-v2 run build
+cargo build --locked -p blockcell --release
+mkdir -p ~/.local/bin
 cp target/release/blockcell ~/.local/bin/
 ```
 
@@ -346,10 +356,10 @@ Key fields in `~/.blockcell/config.json5`:
     "tickIntervalSecs": 30
   },
   "gateway": {
-    "host": "0.0.0.0",
+    "host": "localhost",
     "port": 18790,
-    "webuiPort": 18791,
-    "apiToken": "optional access token"
+    "webuiHost": "localhost",
+    "webuiPort": 18791
   },
   "channelOwners": {
     "telegram": "default"

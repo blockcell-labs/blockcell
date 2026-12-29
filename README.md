@@ -80,7 +80,7 @@ BlockCell: ✓ 设置监控 → ✓ 每小时检查价格 → ✓ 发送 Telegra
 
 ### 🧠 Ghost Native 自学习
 
-BlockCell 可以在真实使用中沉淀长期有效的经验：
+新配置中，Ghost、自动记忆和自动学习默认关闭。可在 Desktop 设置中按需开启；CLI 与 WebUI V2 使用同一份 Core 配置。开启对应功能后：
 
 - 将稳定用户偏好写入 `USER.md`
 - 将项目事实、环境约定和踩坑记录写入 `MEMORY.md`
@@ -140,7 +140,7 @@ v0.1.8 把安全边界收口到统一原语：
 - 支持 typed agent、forked subagent、checkpoint 和链式取消
 - 支持用户级与项目级 Markdown agent 定义
 - 每类 agent 可单独配置工具范围、模型、技能、MCP、one-shot 和权限模式
-- CLI、Gateway 和 WebUI 可接收后台任务进度事件
+- CLI、Gateway、WebUI 与桌面端均可接收后台任务进度事件（同一条 WS 事件流）
 
 ### 🌐 多渠道支持
 
@@ -223,12 +223,15 @@ curl -fsSL https://raw.githubusercontent.com/blockcell-labs/blockcell/main/insta
 
 ### 从源码构建
 
-**前置要求**：Rust 1.96+
+**前置要求**：Rust 1.96+、Node.js 22.6+ 和 npm
 
 ```bash
 git clone https://github.com/blockcell-labs/blockcell.git
 cd blockcell
-cargo build --release
+npm --prefix webui-v2 ci
+npm --prefix webui-v2 run build
+cargo build --locked -p blockcell --release
+export PATH="$PWD/target/release:$PATH"
 ```
 
 ### 首次运行
@@ -243,15 +246,20 @@ blockcell agent
 
 `setup` 会创建 `~/.blockcell/` 目录、写入 provider 配置，并在你启用外部渠道时自动补默认 owner 绑定。
 
-### 守护进程模式（带 WebUI）
+### 守护进程模式（带 WebUI V2）
 
 ```bash
 blockcell gateway
 ```
 
 - **API 服务器**：`http://localhost:18790`
-- **WebUI**：`http://localhost:18791`
 - **默认路由**：CLI / WebUI / WebSocket 进入 `default` agent；外部渠道优先按 `channelAccountOwners.<channel>.<accountId>` 路由，未命中时回退到 `channelOwners.<channel>`
+
+打开 [WebUI V2](http://localhost:18791/v2/)。默认构建只提供 V2，旧书签 `/` 会跳转到 `/v2/`。只需 API 时运行 `blockcell gateway --no-webui`。
+
+- 未设置 `gateway.webuiPass` 时，使用启动终端显示的 12 位随机字母数字密码，重启后更换。已有固定密码继续生效，不会打印。
+- 同一来源连续输错 5 次后，第 6 次起须填写图形验证码。登录成功或 5 分钟没有新失败后恢复普通登录。
+- 网页密码不是 `gateway.apiToken`。请勿把 API 令牌贴进登录页或 URL。
 
 ### 常用命令
 
@@ -259,7 +267,7 @@ blockcell gateway
 | --- | --- |
 | `blockcell setup` | 交互式向导：初始化配置、选择 provider、可选配置渠道 |
 | `blockcell agent` | 交互式对话；`-m <msg>` 单次执行 |
-| `blockcell gateway` | 守护进程：API + WebUI + 外部渠道接入 |
+| `blockcell gateway` | 守护进程：API + WebUI V2 + 外部渠道接入 |
 | `blockcell status` / `doctor` | 查看配置状态 / 环境诊断 |
 | `blockcell config` | 查看、修改或打开 `config.json5` |
 | `blockcell tools` / `mcp` | 管理内置工具开关与 MCP 服务器 |
@@ -271,19 +279,17 @@ blockcell gateway
 
 ---
 
-## 📸 项目截图
+## CLI、Desktop 与 WebUI V2
 
-<div align="center">
+| 入口 | 启动方式 | 适用场景 |
+|---|---|---|
+| CLI | `blockcell agent` | 终端交互、在当前项目执行编程任务，不启动网页 |
+| [Desktop](desktop/README.md) | `cd desktop && ./dev.sh` | 管理本机项目、信任范围、后台功能，可选开启 Web 远程访问 |
+| [WebUI V2](webui-v2/README.md) | `blockcell gateway` 或 Desktop 托管 | 浏览器和手机访问会话、任务、审批及授权项目 |
 
-### 守护进程模式
-![启动 Gateway](screenshot/start-gateway.png)
+三端使用同一 Rust 编程内核。主 Agent 根据任务决定直接实现还是派给子 Agent，并负责集成与验收。工作区快照、Git 检查和 LSP 查询依赖当前项目授权与本机工具，不会因为切换界面获得额外权限。
 
-### WebUI 界面
-![WebUI 对话](screenshot/webui-chat.png)
-
-![WebUI 登录](screenshot/webui-login.png)
-
-</div>
+Desktop 与 V2 分别构建，共用部分对话组件、卡片和事件处理。浏览器拿到的是受限会话，不是管理 API 令牌；有权访问同一工作台的用户并不彼此隔离。远程接入请使用可信网络和 HTTPS，详见 [Gateway 部署](docs/08_gateway_mode.md)。
 
 ---
 
@@ -357,8 +363,7 @@ blockcell gateway
         "id": "ops",
         "enabled": true,
         "name": "Operations Assistant",
-        "intentProfile": "ops",
-        "maxToolIterations": 12
+        "intentProfile": "ops"
       }
     ]
   },
@@ -416,8 +421,8 @@ blockcell gateway
     }
   },
   "gateway": {
-    "apiToken": "YOUR_STABLE_API_TOKEN",
-    "webuiPass": "YOUR_WEBUI_PASSWORD"
+    "host": "localhost",
+    "webuiHost": "localhost"
   }
 }
 ```
@@ -426,7 +431,7 @@ blockcell gateway
 
 这里要注意：
 
-- `agents.list` 里的字段要使用代码实际支持的字段，例如 `id`、`enabled`、`name`、`intentProfile`、`maxToolIterations`
+- `agents.list` 里的字段要使用代码实际支持的字段，例如 `id`、`enabled`、`name`、`intentProfile`
 - `intentRouter` 当前支持 `enabled`、`defaultProfile`、`agentProfiles`、`profiles`
 - `profiles.<name>` 里可以配置 `coreTools`、`intentTools`、`denyTools`
 - Telegram 多账号要写在 `channels.telegram.accounts` 下，每个账号使用 `enabled`、`token`、`allowFrom`
@@ -474,6 +479,7 @@ blockcell gateway
 - [多 agent 快速开始](QUICKSTART.multi-agent.zh-CN.md)
 - [架构深度解析](docs/12_architecture.md)
 - [工具系统](docs/03_tools_system.md)
+- [静态插件定义与接入示例](docs/18_static_plugins.md)
 - [技能系统](docs/04_skill_system.md)
 - [记忆系统](docs/05_memory_system.md)
 - [Ghost Native 学习闭环](docs/27_ghost_learning_design.md)
@@ -507,7 +513,10 @@ blockcell/
 │   ├── scheduler/          # Cron 与心跳
 │   └── updater/            # 自升级系统
 ├── skills/                 # 内置技能（Markdown / Rhai / Python）
-├── webui/                  # Web 控制台（Vite + React）
+├── webui-v2/               # 默认内嵌的浏览器工作台
+├── webui/                  # 旧版，仅兼容构建
+├── desktop/                # Tauri 桌面端与共享对话组件
+├── design/                 # 桌面版原型与方案文档
 ├── docs/                   # 中英文档
 └── tests/                  # 端到端与编码能力评测
 ```

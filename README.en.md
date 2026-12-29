@@ -80,7 +80,7 @@ Error detected → LLM generates fix → Audit → Test → Canary deploy → Fu
 
 ### 🧠 Ghost Native Learning
 
-BlockCell can retain durable lessons from real usage:
+Ghost, automatic memory and automatic learning are off in new configurations. Enable them as needed in Desktop settings. CLI and WebUI V2 use the same Core configuration. When enabled:
 
 - Stable user preferences go into `USER.md`
 - Project facts, environment conventions, and recurring lessons go into `MEMORY.md`
@@ -140,7 +140,7 @@ v0.1.8 converges security boundaries onto shared primitives:
 - Supports typed agents, forked subagents, checkpoints, and chained cancellation
 - Loads user-level and project-level Markdown agent definitions
 - Each agent type can define tool scope, model, skills, MCP servers, one-shot behavior, and permission mode
-- CLI, Gateway, and WebUI can receive background task progress events
+- CLI, Gateway, WebUI and the desktop app all receive background task progress events (same WS event stream)
 
 ### 🌐 Multi-Channel Support
 
@@ -223,12 +223,15 @@ curl -fsSL https://raw.githubusercontent.com/blockcell-labs/blockcell/main/insta
 
 ### Build from Source
 
-**Prerequisites**: Rust 1.96+
+**Prerequisites**: Rust 1.96+, Node.js 22.6+ and npm
 
 ```bash
 git clone https://github.com/blockcell-labs/blockcell.git
 cd blockcell
-cargo build --release
+npm --prefix webui-v2 ci
+npm --prefix webui-v2 run build
+cargo build --locked -p blockcell --release
+export PATH="$PWD/target/release:$PATH"
 ```
 
 ### First Run
@@ -243,15 +246,20 @@ blockcell agent
 
 `setup` creates `~/.blockcell/`, saves provider settings, and auto-binds newly enabled external channels to the `default` agent when no owner is set yet.
 
-### Daemon Mode (with WebUI)
+### Daemon Mode (with WebUI V2)
 
 ```bash
 blockcell gateway
 ```
 
 - **API Server**: `http://localhost:18790`
-- **WebUI**: `http://localhost:18791`
 - **Default routing**: CLI / WebUI / WebSocket go to the `default` agent; external channels first check `channelAccountOwners.<channel>.<accountId>` and fall back to `channelOwners.<channel>`
+
+Open [WebUI V2](http://localhost:18791/v2/). Default builds serve only V2 and redirect `/` to `/v2/`. Run `blockcell gateway --no-webui` to skip the web listener.
+
+- If `gateway.webuiPass` is unset, use the random 12-character password (letters and digits) printed on startup. It changes on restart. A configured password is neither replaced nor printed.
+- After five consecutive password failures from one IP, the sixth attempt requires an image CAPTCHA. Success or five minutes without a failure clears the counter.
+- The web password is separate from `gateway.apiToken`. Never paste the API token into the login form or a URL.
 
 ### Common Commands
 
@@ -259,7 +267,7 @@ blockcell gateway
 | --- | --- |
 | `blockcell setup` | Interactive wizard: initialize config, pick a provider, optionally set up channels |
 | `blockcell agent` | Interactive chat; `-m <msg>` for a one-shot run |
-| `blockcell gateway` | Daemon mode: API + WebUI + external channels |
+| `blockcell gateway` | Daemon mode: API + WebUI V2 + external channels |
 | `blockcell status` / `doctor` | Show config status / run environment diagnostics |
 | `blockcell config` | Inspect, edit, or open `config.json5` |
 | `blockcell tools` / `mcp` | Manage built-in tool toggles and MCP servers |
@@ -271,19 +279,17 @@ See the [CLI reference](docs/en/17_cli_reference.md) for the full command list.
 
 ---
 
-## 📸 Screenshots
+## CLI, Desktop and WebUI V2
 
-<div align="center">
+| Entry point | Start | Use it for |
+|---|---|---|
+| CLI | `blockcell agent` | Terminal sessions and coding in a local project, without a web listener |
+| [Desktop](desktop/README.md) | `cd desktop && ./dev.sh` | Local projects, trust settings, background features and optional remote access |
+| [WebUI V2](webui-v2/README.md) | `blockcell gateway` or Desktop hosting | Browser and mobile access to sessions, tasks, approvals and authorized projects |
 
-### Gateway Mode
-![Start Gateway](screenshot/start-gateway.png)
+All three use the Rust coding runtime. The main agent decides whether to implement directly or delegate, then integrates and verifies the result. Workspace snapshots, Git inspection and LSP queries depend on project permissions and local tools. Switching clients does not grant additional access.
 
-### WebUI Interface
-![WebUI Chat](screenshot/webui-chat.png)
-
-![WebUI Login](screenshot/webui-login.png)
-
-</div>
+Desktop and V2 build separately but share chat components, cards and event handling. The browser receives a scoped session, not an administrative API token. This is not a multi-tenant boundary. Use trusted networks and HTTPS for remote access; see [Gateway deployment](docs/en/08_gateway_mode.md).
 
 ---
 
@@ -335,8 +341,7 @@ To enable multi-agent routing plus external channels, extend it using the struct
         "id": "ops",
         "enabled": true,
         "name": "Operations Assistant",
-        "intentProfile": "ops",
-        "maxToolIterations": 12
+        "intentProfile": "ops"
       }
     ]
   },
@@ -394,8 +399,8 @@ To enable multi-agent routing plus external channels, extend it using the struct
     }
   },
   "gateway": {
-    "apiToken": "YOUR_STABLE_API_TOKEN",
-    "webuiPass": "YOUR_WEBUI_PASSWORD"
+    "host": "localhost",
+    "webuiHost": "localhost"
   }
 }
 ```
@@ -404,7 +409,7 @@ To enable multi-agent routing plus external channels, extend it using the struct
 
 Notes:
 
-- `agents.list` should use fields actually supported by the code, such as `id`, `enabled`, `name`, `intentProfile`, and `maxToolIterations`
+- `agents.list` should use fields actually supported by the code, such as `id`, `enabled`, `name`, and `intentProfile`
 - `intentRouter` currently supports `enabled`, `defaultProfile`, `agentProfiles`, and `profiles`
 - Each `profiles.<name>` entry can define `coreTools`, `intentTools`, and `denyTools`
 - Telegram multi-account config belongs under `channels.telegram.accounts`, and each account uses `enabled`, `token`, and `allowFrom`
@@ -452,13 +457,14 @@ For full functionality, install these tools:
 - [Quick Start Guide (Multi-Agent)](QUICKSTART.multi-agent.md)
 - [Architecture Deep Dive](docs/en/12_architecture.md)
 - [Tool System](docs/en/03_tools_system.md)
+- [Static plugins](docs/en/18_static_plugins.md)
 - [Skill System](docs/en/04_skill_system.md)
 - [Memory System](docs/en/05_memory_system.md)
-- [Ghost Native Learning Design (Chinese)](docs/27_ghost_learning_design.md)
-- [ModelRouter and Fallback (Chinese)](docs/28_model_router.md)
+- [Ghost Native Learning Design](docs/en/27_ghost_learning_design.md)
+- [ModelRouter and Fallback](docs/en/28_model_router.md)
 - [Provider Pool](docs/en/20_provider_pool.md)
 - [Intent Router and Profiles](docs/en/21_intent_router_profiles.md)
-- [Hook Lifecycle Events (Chinese)](docs/29_hook_system.md)
+- [Hook Lifecycle Events](docs/en/29_hook_system.md)
 - [MCP Servers](docs/en/19_mcp_servers.md)
 - [Channel Configuration](docs/en/06_channels.md)
 - [Browser Automation](docs/en/07_browser_automation.md)
@@ -485,7 +491,10 @@ blockcell/
 │   ├── scheduler/          # Cron & heartbeat
 │   └── updater/            # Self-upgrade system
 ├── skills/                 # Built-in skills (Markdown / Rhai / Python)
-├── webui/                  # Web console (Vite + React)
+├── webui-v2/               # Default embedded browser client
+├── webui/                  # Legacy compatibility build only
+├── desktop/                # Tauri desktop app and shared chat components
+├── design/                 # Desktop prototype and design docs
 ├── docs/                   # Chinese & English docs
 └── tests/                  # E2E and coding-ability evals
 ```

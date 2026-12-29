@@ -1,6 +1,7 @@
 # Article 12: blockcell Architecture Deep Dive — Why Rust for an AI Framework
 
-> Series: *In-Depth Analysis of the Open Source Project “blockcell”* — Article 12
+[Developer index](./00_index.md) · [中文](../12_architecture.md)
+
 ---
 
 ## Opening: a counterintuitive choice
@@ -18,7 +19,7 @@ Not for “showing off”, but for solid engineering reasons. This article analy
 ```
 ┌─────────────────────────────────────────────────────────────┐
 │                        User Interfaces                        │
-│  CLI (agent/gateway)  │  HTTP API  │  WebSocket  │  WebUI    │
+│  CLI (agent/gateway)  │  Desktop   │  WebUI V2  │ HTTP / WS  │
 └─────────────────────────────────────────────────────────────┘
                              ↕
 ┌─────────────────────────────────────────────────────────────┐
@@ -47,7 +48,7 @@ Not for “showing off”, but for solid engineering reasons. This article analy
                              ↕
 ┌─────────────────────────────────────────────────────────────┐
 │                          Providers                            │
-│  OpenAI │ Anthropic │ Gemini │ Ollama │ DeepSeek │ Kimi        │
+│  OpenAI Chat │ OpenAI Responses │ Anthropic │ Ollama          │
 └─────────────────────────────────────────────────────────────┘
 ```
 
@@ -200,18 +201,11 @@ pub trait Provider: Send + Sync {
         -> Result<ChatResponse>;
 }
 
-// Concrete implementations
-struct OpenAIProvider { /* ... */ }
-struct AnthropicProvider { /* ... */ }
-struct GeminiProvider { /* ... */ }
-struct OllamaProvider { /* ... */ }
-
-// Choose at runtime based on configuration
-let provider: Box<dyn Provider> = match model_prefix {
-    "claude-" => Box::new(AnthropicProvider::new(/*...*/)),
-    "gemini-" => Box::new(GeminiProvider::new(/*...*/)),
-    "ollama/" => Box::new(OllamaProvider::new(/*...*/)),
-    _ => Box::new(OpenAIProvider::new(/*...*/)),
+let provider: Box<dyn Provider> = match config.api_type {
+    ApiType::OpenAI => openai(&context)?,
+    ApiType::OpenAIResponses => responses(&context)?,
+    ApiType::Anthropic => anthropic(&context)?,
+    ApiType::Ollama => ollama(&context)?,
 };
 ```
 
@@ -265,33 +259,9 @@ Benefits:
 
 ---
 
-## Intent classification to reduce token usage
+## Tool capabilities and discovery
 
-This is a practical optimization.
-
-Each chat needs to provide tools to the LLM, but schemas for 50+ tools can total ~20,000 tokens.
-
-blockcell implements an **intent classifier** to only send relevant tools:
-
-```rust
-// 14 intent categories
-enum IntentCategory {
-    Chat,           // casual chat → 0 tools
-    FileOps,        // file ops → ~8 tools
-    WebSearch,      // web search → ~5 tools
-    Finance,        // finance → ~19 tools
-    Blockchain,     // blockchain → ~8 tools
-    // ...
-}
-```
-
-Token savings:
-
-| Scenario | Before | After | Savings |
-|------|--------|--------|------|
-| “hello” | ~20K | ~800 | -96% |
-| file ops | ~20K | ~4K | -80% |
-| finance | ~20K | ~8K | -60% |
+Default `intentRouter.toolSelection: "rank"` uses the profile’s static capability set: `coreTools` plus all `intentTools` groups. Short follow-ups do not remove editing tools. `tool_search` discovers authorized tools; it cannot bypass `denyTools`, path checks or approvals. Only compatibility mode `"gate"` narrows tools by current intent. See the [profile guide](./21_intent_router_profiles.md).
 
 ---
 
@@ -361,20 +331,7 @@ authorized_dirs: HashSet<PathBuf>
 
 ### Gateway authentication
 
-```rust
-// Bearer token middleware
-async fn auth_middleware(
-    State(state): State<AppState>,
-    req: Request,
-    next: Next,
-) -> Response {
-    if req.uri().path() == "/v1/health" {
-        return next.run(req).await; // health endpoint doesn’t require auth
-    }
-    // check Authorization header or ?token= parameter
-    // ...
-}
-```
+Health checks and web login need no prior token. Protected HTTP endpoints verify Bearer credentials; WebSocket uses the authentication subprotocol or a handshake header. WebUI V2 sessions (`web2_`) have independent route restrictions, expiry and revocation. They do not replace administrative credentials. See [authentication and deployment](./08_gateway_mode.md).
 
 ---
 
@@ -417,34 +374,15 @@ pub fn atomic_replace(new_binary: &Path, target: &Path) -> Result<()> {
 
 ---
 
-## Open source contribution guide
+## Extending and testing the host
 
-If you want to contribute to blockcell, here’s a quick start.
+For new tools or channels, start with the domain implementation and host registration. Implementing a tool, registering a plugin and authorizing an agent are separate steps. Adding a prompt rule does not grant access. For channels, test account ownership, startup rollback and shutdown as well as message delivery. See [static plugins](./18_static_plugins.md) and [contributing](../../CONTRIBUTING.md).
 
-### Add a new tool
-
-1. Create a new file under `crates/tools/src/`, e.g. `my_tool.rs`
-2. Implement the `Tool` trait
-3. Add `pub mod my_tool;` in `crates/tools/src/lib.rs`
-4. Register it in `crates/tools/src/registry.rs`
-5. Add it to the subagent registry in `crates/agent/src/runtime.rs`
-6. Add it to `BUILTIN_TOOLS` in `crates/skills/src/service.rs`
-7. Add a system prompt rule in `crates/agent/src/context.rs`
-
-### Add a new channel
-
-1. Create a new file under `crates/channels/src/`
-2. Implement the receive loop (polling or WebSocket)
-3. Implement `send_message()`
-4. Add config structures in `crates/core/src/config.rs`
-5. Add startup wiring in `bin/blockcell/src/commands/gateway.rs`
-
-### Run tests
+Build the embedded client and check Gateway from the repository root:
 
 ```bash
-cd blockcell
-cargo test
-# you should see 350+ tests passing
+make webui-dist
+cargo test --locked -p blockcell commands::gateway::
 ```
 
 ---

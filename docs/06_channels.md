@@ -1,6 +1,7 @@
 # 第06篇：多渠道接入 —— Telegram/Slack/Discord/飞书/钉钉/企业微信等都能用
 
-> 系列文章：《blockcell 开源项目深度解析》第 6 篇
+[开发者目录](./00_index.md) · [English](./en/06_channels.md)
+
 ---
 
 ## 为什么需要多渠道
@@ -455,9 +456,9 @@ blockcell channels owner clear --channel slack
 
 ### 3. API Token 与 WebUI 密码
 
-如果 `gateway.apiToken` 为空，Gateway 会在启动时自动生成一个 token 并写回 `config.json5`，这样 API 不会处于“完全裸奔”状态。
+`gateway.apiToken` 为空时先读取 `BLOCKCELL_API_TOKEN`；都未设置时生成长期令牌并尝试保存至配置。
 
-如果你希望 WebUI 使用固定密码，请显式配置 `gateway.webuiPass`；否则启动时会打印一个临时密码。
+WebUI V2 的固定密码是 `gateway.webuiPass`，与渠道密钥及 API 令牌无关。未设置时终端显示 12 位临时密码。连续输错 5 次后需要[图形验证码](./08_gateway_mode.md)。
 
 如果你的 Gateway 有公网地址，仍然建议主动设置稳定的 `apiToken`：
 

@@ -20,8 +20,12 @@ BlockCell 是 Rust 2021 workspace，最低支持 Rust 1.96（工具链版本固�
 
 BlockCell is a Rust 2021 workspace with a minimum supported Rust version of 1.96 (the toolchain is pinned in `rust-toolchain.toml` and kept in sync with `rust-version` in `Cargo.toml`). After cloning the repository, run:
 
+默认构建嵌入 WebUI V2，需要 Node.js 22.6+ 与 npm。Default builds embed WebUI V2; use Node.js 22.6+ and npm.
+
 ```bash
-cargo build --workspace
+npm --prefix webui-v2 ci
+npm --prefix webui-v2 run build
+cargo build --locked --workspace
 cargo test --workspace
 ```
 
@@ -42,14 +46,14 @@ CI stays disabled until the project has GitHub Actions budget, so the local gate
 
 ```bash
 make test        # cargo test --workspace + harness 自测 + 3 个基础设施脚本
-make test-webui  # WebUI 单测（需要 webui/node_modules）
+make test-webui  # WebUI V2 单测 / WebUI V2 unit tests
 make hooks       # 安装 .githooks/pre-push：推送前自动运行 make test
 ```
 
-`make test` 会在 `webui/dist` 过期时自动重建（Rust 测试嵌入该产物，`bin/blockcell/build.rs` 会校验哈希）。
+`make test` 会先构建 `webui-v2/dist`。直接运行 Cargo 时，修改前端后请先运行 `make webui-dist`。
 单次推送可用 `BLOCKCELL_SKIP_HOOKS=1 git push` 跳过钩子。
 
-`make test` rebuilds a stale `webui/dist` automatically (Rust tests embed it and `bin/blockcell/build.rs` verifies its hash). Skip the hook for a single push with `BLOCKCELL_SKIP_HOOKS=1 git push`.
+`make test` builds `webui-v2/dist` first. If invoking Cargo directly, run `make webui-dist` after frontend changes. Skip the hook for a single push with `BLOCKCELL_SKIP_HOOKS=1 git push`.
 
 ### tests/ 目录 / The tests/ directory
 

@@ -1,6 +1,7 @@
 # Article 13: Message Processing and the Self-Evolution Lifecycle — From Receiving a Message to Triggering Evolution
 
-> Series: *In-Depth Analysis of the Open Source Project “blockcell”* — Article 13
+[Developer index](./00_index.md) · [中文](../13_message_processing_and_evolution.md)
+
 ---
 
 In the previous article, we looked at blockcell’s overall architecture. In this one, we zoom in: we follow a single user message and see how it is processed concurrently, how it triggers tool calls, and how repeated failures can start **Self-Evolution** to automatically repair the system.
@@ -31,8 +32,8 @@ sequenceDiagram
     User->>Channel: Send message
     Channel->>TaskMgr: Register task (Task ID)
     TaskMgr->>Context: Start async processing task
-    Context->>Context: 1. Intent classification
-    Context->>Context: 2. Memory retrieval
+    Context->>Context: 1. Resolve tool profile
+    Context->>Context: 2. Optional memory retrieval
     Context->>Context: 3. Load tools on demand
 
     loop Tool loop
@@ -66,13 +67,11 @@ blockcell is designed with concurrency as a first-class concern. No matter where
 - **Non-blocking architecture**: for each message, the system generates a unique `task_id`, registers it in `TaskManager`, and immediately spawns an async task with `tokio::spawn`. The main loop never stalls.
 - **Observability**: because tasks are tracked, you can type `/tasks` anytime to see how many tasks are queued, running, or failing.
 
-### 2) Intent recognition and context building
+### 2) Capabilities and context
 
-To avoid sending all tools to the LLM (token explosion and hallucinations), blockcell performs “smart gating” before calling the model:
+Default `intentRouter.toolSelection: "rank"` uses the profile’s static capability set: `coreTools` plus all `intentTools` groups. Short follow-ups do not remove editing tools. `tool_search` discovers authorized tools; it cannot bypass `denyTools`, path checks or approvals. Only compatibility mode `"gate"` narrows tools by current intent. See the [profile guide](./21_intent_router_profiles.md).
 
-1. **Intent classification**: using regex and keywords, the input is mapped into one of 14 intent categories (e.g. `Finance`, `FileOps`, `WebSearch`).
-2. **Load on demand**: for casual chat it loads no file tools; for finance it loads only stock/on-chain tools.
-3. **Memory injection**: it queries the SQLite memory store (FTS5 full-text search), retrieves related memories/preferences, and injects a concise brief into the prompt.
+Coding requests can include project snapshots and coding guidance. Recall depends on source, mode and access. Automatic memory and learning are separate opt-ins; not every turn reads or writes a database.
 
 ### 3) Model inference and the tool loop
 
@@ -103,12 +102,9 @@ If a skill/tool fails repeatedly within a short time window and reaches the conf
 
 ```rust
 async fn process_message(user_msg) {
-    // 1) Intent classification + prompt assembly
-    let intents = classify_intent(user_msg);
-    let tools = resolve_tools_from_intent_router(config, agent_id, intents);
-    let memory = db.query_related_memory(user_msg);
-
-    let prompt = build_prompt(intents, memory);
+    let tools = resolve_authorized_tools(config, agent_id, user_msg);
+    let memory = recall_if_enabled(config, agent_id, user_msg);
+    let prompt = build_prompt(user_msg, memory);
 
     // 2) Core tool loop
     loop {

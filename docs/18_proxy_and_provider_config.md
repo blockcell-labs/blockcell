@@ -1,5 +1,7 @@
 # 代理与 LLM Provider 配置
 
+[开发者目录](./00_index.md) · [English](./en/18_proxy_and_provider_config.md)
+
 本文档说明如何配置 LLM provider（模型服务商）、API key，以及网络代理设置。
 
 ## 配置文件位置
@@ -8,9 +10,7 @@
 ~/.blockcell/config.json5
 ```
 
-首次运行 `blockcell onboard` 会自动生成此文件。也可以用 `blockcell config edit` 直接编辑。
-
-WebUI 的完整配置编辑器也会直接读取/保存原始 `config.json5` 文本；保存时由后端校验 JSON5，因此注释和排版可以保留在原始编辑路径中。
+使用 `blockcell setup` 初始化，或在本机编辑 JSON5。WebUI V2 不提供完整配置编辑。管理客户端可通过 `GET /v1/config/raw` 读取 `content` 和 `revision`，原文 `PUT` 同时回传两者。遇到版本冲突时重新读取并合并，不要覆盖其他人的修改。`POST /v1/config/reload` 只校验磁盘配置，监听地址、插件组合等变更需重启。
 
 ---
 
@@ -18,12 +18,13 @@ WebUI 的完整配置编辑器也会直接读取/保存原始 `config.json5` 文
 
 ### 配置结构
 
-配置文件的 `providers` 字段是一个 map，key 是 provider 名称，value 包含三个字段：
+配置文件的 `providers` 字段是一个 map，key 是 provider 名称，value 描述协议、端点和凭据：
 
 ```json
 {
   "providers": {
     "<provider-name>": {
+      "apiType": "openai",
       "apiKey": "your-api-key",
       "apiBase": "https://api.example.com/v1",
       "proxy": "http://127.0.0.1:7890"
@@ -34,17 +35,23 @@ WebUI 的完整配置编辑器也会直接读取/保存原始 `config.json5` 文
 
 | 字段 | 类型 | 说明 |
 |------|------|------|
-| `apiKey` | string | API 密钥 |
+| `apiType` | string | `openai`（Chat，默认）、`openai_responses`、`anthropic` 或 `ollama`，其他值拒绝加载 |
+| `reasoningStyle` | string（可选） | OpenAI Chat 推理参数：`disabled`、`thinking` 或 `nvidia_nim`；DeepSeek 和 OpenRouter 预设为 `thinking` |
+| `apiKey` | string | Ollama 和回环地址的 OpenAI 兼容聊天接口可免密钥，其他地址需有效密钥 |
 | `apiBase` | string（可选） | 自定义 API 地址（覆盖内置默认值） |
 | `proxy` | string（可选） | 该 provider 专用代理，优先级高于全局 `network.proxy`。设为 `""` 可强制该 provider 直连（跳过全局代理） |
 
 ### 内置 Provider 列表
 
-以下 provider 在默认配置中已预置，只需填入 `apiKey` 即可使用；其中一部分是 OpenAI 兼容接口，一部分使用专用 provider 实现：
+CLI 和管理客户端使用 Core 的同一份预设，可通过 `GET /v1/config/provider-presets` 查看。手写配置时请明确填写 `apiType`，厂商名不会覆盖协议。自定义厂商需填写 HTTP(S) `apiBase`，并在 `agents.defaults.modelPool[].provider` 引用厂商名。向量检索独立校验，仅支持提供 `/embeddings` 的 OpenAI 协议族端点。
+
+**迁移**：原生 Gemini 已移除。将 `apiType: "gemini"` 改为 `apiType: "openai"`，并将 `apiBase` 改为 `https://generativelanguage.googleapis.com/v1beta/openai`。Responses 需显式选择 `openai_responses`。
+
+管理客户端测试连接或保存配置时，如果修改了 `apiBase`、`apiType` 或专用 `proxy`，必须重新输入密钥，不能把掩码当作授权。`proxy: ""` 表示强制直连，省略 `proxy` 则继承全局设置。
 
 | Provider 名称 | 默认 apiBase | 说明 |
 |---------------|-------------|------|
-| `anthropic` | `https://api.anthropic.com/v1` | Anthropic Claude 系列 |
+| `anthropic` | `https://api.anthropic.com` | Anthropic Claude 系列 |
 | `openai` | `https://api.openai.com/v1` | OpenAI GPT/o1/o3 系列 |
 | `deepseek` | `https://api.deepseek.com/v1` | DeepSeek 系列 |
 | `openrouter` | `https://openrouter.ai/api/v1` | OpenRouter 聚合 |
@@ -55,9 +62,9 @@ WebUI 的完整配置编辑器也会直接读取/保存原始 `config.json5` 文
 | `kimi` | `https://api.moonshot.cn/v1` | Kimi / Moonshot 系列 |
 | `xai` | `https://api.x.ai/v1` | xAI / Grok 系列 |
 | `mistral` | `https://api.mistral.ai/v1` | Mistral 系列 |
-| `minimax` | `https://api.minimaxi.com/v1` | MiniMax 系列 |
+| `minimax` | `https://api.minimaxi.com/anthropic` | Anthropic 兼容 |
 | `qwen` | `https://dashscope.aliyuncs.com/compatible-mode/v1` | Qwen 系列 |
-| `glm` | `https://api.z.ai/v1` | GLM 系列 |
+| `glm` | `https://api.z.ai/api/paas/v4` | GLM 系列 |
 | `siliconflow` | `https://api.siliconflow.cn/v1` | SiliconFlow 聚合 |
 | `ollama` | `http://localhost:11434` | 本地 Ollama 服务（不需要 apiKey） |
 
@@ -87,6 +94,7 @@ WebUI 的完整配置编辑器也会直接读取/保存原始 `config.json5` 文
 {
   "providers": {
     "anthropic": {
+      "apiType": "anthropic",
       "apiKey": "sk-ant-xxxxxxxx"
     }
   },
@@ -135,6 +143,7 @@ WebUI 的完整配置编辑器也会直接读取/保存原始 `config.json5` 文
 {
   "providers": {
     "ollama": {
+      "apiType": "ollama",
       "apiBase": "http://localhost:11434"
     }
   },
@@ -151,7 +160,7 @@ WebUI 的完整配置编辑器也会直接读取/保存原始 `config.json5` 文
 {
   "providers": {
     "vllm": {
-      "apiKey": "dummy",
+      "apiKey": "your-server-key",
       "apiBase": "http://192.168.1.100:8000/v1"
     }
   },
@@ -178,7 +187,8 @@ WebUI 的完整配置编辑器也会直接读取/保存原始 `config.json5` 文
       "provider": null,
       "maxTokens": 8192,
       "temperature": 0.7,
-      "maxToolIterations": 30,
+      "maxToolIterations": 256,
+      "codingWorkers": 3,
       "llmMaxRetries": 3,
       "llmRetryDelayMs": 2000,
       "maxContextTokens": 1048576,
@@ -196,7 +206,8 @@ WebUI 的完整配置编辑器也会直接读取/保存原始 `config.json5` 文
 | `provider` | null | 显式指定 provider（不指定则从 model 前缀推断） |
 | `maxTokens` | 8192 | 每次 LLM 调用的最大输出 token 数 |
 | `temperature` | 0.7 | 采样温度（0.0 ~ 1.0） |
-| `maxToolIterations` | 30 | 单次消息处理的最大工具调用轮数 |
+| `maxToolIterations` | 256 | 每条消息所有工具共用的调用次数上限，在桌面设置中调整。 |
+| `codingWorkers` | 3 | 编程团队并发成员上限（1–4）。不强制派工，主 Agent 负责集成验收。 |
 | `llmMaxRetries` | 3 | LLM 调用失败时的最大重试次数 |
 | `llmRetryDelayMs` | 2000 | 重试间隔（毫秒） |
 | `maxContextTokens` | 1048576 | 上下文窗口大小（影响历史压缩）；DeepSeek/Gemini 等长上下文模型可使用更高值 |
@@ -209,7 +220,7 @@ WebUI 的完整配置编辑器也会直接读取/保存原始 `config.json5` 文
 系统按以下优先级选择 provider：
 
 1. **`agents.defaults.provider` 显式指定**（最高优先级）
-2. **从 `model` 字段前缀推断**：
+2. **从 `model` 字段最长匹配前缀推断**：
    - `anthropic/...` 或 `claude-` 开头 → `anthropic`
    - `gemini/...` 或 `gemini-` 开头 → `gemini`
    - `ollama/...` 开头 → `ollama`
@@ -219,9 +230,7 @@ WebUI 的完整配置编辑器也会直接读取/保存原始 `config.json5` 文
    - `groq/...` 开头 → `groq`
 3. **从 `providers` 中按内置优先顺序找第一个配置了有效 apiKey 的 provider**（fallback）
 
-内置 fallback 顺序目前是：`anthropic` → `openai` → `openrouter` → `deepseek` → `kimi` → `gemini` → `zhipu` → `groq` → `vllm` → `ollama`。
-
-`xai`、`mistral`、`minimax`、`qwen`、`glm`、`siliconflow` 这些 provider 也在默认配置里预置了，但如果你想优先使用它们，通常需要显式指定 `provider` 或在 `model` 上使用能推断出对应 provider 的前缀。
+有密钥的配置先按 Core 预设顺序查找，再按自定义名称字典序查找；若仍无匹配，按名称选取已配置的 Ollama 协议项。显式指定或前缀推断出的厂商不存在时直接报错，不会转发到其他厂商。
 
 **实际示例：**
 
@@ -289,6 +298,7 @@ WebUI 的完整配置编辑器也会直接读取/保存原始 `config.json5` 文
   },
   "providers": {
     "ollama": {
+      "apiType": "ollama",
       "apiBase": "http://localhost:11434",
       "proxy": ""
     }
@@ -302,6 +312,7 @@ WebUI 的完整配置编辑器也会直接读取/保存原始 `config.json5` 文
 {
   "providers": {
     "anthropic": {
+      "apiType": "anthropic",
       "apiKey": "sk-ant-xxxxxxxx",
       "proxy": "http://127.0.0.1:7890"
     },
@@ -380,6 +391,7 @@ blockcell config providers
 {
   "providers": {
     "anthropic": {
+      "apiType": "anthropic",
       "apiKey": "sk-ant-xxxxxxxx"
     },
     "deepseek": {
@@ -390,6 +402,7 @@ blockcell config providers
       "apiBase": "https://openrouter.ai/api/v1"
     },
     "ollama": {
+      "apiType": "ollama",
       "apiBase": "http://localhost:11434",
       "proxy": ""
     }
@@ -403,7 +416,7 @@ blockcell config providers
       "model": "claude-sonnet-5-5",
       "maxTokens": 8192,
       "temperature": 0.7,
-      "maxToolIterations": 20,
+      "maxToolIterations": 256,
       "evolutionModel": "deepseek-flash",
       "evolutionProvider": "deepseek"
     }

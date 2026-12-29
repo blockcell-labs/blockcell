@@ -1,6 +1,8 @@
 # Article 19: MCP Server Integration — blockcell's Standalone MCP Subsystem
 
-> Series: *In-Depth Analysis of the Open Source Project “blockcell”* — Article 19
+[Developer index](./00_index.md) · [中文](../19_mcp_servers.md)
+
+Service configuration, agent grants and browser login are separate. A WebUI V2 session does not replace Desktop or CLI for MCP administration.
 
 ## What MCP is
 
@@ -27,6 +29,26 @@ The boundary between MCP and multi-agent runtime is now clearer:
 - **Runtime is shared** — a single `McpManager` starts and reuses MCP servers within one process
 
 ## Quick start
+
+### Desktop: Skills & Tools → MCP services
+
+Add a local stdio process or a Streamable HTTP endpoint. You can also import JSON such as:
+
+```json
+{
+  "mcpServers": {
+    "notes": {
+      "type": "streamable-http",
+      "url": "http://127.0.0.1:7420/mcp",
+      "headers": {"Authorization": "Bearer REPLACE_WITH_YOUR_TOKEN"}
+    }
+  }
+}
+```
+
+Replace the placeholder first. Validation is local; connection testing actually starts the command or sends headers to the endpoint. Review the destination before testing. Use HTTPS except on loopback. URLs cannot contain credentials, query strings or fragments. Protect local JSON files: environment variables and authorization headers are stored in plaintext.
+
+Save, connect and grant access to the target agent separately. A single new server is stored under `mcp.d`; batch imports go into `servers` in `mcp.json`, disabled initially. `mcpServers` is an import format, not a root key for the disk file. Granting access does not launch a disabled service, and removing a server-wide grant does not remove a separate grant for one tool. WebUI V2 login is not an MCP administration credential.
 
 ### Option 1: add via CLI (recommended)
 

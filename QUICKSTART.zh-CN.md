@@ -21,10 +21,13 @@ curl -fsSL https://raw.githubusercontent.com/blockcell-labs/blockcell/refs/heads
 
 ### 方式 B：源码编译
 
-必需：Rust 1.96+
+必需：Rust 1.96+、Node.js 22.6+ 和 npm
 
 ```bash
-cargo build -p blockcell --release
+npm --prefix webui-v2 ci
+npm --prefix webui-v2 run build
+cargo build --locked -p blockcell --release
+export PATH="$PWD/target/release:$PATH"
 ```
 
 二进制在 `target/release/blockcell`。
@@ -96,8 +99,8 @@ blockcell setup
     "telegram": "default"
   },
   "gateway": {
-    "apiToken": "YOUR_STABLE_API_TOKEN",
-    "webuiPass": "YOUR_WEBUI_PASSWORD"
+    "host": "localhost",
+    "webuiHost": "localhost"
   }
 }
 ```
@@ -115,34 +118,16 @@ blockcell agent
 - 输入 `/tasks` 查看后台任务。
 - 输入 `/quit` 退出。
 
-## 4）守护进程 + WebUI
-
-启动 gateway：
+## 4）启动网关与 WebUI V2
 
 ```bash
 blockcell gateway
 ```
 
-默认端口：
+打开 [WebUI V2](http://localhost:18791/v2/)。默认构建只提供 V2，旧书签 `/` 会跳转到 `/v2/`。只需 API 时运行 `blockcell gateway --no-webui`。
 
-- API 服务：`http://localhost:18790`
-- WebUI：`http://localhost:18791`
+- 未设置 `gateway.webuiPass` 时，使用启动终端显示的 12 位随机字母数字密码，重启后更换。已有固定密码继续生效，不会打印。
+- 同一来源连续输错 5 次后，第 6 次起须填写图形验证码。登录成功或 5 分钟没有新失败后恢复普通登录。
+- 网页密码不是 `gateway.apiToken`。请勿把 API 令牌贴进登录页或 URL。
 
-如果配置了 `gateway.apiToken`：
-
-- HTTP 调用：`Authorization: Bearer <token>`
-- WebSocket：也可用 `?token=<token>`
-
-WebUI 登录密码与 API token 现在分离：
-
-- 若设置了 `gateway.webuiPass`，WebUI 使用该固定密码
-- 若未设置，Gateway 启动时会打印一个临时密码
-- 若 `gateway.apiToken` 为空，Gateway 会自动生成并持久化一个 token
-
-## 项目截图
-
-![启动 gateway](screenshot/start-gateway.png)
-
-![WebUI 登录](screenshot/webui-login.png)
-
-![WebUI 对话](screenshot/webui-chat.png)
+默认 API 地址为 `http://localhost:18790`。接入客户端或部署反向代理前，请先读 [Gateway 认证与部署](docs/08_gateway_mode.md)。

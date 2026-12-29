@@ -1,6 +1,6 @@
 # Article 18: Proxy and Provider Configuration
 
-> Series: *In-Depth Analysis of the Open Source Project “blockcell”* — Article 18
+[Developer index](./00_index.md) · [中文](../18_proxy_and_provider_config.md)
 
 This article explains how blockcell currently handles LLM providers, model selection, and proxy settings.
 
@@ -10,7 +10,6 @@ The code-backed source of truth lives mainly in:
 - `crates/providers/src/factory.rs`
 - `bin/blockcell/src/commands/config_cmd.rs`
 - `bin/blockcell/src/commands/gateway/config_api.rs`
-- `webui/src/components/config/config-page.tsx`
 
 ## Config file locations
 
@@ -27,15 +26,9 @@ Important separation:
 - `config.json5` supports JSON5 features such as comments and trailing commas
 - MCP files are currently strict JSON
 
-## Raw config editing in WebUI
+## Editing the raw configuration
 
-The current WebUI full-config editor reads and writes the **raw `config.json5` text**:
-
-- `GET /v1/config/raw` returns the raw file content
-- `PUT /v1/config/raw` validates JSON5 and writes the text back as-is
-- `POST /v1/config/reload` validates the file from disk, but some settings still require a gateway restart to fully apply
-
-That means the current full editor path is not a structured JSON reformatter. It is a raw JSON5 editor, which is the right place to preserve comments or deliberate formatting.
+Use `blockcell setup` or edit the local JSON5 file. WebUI V2 does not expose a full configuration editor. Administrative clients read `content` and `revision` with `GET /v1/config/raw` and submit both on `PUT`. Re-read and merge on conflict. `POST /v1/config/reload` validates the disk configuration; restart to change listeners or plugin selection.
 
 ---
 
@@ -55,6 +48,7 @@ Example:
       apiKey: "sk-xxxxxxxx",
     },
     anthropic: {
+      apiType: "anthropic",
       apiKey: "sk-ant-xxxxxxxx",
       proxy: "http://127.0.0.1:7890",
     },
@@ -63,6 +57,7 @@ Example:
       apiBase: "https://openrouter.ai/api/v1",
     },
     ollama: {
+      apiType: "ollama",
       apiBase: "http://localhost:11434",
       proxy: "",
     },
@@ -79,7 +74,13 @@ Example:
 | `apiKey` | string | Provider API key |
 | `apiBase` | string \/ null | Base URL override |
 | `proxy` | string \/ null | Provider-specific proxy override |
-| `apiType` | string | Compatibility marker for request formatting / frontend display |
+| `apiType` | string | Wire protocol: `openai` (Chat, default), `openai_responses`, `anthropic`, or `ollama` |
+
+`reasoningStyle` optionally overrides OpenAI Chat reasoning parameters: `disabled`, `thinking`, or `nvidia_nim`. DeepSeek and OpenRouter default to `thinking`. Unknown protocols are rejected. Set `apiType` explicitly in hand-written configurations; the vendor name never overrides it.
+
+**Migration:** replace `apiType: "gemini"` with `apiType: "openai"` and `apiBase: "https://generativelanguage.googleapis.com/v1beta/openai"`. Native Gemini endpoints are not supported. MiniMax uses `anthropic` at `https://api.minimaxi.com/anthropic`. Custom providers require an HTTP(S) `apiBase`; reference the provider name in `agents.defaults.modelPool[].provider`. Embeddings require a separate OpenAI-compatible `/embeddings` endpoint on an OpenAI-family provider.
+
+When testing or saving in an administrative client, re-enter the key after changing `apiBase`, `apiType`, or `proxy`. A masked key cannot authorize a different destination. An empty `proxy` forces a direct connection; omitting it inherits global settings.
 
 ### Built-in provider defaults
 
@@ -102,15 +103,15 @@ The default config currently pre-populates common providers such as:
 - `siliconflow`
 - `ollama`
 
-Some of these also ship with a default `apiBase`.
+`GET /v1/config/provider-presets` lists the defaults used by the CLI and administrative clients.
 
 ### Provider selection logic
 
 At runtime, blockcell selects the provider in this order:
 
 1. `agents.defaults.provider` or the resolved agent's explicit `provider`
-2. infer from the `model` prefix
-3. fall back to the first configured provider with a usable API key
+2. infer from the longest matching `model` prefix
+3. try usable keys in preset order, then custom names in lexical order, then a configured Ollama protocol entry. A missing explicit or inferred provider is an error, not a reason to redirect the request.
 
 Current inference rules include:
 
@@ -151,7 +152,8 @@ Example:
       provider: null,
       maxTokens: 8192,
       temperature: 0.7,
-      maxToolIterations: 30,
+      maxToolIterations: 256,
+      codingWorkers: 3,
       llmMaxRetries: 3,
       llmRetryDelayMs: 2000,
       maxContextTokens: 1048576,
@@ -169,7 +171,8 @@ Example:
 | `provider` | `null` | Explicit provider override |
 | `maxTokens` | `8192` | Max output tokens per LLM call |
 | `temperature` | `0.7` | Sampling temperature |
-| `maxToolIterations` | `30` | Max tool-call loops per message |
+| `maxToolIterations` | `256` | Shared per-message tool-call budget, configurable in desktop settings. |
+| `codingWorkers` | `3` | Concurrent coding teammates (1–4). Delegation is optional; the lead verifies integration. |
 | `llmMaxRetries` | `3` | Max retry count for failed LLM calls |
 | `llmRetryDelayMs` | `2000` | Retry delay in milliseconds |
 | `maxContextTokens` | `1048576` | Context window used for history management; long-context providers such as DeepSeek/Gemini can use higher values |
@@ -230,6 +233,7 @@ Global HTTP proxy settings live under `network`:
   },
   providers: {
     ollama: {
+      apiType: "ollama",
       apiBase: "http://localhost:11434",
       proxy: "",
     },
@@ -243,6 +247,7 @@ Global HTTP proxy settings live under `network`:
 {
   providers: {
     anthropic: {
+      apiType: "anthropic",
       apiKey: "sk-ant-xxxxxxxx",
       proxy: "http://127.0.0.1:7890",
     },
@@ -332,6 +337,7 @@ A practical production-style example:
 {
   providers: {
     anthropic: {
+      apiType: "anthropic",
       apiKey: "sk-ant-xxxxxxxx",
     },
     deepseek: {
@@ -342,6 +348,7 @@ A practical production-style example:
       apiBase: "https://openrouter.ai/api/v1",
     },
     ollama: {
+      apiType: "ollama",
       apiBase: "http://localhost:11434",
       proxy: "",
     },
@@ -355,7 +362,7 @@ A practical production-style example:
       model: "claude-sonnet-5-5",
       maxTokens: 8192,
       temperature: 0.7,
-      maxToolIterations: 20,
+      maxToolIterations: 256,
       evolutionModel: "deepseek-flash",
       evolutionProvider: "deepseek",
     },

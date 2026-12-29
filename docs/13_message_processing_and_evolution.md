@@ -1,6 +1,7 @@
 # 第13篇：消息处理与自进化生命周期 —— 从收到消息到触发进化的全过程
 
-> 系列文章：《blockcell 开源项目深度解析》第 13 篇
+[开发者目录](./00_index.md) · [English](./en/13_message_processing_and_evolution.md)
+
 ---
 
 在上一篇文章中，我们了解了 blockcell 的整体架构。这一篇我们把视角拉近：跟随一条普通的用户消息，看看它在 blockcell 内部是如何被并发处理、如何触发工具调用，以及在连续失败时如何启动 **自进化（Self-Evolution）** 完成自动修复。
@@ -31,8 +32,8 @@ sequenceDiagram
     User->>Channel: 发送消息
     Channel->>TaskMgr: 注册任务 (Task ID)
     TaskMgr->>Context: 开启异步任务处理
-    Context->>Context: 1. 意图识别 (Intent)
-    Context->>Context: 2. 记忆检索 (Memory)
+    Context->>Context: 1. 解析工具能力 (Profile)
+    Context->>Context: 2. 按策略召回 (可选)
     Context->>Context: 3. 按需加载工具 (Tools)
     
     loop 工具调用循环 (Tool Loop)
@@ -66,13 +67,11 @@ Blockcell 的设计极度关注并发性能。无论消息来自哪里，都会�
 *   **非阻塞架构**：系统会为每条消息生成一个唯一的 `task_id`，注册到 `TaskManager`，然后立刻使用 `tokio::spawn` 扔到后台异步执行。主线程绝不卡顿。
 *   **任务可观测**：正因为这种设计，你可以随时输入 `/tasks` 指令，查看当前系统里有多少个任务在排队、运行或失败。
 
-### 2. 意图识别与上下文构建 (Intent & Context)
+### 2. 能力与上下文构建
 
-为了避免把所有工具都扔给大模型导致 Token 爆炸或幻觉，Blockcell 在调用大模型前做了一层“智能拦截”：
+默认 `intentRouter.toolSelection: "rank"` 使用当前 profile 的静态能力集，合并 `coreTools` 与各 `intentTools` 组。短回复或切换话题不会自动移除编辑工具。`tool_search` 用于发现已授权能力，不绕过 `denyTools`、路径策略或审批。仅兼容模式 `"gate"` 按本轮意图裁剪。详见[配置示例](./21_intent_router_profiles.md)。
 
-1.  **意图分类**：通过正则和关键词，将用户的输入归类为预设的 14 种意图（如 `Finance`, `FileOps`, `WebSearch` 等）。
-2.  **按需加载**：如果意图是“日常聊天”，就不加载任何文件操作工具；如果是“金融”，就精准挂载查股票、查链上数据的 API 工具。
-3.  **记忆注入**：连接底层的 SQLite 数据库（基于 FTS5 全文搜索），检索跟你这句话相关的历史记忆或偏好，生成一行摘要（Brief）塞进 Prompt。
+编程任务还会结合可用的项目快照和编程规范。记忆召回受来源、模式和授权限制；自动记忆和学习是独立的可选功能，不能假定每轮都会写入或检索数据库。
 
 ### 3. 模型推理与工具执行 (The Tool Loop)
 
@@ -104,12 +103,9 @@ Blockcell 内部有一个 `EvolutionService`（进化服务）。每一次工具
 
 ```rust
 async fn process_message(user_msg) {
-    // 1. 意图识别与组装 Prompt
-    let intents = classify_intent(user_msg);
-    let tools = resolve_tools_from_intent_router(config, agent_id, intents);
-    let memory = db.query_related_memory(user_msg);
-    
-    let prompt = build_prompt(intents, memory);
+    let tools = resolve_authorized_tools(config, agent_id, user_msg);
+    let memory = recall_if_enabled(config, agent_id, user_msg);
+    let prompt = build_prompt(user_msg, memory);
     
     // 2. 核心 Tool Loop
     loop {
