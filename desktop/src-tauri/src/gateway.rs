@@ -115,6 +115,12 @@ impl GatewayHandle {
         let binary = resolve_binary()?;
 
         let mut command = Command::new(&binary);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
         command.env_remove("BLOCKCELL_DESKTOP_CONFIG_DIR");
         if let Some(directory) = config_dir {
             command.env("BLOCKCELL_DESKTOP_CONFIG_DIR", directory);
@@ -310,18 +316,18 @@ fn resolve_binary() -> Result<PathBuf, String> {
         ));
     }
 
+    let suffix = std::env::consts::EXE_SUFFIX;
+    let installed = format!("blockcell{suffix}");
+    let development = format!("blockcell-{}{suffix}", target_triple());
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("blockcell"));
-            candidates.push(dir.join(format!("blockcell-{}", target_triple())));
+            candidates.push(dir.join(&installed));
+            candidates.push(dir.join(&development));
         }
     }
-    candidates.push(PathBuf::from("binaries/blockcell"));
-    candidates.push(PathBuf::from(format!(
-        "binaries/blockcell-{}",
-        target_triple()
-    )));
+    candidates.push(PathBuf::from("binaries").join(installed));
+    candidates.push(PathBuf::from("binaries").join(development));
     for candidate in candidates {
         if candidate.exists() {
             return Ok(candidate);

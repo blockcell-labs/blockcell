@@ -53,7 +53,7 @@ awk '
 grep -F 'basename "$f"' "$WORKFLOW" >/dev/null \
   || fail "checksums are not generated with downloadable asset basenames"
 
-invalid_uses=$(sed -n 's/^[[:space:]]*-[[:space:]]*uses:[[:space:]]*//p' "$WORKFLOW" \
+invalid_uses=$(sed -n 's/^[[:space:]]*-[[:space:]]*uses:[[:space:]]*//p' "$WORKFLOW" "$ROOT/.github/workflows/release-desktop.yml" \
   | awk -F@ 'NF != 2 || $2 !~ /^[0-9a-f]{40}$/ { print }')
 test -z "$invalid_uses" \
   || fail "release workflow contains mutable or invalid Action references: $invalid_uses"

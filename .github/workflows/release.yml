@@ -1,4 +1,4 @@
-name: Build & Release
+name: Build & Release CLI + Desktop
 
 on:
   push:
@@ -7,8 +7,17 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (e.g. 1.0.2 or v1.0.2)"
+        description: "Version matching Cargo and Desktop (e.g. v0.2.0)"
+        type: string
         required: true
+      publish:
+        description: "Create the tag and publish both packages to GitHub Releases"
+        type: boolean
+        default: false
+
+concurrency:
+  group: release-${{ inputs.version || github.ref_name }}
+  cancel-in-progress: false
 
 env:
   RUST_VERSION: "1.96.0"
@@ -17,12 +26,13 @@ env:
 
 jobs:
   prepare:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
     outputs:
       release_tag: ${{ steps.version.outputs.release_tag }}
       workspace_version: ${{ steps.version.outputs.workspace_version }}
+      rust_version: ${{ env.RUST_VERSION }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
 
@@ -65,6 +75,25 @@ jobs:
           echo "release_tag=$release_tag" >> "$GITHUB_OUTPUT"
           echo "workspace_version=$workspace_version" >> "$GITHUB_OUTPUT"
 
+      - name: Check Desktop and WebUI versions
+        env:
+          VERSION: ${{ steps.version.outputs.workspace_version }}
+        run: |
+          python3 - <<'PY'
+          import json, os, tomllib
+          from pathlib import Path
+
+          expected = os.environ['VERSION']
+          versions = {
+              'desktop/src-tauri/Cargo.toml': tomllib.loads(Path('desktop/src-tauri/Cargo.toml').read_text())['package']['version'],
+          }
+          for filename in ['desktop/src-tauri/tauri.conf.json', 'desktop/package.json', 'webui-v2/package.json']:
+              versions[filename] = json.loads(Path(filename).read_text())['version']
+          for filename, version in versions.items():
+              if version != expected:
+                  raise SystemExit(f'::error file={filename}::Expected {expected}, found {version}')
+          PY
+
   webui:
     needs: prepare
     permissions:
@@ -95,6 +124,7 @@ jobs:
           if-no-files-found: error
 
   build:
+    name: CLI / ${{ matrix.platform }}-${{ matrix.arch }}
     needs: [prepare, webui]
     permissions:
       contents: read
@@ -197,7 +227,6 @@ jobs:
       - name: Build release binary
         shell: bash
         env:
-          RUSTFLAGS: ${{ matrix.target == 'x86_64-unknown-linux-musl' && '-C target-feature=+crt-static' || '' }}
           RUSTC_WRAPPER: sccache
           SCCACHE_GHA_ENABLED: "true"
           # thin LTO is much faster than fat LTO with negligible quality loss
@@ -211,10 +240,11 @@ jobs:
           BLOCKCELL_UPDATER_PUBLIC_KEY: ${{ vars.BLOCKCELL_UPDATER_PUBLIC_KEY }}
         run: |
           if [ "${{ matrix.target }}" = "x86_64-unknown-linux-musl" ]; then
+            export RUSTFLAGS='-C target-feature=+crt-static'
             export OPENSSL_VENDORED=1
             export OPENSSL_STATIC=1
           fi
-          cargo build --release --locked --target ${{ matrix.target }} --bin blockcell
+          cargo build --release --locked --target ${{ matrix.target }} -p blockcell --bin blockcell --features webui-v2
 
       # ── Package ───────────────────────────────────────────────────────────
 
@@ -271,15 +301,30 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: blockcell-${{ matrix.platform }}-${{ matrix.arch }}
+          name: blockcell-cli-${{ matrix.platform }}-${{ matrix.arch }}
           path: |
             dist/blockcell-*.${{ matrix.archive_ext }}
             dist/blockcell-*${{ matrix.updater_ext }}
           if-no-files-found: error
 
-  release:
+  desktop:
     needs: [prepare, build]
-    if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/release-desktop.yml
+    with:
+      release_tag: ${{ needs.prepare.outputs.release_tag }}
+      rust_version: ${{ needs.prepare.outputs.rust_version }}
+    secrets:
+      APPLE_CERTIFICATE: ${{ (github.event_name == 'push' || inputs.publish) && secrets.APPLE_CERTIFICATE || '' }}
+      APPLE_CERTIFICATE_PASSWORD: ${{ (github.event_name == 'push' || inputs.publish) && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
+      APPLE_ID: ${{ (github.event_name == 'push' || inputs.publish) && secrets.APPLE_ID || '' }}
+      APPLE_APP_PASSWORD: ${{ (github.event_name == 'push' || inputs.publish) && secrets.APPLE_APP_PASSWORD || '' }}
+      APPLE_TEAM_ID: ${{ (github.event_name == 'push' || inputs.publish) && secrets.APPLE_TEAM_ID || '' }}
+
+  release:
+    needs: [prepare, build, desktop]
+    if: github.event_name == 'push' || inputs.publish
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -288,6 +333,124 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           fetch-depth: 0
+
+      - name: Download CLI and Desktop packages
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: blockcell-*
+          path: artifacts/
+          merge-multiple: true
+
+      - name: Generate checksums
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.release_tag }}
+        run: |
+          cd artifacts
+          for f in blockcell-"$TAG"-{darwin-arm64,darwin-amd64,linux-amd64}.{tar.gz,updater} \
+                   blockcell-"$TAG"-windows-amd64.{zip,exe} \
+                   blockcell-desktop-"$TAG"-darwin-{arm64,amd64}.dmg \
+                   blockcell-desktop-"$TAG"-linux-amd64.{deb,AppImage} \
+                   blockcell-desktop-"$TAG"-windows-amd64.{msi,exe}; do
+            test -s "$f" || { echo "Missing release asset: $f" >&2; exit 1; }
+            printf '%s  %s\n' "$(sha256sum "$f" | awk '{print $1}')" "$(basename "$f")"
+          done > ../checksums.txt
+          sha256sum -c ../checksums.txt
+
+      - name: Generate updater manifest.json
+        shell: bash
+        env:
+          UPDATER_PRIVATE_KEY: ${{ secrets.BLOCKCELL_UPDATER_PRIVATE_KEY }}
+          UPDATER_PUBLIC_KEY: ${{ vars.BLOCKCELL_UPDATER_PUBLIC_KEY }}
+          TAG: ${{ needs.prepare.outputs.release_tag }}
+        run: |
+          PUBLISHED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          REPO="${{ github.repository }}"
+
+          if { [[ -n "$UPDATER_PRIVATE_KEY" ]] && [[ -z "$UPDATER_PUBLIC_KEY" ]]; } \
+            || { [[ -z "$UPDATER_PRIVATE_KEY" ]] && [[ -n "$UPDATER_PUBLIC_KEY" ]]; }; then
+            echo "BLOCKCELL_UPDATER_PRIVATE_KEY secret and BLOCKCELL_UPDATER_PUBLIC_KEY variable must be configured together" >&2
+            exit 1
+          fi
+          signing_dir=''
+          if [[ -n "$UPDATER_PRIVATE_KEY" ]]; then
+            umask 077
+            signing_dir=$(mktemp -d)
+            trap 'rm -f "$signing_dir/key.pem" "$signing_dir/payload.json"; rmdir "$signing_dir"' EXIT
+            printf '%s' "$UPDATER_PRIVATE_KEY" > "$signing_dir/key.pem"
+            unset UPDATER_PRIVATE_KEY
+            derived_key=$(openssl pkey -in "$signing_dir/key.pem" -pubout -outform DER \
+              | tail -c 32 | od -An -v -tx1 | tr -d '[:space:]')
+            if [[ "$derived_key" != "$(printf '%s' "$UPDATER_PUBLIC_KEY" | tr '[:upper:]' '[:lower:]')" ]]; then
+              echo 'BLOCKCELL_UPDATER_PRIVATE_KEY does not match BLOCKCELL_UPDATER_PUBLIC_KEY' >&2
+              exit 1
+            fi
+          fi
+
+          artifacts_json="[]"
+
+          while IFS= read -r line; do
+            sha="$(echo "$line" | awk '{print $1}')"
+            path="$(echo "$line" | awk '{print $2}')"
+            file="$(basename "$path")"
+
+            case "$file" in
+              "blockcell-${TAG}-darwin-arm64.updater") os="macos"; arch="aarch64" ;;
+              "blockcell-${TAG}-darwin-amd64.updater") os="macos"; arch="x86_64" ;;
+              "blockcell-${TAG}-linux-amd64.updater") os="linux"; arch="x86_64" ;;
+              "blockcell-${TAG}-windows-amd64.exe") os="windows"; arch="x86_64" ;;
+              *) continue ;;
+            esac
+            if [[ ! "$sha" =~ ^[0-9a-fA-F]{64}$ ]]; then
+              echo "Invalid SHA-256 checksum for updater asset: $file" >&2
+              exit 1
+            fi
+
+            url="https://github.com/${REPO}/releases/download/${TAG}/${file}"
+            sig=""
+            if [[ -n "$signing_dir" ]]; then
+              payload=$(jq -nc \
+                --arg schema "blockcell-update-v1" \
+                --arg channel "stable" \
+                --arg version "$TAG" \
+                --arg os "$os" \
+                --arg arch "$arch" \
+                --arg url "$url" \
+                --arg sha256 "$sha" \
+                '{schema:$schema,channel:$channel,version:$version,os:$os,arch:$arch,url:$url,sha256:$sha256}')
+              printf '%s' "$payload" > "$signing_dir/payload.json"
+              sig=$(openssl pkeyutl -sign -rawin -inkey "$signing_dir/key.pem" -in "$signing_dir/payload.json" \
+                | openssl base64 -A)
+            fi
+            artifacts_json=$(echo "$artifacts_json" | jq -c \
+              --arg os "$os" \
+              --arg arch "$arch" \
+              --arg url "$url" \
+              --arg sha256 "$sha" \
+              --arg sig "$sig" \
+              '. + [({os:$os, arch:$arch, url:$url, sha256:$sha256}
+                + if $sig == "" then {} else {sig:$sig} end)]')
+          done < checksums.txt
+
+          if ! printf '%s\n' "$artifacts_json" | jq -e '
+            length == 4 and
+            ((map(.os + "/" + .arch) | sort) ==
+             (["macos/aarch64", "macos/x86_64", "linux/x86_64", "windows/x86_64"] | sort))
+          ' >/dev/null; then
+            echo "Updater manifest requires exactly one artifact for each of the four release targets" >&2
+            exit 1
+          fi
+
+          jq -n -c \
+            --arg channel "stable" \
+            --arg version "$TAG" \
+            --arg publishedAt "$PUBLISHED_AT" \
+            --arg notes "" \
+            --argjson artifacts "$artifacts_json" \
+            '{channel:$channel, version:$version, publishedAt:$publishedAt, artifacts:$artifacts, notes:$notes}' \
+            > manifest.json
+
+          cat manifest.json
 
       - name: Create and push tag (workflow_dispatch only)
         if: github.event_name == 'workflow_dispatch'
@@ -324,117 +487,15 @@ jobs:
             git push origin "refs/tags/$TAG"
           fi
 
-      - name: Download all artifacts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          path: artifacts/
-
-      - name: Generate checksums
-        shell: bash
-        run: |
-          cd artifacts
-          find . -type f \( -name "*.tar.gz" -o -name "*.zip" -o -name "*.updater" -o -name "*.exe" \) | sort | while read f; do
-            printf '%s  %s\n' "$(sha256sum "$f" | awk '{print $1}')" "$(basename "$f")"
-          done > ../checksums.txt
-          cat ../checksums.txt
-
-      - name: Generate updater manifest.json
-        shell: bash
-        env:
-          UPDATER_PRIVATE_KEY: ${{ secrets.BLOCKCELL_UPDATER_PRIVATE_KEY }}
-          UPDATER_PUBLIC_KEY: ${{ vars.BLOCKCELL_UPDATER_PUBLIC_KEY }}
-          TAG: ${{ needs.prepare.outputs.release_tag }}
-        run: |
-          PUBLISHED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          REPO="${{ github.repository }}"
-
-          if { [[ -n "$UPDATER_PRIVATE_KEY" ]] && [[ -z "$UPDATER_PUBLIC_KEY" ]]; } \
-            || { [[ -z "$UPDATER_PRIVATE_KEY" ]] && [[ -n "$UPDATER_PUBLIC_KEY" ]]; }; then
-            echo "BLOCKCELL_UPDATER_PRIVATE_KEY secret and BLOCKCELL_UPDATER_PUBLIC_KEY variable must be configured together" >&2
-            exit 1
-          fi
-          if [[ -n "$UPDATER_PRIVATE_KEY" ]]; then
-            printf '%s' "$UPDATER_PRIVATE_KEY" > updater-signing-key.pem
-            trap 'rm -f updater-signing-key.pem' EXIT
-          fi
-
-          artifacts_json="[]"
-
-          while IFS= read -r line; do
-            sha="$(echo "$line" | awk '{print $1}')"
-            path="$(echo "$line" | awk '{print $2}')"
-            file="$(basename "$path")"
-
-            case "$file" in
-              "blockcell-${TAG}-darwin-arm64.updater") os="macos"; arch="aarch64" ;;
-              "blockcell-${TAG}-darwin-amd64.updater") os="macos"; arch="x86_64" ;;
-              "blockcell-${TAG}-linux-amd64.updater") os="linux"; arch="x86_64" ;;
-              "blockcell-${TAG}-windows-amd64.exe") os="windows"; arch="x86_64" ;;
-              *) continue ;;
-            esac
-            if [[ ! "$sha" =~ ^[0-9a-fA-F]{64}$ ]]; then
-              echo "Invalid SHA-256 checksum for updater asset: $file" >&2
-              exit 1
-            fi
-
-            url="https://github.com/${REPO}/releases/download/${TAG}/${file}"
-            sig=""
-            if [[ -n "$UPDATER_PRIVATE_KEY" ]]; then
-              payload=$(jq -nc \
-                --arg schema "blockcell-update-v1" \
-                --arg channel "stable" \
-                --arg version "$TAG" \
-                --arg os "$os" \
-                --arg arch "$arch" \
-                --arg url "$url" \
-                --arg sha256 "$sha" \
-                '{schema:$schema,channel:$channel,version:$version,os:$os,arch:$arch,url:$url,sha256:$sha256}')
-              sig=$(printf '%s' "$payload" \
-                | openssl pkeyutl -sign -rawin -inkey updater-signing-key.pem \
-                | base64 -w0)
-            fi
-            artifacts_json=$(echo "$artifacts_json" | jq -c \
-              --arg os "$os" \
-              --arg arch "$arch" \
-              --arg url "$url" \
-              --arg sha256 "$sha" \
-              --arg sig "$sig" \
-              '. + [({os:$os, arch:$arch, url:$url, sha256:$sha256}
-                + if $sig == "" then {} else {sig:$sig} end)]')
-          done < checksums.txt
-
-          if ! printf '%s\n' "$artifacts_json" | jq -e '
-            length == 4 and
-            ((map(.os + "/" + .arch) | sort) ==
-             (["macos/aarch64", "macos/x86_64", "linux/x86_64", "windows/x86_64"] | sort))
-          ' >/dev/null; then
-            echo "Updater manifest requires exactly one artifact for each of the four release targets" >&2
-            exit 1
-          fi
-
-          jq -n -c \
-            --arg channel "stable" \
-            --arg version "$TAG" \
-            --arg publishedAt "$PUBLISHED_AT" \
-            --arg notes "" \
-            --argjson artifacts "$artifacts_json" \
-            '{channel:$channel, version:$version, publishedAt:$publishedAt, artifacts:$artifacts, notes:$notes}' \
-            > manifest.json
-
-          cat manifest.json
-
       - name: Create GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65
         with:
           tag_name: ${{ needs.prepare.outputs.release_tag }}
-          name: "blockcell ${{ needs.prepare.outputs.release_tag }}"
+          name: "BlockCell CLI + Desktop ${{ needs.prepare.outputs.release_tag }}"
           draft: false
           prerelease: ${{ contains(needs.prepare.outputs.release_tag, '-') }}
           generate_release_notes: true
           files: |
-            artifacts/**/*.tar.gz
-            artifacts/**/*.zip
-            artifacts/**/*.updater
-            artifacts/**/*.exe
+            artifacts/blockcell-*
             checksums.txt
             manifest.json

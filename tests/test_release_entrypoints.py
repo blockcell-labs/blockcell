@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import io
 import json
@@ -237,16 +238,19 @@ class ManifestEntrypointTests(unittest.TestCase):
         "windows/x86_64": f"blockcell-{VERSION}-windows-amd64.exe",
     }
 
-    def run_manifest(self, names: list[str], malformed_sha: bool = False):
+    def release_step(self, name: str) -> str:
         source = (ROOT / ".github/workflows/release.yml").read_text()
-        step = source.split("      - name: Generate updater manifest.json", 1)[1]
-        script = textwrap.dedent(step.split("        run: |\n", 1)[1].split("\n      - name:", 1)[0])
+        step = source.split(f"      - name: {name}\n", 1)[1]
+        return textwrap.dedent(step.split("        run: |\n", 1)[1].split("\n      - name:", 1)[0])
+
+    def run_manifest(self, names: list[str], malformed_sha: bool = False, *, private_key="", public_key=""):
+        script = self.release_step("Generate updater manifest.json")
         script = script.replace("${{ github.repository }}", "blockcell-labs/blockcell")
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary)
             checksums = "".join(f"{'bad' if malformed_sha else format(index, '064x')}  {name}\n" for index, name in enumerate(names, 1))
             (path / "checksums.txt").write_text(checksums)
-            env = os.environ.copy() | {"TAG": VERSION, "UPDATER_PRIVATE_KEY": "", "UPDATER_PUBLIC_KEY": ""}
+            env = os.environ.copy() | {"TAG": VERSION, "UPDATER_PRIVATE_KEY": private_key, "UPDATER_PUBLIC_KEY": public_key}
             result = subprocess.run(
                 ["/bin/bash", "-e", "-o", "pipefail", "-c", script], cwd=path,
                 env=env, text=True, capture_output=True, timeout=10,
@@ -255,7 +259,7 @@ class ManifestEntrypointTests(unittest.TestCase):
             return result, manifest
 
     def test_all_four_platforms_have_correct_urls_and_checksums(self):
-        names = [*self.files.values(), f"blockcell-{VERSION}-linux-amd64.tar.gz"]
+        names = [*self.files.values(), f"blockcell-{VERSION}-linux-amd64.tar.gz", f"blockcell-desktop-{VERSION}-windows-amd64.exe"]
         result, manifest = self.run_manifest(names)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIsNotNone(manifest)
@@ -266,6 +270,60 @@ class ManifestEntrypointTests(unittest.TestCase):
             target = item["os"] + "/" + item["arch"]
             self.assertEqual(item["url"], f"https://github.com/blockcell-labs/blockcell/releases/download/{VERSION}/{self.files[target]}")
             self.assertEqual(item["sha256"], format(index, "064x"))
+
+    def test_signed_manifest_matches_updater_payload(self):
+        if not shutil.which("openssl") or not subprocess.check_output(["openssl", "version"]).startswith(b"OpenSSL 3."):
+            self.skipTest("Requires OpenSSL 3 as used on the release runner")
+        private_key = subprocess.check_output(["openssl", "genpkey", "-algorithm", "ED25519"])
+        public_der = subprocess.check_output(["openssl", "pkey", "-pubout", "-outform", "DER"], input=private_key)
+        invalid, missing = self.run_manifest(
+            list(self.files.values()), private_key=private_key.decode(), public_key="00" * 32,
+        )
+        self.assertNotEqual(invalid.returncode, 0)
+        self.assertIn("does not match", invalid.stderr)
+        self.assertIsNone(missing)
+        result, manifest = self.run_manifest(
+            list(self.files.values()), private_key=private_key.decode(), public_key=public_der[-32:].hex(),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(manifest["artifacts"]), 4)
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary)
+            (path / "public.der").write_bytes(public_der)
+            for artifact in manifest["artifacts"]:
+                payload = {"schema": "blockcell-update-v1", "channel": "stable", "version": VERSION}
+                payload.update({key: artifact[key] for key in ("os", "arch", "url", "sha256")})
+                (path / "payload.json").write_text(json.dumps(payload, separators=(",", ":")))
+                (path / "signature").write_bytes(base64.b64decode(artifact["sig"], validate=True))
+                subprocess.run([
+                    "openssl", "pkeyutl", "-verify", "-rawin", "-pubin", "-keyform", "DER", "-inkey", "public.der",
+                    "-in", "payload.json", "-sigfile", "signature",
+                ], cwd=path, check=True, capture_output=True)
+
+    def test_checksums_require_all_cli_and_desktop_packages(self):
+        script = self.release_step("Generate checksums")
+        assets = set(self.files.values())
+        for target in ['darwin-arm64', 'darwin-amd64', 'linux-amd64', 'windows-amd64']:
+            archive = 'zip' if target.startswith('windows') else 'tar.gz'
+            assets.add(f'blockcell-{VERSION}-{target}.{archive}')
+            formats = {'linux': ['deb', 'AppImage'], 'windows': ['msi', 'exe']}.get(target.split('-')[0], ['dmg'])
+            assets.update(f'blockcell-desktop-{VERSION}-{target}.{ext}' for ext in formats)
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary)
+            packages = path / 'artifacts'
+            packages.mkdir()
+            for name in assets:
+                (packages / name).write_bytes(name.encode())
+            command = ['/bin/bash', '-e', '-o', 'pipefail', '-c', script]
+            env = os.environ.copy() | {'TAG': VERSION}
+            result = subprocess.run(command, cwd=path, env=env, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            expected = {f'{hashlib.sha256(name.encode()).hexdigest()}  {name}' for name in assets}
+            self.assertEqual(set((path / 'checksums.txt').read_text().splitlines()), expected)
+            (packages / f'blockcell-desktop-{VERSION}-windows-amd64.exe').unlink()
+            result = subprocess.run(command, cwd=path, env=env, text=True, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('Missing release asset', result.stderr)
 
     def test_empty_missing_duplicate_or_invalid_assets_fail_before_manifest(self):
         names = list(self.files.values())

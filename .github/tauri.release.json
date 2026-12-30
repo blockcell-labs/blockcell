@@ -1,0 +1,11 @@
+{
+  "bundle": {
+    "icon": [
+      "gen/icons/32x32.png",
+      "gen/icons/128x128.png",
+      "gen/icons/128x128@2x.png",
+      "gen/icons/icon.icns",
+      "gen/icons/icon.ico"
+    ]
+  }
+}

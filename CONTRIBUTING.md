@@ -118,6 +118,25 @@ For documentation changes, also verify that relative links resolve and command e
 - Pull request descriptions should include context, solution, verification, and possible compatibility impact.
 - Keep history reviewable and avoid modifying unrelated files while addressing review feedback.
 
+## GitHub 打包与发布 / Packaging and releases
+
+在 **Actions → Build & Release CLI + Desktop → Run workflow** 选择 `main`，输入与 Cargo、Desktop 和 WebUI V2 一致的版本号（例如 `v0.2.0`）。默认仅生成可从本次运行的 **Artifacts** 下载的包，不创建标签。勾选 `publish` 或推送匹配的 `v*` 标签，才会将两个版本发布到同一份 GitHub Release，并附上 `checksums.txt` 和仅供 CLI 使用的 `manifest.json`。
+
+Under **Actions → Build & Release CLI + Desktop → Run workflow**, select `main` and enter the version shared by Cargo, Desktop and WebUI V2 (e.g. `v0.2.0`). By default, download the packages from the run's **Artifacts** without creating a tag. Enable `publish` or push a matching `v*` tag to publish both products in one GitHub Release with `checksums.txt` and the CLI-only `manifest.json`.
+
+| 平台 / Platform | CLI | Desktop |
+| --- | --- | --- |
+| macOS arm64 / x86_64 | `.tar.gz` | `.dmg` |
+| Linux x86_64 | `.tar.gz` | `.deb`, `.AppImage` |
+| Windows x86_64 | `.zip` | `.msi`, `.exe` |
+
+Desktop 内置同版本 CLI 网关。原生项目授权和插件目前仅支持 macOS。正式发布可在仓库 **Settings → Secrets and variables → Actions** 配置以下凭据：
+
+Desktop bundles the matching CLI gateway. Native project authorization and plugins are currently macOS-only. For releases, configure these optional credentials under **Settings → Secrets and variables → Actions**:
+
+- **CLI**：变量 / variable `BLOCKCELL_UPDATER_PUBLIC_KEY` (32-byte Ed25519 public key, hex) + secret `BLOCKCELL_UPDATER_PRIVATE_KEY` (PEM). 缺少密钥时仍可手动安装，但默认自动更新策略不接受未签名版本。 / Manual installation works without keys; the default updater policy rejects unsigned updates.
+- **macOS**：签名 / signing secrets `APPLE_CERTIFICATE` (base64 Developer ID Application `.p12`), `APPLE_CERTIFICATE_PASSWORD`. 公证另需 / notarization also requires `APPLE_ID`, `APPLE_APP_PASSWORD`, `APPLE_TEAM_ID`. 从证书自动识别签名身份，无需设置 `APPLE_SIGNING_IDENTITY`。仅打包或未配置 Apple 凭据时使用临时签名，不公证。 / The signing identity is detected from the certificate. Build-only runs and releases without Apple credentials use ad-hoc signing without notarization.
+
 ## License
 
 提交贡献即表示你同意所提交内容按照本仓库的 [MIT License](LICENSE) 发布。

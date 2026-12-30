@@ -210,22 +210,23 @@ pub fn run() {
             if let Err(error) = build_tray(app) {
                 eprintln!("[blockcell] 托盘不可用，关窗将退出：{error}");
             }
-            let window =
+            let builder =
                 WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
                     .title("BlockCell Desktop")
                     .inner_size(native::DEFAULT_SIZE.width, native::DEFAULT_SIZE.height)
                     .prevent_overflow()
-                    .title_bar_style(tauri::TitleBarStyle::Overlay)
-                    .hidden_title(true)
                     .disable_drag_drop_handler()
-                    .on_page_load(|window, payload| {
-                        #[cfg(target_os = "macos")]
-                        if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
-                            let _ = plugins::runtime::sync(&window, true, String::new());
-                        }
-                    })
-                    .visible(false)
-                    .build()?;
+                    .visible(false);
+            #[cfg(target_os = "macos")]
+            let builder = builder
+                .title_bar_style(tauri::TitleBarStyle::Overlay)
+                .hidden_title(true)
+                .on_page_load(|window, payload| {
+                    if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+                        let _ = plugins::runtime::sync(&window, true, String::new());
+                    }
+                });
+            let window = builder.build()?;
             if let Err(error) = native::fit_startup(&window) {
                 eprintln!("[blockcell] 启动窗口适配失败：{error}");
             }
