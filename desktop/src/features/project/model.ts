@@ -2,7 +2,7 @@ import type { Location, Suggestion } from './assistant';
 import { ReviewState } from './review/model.ts';
 import type { SearchFilters, SearchKind, SearchResults } from './search';
 
-export interface ProjectInfo { id: string; name: string; trusted: boolean; temporaryTrust?: boolean; recentId?: string; watching?: boolean }
+export interface ProjectInfo { id: string; name: string; trusted: boolean; temporaryTrust?: boolean; recentId?: string; watching?: boolean; pluginOnly?: boolean }
 export interface Tab { language?: string; path: string; base: string; text: string; saving?: boolean; media?: boolean; conflict?: boolean; cursor?: number }
 export interface Change { path: string; code: string }
 export interface Status { branch: string; files: Change[] }
@@ -405,7 +405,7 @@ export class Project {
     if (token === this.sync) this.update();
   }
   async refresh() {
-    if (!this.info.trusted) return;
+    if (!this.info.trusted || this.info.pluginOnly) return;
     const token = ++this.request;
     try {
       const status = await this.call<Status | null>('status');

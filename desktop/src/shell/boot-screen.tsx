@@ -16,6 +16,12 @@ const stages = {
 } as const;
 
 function advice(error: string) {
+  if (error.includes('没有可用的模型供应商')) {
+    const setup = /^Win/i.test(navigator.platform)
+      ? '在 PowerShell 中用当前桌面 EXE 加上 setup --channel none 参数重新配置'
+      : '运行 blockcell setup --channel none 重新配置';
+    return `请检查 config.json5 中的模型、供应商和 API 密钥。也可${setup}，再重试连接。`;
+  }
   if (/鉴权|令牌|4401|unauthorized/i.test(error)) return '网关鉴权失败，请检查访问令牌后重试。';
   if (/配置|load config|parse config/i.test(error)) return '无法读取网关配置，请检查 config.json5 的格式和字段后重试。';
   if (/文件不存在|找不到 blockcell|no such file/i.test(error)) return '找不到网关程序，请检查应用是否安装完整。';

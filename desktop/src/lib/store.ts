@@ -206,6 +206,8 @@ export interface AppState {
   config: ConfigDocument | null;
   configDraft: ConfigDocument | null;
   savedRevision?: string;
+  modelSetupOpen?: boolean;
+  modelSetupRevision?: string;
   /** 当前打开的文本文件预览 */
   filePreview: { path: string; name: string } | null;
   fileEdit: { path: string; origin: 'settings' | 'memory' | 'files'; scroll: number } | null;
@@ -896,6 +898,30 @@ class Store {
     return this.starting;
   }
 
+  async restartGateway(firstSetup = false): Promise<boolean> {
+    const key = 'gateway:restart';
+    if (!isTauri() || this.state.pending[key]) return false;
+    this.setPending(key, true);
+    try {
+      if (firstSetup && this.state.conn === 'ready') await this.load('tasks');
+      const { agentId, health, config, modelSetupRevision, loads, running, remoteTurn, sessions, queued } = this.state;
+      const activity = this.desktopActivity;
+      const idleSetup = firstSetup && agentId === 'default' && health?.needs_model_setup === true &&
+        !!modelSetupRevision && modelSetupRevision === config?._revision && activity.connected &&
+        !loads.tasks.loading && !loads.tasks.error && !!loads.tasks.at && !activity.tasks && !activity.approvals &&
+        !activity.generating && !running && !remoteTurn && !queued && !sessions.some(item => item.state === 'run' || item.state === 'wait');
+      if (!idleSetup && !await this.confirmDialog({ title: '重启本地网关？', body: '会中断进行中的对话、任务和服务。请确认已完成重要操作。', confirmLabel: '重启网关', danger: true })) return false;
+      const { invoke } = await import('@tauri-apps/api/core');
+      await invoke('restart_gateway');
+      return true;
+    } catch (reason) {
+      this.toast(messageOf(reason));
+      return false;
+    } finally {
+      this.setPending(key, false);
+    }
+  }
+
   private async startGateway(): Promise<void> {
     this.connection.abort();
     this.connection = new AbortController();
@@ -1023,6 +1049,7 @@ class Store {
    */
   get modelLabel(): string {
     if (this.state.view === 'chat' && this.chatModel) return this.chatModel.model;
+    if (this.state.agentId === 'default' && this.state.health?.needs_model_setup) return '待配置模型';
     if (this.state.conn === 'ready') return this.state.health?.model ?? '—';
     return this.state.conn === 'demo' ? 'claude-sonnet-4.5' : '—';
   }
@@ -1697,6 +1724,9 @@ class Store {
           return;
         }
         this.set({ pluginWorkspace: workspace ? { ...current, ready: true } : null });
+        if (!workspace && current.pendingCommand && navigator.platform.startsWith('Win')) {
+          await placePlugin(ticket, { kind: 'command', id: current.pendingCommand });
+        }
       }
       if (action.kind === 'previewProject' && preview) onPreview?.(preview);
       const filter = this.state.filters.plugins;
@@ -2341,6 +2371,11 @@ class Store {
     }
 
     const { agentId, activeId, sessions, messages } = this.state;
+    if (agentId === 'default' && this.state.health?.needs_model_setup && !this.chatModel) {
+      this.openModelSetup();
+      this.toast('请先配置模型，消息尚未发送');
+      return false;
+    }
     const local = this.output.project;
     const session = sessions.find(item => item.id === activeId);
     const bound = session && this.boundProjects.get(runKey(agentId,session.chatId ?? activeId));
@@ -3174,11 +3209,25 @@ class Store {
 
   /* ------- 配置 ------- */
 
+  openModelSetup(): void {
+    const { config, configDraft, health, agentId } = this.state;
+    if (config && !configDraft && agentId === 'default' && health?.needs_model_setup) {
+      this.set({ modelSetupOpen: true });
+    } else {
+      this.setView('settings');
+      this.setFilter('settings', 'model');
+    }
+  }
+
+  closeModelSetup(): void {
+    this.set({ modelSetupOpen: false });
+  }
+
   setConfigDraft(next: ConfigDocument | null): void {
     this.set({ configDraft: JSON.stringify(next) === JSON.stringify(this.state.config) ? null : next });
   }
 
-  async saveConfig(next: ConfigDocument): Promise<boolean> {
+  async saveConfig(next: ConfigDocument, firstSetup = false): Promise<boolean> {
     const key = 'config:save';
     if (this.state.pending[key] || this.state.pending['config:raw:save']) return false;
     if (!this.state.live || next._revision !== this.state.config?._revision) {
@@ -3188,12 +3237,13 @@ class Store {
     this.setPending(key, true);
     try {
       const res = await API.saveConfig(next);
-      this.set({ savedRevision: res.revision, config: { ...maskProviderKeys(next), _revision: res.revision },
+      this.set({ savedRevision: res.revision, modelSetupRevision: firstSetup ? res.revision : undefined,
+        config: { ...maskProviderKeys(next), _revision: res.revision },
         configDraft: this.state.configDraft === next ? null : this.state.configDraft });
-      this.toast('已保存到 config.json5，会话模型和智能体设置已更新');
+      if (!firstSetup) this.toast('已保存到 config.json5，会话模型和智能体设置已更新');
       return true;
     } catch (error) {
-      this.toast(`保存失败：${messageOf(error)}`);
+      if (!firstSetup) this.toast(`保存失败：${messageOf(error)}`);
       return false;
     } finally {
       this.setPending(key, false);

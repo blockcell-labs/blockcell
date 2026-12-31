@@ -11,7 +11,8 @@ export function EmptyView({ onTemplate }: { onTemplate: (text: string) => void }
   const history = useMemo(() => project ? store.projectSessions().slice(0, 6) : [], [project, app.sessions, app.agentId]);
   const primary = effectiveModel(app.config);
   const providers = providerNames(app.config);
-  const setup = app.live && app.config && (!primary.model.trim() || !providers.length ||
+  const setup = app.live && app.config && ((app.agentId === 'default' && app.health?.needs_model_setup && !store.chatModel) ||
+    !primary.model.trim() || !providers.length ||
     (primary.provider && !providers.includes(primary.provider)));
   // 连上真实网关后「最近文件」要用工作区里真实存在的东西，否则点了会报文件不存在
   const recent = app.live
@@ -26,8 +27,8 @@ export function EmptyView({ onTemplate }: { onTemplate: (text: string) => void }
         </div>
         <h2>今天想让它做什么？</h2>
         {setup ? <>
-          <p>首次使用？选择供应商和模型，测试连接后保存，重启网关使配置生效。</p>
-          <button className="btn primary" onClick={() => { store.setView('settings'); store.setFilter('settings', 'model'); }}>配置模型</button>
+          <p>连接你的模型，支持 OpenAI 兼容接口、官方供应商和本地模型。</p>
+          <button className="btn primary" onClick={() => store.openModelSetup()}>配置模型</button>
         </> : <p>说一句话就行。工具调用按当前会话权限和安全策略执行。</p>}
 
         {project ? <section className="project-recent" aria-label="最近项目会话">

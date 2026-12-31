@@ -7,6 +7,7 @@ const PARSER: &str = concat!(
     include_str!("syntax.js")
 );
 
+#[cfg(target_os = "macos")]
 extern "C" {
     fn plugin_check_module(
         parser: *const u8,
@@ -19,28 +20,46 @@ extern "C" {
 }
 
 pub(super) fn compatible(source: &str) -> bool {
-    use sha2::{Digest, Sha256};
-    use std::sync::Mutex;
-    static CACHE: Mutex<Vec<([u8; 32], bool)>> = Mutex::new(Vec::new());
-    let digest: [u8; 32] = Sha256::digest(source.as_bytes()).into();
-    let Ok(mut cache) = CACHE.lock() else {
-        return false;
-    };
-    if let Some((_, valid)) = cache.iter().find(|(key, _)| key == &digest) {
-        return *valid;
-    }
-    let valid = check(source).is_ok();
-    if cache.len() >= 128 {
-        cache.remove(0);
-    }
-    cache.push((digest, valid));
-    valid
+    check(source).is_ok()
 }
 
 pub(super) fn check(source: &str) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    use std::sync::Mutex;
     if source.len() > 1024 * 1024 {
         return Err("main.js 不能超过 1 MiB".into());
     }
+    static CACHE: Mutex<Vec<([u8; 32], Result<(), String>)>> = Mutex::new(Vec::new());
+    let digest: [u8; 32] = Sha256::digest(source.as_bytes()).into();
+    if let Ok(cache) = CACHE.lock() {
+        if let Some((_, result)) = cache.iter().find(|(key, _)| key == &digest) {
+            return result.clone();
+        }
+    }
+    let (status, line, column) = parse(source)?;
+    let result = match status {
+        0 => Ok(()),
+        1 => Err(format!("main.js:{line}:{column} JavaScript 模块语法错误")),
+        2 => Err(format!(
+            "main.js:{line}:{column} 请将依赖打包到单个文件，不支持导入或跨文件转出"
+        )),
+        3 => Err(format!(
+            "main.js:{line}:{column} 缺少入口 export function activate(ctx)"
+        )),
+        _ => return Err("无法解析 main.js，请检查文件复杂度或重试".into()),
+    };
+    let Ok(mut cache) = CACHE.lock() else {
+        return result;
+    };
+    if cache.len() >= 128 {
+        let _ = cache.remove(0);
+    }
+    cache.push((digest, result.clone()));
+    result
+}
+
+#[cfg(target_os = "macos")]
+fn parse(source: &str) -> Result<(i32, i32, i32), String> {
     let (mut line, mut column) = (1, 1);
     let status = unsafe {
         plugin_check_module(
@@ -52,20 +71,52 @@ pub(super) fn check(source: &str) -> Result<(), String> {
             &mut column,
         )
     };
-    let reason = match status {
-        0 => return Ok(()),
-        1 => "JavaScript 模块语法错误",
-        2 => "请将依赖打包到单个文件，不支持导入或跨文件转出",
-        3 => "缺少入口 export function activate(ctx)",
-        _ => return Err("无法解析 main.js，请检查文件复杂度或重试".into()),
-    };
-    Err(format!("main.js:{line}:{column} {reason}"))
+    Ok((status, line, column))
+}
+
+#[cfg(windows)]
+static APP: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLock::new();
+
+#[cfg(windows)]
+pub(crate) fn initialize(app: &tauri::AppHandle) {
+    let _ = APP.set(app.clone());
+}
+
+#[cfg(windows)]
+fn parse(source: &str) -> Result<(i32, i32, i32), String> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use tauri::Manager;
+    let window = APP
+        .get()
+        .and_then(|app| app.get_webview_window("main"))
+        .ok_or("插件解析器未就绪")?;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let data = STANDARD.encode(source);
+    let script = format!("(() => {{\n{PARSER}\nreturn validatePlugin(new TextDecoder().decode(Uint8Array.from(atob('{data}'), char => char.charCodeAt(0))));\n}})()");
+    window
+        .eval_with_callback(script, move |result| {
+            let _ = sender.send(result);
+        })
+        .map_err(|_| "无法调用插件解析器")?;
+    let result = receiver
+        .recv_timeout(std::time::Duration::from_secs(4))
+        .map_err(|_| "插件语法校验超时")?;
+    serde_json::from_str(&result).map_err(|_| "插件解析器返回异常".into())
 }
 
 #[cfg(test)]
 mod tests {
     use super::check;
 
+    #[cfg(windows)]
+    #[test]
+    fn missing_webview_never_approves_or_executes_source() {
+        assert!(check("export function activate(ctx) {}")
+            .unwrap_err()
+            .contains("未就绪"));
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
     fn checks_modules_without_running_or_echoing_source() {
         check("throw Error(); export async function activate(ctx) {}").unwrap();

@@ -14,13 +14,13 @@ pub struct GatewayManager {
 }
 
 impl GatewayManager {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     pub fn plugin_workspace(&self, agent: &str) -> Result<PathBuf, String> {
         self.handle.as_ref().and_then(|handle| handle.workspaces.get(agent)).cloned()
             .ok_or_else(|| "本地工作区尚未就绪，请稍后重试".into())
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     pub fn plugin_endpoint(&mut self, agent: &str) -> Result<(u16, String, String), String> {
         self.workspace(agent)?;
         let handle = self.handle.as_ref().ok_or("本地网关未连接")?;
@@ -46,7 +46,7 @@ impl GatewayManager {
         inboxes
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     pub fn grant_project(&mut self, grant: serde_json::Value) -> Result<(), String> {
         let pipe = self
             .handle
@@ -112,36 +112,30 @@ pub struct GatewayHandle {
 impl GatewayHandle {
     fn spawn(progress: impl Fn(&'static str), config_dir: Option<&std::path::Path>) -> Result<Self, String> {
         let port = free_port().map_err(|e| format!("找不到可用端口: {e}"))?;
+        #[cfg(not(windows))]
         let binary = resolve_binary()?;
-
+        #[cfg(windows)]
+        let binary = std::env::current_exe().map_err(|error| format!("无法定位桌面程序: {error}"))?;
         let mut command = Command::new(&binary);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            command.creation_flags(CREATE_NO_WINDOW);
+            command
+                .creation_flags(CREATE_NO_WINDOW)
+                .arg(crate::launch::GATEWAY_FLAG)
+                .arg(port.to_string());
         }
         command.env_remove("BLOCKCELL_DESKTOP_CONFIG_DIR");
         if let Some(directory) = config_dir {
             command.env("BLOCKCELL_DESKTOP_CONFIG_DIR", directory);
         }
+        #[cfg(not(windows))]
+        command.args(crate::launch::gateway_args(port));
         command
-            .args([
-                "gateway",
-                "--host",
-                "127.0.0.1",
-                "--port",
-                &port.to_string(),
-                // 桌面端只用 HTTP/WS API。WebUI 监听的是 config 里固定的
-                // `gateway.webuiPort`：同时开两个桌面实例时第二个必然撞端口，
-                // 整个网关会因此回滚、窗口里只剩"网关没能启动"。
-                "--no-webui",
-            ])
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
-        command.arg("--desktop-mcp-stdin").stdin(Stdio::piped());
-        #[cfg(target_os = "macos")]
-        command.arg("--desktop-project-stdin");
         let mut child = command
             .spawn()
             .map_err(|e| format!("启动 {} 失败: {e}", binary.display()))?;
@@ -288,6 +282,8 @@ fn forward_stderr(mut input: impl Read, mut output: impl Write) -> Option<&'stat
     let text = String::from_utf8_lossy(&tail).to_ascii_lowercase();
     if text.contains("failed to load config") || text.contains("failed to parse config") {
         Some("网关配置读取失败")
+    } else if text.contains("providerpool: no usable entries") {
+        Some("没有可用的模型供应商")
     } else if text.contains("address already in use") || text.contains("端口已被占用") {
         Some("网关端口已被占用")
     } else {
@@ -304,6 +300,7 @@ fn free_port() -> std::io::Result<u16> {
 
 /// sidecar 位置：环境变量优先（便于开发时指向 target/release），
 /// 其次是打包后的 externalBin（binaries/blockcell-<triple>），最后是 PATH。
+#[cfg(not(windows))]
 fn resolve_binary() -> Result<PathBuf, String> {
     if let Some(path) = std::env::var_os("BLOCKCELL_BIN") {
         let path = PathBuf::from(path);
@@ -339,13 +336,12 @@ fn resolve_binary() -> Result<PathBuf, String> {
     )
 }
 
+#[cfg(not(windows))]
 fn target_triple() -> &'static str {
     if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         "aarch64-apple-darwin"
     } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
         "x86_64-apple-darwin"
-    } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
-        "x86_64-pc-windows-msvc"
     } else {
         "x86_64-unknown-linux-gnu"
     }
@@ -437,9 +433,17 @@ mod tests {
             forward_stderr(&b"Address already in use"[..], Vec::new()),
             Some("网关端口已被占用")
         );
+        assert_eq!(
+            forward_stderr(
+                &b"Error: ProviderPool: no usable entries could be built from config"[..],
+                Vec::new()
+            ),
+            Some("没有可用的模型供应商")
+        );
         assert_eq!(forward_stderr(&b"other"[..], Vec::new()), None);
     }
 
+    #[cfg(not(windows))]
     #[test]
     #[ignore = "requires an isolated HOME and BLOCKCELL_BIN; run tests/test_desktop_sidecar.py"]
     fn sidecar_lifecycle() {

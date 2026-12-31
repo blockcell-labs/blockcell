@@ -9,6 +9,7 @@ import { ModelSettings } from './model-settings';
 import { TeamSettings } from './team-settings';
 import { teamConfig, teamError } from '../lib/team';
 import { store, useApp } from '../lib/store';
+import { isTauri } from '../lib/tauri';
 import { ChannelPanel, PersonaPanel, RawConfigModal } from './settings-panels';
 import { DesktopPanel } from './desktop-panel';
 import { WebPanel } from './web-panel';
@@ -113,7 +114,10 @@ export function SettingsView() {
       </div>}
 
       {shared && !dirty && app.savedRevision && app.savedRevision === app.config?._revision && (
-        <div className="setup-guide" role="status">配置已保存。智能体设置从下一条消息生效，进化与记忆、自动路由等设置需重启网关生效。
+        <div className="setup-guide" role="status">{section === 'model' && app.health?.needs_model_setup && isTauri() ? <>
+          配置已保存。重启本地网关后即可使用默认模型。
+          <button className="btn primary" disabled={!!app.pending['gateway:restart'] || app.conn !== 'ready'} onClick={() => void store.restartGateway()}>重启网关</button>
+        </> : '配置已保存。智能体设置从下一条消息生效，进化与记忆、自动路由等设置需重启网关生效。'}
           <button className="btn" onClick={() => store.setView('chat')}>返回会话</button>
         </div>
       )}
@@ -152,7 +156,8 @@ export function SettingsView() {
               <span>会话模型保存后立即可选</span>
             </div>
             <div className="panel-body" style={{ paddingTop: 2 }}>
-              {doc && app.config && <ModelSettings doc={doc} saved={app.config} disabled={!app.live || saving || stale}
+              {doc && app.config && <ModelSettings doc={doc} saved={app.config} needsSetup={app.health?.needs_model_setup} disabled={!app.live || saving || stale}
+                onSetup={!draft && app.agentId === 'default' && app.health?.needs_model_setup ? () => store.openModelSetup() : undefined}
                 onApply={next => {
                   store.setConfigDraft(next);
                   if (!draft && app.config && !modelSaveError(next, app.config) && store.getSnapshot().configDraft === next) {

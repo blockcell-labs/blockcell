@@ -1,13 +1,17 @@
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 mod dialog;
 mod gateway;
 #[cfg(target_os = "macos")]
 mod history_export;
+pub mod launch;
 mod native;
 mod plugins;
 #[cfg(all(target_os = "macos", feature = "market-publisher"))]
 pub use plugins::run_market_publisher;
 #[cfg(target_os = "macos")]
+mod project;
+#[cfg(windows)]
+#[path = "project_windows.rs"]
 mod project;
 mod workspace_files;
 
@@ -170,7 +174,10 @@ fn build_tray(app: &mut tauri::App) -> tauri::Result<()> {
 }
 
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(windows)]
+    let builder = plugins::runtime::register(builder);
+    builder
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
             // 第二次启动只聚焦已有窗口，不新开进程
             show_main(app);
@@ -193,29 +200,29 @@ pub fn run() {
             ensure_gateway,
             restart_gateway,
             open_gateway_logs,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             dialog::answer_dialog,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             plugins::commands::desktop_packages,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             plugins::broker::answer_plugin_mcp,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             plugins::commands::cancel_plugin_open,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             plugins::runtime::plugin_workspace,
             #[cfg(target_os = "macos")]
             history_export::history_export,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             project::choose_project,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             project::prepare_plugin_project,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             project::recent_projects,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             project::recent_project_action,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             project::project_ticket,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             project::project_action,
             workspace_files::workspace_file,
             native::desktop_settings,
@@ -234,6 +241,8 @@ pub fn run() {
                 .config_dir = app.path().app_config_dir().ok();
             #[cfg(target_os = "macos")]
             app.manage(history_export::Exports::default());
+            #[cfg(windows)]
+            plugins::syntax::initialize(app.handle());
             let theme = native::setup(app.handle());
             if let Err(error) = build_tray(app) {
                 eprintln!("[blockcell] 托盘不可用，关窗将退出：{error}");
@@ -253,12 +262,13 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             let builder = builder
                 .title_bar_style(tauri::TitleBarStyle::Overlay)
-                .hidden_title(true)
-                .on_page_load(|window, payload| {
-                    if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
-                        let _ = plugins::runtime::sync(&window, true, String::new());
-                    }
-                });
+                .hidden_title(true);
+            #[cfg(any(windows, target_os = "macos"))]
+            let builder = builder.on_page_load(|window, payload| {
+                if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+                    let _ = plugins::runtime::sync(&window, true, String::new());
+                }
+            });
             let window = builder.build()?;
             if let Err(error) = native::fit_startup(&window) {
                 eprintln!("[blockcell] 启动窗口适配失败：{error}");
@@ -272,6 +282,9 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if window.label() != "main" {
+                return;
+            }
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
                 if native::background(window.app_handle()) {

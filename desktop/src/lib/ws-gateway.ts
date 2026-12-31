@@ -91,6 +91,7 @@ export async function probeGateway(
 
 /** GET /v1/health 的字段（bin/blockcell/src/commands/gateway.rs::handle_health） */
 export interface GatewayHealth {
+  needs_model_setup?: boolean;
   conversation_watch?: number;
   status?: string;
   model?: string;

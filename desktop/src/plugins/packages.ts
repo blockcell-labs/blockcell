@@ -92,7 +92,7 @@ export async function placePlugin(ticket: string, placement: Placement): Promise
 }
 
 export function supportsPackages(): boolean {
-  return isTauri() && /Mac/.test(navigator.platform);
+  return isTauri() && /^(Mac|Win)/.test(navigator.platform);
 }
 
 export async function cancelPluginOpen(ticket: string): Promise<void> {

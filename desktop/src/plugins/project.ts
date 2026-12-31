@@ -6,7 +6,7 @@ export function previewDiagnostic(result?: PreviewResult) {
     case 'failed': return { message: '预览加载失败', repair: '请检查模块初始化、activate、视图 ID 与清单是否一致，以及 mount 的返回值。' };
     case 'startupError': return { message: '预览初始化出现未处理的错误', repair: '请检查初始化异步任务和 Promise 错误处理，离线或未授权时应保留可操作的界面。' };
     case 'timedOut': return { message: '预览启动超过 5 秒', repair: '请检查阻塞初始化的循环和等待，在挂载界面后再异步加载数据。' };
-    case 'unavailable': return { message: '系统 WebKit 未能加载预览，请重启桌面端后重试。' };
+    case 'unavailable': return { message: '系统浏览器组件未能加载预览，请重启桌面端后重试。' };
   }
 }
 

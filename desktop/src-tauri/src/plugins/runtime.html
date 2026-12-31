@@ -53,7 +53,8 @@ __COMMAND_SDK__
 __UI_COMPONENTS__
 const commands = commandRegistry(__COMMAND_IDS__);
 window.runPluginCommand = id => commands.run(id);
-const lifecycle = window.webkit.messageHandlers.blockcellLifecycle;
+const nativeBridge = window.webkit.messageHandlers;
+const lifecycle = nativeBridge.blockcellLifecycle;
 const report = lifecycle.postMessage.bind(lifecycle);
 const challenge = '__LIFECYCLE__';
 document.getElementById('plugin-bootstrap').remove();
@@ -185,8 +186,8 @@ const context = {
     return registration;
   } },
 };
-const search = window.webkit?.messageHandlers?.blockcellSearch;
-const storage = window.webkit?.messageHandlers?.blockcellStorage;
+const search = nativeBridge.blockcellSearch;
+const storage = nativeBridge.blockcellStorage;
 let trial, stopMonitoring;
 if (preview && preview !== 'project') {
   if (search || storage) throw Error('试用窗口不允许原生接口');

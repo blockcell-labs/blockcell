@@ -90,6 +90,7 @@ export default function ProjectPanel({ project, active }: { project: Project; ac
   const dragging = useRef('');
   const { status, info } = project;
   function command(action: NonNullable<Project['command']>) {
+    if (info.pluginOnly) return select('files');
     if (action === 'terminal') {
       maximize(false); concentrate(false); reveal(false);
       if (project.consoleOpen) { project.consoleOpen = false; project.update(); }
@@ -310,7 +311,7 @@ export default function ProjectPanel({ project, active }: { project: Project; ac
             [project.pinned.has(selected.path) ? '取消固定' : '固定标签', () => project.pinTab(selected.path)],
             wide && selected !== tab && ['在右侧分屏', () => split(selected.path)],
             ['在文件树中定位', () => locateFile(selected.path)], ['复制相对路径', () => pathAction(project,selected.path,'relative')],
-            ['复制完整路径', () => pathAction(project,selected.path,'absolute')], ['在 Finder 中显示', () => pathAction(project,selected.path,'reveal')],
+            ['复制完整路径', () => pathAction(project,selected.path,'absolute')], [info.pluginOnly ? '在资源管理器中显示' : '在 Finder 中显示', () => pathAction(project,selected.path,'reveal')],
           ]} />}
           {preview ? <Patch key={preview.title} wide={wide} preview={preview} back={back} /> : tab ?
             <Suspense fallback={<p>加载编辑器…</p>}><div className="project-panes">{[tab,second].map(item => item && <Fragment key={item.path}>{item === second && <Divider vertical split />}<div className="project-pane">
@@ -319,7 +320,7 @@ export default function ProjectPanel({ project, active }: { project: Project; ac
                 footer={item === tab ? footer : null} secondary={item === second} split={wide ? () => { if (second || side) split(''); else if (project.tabs.length > 1) split(project.tabs.find(other => other !== tab)!.path); else store.toast('请再打开一个文件以分屏编辑'); } : undefined}
                 previewSide={wide && item === tab ? () => renderSide(side ? '' : item.path) : undefined} />
             </div></Fragment>)}{side && <><Divider vertical split /><div className="project-pane"><div className="project-tools"><span>静态预览</span><button onClick={() => renderSide('')}>关闭预览</button></div><Preview project={project} tab={tab} /></div></>}</div></Suspense>
-            : <div className="workbench-empty"><Icon name="i-code" /><b>{info.name}</b><button onClick={() => command('search')}>打开文件　⌘P</button></div>}
+            : <div className="workbench-empty"><Icon name="i-code" /><b>{info.name}</b>{info.pluginOnly ? <button onClick={() => select('files')}>查看插件源码</button> : <button onClick={() => command('search')}>打开文件　⌘P</button>}</div>}
         </div>
         <Divider vertical />
         <div className="project-nav" data-section={section} hidden={!visible}>
@@ -330,15 +331,15 @@ export default function ProjectPanel({ project, active }: { project: Project; ac
       </div>
       <nav className="activity-rail" aria-label="项目工具">
         <button aria-label="文件" data-tip="文件" aria-pressed={section === 'files' && visible} onClick={() => select('files', true)}><Icon name="i-files" /></button>
-        <button aria-label="项目搜索" data-tip="项目搜索 ⌘P" aria-pressed={section === 'search' && visible} onClick={() => select('search', true)}><Icon name="i-search" /></button>
+        {!info.pluginOnly && <><button aria-label="项目搜索" data-tip="项目搜索 ⌘P" aria-pressed={section === 'search' && visible} onClick={() => select('search', true)}><Icon name="i-search" /></button>
         {info.trusted && <button aria-label="Git" data-tip="源代码管理" aria-pressed={section === 'git' && visible} onClick={() => select('git', true)}><Icon name="i-branch" />{!!status?.files.length && <small>{status.files.length}</small>}</button>}
-        <button aria-label="项目终端" data-tip="终端 ⌘`" data-running={project.consoleRunning} aria-pressed={project.consoleOpen} onClick={() => command('terminal')}><Icon name="i-term" /></button>
+        <button aria-label="项目终端" data-tip="终端 ⌘`" data-running={project.consoleRunning} aria-pressed={project.consoleOpen} onClick={() => command('terminal')}><Icon name="i-term" /></button></>}
       </nav>
     </div>
     {project.consoleOpen && <><Divider /><Console project={project} max={maxDock} maximize={() => maximize(!maxDock)} /></>}
     <footer title={info.trusted ? '文件与命令使用此目录，仍遵循会话审批' : '编辑器只读，AI 使用默认工作区，手动终端仍可写入'}>
       {status && <button title={status.branch} onClick={() => { project.gitView = 'changes'; select('git'); }}><Icon name="i-branch" />{branchLabel(status.branch)}</button>}
-      {!info.trusted && '只读'}{info.watching === false && '监听受限'}<div ref={attach} />
+      {info.pluginOnly ? '插件源码 · 只读预览' : <>{!info.trusted && '只读'}{info.watching === false && '监听受限'}</>}<div ref={attach} />
     </footer>
   </div>;
 }

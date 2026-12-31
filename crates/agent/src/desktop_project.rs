@@ -490,6 +490,10 @@ impl Grant {
             }
             current.push(name);
             match current.symlink_metadata() {
+                #[cfg(windows)]
+                Ok(meta) if std::os::windows::fs::MetadataExt::file_attributes(&meta) & 0x400 != 0 => {
+                    return Err(denied());
+                }
                 Ok(meta) if meta.is_symlink() => return Err(denied()),
                 Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
                     return Err(error.into())

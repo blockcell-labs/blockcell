@@ -33,7 +33,7 @@ export class ReviewState {
 
   async load() {
     const project = this.project;
-    if (!project.info.trusted) return;
+    if (!project.info.trusted || project.info.pluginOnly) return;
     const request = ++this.sequence;
     const paths = project.tabs.map(tab => tab.path);
     try {

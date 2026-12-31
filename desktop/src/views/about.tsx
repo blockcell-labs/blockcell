@@ -47,10 +47,13 @@ export function AboutView() {
     <div className="panel" id="about-start">
       <div className="panel-head"><b>快速上手</b></div>
       <div className="panel-body">
-        <p>首次使用时，选择供应商并填写模型 ID。测试连接后保存设置，重启网关，再回到会话发送消息。</p>
+        <p>首次使用可在向导中填写 API 地址、密钥和模型 ID，或选择本地模型。测试成功后自动保存并重启本地网关。</p>
         <div className="help-actions">
           {Object.entries({ model: '配置模型', appearance: '外观偏好', desktop: '系统集成' }).map(([group, label]) =>
-            <button key={group} className="btn" onClick={() => { store.setView('settings'); store.setFilter('settings', group); }}>{label}</button>)}
+            <button key={group} className="btn" onClick={() => {
+              if (group === 'model') return store.openModelSetup();
+              store.setView('settings'); store.setFilter('settings', group);
+            }}>{label}</button>)}
           <button className="btn" onClick={() => store.setPalette(true)}>打开命令面板</button>
         </div>
       </div>

@@ -39,11 +39,10 @@ impl PackageSource {
         };
         match self {
             Self::Official | Self::Bundled => Ok(prefix),
-            Self::Project => Ok(prefix
-                + &format!(
-                    ":project:{}",
-                    serde_json::to_string(origin.ok_or(STALE)?).map_err(|_| STALE)?
-                )),
+            Self::Project => Ok(format!(
+                "{prefix}:project:{}",
+                serde_json::to_string(origin.ok_or(STALE)?).map_err(|_| STALE)?
+            )),
             Self::Zip => Ok(format!("{prefix}:zip:{digest}")),
             Self::Unknown => Err(STALE.into()),
         }

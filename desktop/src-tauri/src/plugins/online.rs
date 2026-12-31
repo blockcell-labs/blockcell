@@ -16,7 +16,7 @@ use std::{
 };
 
 const MAX_INDEX: usize = 2 * 1024 * 1024;
-#[cfg(any(test, feature = "market-publisher"))]
+#[cfg(all(target_os = "macos", any(test, feature = "market-publisher")))]
 pub(crate) mod publisher;
 const STALE: &str = "市场目录已变化或过期，请重新刷新";
 
@@ -510,6 +510,7 @@ mod tests {
         assert_eq!(status(value), Status::Update);
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn downloaded_package_must_match_both_signatures_and_the_publisher() {
         let channel = config();

@@ -130,7 +130,7 @@ pub(crate) struct Response {
     message: Option<String>,
 }
 
-pub(super) async fn blocking<T: Send + 'static>(
+pub(crate) async fn blocking<T: Send + 'static>(
     job: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
     tauri::async_runtime::spawn_blocking(job)
@@ -281,6 +281,27 @@ fn project_package(project: &str, draft: &str) -> Result<Package, String> {
         return Err(format!("插件标识应为 local.generated.{draft}"));
     }
     Package::read_with_key(&package.archive()?, None)
+}
+
+pub(crate) fn check_status(result: &Result<serde_json::Value, String>) -> serde_json::Value {
+    use serde_json::json;
+    match result {
+        Ok(snapshot) if snapshot["runnable"] == true => json!({"status":"ok"}),
+        Ok(_) => json!({"status":"entry"}),
+        Err(reason) => {
+            let location = reason
+                .strip_prefix("main.js:")
+                .and_then(|text| text.split_once(' '))
+                .and_then(|(position, _)| position.split_once(':'))
+                .and_then(|(line, column)| {
+                    Some((line.parse::<u32>().ok()?, column.parse::<u32>().ok()?))
+                });
+            match location {
+                Some((line, column)) => json!({"status":"syntax","line":line,"column":column}),
+                None => json!({"status":"package"}),
+            }
+        }
+    }
 }
 
 pub(crate) fn inspect_project(project: &str, draft: &str) -> Result<serde_json::Value, String> {
@@ -609,6 +630,10 @@ pub(crate) async fn desktop_packages(
     if window.label() != "main" {
         return Err("仅主窗口可管理插件".into());
     }
+    #[cfg(windows)]
+    if matches!(action, Action::RefreshMarket | Action::InstallMarket { .. }) {
+        return Err("插件市场暂未开放，请导入 ZIP 安装".into());
+    }
     if let Action::Sync { paused } = &action {
         super::runtime::sync(&window, *paused, agent.clone())?;
     }
@@ -728,7 +753,7 @@ pub(crate) async fn desktop_packages(
             {
                 Launch::Ready | Launch::Cancelled => None,
                 Launch::Unavailable => {
-                    return Err("系统 WebKit 未能加载试用窗口，请重启桌面端后重试".into())
+                    return Err("系统浏览器组件未能加载试用窗口，请重启桌面端后重试".into())
                 }
                 Launch::TimedOut => return Err("试用启动超过 5 秒，已停止加载".into()),
                 Launch::Failed | Launch::Empty | Launch::StartupError => {
@@ -866,7 +891,7 @@ pub(crate) async fn desktop_packages(
                 }
                 Launch::Ready | Launch::Cancelled => None,
                 Launch::Unavailable => {
-                    return Err("系统 WebKit 未能加载预览，请重启桌面端后重试".into())
+                    return Err("系统浏览器组件未能加载预览，请重启桌面端后重试".into())
                 }
                 Launch::TimedOut => return Err("预览启动超过 5 秒，请检查插件初始化逻辑".into()),
                 Launch::Empty => return Err("预览未生成界面，请检查视图挂载逻辑".into()),
@@ -1152,9 +1177,10 @@ pub(crate) async fn desktop_packages(
     }
     let mut result = response(root, packages, message).await?;
     result.preview = preview;
-    result.workspace = opening.is_some_and(|request| {
-        request.current() && super::broker::workspace(request.ticket()).is_some()
-    });
+    result.workspace = !cfg!(windows)
+        && opening.is_some_and(|request| {
+            request.current() && super::broker::workspace(request.ticket()).is_some()
+        });
     Ok(result)
 }
 
@@ -1174,8 +1200,16 @@ async fn response(
             workspace: false,
             retained,
             legacy_bytes: registry.legacy_bytes()?,
-            online: super::online::snapshot(&root, &packages),
-            market: super::market::catalog(&packages)?,
+            online: if cfg!(windows) {
+                None
+            } else {
+                super::online::snapshot(&root, &packages)
+            },
+            market: if cfg!(windows) {
+                Vec::new()
+            } else {
+                super::market::catalog(&packages)?
+            },
             packages,
             message,
         })

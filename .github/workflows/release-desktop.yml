@@ -45,7 +45,7 @@ jobs:
           - os: windows-2022
             platform: windows-amd64
             target: x86_64-pc-windows-msvc
-            bundles: msi,nsis
+            bundles: msi
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -56,8 +56,9 @@ jobs:
       PLATFORM: ${{ matrix.platform }}
       TARGET: ${{ matrix.target }}
       CARGO_INCREMENTAL: "0"
-      CARGO_PROFILE_RELEASE_LTO: thin
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "4"
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: ${{ matrix.platform == 'windows-amd64' && 'z' || 's' }}
+      CARGO_PROFILE_RELEASE_LTO: ${{ matrix.platform == 'windows-amd64' && 'fat' || 'thin' }}
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ matrix.platform == 'windows-amd64' && '1' || '4' }}
       CARGO_NET_RETRY: "5"
       NO_STRIP: "true"
 
@@ -67,17 +68,24 @@ jobs:
           persist-credentials: false
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        if: runner.os != 'Windows'
         with:
           name: blockcell-cli-${{ matrix.platform }}
           path: desktop/cli
 
+      - name: Download the WebUI embedded in the Windows CLI
+        if: runner.os == 'Windows'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: webui-dist
+          path: webui-v2/dist
+
       - name: Stage and verify the matching gateway
+        if: runner.os != 'Windows'
         run: |
-          suffix=''
-          if [[ "$RUNNER_OS" == Windows ]]; then suffix='.exe'; fi
           mkdir -p src-tauri/binaries
-          gateway="src-tauri/binaries/blockcell-${TARGET}${suffix}"
-          cp "cli/blockcell-${TAG}-${PLATFORM}${suffix:-.updater}" "$gateway"
+          gateway="src-tauri/binaries/blockcell-${TARGET}"
+          cp "cli/blockcell-${TAG}-${PLATFORM}.updater" "$gateway"
           chmod +x "$gateway"
           version=$("$gateway" --version | tr -d '\r')
           [[ "$version" == "blockcell ${TAG#v}" ]] || { echo "Wrong gateway: $version" >&2; exit 1; }
@@ -110,6 +118,11 @@ jobs:
           npm ci
           npx --no-install tauri icon src-tauri/icons/icon.png --output src-tauri/gen/icons
           npx --no-install tauri build --ci --target "$TARGET" --config ../.github/tauri.release.json --no-bundle -- --locked
+
+      - name: Verify the standalone Windows executable
+        if: runner.os == 'Windows'
+        run: |
+          python scripts/check-windows-portable.py "src-tauri/target/$TARGET/release/blockcell-desktop.exe" "${TAG#v}"
 
       - name: Package Linux and Windows installers
         if: runner.os != 'macOS'
@@ -187,7 +200,9 @@ jobs:
               collect dmg dmg
               hdiutil verify "packages/blockcell-desktop-${TAG}-${PLATFORM}.dmg" ;;
             Linux) collect deb deb; collect appimage AppImage ;;
-            Windows) collect msi msi; collect nsis exe ;;
+            Windows)
+              collect msi msi
+              cp "src-tauri/target/$TARGET/release/blockcell-desktop.exe" "packages/blockcell-desktop-${TAG}-${PLATFORM}.exe" ;;
           esac
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

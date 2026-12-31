@@ -37,27 +37,33 @@ dirs = "6"
 sha2 = "0.10"
 uuid = { version = "1", features = ["v4"] }
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(windows)'.dependencies]
+blockcell = { path = "../../bin/blockcell", features = ["compact-assets"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 ed25519-dalek = "2"
 reqwest = { version = "0.13", default-features = false, features = ["native-tls"] }
 rusqlite = { version = "0.31", features = ["bundled", "hooks", "limits"] }
-security-framework = "3"
 tokio = { version = "1", features = ["net", "time"] }
 semver = "1"
 zip = { version = "8.6", default-features = false, features = ["deflate-flate2"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
-blockcell-change-review = { path = "../../crates/change-review" }
 base64 = "0.22"
+rfd = { version = "=0.16.0", default-features = false }
+tempfile = "3"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3"
+blockcell-change-review = { path = "../../crates/change-review" }
 notify = "8.2"
 objc2-foundation = { version = "0.3", default-features = false, features = ["NSFileManager", "NSURL", "NSString", "NSError"] }
-rfd = { version = "=0.16.0", default-features = false }
 rustix = { version = "1", features = ["fs", "process", "termios"] }
 libc = "0.2"
 similar = "2.7"
 regex = "1"
 globset = "0.4"
 ignore = "0.4"
-tempfile = "3"
 
 [profile.release]
 codegen-units = 1

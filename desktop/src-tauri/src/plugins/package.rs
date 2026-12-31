@@ -347,6 +347,20 @@ fn entry_count(bytes: &[u8]) -> Result<usize, String> {
     Ok(count)
 }
 
+pub(crate) fn portable_component(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    !matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        && !stem
+            .strip_prefix("COM")
+            .or_else(|| stem.strip_prefix("LPT"))
+            .is_some_and(|number| number.len() == 1 && number.as_bytes()[0].is_ascii_digit())
+}
+
 pub(crate) fn allowed(name: &str, directory: bool) -> bool {
     if !directory
         && matches!(
@@ -369,6 +383,7 @@ pub(crate) fn allowed(name: &str, directory: bool) -> bool {
     name.len() <= 240
         && path.split('/').all(|part| {
             !part.is_empty()
+                && portable_component(part)
                 && !part.starts_with('.')
                 && !part.ends_with('.')
                 && part
@@ -391,6 +406,7 @@ pub(crate) enum DirectoryKind {
     Publisher,
 }
 
+#[cfg(unix)]
 pub(crate) fn collect(
     root: &std::fs::File,
     source: DirectoryKind,
@@ -433,25 +449,55 @@ pub(crate) fn collect(
             if !metadata.is_file() || metadata.nlink() != 1 || metadata.len() > MAX_FILE {
                 return Err(format!("非法文件或超过大小限制：{name}").into());
             }
-            let mut data = Vec::new();
-            file.take(MAX_FILE + 1).read_to_end(&mut data)?;
-            total += data.len();
-            if data.len() as u64 != metadata.len() || total > MAX_TOTAL {
-                return Err("文件已变化或源码过大".into());
-            }
-            if files.len() >= 256
-                || (name == "manifest.json" && data.len() > 65536)
-                || (name == "signature.json" && data.len() > 131072)
-            {
-                return Err("插件文件数量或大小超限".into());
-            }
-            if !name.starts_with("assets/") {
-                std::str::from_utf8(&data)?;
-            }
-            files.insert(name, data);
+            collect_file(&mut files, &mut total, name, file, metadata.len())?;
         }
     }
     Ok(files)
+}
+
+fn collect_file(
+    files: &mut BTreeMap<String, Vec<u8>>,
+    total: &mut usize,
+    name: String,
+    file: std::fs::File,
+    size: u64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut data = Vec::new();
+    file.take(MAX_FILE + 1).read_to_end(&mut data)?;
+    *total += data.len();
+    if data.len() as u64 != size || *total > MAX_TOTAL {
+        return Err("文件已变化或源码过大".into());
+    }
+    if files.len() >= 256
+        || (name == "manifest.json" && data.len() > 65536)
+        || (name == "signature.json" && data.len() > 131072)
+    {
+        return Err("插件文件数量或大小超限".into());
+    }
+    if !name.starts_with("assets/") {
+        std::str::from_utf8(&data)?;
+    }
+    files.insert(name, data);
+    Ok(())
+}
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub(crate) use windows::{collect, open_entry};
+
+#[cfg(test)]
+#[test]
+fn rejects_windows_device_aliases_in_packages() {
+    for path in [
+        "assets/con.png",
+        "assets/Lpt3/a.jpg",
+        "assets/PRN .png",
+        "assets/aux.webp",
+    ] {
+        assert!(!allowed(path, false));
+    }
+    assert!(allowed("assets/controls/console.png", false));
 }
 
 impl Package {

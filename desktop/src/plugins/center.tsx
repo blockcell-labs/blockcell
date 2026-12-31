@@ -157,7 +157,9 @@ export default function PluginCenter() {
         <h2>随附样例 <span>{entries.length}</span></h2>
         <div className="plugin-grid">{entries.map(entry => <MarketCard key={entry.manifest.id} entry={entry} />)}</div>
       </>}
-      {!onlineMarket && !entries.length && !packageBusy && <div className="p-empty">{!native ? '请在 macOS 桌面端浏览插件市场' : pageQuery ? '没有匹配的插件' : '暂无可用插件，请刷新重试'}</div>}
+      {!onlineMarket && !entries.length && !packageBusy && <div className="p-empty">
+        {pageQuery ? '没有匹配的插件' : <>插件市场暂未开放<br />{native ? '点击右上角「导入 ZIP」，或将插件 ZIP 拖入此页面，确认后即可安装。' : '请使用桌面客户端导入插件 ZIP。'}</>}
+      </div>}
     </> : <>
     <div className="plugin-grid">
       {packages.map(item => <InstalledCard key={item.revision} item={item} update={updates.get(item.manifest.id)} />)}

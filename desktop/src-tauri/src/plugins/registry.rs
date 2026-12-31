@@ -155,6 +155,8 @@ impl Registry {
     }
 
     pub fn connect_runtime(root: &Path) -> Result<Self, String> {
+        #[cfg(windows)]
+        super::package::open_entry(root, true).map_err(|reason| reason.to_string())?;
         Connection::open_with_flags(
             root.join("registry.sqlite"),
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
@@ -165,6 +167,8 @@ impl Registry {
 
     pub fn open(root: &Path) -> Result<Self, String> {
         std::fs::create_dir_all(root).map_err(|_| "无法创建插件目录")?;
+        #[cfg(windows)]
+        super::package::open_entry(root, true).map_err(|reason| reason.to_string())?;
         let db = Connection::open(root.join("registry.sqlite")).map_err(db_error)?;
         Self::initialize(db, root)
     }
@@ -391,7 +395,7 @@ impl Registry {
             Self::log_event(&tx, revision, EventKind::Unavailable, false)?;
             tx.commit().map_err(db_error)?;
             return Ok(Some(
-                "系统 WebKit 未能启动，请重启桌面端后重试。插件未被停用。".into(),
+                "系统浏览器组件未能启动，请重启桌面端后重试。插件未被停用。".into(),
             ));
         }
         if outcome == Launch::Ready {
@@ -566,7 +570,8 @@ impl Registry {
                 |row| row.get(0),
             )
             .map_err(db_error)?;
-        Ok(installation + &source.suffix(origin, digest, manifest.storage_version())?)
+        let suffix = source.suffix(origin, digest, manifest.storage_version())?;
+        Ok(format!("{installation}{suffix}"))
     }
 
     #[cfg(test)]

@@ -150,7 +150,7 @@ export default function Editor({ project, tab, save, saveAll, compare, reload, j
   const prefs = project.preferences;
   function zoom(step: number) { project.configure({ font: step ? Math.min(26, Math.max(10, prefs.font + step)) : 13 }); }
   const mixed = /\r(?!\n)/.test(tab.base) || (tab.base.includes('\r\n') && /(^|[^\r])\n/.test(tab.base));
-  const editable = project.info.trusted && !mixed;
+  const editable = project.info.trusted && !project.info.pluginOnly && !mixed;
   const selected = menu && editor.current?.state.selection.ranges.some(range => !range.empty);
   async function clipboard(action: '复制' | '剪切' | '粘贴') {
     const view = editor.current;

@@ -69,7 +69,9 @@ impl Journal {
         }
         let lock = OpenOptions::new()
             .create(true)
-            .append(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
             .open(directory.join("lock"))?;
         lock.try_lock()
             .map_err(|_| Error::new(ErrorKind::WouldBlock, "正在更新项目修改，请稍后重试"))?;

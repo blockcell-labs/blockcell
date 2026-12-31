@@ -26,13 +26,14 @@ export function ProjectBar({ project }: { project: Project }) {
   useSyncExternalStore(project.subscribe, project.snapshot);
   const { status, info } = project;
   useEffect(() => {
-    if (!project.running) return;
+    if (!project.running || info.pluginOnly) return;
     const timer = setInterval(() => {
       if (!document.hidden && project.running) void project.review.load();
     }, 1800);
     return () => clearInterval(timer);
-  }, [project, project.running]);
+  }, [project, project.running, info.pluginOnly]);
   useEffect(() => {
+    if (info.pluginOnly) return;
     let active = true, pending = false;
     const timer = setInterval(async () => {
       if (document.hidden || pending || project.running || project.busy) return;
@@ -58,7 +59,7 @@ export function ProjectBar({ project }: { project: Project }) {
       finally { pending = false; }
     }, 1200);
     return () => { active = false; clearInterval(timer); };
-  }, [project]);
+  }, [project, info.pluginOnly]);
   async function detach() {
     const origin = store.output;
     if (project.running || project.busy) return store.toast('请等待项目任务结束');
@@ -83,10 +84,10 @@ export function ProjectBar({ project }: { project: Project }) {
     {point && <Popup point={point} close={() => popup(undefined)} items={[
       !!status && [`${status.branch} · ${status.files.length} 项变更`, () => { project.command = 'git'; store.setInspTab('project'); project.update(); }],
       ['显示项目', () => store.setInspTab('project')],
-      ['在 Finder 中打开', () => pathAction(project,'','reveal')], ['复制项目路径', () => pathAction(project,'','absolute')],
-      ['切换项目…', () => void navigateProject()],
+      [info.pluginOnly ? '在资源管理器中打开' : '在 Finder 中打开', () => pathAction(project,'','reveal')], ['复制项目路径', () => pathAction(project,'','absolute')],
+      !info.pluginOnly && ['切换项目…', () => void navigateProject()],
       ['新建普通会话', () => store.newSession(false)],
-      info.trusted && !info.temporaryTrust && ['忘记此项目的信任', forget], ['解除项目关联', detach],
+      !info.pluginOnly && info.trusted && !info.temporaryTrust && ['忘记此项目的信任', forget], ['解除项目关联', detach],
     ]} />}
     {project.snippets.map(item => <span className="snippet-chip" key={item.content} title={item.content}>
       <Icon name="i-code" /><span>{item.label}</span><button type="button" aria-label={`移除 ${item.label}`} onClick={() => { project.snippets = project.snippets.filter(other => other !== item); project.update(); }}><Icon name="i-x" /></button>

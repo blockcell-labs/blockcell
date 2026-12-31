@@ -1,14 +1,17 @@
 use super::{broker, field, Access};
+#[cfg(target_os = "macos")]
 use security_framework::passwords::{
     delete_generic_password, get_generic_password, set_generic_password,
 };
 use serde_json::{json, Value};
+use std::io::{Read, Write};
+#[cfg(target_os = "macos")]
 use std::{
-    io::{Read, Write},
     os::unix::fs::OpenOptionsExt,
     process::{Command, Stdio},
 };
 
+#[cfg(target_os = "macos")]
 const SERVICE: &str = "dev.blockcell.desktop.plugin.http";
 const LIMIT: u64 = 400 * 1024;
 fn account(access: &Access, domain: &str) -> String {
@@ -29,6 +32,9 @@ pub(super) fn credential(access: &Access, domain: &str) -> Result<Vec<u8>, Strin
             )
             .map_err(|_| "请先为本次预览配置密钥".into());
     }
+    #[cfg(windows)]
+    return Err("Windows 暂不支持持久化插件密钥".into());
+    #[cfg(target_os = "macos")]
     get_generic_password(SERVICE, &account(access, domain))
         .map_err(|_| "请先配置该域名的密钥".into())
 }
@@ -48,6 +54,10 @@ pub(super) fn handle(access: &Access, method: &str, args: &Value) -> Result<Valu
             access.require(&format!("http.request:{domain}"))?;
             if method == "secrets.has" {
                 return Ok(json!(credential(access, domain).is_ok()));
+            }
+            #[cfg(windows)]
+            if !access.session.snapshot.temporary {
+                return Err("Windows 暂不支持持久化插件密钥".into());
             }
             let decision = ask("secret", domain)?;
             if !decision.accepted {
@@ -74,6 +84,7 @@ pub(super) fn handle(access: &Access, method: &str, args: &Value) -> Result<Valu
                 .map_err(|_| "无法更新临时密钥")?;
                 return Ok(json!(true));
             }
+            #[cfg(target_os = "macos")]
             if secret.is_empty() {
                 delete_generic_password(SERVICE, &account)
             } else {
@@ -116,6 +127,10 @@ pub(super) fn handle(access: &Access, method: &str, args: &Value) -> Result<Valu
             let path = file.path();
             if open {
                 let mut text = String::new();
+                #[cfg(windows)]
+                let file =
+                    crate::plugins::package::open_entry(path, false).map_err(|_| "无法读取文件")?;
+                #[cfg(target_os = "macos")]
                 let file = std::fs::OpenOptions::new()
                     .read(true)
                     .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -147,6 +162,9 @@ pub(super) fn handle(access: &Access, method: &str, args: &Value) -> Result<Valu
                 Ok(json!(true))
             }
         }
+        #[cfg(windows)]
+        "clipboard.read" | "clipboard.write" => Err("Windows 暂不支持插件剪贴板访问".into()),
+        #[cfg(target_os = "macos")]
         "clipboard.read" | "clipboard.write" => {
             access.require(method)?;
             if access.gesture == 0 || (method == "clipboard.write" && access.gesture != 1) {

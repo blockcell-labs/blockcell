@@ -1,6 +1,12 @@
 use super::{broker, package::Manifest};
 use base64::{engine::general_purpose::STANDARD, Engine};
-use std::{collections::BTreeMap, ffi::CString};
+use std::collections::BTreeMap;
+#[cfg(target_os = "macos")]
+use std::ffi::CString;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub(crate) use windows::register;
 
 pub(super) const DEMO_ID: &str = "local.demo.stock-board";
 pub(super) const SEARCH_ID: &str = "local.demo.locknote-search";
@@ -100,6 +106,7 @@ pub(super) fn reviewed(manifest: &Manifest, files: &BTreeMap<String, Vec<u8>>) -
         && files.get("styles.css").map(Vec::as_slice) == Some(style)
 }
 
+#[cfg(target_os = "macos")]
 extern "C" {
     fn blockcell_plugin_command(
         token: u64,
@@ -134,17 +141,25 @@ extern "C" {
 #[derive(serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) enum Placement {
-    Command { id: String },
-    Frame { sequence: u64, rect: [f64; 4] },
+    Command {
+        id: String,
+    },
+    #[cfg(target_os = "macos")]
+    Frame {
+        sequence: u64,
+        rect: [f64; 4],
+    },
     Detach,
     Close,
 }
 
+#[cfg(target_os = "macos")]
 extern "C" fn command_result(context: *mut std::ffi::c_void, success: bool) {
     let sender = unsafe { Box::from_raw(context.cast::<std::sync::mpsc::Sender<bool>>()) };
     let _ = sender.send(success);
 }
 
+#[cfg(target_os = "macos")]
 async fn run_command(window: &tauri::WebviewWindow, token: u64, id: String) -> Result<(), String> {
     if !broker::allows_command(token, &id) {
         return Err("插件未声明此命令或会话已结束".into());
@@ -184,9 +199,21 @@ pub(crate) async fn plugin_workspace(
             Err("插件会话已结束".into())
         };
     };
+    #[cfg(windows)]
+    return windows::place(&window, token, placement);
+    #[cfg(target_os = "macos")]
+    place(&window, token, placement).await
+}
+
+#[cfg(target_os = "macos")]
+async fn place(
+    window: &tauri::WebviewWindow,
+    token: u64,
+    placement: Placement,
+) -> Result<(), String> {
     let (sequence, [left, top, width, height]) = match placement {
-        Placement::Command { id } => return run_command(&window, token, id).await,
-        Placement::Close => return close(&window, token),
+        Placement::Command { id } => return run_command(window, token, id).await,
+        Placement::Close => return close(window, token),
         Placement::Detach => (u64::MAX, [0.0; 4]),
         Placement::Frame { sequence, rect } if sequence > 0 && sequence < u64::MAX => {
             (sequence, rect)
@@ -229,6 +256,9 @@ pub(crate) fn sync(
 
 pub(super) fn close(window: &tauri::WebviewWindow, token: u64) -> Result<(), String> {
     broker::blockcell_revoke(token);
+    #[cfg(windows)]
+    return windows::destroy(window, token);
+    #[cfg(target_os = "macos")]
     window
         .run_on_main_thread(move || unsafe { blockcell_plugin_close(token) })
         .map_err(|_| "无法关闭插件窗口".into())
@@ -312,7 +342,10 @@ fn document(
             "__UI_STYLES__",
             include_str!("../../../plugin-sdk/ui/components.css"),
         )
-        .replace("__UI_ICONS__", include_str!("../../../plugin-sdk/icons.json"))
+        .replace(
+            "__UI_ICONS__",
+            include_str!("../../../plugin-sdk/icons.json"),
+        )
         .replace(
             "__COMMAND_SDK__",
             concat!(include_str!("commands.js"), "\n", include_str!("sdk.js")),
@@ -357,41 +390,62 @@ pub(super) async fn launch(
         ),
         broker::Target::Preview(_) => (false, false, true),
     };
-    let title = CString::new(title).map_err(|_| "插件名称无效")?;
-    let html = CString::new(html).map_err(|_| "插件页面无效")?;
-    let temporary = matches!(target, broker::Target::Trial(..));
-    let [width, height] = viewport.unwrap_or_default();
-    let (token, outcome) = broker::begin(agent, target)?;
-    if window
-        .run_on_main_thread(move || {
-            if broker::current(token) {
-                unsafe {
-                    blockcell_plugin_show(
-                        html.as_ptr(),
-                        title.as_ptr(),
-                        token,
-                        private,
-                        search,
-                        preview,
-                        temporary,
-                        dark,
-                        width,
-                        height,
-                    )
-                };
-            }
-        })
-        .is_err()
-    {
-        broker::blockcell_revoke(token);
-        return Err("无法打开插件窗口".into());
-    }
+    #[cfg(windows)]
+    let (token, outcome) = {
+        let (token, outcome) = broker::begin(agent, target)?;
+        if let Err(reason) = windows::show(
+            window, token, title, html, dark, viewport, private, search, preview,
+        ) {
+            close(window, token)?;
+            return Err(reason);
+        }
+        (token, outcome)
+    };
+    #[cfg(target_os = "macos")]
+    let (token, outcome) = {
+        let title = CString::new(title).map_err(|_| "插件名称无效")?;
+        let html = CString::new(html).map_err(|_| "插件页面无效")?;
+        let temporary = matches!(target, broker::Target::Trial(..));
+        let [width, height] = viewport.unwrap_or_default();
+        let (token, outcome) = broker::begin(agent, target)?;
+        if window
+            .run_on_main_thread(move || {
+                if broker::current(token) {
+                    unsafe {
+                        blockcell_plugin_show(
+                            html.as_ptr(),
+                            title.as_ptr(),
+                            token,
+                            private,
+                            search,
+                            preview,
+                            temporary,
+                            dark,
+                            width,
+                            height,
+                        )
+                    };
+                }
+            })
+            .is_err()
+        {
+            broker::blockcell_revoke(token);
+            return Err("无法打开插件窗口".into());
+        }
+        (token, outcome)
+    };
     let result = tauri::async_runtime::spawn_blocking(move || {
         outcome.recv_timeout(std::time::Duration::from_secs(7))
     })
     .await;
     match result {
-        Ok(Ok(status)) => Ok(status),
+        Ok(Ok(status)) => {
+            #[cfg(windows)]
+            if status != Launch::Ready {
+                close(window, token)?;
+            }
+            Ok(status)
+        }
         Ok(Err(std::sync::mpsc::RecvTimeoutError::Disconnected)) => Ok(Launch::Cancelled),
         Ok(Err(std::sync::mpsc::RecvTimeoutError::Timeout)) | Err(_) => {
             close(window, token)?;

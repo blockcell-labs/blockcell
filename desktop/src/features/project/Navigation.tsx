@@ -91,7 +91,7 @@ export function Files({ project, open, compare, split }: Props & { compare: Comp
     finally { project.busy = false; void project.synchronize(); }
   }
   function drag(item?: Target) {
-    if (!project.info.trusted || project.busy || project.running) return {};
+    if (!project.info.trusted || project.info.pluginOnly || project.busy || project.running) return {};
     const directory = item?.path ?? '';
     return {
       draggable: !!item,
@@ -152,7 +152,7 @@ export function Files({ project, open, compare, split }: Props & { compare: Comp
   }
   const file = target && !target.folder ? target.path : '';
   const code = project.codes.get(file);
-  const writable = project.info.trusted;
+  const writable = project.info.trusted && !project.info.pluginOnly;
   const locked = project.busy || project.running;
   async function quote() {
     try {
@@ -180,7 +180,7 @@ export function Files({ project, open, compare, split }: Props & { compare: Comp
         !!file && [project.favorites.includes(file) ? '取消收藏' : '收藏文件', () => project.pin(file)],
         !!file && [project.contextFiles.includes(file) ? '移出上下文' : '加入上下文', () => { try { project.toggleContext(file); } catch (reason) { store.toast(String(reason)); } }],
         !!target && ['引用路径', () => project.insert?.(`项目路径 ${JSON.stringify(target.path)}`)],
-        !!target?.folder && ['在此文件夹中搜索', () => {
+        !project.info.pluginOnly && !!target?.folder && ['在此文件夹中搜索', () => {
           project.search.directory = folder;
           project.search.filtersOpen = true;
           project.command = 'content';
@@ -188,7 +188,7 @@ export function Files({ project, open, compare, split }: Props & { compare: Comp
         }],
         !!target && ['复制相对路径', () => pathAction(project,target.path,'relative')],
         ['复制完整路径', () => pathAction(project,target?.path ?? '','absolute')],
-        ['在 Finder 中显示', () => pathAction(project,target?.path ?? '','reveal')],
+        [project.info.pluginOnly ? '在资源管理器中显示' : '在 Finder 中显示', () => pathAction(project,target?.path ?? '','reveal')],
         writable && !file && ['新建文件', () => start('create'), locked],
         writable && !file && ['新建目录', () => start('mkdir'), locked],
         writable && !!target && ['重命名', () => start('rename'), locked],

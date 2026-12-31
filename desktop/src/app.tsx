@@ -23,6 +23,7 @@ import { store, useApp } from './lib/store';
 import { onTauriEvent } from './lib/tauri';
 import { visibleInterval } from './lib/visibility';
 import { SaveHost } from './shell/knowledge-dialog';
+import { ModelSetup } from './views/model-setup';
 
 const Knowledge = lazy(() => import('./shell/knowledge'));
 const SkillsTools = lazy(() => import('./views/skills-tools'));
@@ -49,6 +50,13 @@ export function App() {
   }, [scope, files, app.view]);
   useShortcuts();
   const selectionMenu = useDesktopMenus(`${app.view}:${scope}`, store.historyOnly ? undefined : text => composer.current?.quote(text));
+
+  useEffect(() => {
+    if (!starting && !app.bootStage && app.live && app.conn === 'ready' && app.config && !app.configDraft &&
+        app.modelSetupOpen === undefined && app.agentId === 'default' && app.health?.needs_model_setup === true) {
+      store.openModelSetup();
+    }
+  }, [starting, app.bootStage, app.live, app.conn, app.config, app.configDraft, app.modelSetupOpen, app.agentId, app.health]);
 
   useEffect(() => {
     void store.managePackages({ kind: 'sync', paused: app.plugins.safeMode });
@@ -150,6 +158,7 @@ export function App() {
       <Tray />
       <Toast />
       <PluginMcpHost key={app.agentId} />
+      {app.modelSetupOpen && app.config && <ModelSetup doc={app.config} saved={app.config} close={() => store.closeModelSetup()} />}
       <ConfirmHost />
       <SaveHost key={app.agentId} />
     </>

@@ -726,10 +726,10 @@ export const API = {
     api<{ models?: string[]; error?: string }>('/v1/config/provider-models', { method: 'POST', body, signal, timeoutMs: 18000 }),
   poolStatus: (agent: string) => api<{ model_selection: boolean; selection_entries: { provider: string; model: string }[] }>(
     scoped('/v1/pool/status', agent)),
-  testProvider: (body: ProviderProbe) =>
+  testProvider: (body: ProviderProbe, signal?: AbortSignal) =>
     api<{ ok?: boolean; status?: string; message?: string; error?: string }>(
       '/v1/config/test-provider',
-      { method: 'POST', body, timeoutMs: 30000 },
+      { method: 'POST', body, signal, timeoutMs: 30000 },
     ),
 
   channelsStatus: () => api<{ channels: ChannelStatus[] }>('/v1/channels/status'),

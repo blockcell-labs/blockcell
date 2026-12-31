@@ -1,0 +1,10 @@
+{
+  "build": {
+    "windows": { "staticVCRuntime": true }
+  },
+  "bundle": {
+    "targets": ["msi"],
+    "externalBin": [],
+    "icon": ["gen/icons/icon.ico", "icons/icon.png"]
+  }
+}

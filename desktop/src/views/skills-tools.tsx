@@ -149,13 +149,11 @@ export default function SkillsTools() {
   }
 
   async function restart() {
-    if (busy || !await store.confirmDialog({title:'重启本地网关？', body:'会中断进行中的对话、任务和服务。请确认已完成重要操作。',confirmLabel:'重启网关',danger:true})) return;
+    if (busy) return;
     setBusy(true);
     try {
-      const { invoke } = await import('@tauri-apps/api/core');
-      await invoke('restart_gateway');
-    } catch (reason) { store.toast(String(reason)); }
-    finally { setBusy(false); }
+      await store.restartGateway();
+    } finally { setBusy(false); }
   }
 
   const connected = services.filter(server => server.state === 'connected');

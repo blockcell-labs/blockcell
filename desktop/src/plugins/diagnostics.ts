@@ -1,8 +1,9 @@
 import type { InstalledPackage } from './packages';
 
+const engine = globalThis.navigator?.platform?.startsWith('Win') ? 'WebView2' : 'WebKit';
 const labels = {
   ready: '窗口已就绪', failed: '插件初始化失败', timedOut: '启动超时', exited: '运行中异常退出',
-  unavailable: 'WebKit 未就绪', searchUnavailable: '搜索授权准备失败', windowUnavailable: '窗口准备失败',
+  unavailable: `${engine} 未就绪`, searchUnavailable: '搜索授权准备失败', windowUnavailable: '窗口准备失败',
   enabled: '已启用', disabled: '已停用',
 };
 
@@ -18,7 +19,7 @@ export function recoveryHint(item: Health) {
   if (item.failures >= 3 || item.exits >= 3) return '建议先隔离预览，确认正常后再重新启用；若问题出现在更新后，可回滚到上一版。';
   if (!item.enabled) return '';
   switch (item.events?.[0]?.kind) {
-    case 'unavailable': return '系统 WebKit 未就绪，请重启桌面端后重试。本次不计入插件故障。';
+    case 'unavailable': return `系统 ${engine} 未就绪，请重启桌面端后重试。本次不计入插件故障。`;
     case 'windowUnavailable': return '窗口准备失败，请刷新插件列表并检查当前工作区后再试。';
     case 'timedOut': return '启动超过 5 秒，请先隔离预览，检查初始化是否在等待耗时操作。';
     case 'failed': return '初始化失败，请通过隔离预览检查入口、视图注册与挂载逻辑。';

@@ -10,6 +10,7 @@ use std::{
 
 fn directory(parent: &Path, name: &str, create: bool) -> Result<PathBuf, String> {
     if name.is_empty()
+        || !package::portable_component(name)
         || name.starts_with('.')
         || !name
             .bytes()
@@ -28,6 +29,8 @@ fn directory(parent: &Path, name: &str, create: bool) -> Result<PathBuf, String>
     if !path.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
         return Err("插件目录不存在或为链接".into());
     }
+    #[cfg(windows)]
+    package::open_entry(&path, true).map_err(|reason| reason.to_string())?;
     Ok(path)
 }
 
@@ -60,7 +63,10 @@ impl Registry {
 
     pub(super) fn read_version(&self, id: &str, folder: &str) -> Result<Package, String> {
         let path = directory(&self.parent(id, false)?, folder, false)?;
+        #[cfg(unix)]
         let root = fs::File::open(path).map_err(|reason| reason.to_string())?;
+        #[cfg(windows)]
+        let root = path;
         let files = package::collect(&root, package::DirectoryKind::Installed)
             .map_err(|reason| reason.to_string())?;
         Package::from_files(files, Keyring::configured().ok())

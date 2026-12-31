@@ -1,29 +1,29 @@
 use tauri::{ipc::Invoke, Runtime};
 
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) mod broker;
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) mod commands;
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 mod market;
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 mod online;
 #[cfg(all(target_os = "macos", feature = "market-publisher"))]
 pub use online::publisher::run_market_publisher;
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) mod package;
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 mod registry;
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) mod runtime;
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 mod search;
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 mod sdk;
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 mod signature;
-#[cfg(target_os = "macos")]
-mod syntax;
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) mod syntax;
 
 #[cfg(all(test, target_os = "macos"))]
 mod package_tests;
