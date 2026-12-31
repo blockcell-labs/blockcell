@@ -1,6 +1,9 @@
 import { Fragment, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { SessionLayout } from './project-layout';
 import { useMenuFocus } from '../components/focus';
+import { Popup } from '../components/context-menu';
+import { copyText } from '../lib/clipboard';
+import { useSessionExport } from './chat-actions';
 import { Icon } from '../components/icons';
 import { store, useApp } from '../lib/store';
 import { listModel } from '../lib/view-meta';
@@ -66,7 +69,8 @@ export function ContextList() {
     if (editing) editRef.current?.select();
   }, [editing]);
 
-  const sessionMenuRef = useMenuFocus(!!menu, () => setMenu(null));
+  const target = menu && app.sessions.find(session => session.id === menu.id);
+  const { exporting, exportSession } = useSessionExport();
   const agentMenuRef = useMenuFocus(agentMenu, () => setAgentMenu(false));
 
   function sessionRow(s: SessionSummary, project?: string) {
@@ -89,6 +93,7 @@ export function ContextList() {
           setMenu({ id: s.id, x: rect.left + 20, y: rect.bottom });
         }}
         onContextMenu={(e) => {
+          if (renaming) return;
           e.preventDefault();
           e.stopPropagation();
           e.currentTarget.focus();
@@ -299,39 +304,12 @@ export function ContextList() {
         )}
       </div>
 
-      {menu && (
-        <div
-          className="ctx-menu"
-          role="menu"
-          aria-label="会话菜单"
-          tabIndex={-1}
-          ref={sessionMenuRef}
-          style={{ left: Math.min(menu.x, window.innerWidth - 160), top: Math.min(menu.y, window.innerHeight - 100) }}
-          onClick={(e) => e.stopPropagation()}
-        >
-          <button
-            role="menuitem"
-            onClick={() => {
-              const target = app.sessions.find((s) => s.id === menu.id);
-              setMenu(null);
-              if (target) setEditing({ id: target.id, value: target.title });
-            }}
-          >
-            <Icon name="i-doc" /> 重命名
-          </button>
-          <button
-            role="menuitem"
-            className="danger"
-            onClick={() => {
-              const id = menu.id;
-              setMenu(null);
-              void store.deleteSession(id);
-            }}
-          >
-            <Icon name="i-x" /> 删除会话
-          </button>
-        </div>
-      )}
+      {menu && target && <Popup point={menu} close={() => setMenu(null)} label="会话菜单" items={[
+        ['重命名', () => setEditing({ id: target.id, value: target.title })],
+        ['复制会话名称', () => void copyText(target.title, '会话名称')],
+        ['导出为 Markdown', () => void exportSession(target), exporting || !!app.messages[target.id]?.[0]?.preview || (!target.serverId && !app.messages[target.id]?.length)],
+        ['删除会话', () => void store.deleteSession(target.id), false, true],
+      ]} />}
 
       {/*
         用量统计网关没有接口，真实模式下整块不显示 —— 留一个恒为 — 的进度条

@@ -1,4 +1,6 @@
 import { PageActions, RefreshAction } from '../components/page-actions';
+import { ContextTarget } from '../components/context-menu';
+import { copyText } from '../lib/clipboard';
 import { useState } from 'react';
 import { skillIssue, skillState, type Directory } from '../lib/mcp';
 import { Icon, type IconName } from '../components/icons';
@@ -75,8 +77,15 @@ export function SkillsView({ query, clear, status, directory, resolve }: {
             const issue = skillIssue(skill, directory, app.agentId);
             const tools = [...(skill.mcpTools ?? []), ...(skill.mcpChoices ?? [])];
             const toggling = app.pending[`skill:toggle:${skill.rawName}`];
+            const disabled = !skill.rawName || toggling || (!on && Boolean(issue));
+            const toggle = () => { if (skill.rawName) void store.toggleSkill(skill.rawName, !on); };
             return (
-              <article className={`skill${on || issue ? '' : ' dim'}`} key={skill.id}>
+              <ContextTarget key={skill.id} label="技能操作" items={[
+                ['查看详情', () => setDetail(skill)],
+                ['复制名称', () => void copyText(skill.rawName || skill.name, '技能名称')],
+                !!issue && [issue.label, () => resolve(issue.name, issue.action)],
+                [on ? '停用' : '启用', toggle, disabled],
+              ]}><article className={`skill${on || issue ? '' : ' dim'}`}>
                 <div className="skill-top">
                   <span className="s-ico">
                     <Icon name={skill.icon as IconName} />
@@ -103,8 +112,8 @@ export function SkillsView({ query, clear, status, directory, resolve }: {
                     className={`switch${on ? ' on' : ''}`}
                     aria-label={on ? '停用' : '启用'}
                     aria-pressed={on}
-                    disabled={toggling || (!on && Boolean(issue))}
-                    onClick={() => skill.rawName && void store.toggleSkill(skill.rawName, !on)}
+                    disabled={disabled}
+                    onClick={toggle}
                   />
                   <span className="spacer" />
                   {issue && <button className="btn mcp-dependency" onClick={() => resolve(issue.name, issue.action)}>{issue.label} →</button>}
@@ -119,7 +128,7 @@ export function SkillsView({ query, clear, status, directory, resolve }: {
                     详情
                   </button>
                 </div>
-              </article>
+              </article></ContextTarget>
             );
           })}
         </div>

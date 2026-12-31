@@ -230,6 +230,7 @@ export interface SessionMessage {
   role: string;
   content: unknown;
   media?: unknown;
+  execution_mode?: string;
   outcome?: string | null;
   tool_calls?: unknown;
   tool_call_id?: string | null;
@@ -577,6 +578,12 @@ export const API = {
   tasks: (agent = 'default') => api<TasksResponse>(scoped('/v1/tasks', agent)),
   tokenUsage: (agent: string, query: URLSearchParams, signal: AbortSignal) =>
     api<import('./token-usage').UsageReport>(scoped(`/v1/token-usage?${query}`, agent), { signal }),
+  sessionStats: (agent: string, query: URLSearchParams, signal: AbortSignal) =>
+    api<import('./token-usage').SessionReport>(scoped(`/v1/session-stats?${query}`, agent), { signal }),
+  trajectory: (agent: string, query: URLSearchParams, signal: AbortSignal) =>
+    api<{events: import('./trajectory').TraceEvent[]; more: boolean}>(scoped(`/v1/session-trajectory?${query}`, agent), { signal }),
+  trajectoryDetail: (agent: string, query: URLSearchParams, signal: AbortSignal) =>
+    api<import('./trajectory').TraceEvent>(scoped(`/v1/session-trajectory?${query}`, agent), { signal }),
   webRuns: (agent:string, signal:AbortSignal) => api<{runs:import('./web-run-state').WebReceipt[]}>(scoped('/v1/web-runs',agent),{signal}),
   task: (id: string, agent = 'default') => api<{ task: TaskInfo }>(scoped(`/v1/tasks/${encodeURIComponent(id)}`, agent)),
   cancelTask: (id: string, agent = 'default') =>

@@ -240,6 +240,8 @@ export class WsGateway implements Gateway {
       chat_id: req.chatId,
       agent_id: req.agentId,
       content: composeContent(req),
+      ...(req.planOnly ? { execution_mode: 'plan_only' } : {}),
+      ...(req.pluginProjects && !req.planOnly && !req.projectTicket ? { plugin_projects: 1 } : {}),
       ...(!req.projectTicket && !req.content.trimStart().startsWith('/') ? { chat_ui: 1, chat_ui_max: 3, chat_ui_focus:req.chartFocus } : {}),
       ...(req.projectTicket ? { project_ticket: req.projectTicket } : {}),
       ...(req.modelSelection ? { model_selection: req.modelSelection } : {}),
@@ -247,7 +249,7 @@ export class WsGateway implements Gateway {
       ...(req.team ? { team: req.team } : {}),
       ...(media?.length ? { media } : {}),
       ...(knowledge?.length ? { knowledge } : {}),
-      ...(knowledge?.length || /知识库|knowledge base/i.test(req.content) ? { knowledge_save: true } : {}),
+      ...(!req.planOnly && (knowledge?.length || /知识库|knowledge base/i.test(req.content)) ? { knowledge_save: true } : {}),
     });
   }
 
@@ -324,6 +326,9 @@ function decodeEvent(data: Record<string, unknown>): GatewayEvent | null {
   if (!chatId) return null;
 
   switch (type) {
+    case 'trajectory_changed':
+      if (!str(data.agent_id) || typeof data.seq !== 'number' || !Number.isSafeInteger(data.seq) || data.seq <= 0) return null;
+      return {type, chatId, seq:data.seq, turn:str(data.turn_id)};
     case 'coding_team': {
       const coding_team = decodeCodingTeam(data.coding_team);
       const seq = data.seq;
@@ -336,6 +341,8 @@ function decodeEvent(data: Record<string, unknown>): GatewayEvent | null {
         approved: Array.isArray(data.approved) ? data.approved.filter(item => typeof item === 'string') : [] };
     case 'token':
       return { type: 'token', chatId, delta: str(data.delta) ?? str(data.content) ?? str(data.text) ?? '' };
+    case 'stream_reset':
+      return data.background_delivery || data.task_id ? null : { type, chatId };
     case 'knowledge_draft': {
       const draft = data.draft as Record<string, unknown> | null;
       if (!str(data.agent_id)?.trim() || typeof draft?.path !== 'string' || typeof draft.text !== 'string' ||
@@ -349,6 +356,11 @@ function decodeEvent(data: Record<string, unknown>): GatewayEvent | null {
         if (!path || !/\.md$/i.test(path) || path.split('/').some(part => !part || part.startsWith('.'))) return [];
         return [{path, line: Number.isSafeInteger(item.line) && item.line > 0 ? item.line : 1, title: str(item.title)}];
       }) };
+    case 'plugin_check': {
+      const { draft, request_id: requestId, turn } = data;
+      if (!str(data.agent_id) || !data.desktop_run || typeof draft !== 'string' || typeof requestId !== 'string' || typeof turn !== 'string') return null;
+      return { type, chatId, draft, requestId, turn };
+    }
     case 'work_summary':
       if (!str(data.agent_id)?.trim() || typeof data.summary !== 'string' || data.summary.length > 4096) return null;
       return { type, chatId, summary: redact(data.summary.replace(/[\x00-\x09\x0b-\x1f\u202a-\u202e\u2066-\u2069]/g, '')).trim() };
@@ -389,7 +401,7 @@ function decodeEvent(data: Record<string, unknown>): GatewayEvent | null {
     case 'activity_start':
     case 'activity_update': {
       const id = str(data.activity_id);
-      if (!id || id.length > 128 || (data.tool !== 'write_file' && data.tool !== 'edit_file')) return null;
+      if (!id || id.length > 128 || (data.tool !== 'write_file' && data.tool !== 'edit_file' && data.tool !== 'apply_patch')) return null;
       const lines = Array.isArray(data.lines) ? data.lines.slice(-5).map(line => redact((str(line) ?? '').slice(0, 520).replace(/[\r\n]/g, ' '))) : [];
       return { type, chatId, activity: { id, tool: data.tool, lines,
         filename: str(data.filename)?.split(/[\\/]/).pop()?.slice(0, 100),

@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { isTauri } from '../lib/tauri';
-import { decodeRange, decodePage, expandReply, taskBelongsTo } from '../lib/history';
+import { checkHistory, decodeRange, decodePage, expandReply, indexedHistory, taskBelongsTo } from '../lib/history';
 import { API } from '../lib/api';
 import { useMenuFocus } from '../components/focus';
 import { Icon } from '../components/icons';
@@ -92,11 +92,33 @@ function download(name: string, file: Blob): void {
   window.setTimeout(() => URL.revokeObjectURL(url), 4000);
 }
 
+export function useSessionExport() {
+  const [exporting, setExporting] = useState(false);
+  async function exportSession(session: SessionSummary) {
+    if (exporting) return;
+    const raw = session.title.replace(/[/\\:*?"<>|]/g, '-');
+    const name = `${raw.replace(/[。．.、\s]+$/, '') || '会话'}.md`;
+    try {
+      setExporting(true);
+      let messages = store.getSnapshot().messages[session.id];
+      if (!messages?.length && session.serverId) {
+        const detail = await API.session(session.serverId, session.agent, {limit:30});
+        checkHistory(detail, session);
+        messages = indexedHistory(session.id, detail);
+      }
+      if (!messages?.length || messages[0].preview) return store.toast('暂无可完整导出的会话内容');
+      if (await exportHistory(name, markdownChunks(session, messages))) store.toast('已导出会话');
+    } catch { store.toast('无法导出完整会话，请重试'); }
+    finally { setExporting(false); }
+  }
+  return { exporting, exportSession };
+}
+
 export function ChatActions() {
   const app = useApp();
   const session = app.sessions.find(item => item.id === app.activeId);
   const [menu, setMenu] = useState(false);
-  const [exporting,setExporting] = useState(false);
+  const { exporting, exportSession } = useSessionExport();
   const menuRef = useMenuFocus(menu, () => setMenu(false));
 
   const messages = app.messages[app.activeId] ?? [];
@@ -160,18 +182,10 @@ export function ChatActions() {
           </button>}
           <button
             role="menuitem"
-            disabled={emptyThread || exporting || !!messages[0]?.preview}
-            onClick={async () => {
+            disabled={!session || emptyThread || exporting || !!messages[0]?.preview}
+            onClick={() => {
               setMenu(false);
-              const raw = (session?.title ?? '会话').replace(/[/\\:*?"<>|]/g, '-');
-              // 会话名常以「。」结尾，直接拼 .md 会变成「…。.md」
-              const name = `${raw.replace(/[。．.、\s]+$/, '') || '会话'}.md`;
-              try {
-                setExporting(true);
-                if (!await exportHistory(name,markdownChunks(session,messages))) return;
-              } catch { store.toast('无法导出完整会话，请重试'); return; }
-              finally { setExporting(false); }
-              store.toast('已导出当前会话');
+              if (session) void exportSession(session);
             }}
           >
             <Icon name="i-doc" /> {exporting ? '正在导出…' : '导出为 Markdown'}

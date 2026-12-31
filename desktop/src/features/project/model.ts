@@ -7,6 +7,7 @@ export interface Tab { language?: string; path: string; base: string; text: stri
 export interface Change { path: string; code: string }
 export interface Status { branch: string; files: Change[] }
 export interface Entry { name: string; folder: boolean }
+export interface ProjectJump { line: number; column?: number; length?: number; preview?: boolean }
 export function tabLabel(tabs: Tab[], tab: Tab) {
   const parts = tab.path.split('/');
   const name = parts.pop()!;
@@ -137,7 +138,7 @@ export class Project {
     directory: '', include: '', exclude: '', collapsed: new Set<string>(),
     cache: new Map<SearchKind, { key: string; results: SearchResults }>(),
   };
-  locationRequest?: { path: string; line: number; column?: number; diff?: 'working' | 'staged' | 'new_diff' };
+  locationRequest?: ProjectJump & { path: string; reference?: 'name' | 'path'; diff?: 'working' | 'staged' | 'new_diff' };
   rules = '';
   todos: { title: string; done: boolean }[] = [];
   info: ProjectInfo;
@@ -270,7 +271,8 @@ export class Project {
       const restored: Tab[] = [];
       for (const path of saved.paths) {
         const media = /\.(png|jpe?g|gif|webp|avif|bmp|ico|pdf)$/i.test(path);
-        const text = media ? '' : await this.call<string>('read', path).catch(() => undefined);
+        const content = media ? this.call('location', path).then(() => '') : this.call<string>('read', path);
+        const text = await content.catch(() => undefined);
         const cursor = saved.cursors?.[path];
         if (text !== undefined) restored.push({ path, base: text, text, media,
           cursor: typeof cursor === 'number' && Number.isSafeInteger(cursor) && cursor >= 0 ? Math.min(cursor, text.replaceAll('\r\n', '\n').length) : 0 });
@@ -358,12 +360,31 @@ export class Project {
     const { invoke } = await import('@tauri-apps/api/core');
     return invoke<T>('project_action', args);
   }
-  async ticket(agent: string, chat: string, turn: string, plugin?: string, batch?: { draft: string; name: string }[]) {
+  async resolveReference(path: string, kind: 'name' | 'path') {
+    try {
+      await this.call('location', path);
+      return { path };
+    } catch (reason) {
+      if (!/\bos error 2\b|no such file or directory/i.test(String(reason))) throw reason;
+    }
+    const deleted = [...this.codes].filter(([file, code]) =>
+      (file === path || (kind === 'name' && file.endsWith(`/${path}`))) && gitBadge(code) === 'D');
+    if (kind === 'name') {
+      const { items, limited } = await this.call<SearchResults>('names', path, { filters: { include: path } });
+      const matches = items.filter(item => !item.folder && item.path.split('/').pop() === path);
+      if (limited || matches.length > 1 || (matches.length && deleted.length)) {
+        return { search: true, message: `无法唯一确定 ${path}，请在搜索结果中选择` };
+      }
+      if (matches.length === 1) return { path: matches[0].path };
+    }
+    return { message: deleted.length ? `文件已删除：${deleted.map(([file]) => file).join('、')}` : `当前项目中未找到文件：${path}` };
+  }
+  async ticket(agent: string, chat: string, turn: string, plugin?: string, batch?: { draft: string; name: string }[], pluginDelivery = false) {
     if (!this.info.trusted) throw Error('只读项目不能执行任务');
     if (!this.running) throw Error('任务已取消');
     if (this.dirty || this.busy) throw Error('请先保存项目文件并等待操作完成');
     const { invoke } = await import('@tauri-apps/api/core');
-    return invoke<string>('project_ticket', { id: this.info.id, agent, chat, turn, plugin, batch });
+    return invoke<string>('project_ticket', { id: this.info.id, agent, chat, turn, plugin, batch, pluginDelivery });
   }
   async synchronize() {
     const token = ++this.sync;

@@ -1,16 +1,9 @@
-import { Icon, type IconName } from '../components/icons';
+import { Icon } from '../components/icons';
 import { store, useApp } from '../lib/store';
 import { RECENT_FILES, SCENARIOS } from '../lib/fixtures';
 import { effectiveModel, providerNames } from '../lib/config';
 import { relativeTime } from '../lib/format';
 import { useMemo } from 'react';
-
-const SCENARIO_PROMPT: Record<string, string> = {
-  s1: '把 ~/Downloads 里的订单 CSV 合并去重，输出一份汇总表。',
-  s2: '监控 TSLA，跌破 200 提醒我，工作日盘中每 5 分钟看一次。',
-  s3: '整理 Q4 财务报表，出一份对比 PDF。',
-  s4: '每天 8:45 生成盘前摘要，写到 outputs/。',
-};
 
 export function EmptyView({ onTemplate }: { onTemplate: (text: string) => void }) {
   const app = useApp();
@@ -48,9 +41,9 @@ export function EmptyView({ onTemplate }: { onTemplate: (text: string) => void }
           )) : <p>{app.loads.sessions.loading ? '正在读取会话…' : '暂无项目会话'}</p>}
         </section> : <div className="scen-grid">
           {SCENARIOS.map((s) => (
-            <button key={s.id} className="scen" title="填入输入框，编辑后发送" onClick={() => onTemplate(SCENARIO_PROMPT[s.id] ?? s.title)}>
+            <button key={s.id} className="scen" title="填入输入框，编辑后发送" onClick={() => onTemplate(s.prompt)}>
               <span className="s-ico">
-                <Icon name={s.icon as IconName} />
+                <Icon name={s.icon} />
               </span>
               <span>
                 <b>{s.title}</b>

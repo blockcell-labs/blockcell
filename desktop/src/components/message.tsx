@@ -5,6 +5,8 @@ import { Icon } from './icons';
 import { ArtifactLinks, Markdown, plainText } from './markdown';
 import { IconButton, useCopy } from './CopyButton';
 import { ActionMenu } from './page-actions';
+import { ContextTarget } from './context-menu';
+import { copyText } from '../lib/clipboard';
 import { MessageComposer } from './composer';
 import { store, useApp } from '../lib/store';
 import { isTauri } from '../lib/tauri';
@@ -16,7 +18,7 @@ import { KnowledgeSources } from './knowledge-sources';
 import { WorkSources } from './work-card';
 import { collectArtifacts } from '../lib/artifacts';
 import type { ChatMessage, ToolCall } from '../lib/types';
-import { WorkActivity } from './work-activity';
+import { ConversationTurn } from './work-activity';
 import { ApprovalCard } from './approval-card';
 import { CodingTeamActivity, TeamActivity } from './team-activity';
 import { Delivery, TeamDelivery } from './delivery';
@@ -110,12 +112,24 @@ function exportReply(message: ChatMessage) {
   window.setTimeout(() => URL.revokeObjectURL(link.href), 1000);
 }
 
+function ReplyOptions({ msg, copy }: { msg: ChatMessage; copy: (text: string) => void }) {
+  const hasRun = !!msg.traceId || !!msg.tools?.length || !!msg.approval || !!msg.plan?.length;
+  return <>
+    <button role="menuitem" onClick={() => copy(plainText(msg.text))}>复制为纯文本</button>
+    <button role="menuitem" onClick={() => copy(msg.text)}>复制 Markdown</button>
+    <button role="menuitem" onClick={() => exportReply(msg)}>导出 Markdown 文件</button>
+    <button role="menuitem" onClick={() => saveToLibrary({agent:store.getSnapshot().agentId, name:'对话摘录.md', text:msg.text})}>保存到知识库</button>
+    {hasRun && <button role="menuitem" onClick={() => {
+      store.output.runTarget = msg.id; store.setInspTab('run');
+    }}>查看本轮运行详情</button>}
+  </>;
+}
+
 function MessageActions({ msg, latest }: { msg: ChatMessage; latest?: boolean }) {
   const composer = useContext(MessageComposer);
   const { copy, copied } = useCopy();
   if (!msg.text.trim() || msg.streaming || (msg.approval && !msg.approval.resolution)) return null;
   const user = msg.role === 'user';
-  const hasRun = !!msg.tools?.length || !!msg.approval || !!msg.plan?.length;
   return <div className="message-actions" data-latest={latest} role="group" aria-label={user ? '提问操作' : '回复操作'}>
     <IconButton icon="i-copy" label="复制消息" copied={copied} onClick={() => void copy(msg.text)} />
     {user && composer && <IconButton icon="i-edit" label="编辑并重新发送" onClick={() => composer.current?.append(msg.text)} />}
@@ -123,24 +137,22 @@ function MessageActions({ msg, latest }: { msg: ChatMessage; latest?: boolean })
     {!user && latest && composer && !store.historyOnly && !msg.failed && !msg.stopped && !msg.incomplete && <IconButton icon="i-play" label="继续执行" onClick={() => store.continueReply(msg.id)} />}
     {!user && composer && !msg.failed && !msg.stopped && !msg.incomplete && <IconButton icon="i-refresh" label="重新生成" onClick={() => void store.regenerate(msg)} />}
     {!user && <ActionMenu label="更多消息操作">
-      <button role="menuitem" onClick={() => void copy(plainText(msg.text))}>复制为纯文本</button>
-      <button role="menuitem" onClick={() => void copy(msg.text)}>复制 Markdown</button>
-      <button role="menuitem" onClick={() => exportReply(msg)}>导出 Markdown 文件</button>
-      <button role="menuitem" onClick={() => saveToLibrary({agent:store.getSnapshot().agentId, name:'对话摘录.md', text:msg.text})}>保存到知识库</button>
-      {hasRun && <button role="menuitem" onClick={() => {
-        store.output.runTarget = msg.id; store.setInspTab('run');
-      }}>查看本轮运行详情</button>}
+      <ReplyOptions msg={msg} copy={copy} />
     </ActionMenu>}
     <span className="copy-status" role="status">{copied ? '已复制' : ''}</span>
   </div>;
 }
 
 export const MessageRow = memo(function MessageRow({ msg, compact, latest, projectRoot }: { msg: ChatMessage; compact?: boolean; latest?: boolean; projectRoot?: string }) {
+  const composer = useContext(MessageComposer);
   if (msg.role === 'user') {
     return (
       <div className="msg user" data-question={msg.id}>
         <div className="msg-body">
-          <p>{msg.text.includes('@') ? <MentionText msg={msg} /> : msg.text}</p>
+          <ContextTarget label="提问操作" items={[
+            ['复制消息', () => void copyText(msg.text, '消息')],
+            !!composer && ['编辑并重新发送', () => composer.current?.append(msg.text)],
+          ]}><p>{msg.text.includes('@') ? <MentionText msg={msg} /> : msg.text}</p></ContextTarget>
           {msg.refs?.filter(ref => ref.kind === 'knowledge').map(ref => <span className="ctx-chip" key={ref.id}><Icon name="i-book" />{ref.name}</span>)}
           {msg.refs?.filter(ref => ref.kind === 'file' && ref.path).map(ref => (
             <button className="ctx-chip" key={ref.id} title={ref.path} onClick={() => store.previewAttachment(ref.path!)}><Icon name="i-clip" /><span>{ref.name}</span></button>
@@ -154,10 +166,11 @@ export const MessageRow = memo(function MessageRow({ msg, compact, latest, proje
   const files = collectArtifacts([msg], projectRoot).filter(file => !file.draft);
   const changed = msg.tools?.some(tool => tool.changes?.length);
   const root = projectRoot && (msg.projectTurn === projectRoot || files.some(file => file.project)) ? projectRoot : undefined;
+  const linkedHistory = !msg.projectTurn && msg.historySessionId && projectRoot && store.historyProjectRoot(msg.historySessionId) === projectRoot;
   const waiting = msg.approval && !msg.approval.resolution;
   const delegated = msg.tools?.some(tool => tool.taskId);
   const mcpCalls = !msg.streaming ? msg.tools?.filter(tool => tool.name.includes('__')) : undefined;
-  if (!mcpCalls?.length && !msg.reviewTurn && !msg.text.trim() && !msg.streaming && !msg.failed && !msg.stopped && !msg.incomplete && !waiting && !files.length && !delegated && !changed && !msg.knowledgeDrafts?.length) return null;
+  if (!msg.phases?.length && !mcpCalls?.length && !msg.reviewTurn && !msg.text.trim() && !msg.streaming && !msg.failed && !msg.stopped && !msg.incomplete && !waiting && !files.length && !delegated && !changed && !msg.knowledgeDrafts?.length) return null;
   const active = msg.tools?.find(tool => tool.status === 'run');
   const webReply = latest && msg.incomplete && store.getSnapshot().sessions.some(session => session.id === store.getSnapshot().activeId && session.serverId);
   const working = msg.streaming && !waiting;
@@ -170,19 +183,24 @@ export const MessageRow = memo(function MessageRow({ msg, compact, latest, proje
       <div className="msg-body">
         <div className="msg-head">
           <span className="who">BlockCell</span>
-          {!msg.streaming && !webReply && msg.meta && <span className="meta">{msg.meta}</span>}
-          {msg.finishedAt && msg.startedAt && msg.finishedAt >= msg.startedAt && <span className="meta">耗时 {Math.max(1,Math.round((msg.finishedAt-msg.startedAt)/1000))} 秒</span>}
+          {!msg.streaming && !webReply && msg.meta && <span className={msg.meta === '已完成' ? 'meta local-timing' : 'meta'}>{msg.meta}</span>}
+          {msg.finishedAt && msg.startedAt && msg.finishedAt >= msg.startedAt && <span className="meta local-timing">耗时 {Math.max(1,Math.round((msg.finishedAt-msg.startedAt)/1000))} 秒</span>}
           <span className="time">{msg.time}</span>
         </div>
 
         <div className="turn-activity">
           {msg.coding_team && <CodingTeamActivity team={msg.coding_team} />}
           {delegated && <TeamActivity tools={msg.tools!} />}
-          {working && <WorkActivity msg={msg} />}
+          <ConversationTurn msg={msg} />
         </div>
-        {msg.text.trim() ? <ArtifactLinks.Provider value={files.map(file => file.path)}>
+        {msg.text.trim() ? <ArtifactLinks.Provider value={files}>
           <WorkSources.Provider value={msg.knowledgeSources}>
-            <Markdown text={msg.text} messageId={msg.id} projectRoot={root} foldCode={!msg.streaming} compact={compact}
+            <Markdown text={msg.text} messageId={msg.id} projectRoot={linkedHistory ? projectRoot : root} foldCode={!msg.streaming} compact={compact}
+              replyMenu={!msg.streaming && !waiting && <>
+                <button role="menuitem" onClick={() => void copyText(msg.text, '回复')}>复制全文</button>
+                {composer && <button role="menuitem" onClick={() => composer.current?.quote(msg.text)}>引用回复</button>}
+                <ReplyOptions msg={msg} copy={text => void copyText(text, '回复')} />
+              </>}
               cards={msg.failed || msg.stopped || msg.incomplete || msg.projectTurn ? undefined : msg.streaming ? 'streaming' : projectRoot ? 'history' : 'ready'} />
           </WorkSources.Provider>
         </ArtifactLinks.Provider> : null}
@@ -202,7 +220,10 @@ export const MessageRow = memo(function MessageRow({ msg, compact, latest, proje
 
         {/* 有待处理的授权时先让人决策，恢复动作等拒绝后再出现 */}
         {msg.failed && !(msg.approval && !msg.approval.resolution) && (
-          <Recover messageId={msg.id} tools={msg.tools ?? []} />
+          <>
+            {msg.failureReason && <div className="turn-error" role="status">回复未完成：{msg.failureReason}</div>}
+            <Recover messageId={msg.id} tools={msg.tools ?? []} />
+          </>
         )}
 
         {webReply ? <WebReplyStatus msg={msg}/> : (msg.stopped || msg.incomplete) && (

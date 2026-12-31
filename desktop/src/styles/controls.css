@@ -33,7 +33,7 @@
   outline: 2px solid var(--rust-soft); border-color: var(--rust);
 }
 .ui-select:disabled { opacity: .5; cursor: not-allowed; }
-.ui-options, .selection-actions, .ctx-menu, .project-options, .project-menu [role=menu], .preferred-model [role=listbox] {
+.ui-options, .selection-actions, .ctx-menu, .project-menu [role=menu], .preferred-model [role=listbox] {
   padding: 4px;
   background: var(--panel);
   border: 1px solid var(--line-2);
@@ -51,7 +51,7 @@
   scrollbar-width: thin;
   animation: pop .12s ease-out;
 }
-.ui-options button, .project-menu [role=menuitem], .project-options button, .ctx-menu button, .preferred-model [role=option] {
+.ui-options button, .project-menu [role=menuitem], .ctx-menu button, .preferred-model [role=option] {
   padding: 7px 9px;
   font: 12px/1.45 var(--sans);
   border-radius: 6px;
@@ -60,6 +60,9 @@
 .ui-options button[data-warning=true] { color: var(--amber); }
 .ui-options button:is(:hover,:focus):enabled, .project-menu [role=menuitem]:focus-visible, .preferred-model [role=option]:is(:hover,.active) { outline: none; background: var(--panel-3); }
 .ui-options button:disabled { color: var(--fg-4); cursor: not-allowed; }
+.ctx-menu.workbench-popup { z-index: 210; width: max-content; min-width: min(154px, 90vw); max-width: min(390px, 90vw); max-height: min(420px, 90vh); overscroll-behavior: contain; scrollbar-width: thin; }
+.workbench-popup button:focus:enabled { background: var(--panel-3); outline: none; }
+body:has(.workbench-popup) .selection-actions { display: none; }
 .ui-options button .ico, .preferred-model [role=option] .ico { width: 14px; height: 14px; color: var(--rust); flex: none; }
 .ui-options small { display: block; font-size: 11px; color: var(--fg-3); margin-top: 2px; }
 .ui-options button > .ico:first-child + span { flex: 1; }

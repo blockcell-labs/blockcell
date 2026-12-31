@@ -8,8 +8,20 @@
  * 不手搓 `window.__TAURI_INTERNALS__` —— 那套内部协议没有稳定性保证。
  */
 
+import type { ThemeMode } from './types';
+
 export function isTauri(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+}
+
+export async function syncWindowTheme(theme: ThemeMode, persist: boolean): Promise<void> {
+  if (!isTauri()) return;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    await invoke('sync_window_theme', { theme, persist });
+  } catch (error) {
+    console.warn('无法同步桌面窗口主题', error);
+  }
 }
 
 export type WakeKey = 'off' | 'optionSpace' | 'optionShiftSpace';

@@ -1,9 +1,27 @@
 use super::{error, recent, Project, Result, PROJECTS};
 use crate::plugins::package::{allowed, collect, DirectoryKind};
 use rustix::fs::{mkdirat, openat, Mode, OFlags};
+use serde_json::{json, Value};
 use std::{collections::BTreeMap, fs::File, io::Write, sync::atomic::Ordering};
 
 type Files = BTreeMap<String, Vec<u8>>;
+
+pub(super) fn check_status(result: &Result<Value>) -> Value {
+    match result {
+        Ok(snapshot) if snapshot["runnable"] == true => json!({"status":"ok"}),
+        Ok(_) => json!({"status":"entry"}),
+        Err(reason) => {
+            let location = reason.strip_prefix("main.js:")
+                .and_then(|text| text.split_once(' '))
+                .and_then(|(position, _)| position.split_once(':'))
+                .and_then(|(line, column)| Some((line.parse::<u32>().ok()?, column.parse::<u32>().ok()?)));
+            match location {
+                Some((line, column)) => json!({"status":"syntax","line":line,"column":column}),
+                None => json!({"status":"package"}),
+            }
+        }
+    }
+}
 
 pub(super) fn create_copy(
     data: &std::path::Path,
@@ -72,7 +90,7 @@ pub(crate) fn verify_plugin_project(id: &str, recent_id: &str) -> Result<()> {
 }
 
 impl Project {
-    fn check_plugin_target(&self, draft: &str) -> Result<()> {
+    pub(super) fn check_plugin_target(&self, draft: &str) -> Result<()> {
         if !self.trusted
             || self.closed.load(Ordering::Acquire)
             || self

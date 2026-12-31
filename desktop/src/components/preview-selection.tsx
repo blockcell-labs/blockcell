@@ -1,5 +1,5 @@
 import { useContext, useState } from 'react';
-import { Popup, type Point } from '../features/project/Workbench';
+import { Popup, selectedText, type Point } from './context-menu';
 import { copyText } from '../lib/clipboard';
 import { MessageComposer } from './composer';
 
@@ -9,7 +9,7 @@ export function usePreviewSelection() {
   function onContextMenu(event: React.MouseEvent<HTMLElement>) {
     const selection = document.getSelection();
     if (!selection?.rangeCount || selection.isCollapsed || !event.currentTarget.contains(selection.getRangeAt(0).commonAncestorContainer)) return;
-    const text = selection.toString();
+    const text = selectedText(event.target as Element);
     if (!text) return;
     event.preventDefault();
     event.stopPropagation();

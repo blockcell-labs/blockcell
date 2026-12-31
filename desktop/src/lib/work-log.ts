@@ -1,4 +1,4 @@
-import type { ToolCall } from './types';
+import type { ChatMessage, ToolCall } from './types';
 import { artifactPath } from './artifacts.ts';
 
 type Fields = Record<string, unknown>;
@@ -76,6 +76,40 @@ function relative(raw: string, root?: string) {
 }
 
 const states = { run:'进行中', fail:'失败', cancelled:'已取消', rejected:'未执行', unknown:'未确认' };
+
+type ProcessBlock = {kind:'phase'; text:string} | {kind:'work'; tools:ToolCall[]};
+
+export function processBlocks(tools: ToolCall[] = [], phases: ChatMessage['phases'] = []) {
+  const blocks: ProcessBlock[] = [];
+  let start = 0;
+  function group(end: number) {
+    const calls = tools.slice(start,end).filter(call => !call.taskId);
+    if (calls.length) blocks.push({kind:'work',tools:calls});
+    start = end;
+  }
+  for (const phase of phases) {
+    group(phase.after);
+    blocks.push({kind:'phase',text:phase.text});
+  }
+  group(tools.length);
+  return blocks;
+}
+
+export function workTitle(tools: ToolCall[]) {
+  const actions = new Map<string,number>();
+  let errors = 0;
+  for (const tool of tools) {
+    const {action} = workRow(tool);
+    actions.set(action,(actions.get(action) ?? 0) + 1);
+    if (tool.status === 'fail' || tool.status === 'rejected') errors++;
+  }
+  const titles = [...actions].sort((left,right) => right[1] - left[1]).slice(0,3)
+    .map(([action,count]) => `${action} ${count} 次`);
+  if (actions.size > 3) titles.push(`共 ${tools.length} 次操作`);
+  if (errors) titles.push(`${errors} 项异常`);
+  return titles.join(' · ');
+}
+
 export function workRow(tool: ToolCall, root?: string) {
   const {name, status, work, changes} = tool;
   if (name.includes('__')) {

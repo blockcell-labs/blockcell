@@ -27,10 +27,8 @@ export function ActionMenu({ label, children }: { label: string; children: React
       if (event.type === 'scroll' && current?.top === anchor.top && current.left === anchor.left) return;
       if (!(event.target instanceof Node && menu.current?.contains(event.target))) setAnchor(null);
     };
-    window.addEventListener('resize', dismiss);
     window.addEventListener('scroll', dismiss, true);
     return () => {
-      window.removeEventListener('resize', dismiss);
       window.removeEventListener('scroll', dismiss, true);
     };
   }, [anchor, menu]);

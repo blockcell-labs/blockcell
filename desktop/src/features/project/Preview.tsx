@@ -1,5 +1,6 @@
 import { lazy, useEffect, useState } from 'react';
 import { Markdown } from '../../components/markdown';
+import { PreviewImage } from '../preview/PreviewImage';
 import { htmlPreview } from '../../lib/preview';
 import type { Project, Tab } from './model';
 import '../preview/preview.css';
@@ -16,7 +17,8 @@ export default function Preview({ project, tab, interactive = false }: { project
       if (tab.media) {
         const encoded = await project.call<string>('media', tab.path);
         if (ext === 'pdf') return Uint8Array.from(atob(encoded), character => character.charCodeAt(0));
-        return `data:image/${ext === 'jpg' ? 'jpeg' : ext};base64,${encoded}`;
+        const mime = ext === 'jpg' ? 'jpeg' : ext === 'ico' ? 'x-icon' : ext;
+        return `data:image/${mime};base64,${encoded}`;
       }
       if (ext === 'svg') return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(tab.text)}`;
       if (/^html?$/.test(ext)) {
@@ -40,7 +42,8 @@ export default function Preview({ project, tab, interactive = false }: { project
   }, [project, tab, ext, tab.text, interactive ? 0 : project.treeVersion, interactive]);
   if (data === undefined) return <p>{error || '正在加载预览…'}</p>;
   if (typeof data !== 'string') return <Pdf bytes={data} />;
-  if (tab.media || ext === 'svg') return <img className="project-image" alt={tab.path} src={data} />;
+  if (tab.media || ext === 'svg') return <PreviewImage className="project-image" alt={tab.path} src={data}
+    name={tab.path.split('/').pop()!} path={tab.path} project={project} />;
   if (/^html?$/.test(ext)) return <iframe className="project-html" title={interactive ? '交互预览' : '静态预览'} sandbox={interactive && project.info.trusted ? 'allow-scripts' : ''} referrerPolicy="no-referrer" srcDoc={data} />;
   return <div className="output-content project-markdown"><Markdown text={data} preview /></div>;
 }

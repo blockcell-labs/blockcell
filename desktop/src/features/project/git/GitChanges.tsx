@@ -110,7 +110,7 @@ export function GitChanges({ git, open, compare }: { git: Git; open: (path: stri
       ['打开文件', () => open(menu.file.path), menu.file.code.includes('D')],
       ['查看差异', () => preview(menu.type, menu.label, menu.file.path)],
       [menu.type === 'staged' ? '取消暂存' : '暂存', () => stage([menu.file], menu.type !== 'staged'), busy],
-      menu.type === 'working' && ['放弃未暂存修改…', () => git.discard([menu.file]), busy || project.dirty],
+      menu.type === 'working' && ['放弃未暂存修改…', () => git.discard([menu.file]), busy || project.dirty, true],
       ['复制相对路径', () => pathAction(project, menu.file.path, 'relative')],
       ['在 Finder 中显示', () => pathAction(project, menu.file.path, 'reveal')],
     ]} />}

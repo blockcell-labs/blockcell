@@ -37,23 +37,17 @@ export function repairPrompt(error: string) {
   return `当前插件校验未通过。${issue}请在原插件目录修复，保留插件标识和已有功能，不安装或运行插件。`;
 }
 
-export function wantsPlugin(input: string): boolean {
-  const text = input.trim().split(/[\n|：:]/, 1)[0];
-  const intent = text.split(/插件|\bplugins?\b/i, 1)[0];
-  if (!text || text.startsWith('/') || /不要|不需要|不用|别做|先别|暂不|如何|怎么|是否|方案|只[想要]?讨论|\bhow to\b/i.test(intent) || /[?？]|插件(?:的)?方案/.test(text)) return false;
-  if (/浏览器|插件(?:市场|中心|架构|系统|平台|开发教程)|\b(?:chrome|firefox|safari|vs\s*code|wordpress|obsidian|figma|jetbrains)\b/i.test(text)) return false;
-  return /(?:创建|生成|开发|制作|做成|[做写]\s*(?:[一二两三四五六七八九十\d]+|个|几|多)).{0,80}插件|\b(?:build|create|make|develop)\b.{0,80}\bplugins?\b/i.test(text);
-}
-
-export function pluginProjectName(input: string) {
-  const name = input.match(/(?:创建|生成|开发|制作|做|写)(?:一个|个|一款)?\s*([\p{L}\p{N} _-]{1,32}?)\s*插件/u)?.[1]?.trim();
-  return name && !/^(?:BlockCell|[一二两三四五六七八九十几多\d]*[个款])$/i.test(name) ? name : '新插件';
-}
-
 export type PluginEntry = { name: string; draft: string };
+export type PluginSpec = { name: string; description: string; features: string[]; acceptance: string[]; capabilities: string[] };
+export type PluginProposal = { action: 'create'; plugins: PluginSpec[] } | { action: 'open'; name: string } | { action: 'list' } | { action: 'invalid' };
+export type PluginDelivery = { draft: string; prompt?: string; creation?: { plugins: PluginSpec[]; batch: PluginEntry[] } };
+
+export function manualPlugin(name = ''): PluginSpec {
+  return { name, description: '', features: [], acceptance: [], capabilities: [] };
+}
 
 export function checkedNames(names: unknown): string[] {
-  if (!Array.isArray(names) || !names.length || names.length > 8 || names.some(name => typeof name !== 'string' || !name.trim() || name.length > 40 || /[\p{Cc}\\/:|]/u.test(name))) {
+  if (!Array.isArray(names) || !names.length || names.length > 8 || names.some(name => typeof name !== 'string' || !name.trim() || name.length > 40 || /[\p{Cc}\p{Cf}\\/:|]/u.test(name))) {
     throw Error('请列出 1–8 个插件名称，每个名称不超过 40 个字符');
   }
   const normalized = names.map(name => name.trim());
@@ -61,22 +55,63 @@ export function checkedNames(names: unknown): string[] {
   return normalized;
 }
 
-export function pluginNames(input: string): string[] {
-  const match = input.match(/([一二两三四五六七八九十\d]+)\s*[个款]\s*(?:独立的?)?插件/i);
-  const number = match?.[1].replace('两', '二');
-  const count = number && (/^\d+$/.test(number) ? Number(number) : '〇一二三四五六七八九十'.indexOf(number));
-  const body = input.slice(input.indexOf('插件') + 2).replace(/^[\s：:，,]*(?:分别是|包括|分别为)?[\s：:]*/, '');
-  const rows = body.split('\n').flatMap(line => {
-    const value = line.match(/^\s*\|\s*([^|]+)\|/)?.[1]?.trim();
-    if (value) return /^(?:[- :]+|名称|插件|插件名|插件名称)$/.test(value) ? [] : [value];
-    const item = line.match(/^\s*(?:[-*]|\d+[.、)])\s*(.+?)(?:[：:]|$)/)?.[1];
-    return item ? [item] : [];
+function suggestedCapability(value: string) {
+  return ['ui.workspace', 'storage.private', 'fs.private', 'db.sqlite', 'llm.chat', 'dialog.file', 'dialog.confirm', 'clipboard.read', 'clipboard.write'].includes(value) ||
+    /^http\.request:(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(value) ||
+    /^mcp\.call:[a-zA-Z0-9_.-]+:[a-zA-Z0-9_.-]+$/.test(value);
+}
+
+function checkedSpecs(plugins: unknown): PluginSpec[] {
+  const invalid = Error('模型返回的插件清单格式不正确');
+  const text = (value: unknown) => {
+    if (typeof value !== 'string' || !value.trim() || value.length > 240 || /[\p{Cc}\p{Cf}]/u.test(value)) throw invalid;
+    return value.trim();
+  };
+  const list = (values: unknown, limit: number, optional = false) => {
+    if (!Array.isArray(values) || (!optional && !values.length) || values.length > limit) throw invalid;
+    return values.map(text);
+  };
+  if (!Array.isArray(plugins)) throw invalid;
+  const names = checkedNames(plugins.map(item => item?.name));
+  return plugins.map((item, index) => {
+    if (Object.keys(item).some(key => !['name', 'description', 'features', 'acceptance', 'capabilities'].includes(key))) throw invalid;
+    const capabilities = list(item.capabilities, 16, true);
+    if (!capabilities.every(suggestedCapability)) throw invalid;
+    return { name: names[index], description: text(item.description), features: list(item.features, 12), acceptance: list(item.acceptance, 8), capabilities };
   });
-  const names = rows.length ? rows : body.split('\n')[0].replace(/[。；;]$/, '').split(/[、，,；;]/).filter(Boolean);
-  if (typeof count === 'number' && count !== 1 && count !== names.length) throw Error('插件数量与名称不一致，请逐个列出名称（最多 8 个）');
-  if (count === 1 || (count === undefined && !/分别|多个|几个|一批/.test(input))) return [pluginProjectName(input)];
-  if (names.length < 2) throw Error('请分别列出要创建的插件名称（最多 8 个）');
-  return checkedNames(names);
+}
+
+export function readPluginProposal(value: unknown): PluginProposal | undefined {
+  try {
+    const result = typeof value === 'string' ? JSON.parse(value) : value;
+    if (result?.status !== 'awaiting_desktop_confirmation') return;
+    if (result.proposal === 'list') return { action: 'list' };
+    if (result.plugins !== undefined) {
+      if (result.proposal !== 'create' || result.names !== undefined) return { action: 'invalid' };
+      return { action: 'create', plugins: checkedSpecs(result.plugins) };
+    }
+    const names = checkedNames(result.names);
+    if (result.proposal === 'open' && names.length === 1) return { action: 'open', name: names[0] };
+    if (result.proposal === 'create') return { action: 'create', plugins: names.map(name => manualPlugin(name)) };
+  } catch { return { action: 'invalid' }; }
+  return { action: 'invalid' };
+}
+
+export function mergePlugins(plugins: PluginSpec[]): PluginSpec {
+  const values = (field: 'features' | 'acceptance' | 'capabilities') => [...new Set(plugins.flatMap(item => item[field]))];
+  return { name: plugins[0].name, description: plugins.map(item => item.description).filter(Boolean).join('；'),
+    features: values('features'), acceptance: values('acceptance'), capabilities: values('capabilities') };
+}
+
+export function targetsForTurn(batch: PluginEntry[], prompt: string, history: { role: string; text: string }[], confirmed?: PluginEntry[]) {
+  if (confirmed) {
+    if (confirmed.length !== batch.length || confirmed.some((item, index) => item.name !== batch[index].name || item.draft !== batch[index].draft)) {
+      throw Error('插件目录与确认清单不一致，已停止发送');
+    }
+    return confirmed;
+  }
+  const selected = selectedPlugins(prompt, batch, history);
+  return selected.length ? selected : batch;
 }
 
 export function selectedPlugins(input: string, entries: PluginEntry[], history: { role: string; text: string }[] = []) {
@@ -105,26 +140,6 @@ export function pluginBatch(draft?: string): PluginEntry[] {
   checkedNames(entries.map(entry => entry.name));
   if (entries[0]?.draft !== draft || new Set(entries.map(entry => entry.draft)).size !== entries.length || entries.some(entry => !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(entry.draft))) throw Error('插件项目关联已损坏');
   return entries;
-}
-
-export function pluginForEdit(input: string, history: { role: string; text: string }[], installed: InstalledPackage[]) {
-  const text = input.trim();
-  if (!text || text.startsWith('/') || /不要|不需要|暂不|先别|如何|怎么|是否|方案|讨论|[?？]|吗$/.test(text)) return;
-  const previous = history.slice(-16).filter(message => message.role === 'user').slice(-5).map(message => message.text);
-  const continuation = /^(?:请|帮我)?(?:继续|重试|继续实现|继续开发|继续修改)[。！!]*$/.test(text);
-  const request = continuation ? previous.at(-1) ?? '' : text;
-  if (!/修改|改编|改造|升级|更新|优化|实现|重构|修复|增加|添加/.test(request)) return;
-  const matches = installed.filter(item => {
-    if (item.source === 'unknown' || (!item.runnable && item.source !== 'project')) return false;
-    const name = item.manifest.name;
-    if (request.includes(name)) return true;
-    const short = name.replace(/^我的/, '');
-    return short.length >= 3 && request.includes(short) && previous.some(value => value.includes(name));
-  });
-  const named = matches.filter(item => request.includes(item.manifest.name));
-  const exact = named.filter(item => !named.some(other => other.manifest.name !== item.manifest.name && other.manifest.name.includes(item.manifest.name)));
-  if (exact.length) return exact.length === 1 ? exact[0] : undefined;
-  return matches.length === 1 ? matches[0] : undefined;
 }
 
 export function pluginDraft(storage: Pick<Storage, 'getItem' | 'setItem'>, agent: string, chat: string, project: string, create: boolean | string = false) {

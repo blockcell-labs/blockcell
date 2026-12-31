@@ -1,6 +1,6 @@
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import type { ChatMessage } from '../lib/types';
-import { supportsPackages, type PreviewResult } from './packages';
+import { supportsPackages, type InstalledPackage, type PreviewResult } from './packages';
 import type { PluginManifest } from '../../plugin-sdk';
 import type { Project } from '../features/project/model';
 import { store, useApp } from '../lib/store';
@@ -9,7 +9,7 @@ import { ActionMenu } from '../components/page-actions';
 import { recentAction } from '../features/project/navigator';
 import { PluginBadge } from './plugin-icon';
 import { PluginDetails } from './details';
-import { checkedNames, diagnosticLocation, pluginBatch, previewDiagnostic, projectInstallIssue, repairPrompt, sessionPlugin, type PluginEntry } from './project';
+import { checkedNames, diagnosticLocation, manualPlugin, mergePlugins, pluginBatch, previewDiagnostic, projectInstallIssue, readPluginProposal, repairPrompt, sessionPlugin, type PluginEntry, type PluginSpec } from './project';
 import './project-card.css';
 
 interface Snapshot { manifest: PluginManifest; digest: string; size: number; runnable: boolean }
@@ -17,39 +17,74 @@ interface Snapshot { manifest: PluginManifest; digest: string; size: number; run
 export function PluginProposal({ message }: { message: ChatMessage }) {
   const { activeId, messages, localPackages, plugins, running } = useApp();
   const [busy, setBusy] = useState(false);
-  const tool = message.tools?.slice().reverse().find(entry => entry.name === 'plugin_project' && entry.status === 'ok' && entry.body.includes('awaiting_desktop_confirmation'));
-  if (!tool || !supportsPackages() || store.historyOnly || store.output.project || plugins.safeMode) return null;
-  let names: string[];
-  let edit: boolean;
-  try {
-    const request = JSON.parse(tool.body);
-    if (request.status !== 'awaiting_desktop_confirmation') return null;
-    if (request.proposal === 'list') return <section className="panel project-plugin">
-      <strong>已安装插件 · {localPackages.length}</strong>
-      {localPackages.map(item => <div key={item.manifest.id} className="plugin-progress-row"><span>{item.manifest.name}</span><span>v{item.manifest.version}</span></div>)}
-      <button className="btn" onClick={() => store.setView('plugins')}>打开插件中心</button>
-    </section>;
-    if (!['create', 'open'].includes(request.proposal)) return null;
-    names = checkedNames(request.names);
-    edit = request.proposal === 'open';
-    if (edit && names.length !== 1) return null;
-  } catch { return null; }
-  const prompt = messages[activeId]?.slice().reverse().find(entry => entry.role === 'user')?.text;
-  if (!prompt) return null;
-  async function prepare() {
-    const matches = localPackages.filter(item => item.manifest.name === names[0] && item.source !== 'unknown');
-    if (edit && matches.length !== 1) return store.toast('没有找到唯一的同名插件，请从插件中心选择要修改的插件');
+  const tool = message.tools?.slice().reverse().find(entry => entry.name === 'plugin_project' && entry.status === 'ok' && (entry.pluginProposal || entry.body.includes('awaiting_desktop_confirmation')));
+  if (!tool || !supportsPackages() || store.historyOnly || store.projectBinding || plugins.safeMode) return null;
+  const proposal = tool.pluginProposal ?? readPluginProposal(tool.body);
+  if (!proposal) return null;
+  const thread = messages[activeId] ?? [];
+  const index = thread.findIndex(entry => entry.id === message.id);
+  const request = thread.slice(0, index).reverse().find(entry => entry.role === 'user');
+  const prompt = request?.text;
+  if (index < 1 || request?.planOnly || !prompt || prompt.startsWith('先给计划，不要执行：')) return null;
+  if (proposal.action === 'invalid') return <p role="alert">插件计划不完整，请让智能体重新提交完整计划。尚未创建项目。</p>;
+  if (proposal.action === 'list') return <section className="panel project-plugin">
+    <strong>已安装插件 · {localPackages.length}</strong>
+    {localPackages.map(item => <div key={item.manifest.id} className="plugin-progress-row"><span>{item.manifest.name}</span><span>v{item.manifest.version}</span></div>)}
+    <button className="btn" onClick={() => store.setView('plugins')}>打开插件中心</button>
+  </section>;
+  async function prepare(target: InstalledPackage | PluginSpec[]) {
     setBusy(true);
     try {
-      const draft = await store.preparePlugin(edit ? matches[0] : undefined, names, new AbortController().signal);
-      if (draft && store.getSnapshot().activeId === activeId) store.send(`按原需求继续${edit ? '修改' : '创建'}插件：${names.join('、')}。\n${prompt}`, [], undefined, undefined, true);
+      const delivery = await store.preparePlugin(target, message.id);
+      if (!delivery || store.getSnapshot().activeId !== activeId) return;
+      const decision = Array.isArray(target) ? `确认创建并开发「${target.map(item => item.name.trim()).join('」「')}」。` : `确认修改「${target.manifest.name}」插件。`;
+      store.send(decision, [], undefined, undefined, { ...delivery, prompt });
     } catch (reason) { store.toast(String(reason)); }
     finally { setBusy(false); }
   }
+  if (proposal.action === 'create') return <PluginPlanCard key={tool.id} initial={proposal.plugins} disabled={busy || running} prepare={prepare} />;
+  const matches = localPackages.filter(item => item.manifest.name === proposal.name && item.source !== 'unknown' && (item.runnable || item.source === 'project'));
   return <section className="panel project-plugin">
-    <strong>{edit ? '修改插件' : '创建插件'} · {names.join('、')}</strong>
-    <span>确认项目后才会开始写入插件文件。</span>
-    <button className="btn primary" disabled={busy || running} onClick={prepare}>{edit ? '修改插件项目' : '创建插件项目'}</button>
+    <strong>修改插件 · {proposal.name}</strong>
+    {matches.length === 1 ? <>
+      <span>{matches[0].source === 'project' ? '将在原项目中修改。' : '将使用独立副本，保留原插件及其数据。'}</span>
+      <button className="btn primary" disabled={busy || running} onClick={() => void prepare(matches[0])}>修改插件项目</button>
+    </> : <span>没有找到唯一的可修改插件，请从插件中心选择。</span>}
+  </section>;
+}
+
+function PluginPlanCard({ initial, disabled, prepare }: {
+  initial: PluginSpec[]; disabled: boolean; prepare: (plugins: PluginSpec[]) => Promise<void>;
+}) {
+  const [items, setItems] = useState(initial);
+  const [editing, setEditing] = useState(false);
+  let error: string | undefined;
+  try { checkedNames(items.map(item => item.name)); }
+  catch (reason) { error = (reason as Error).message; }
+  return <section className="panel project-plugin plugin-plan" aria-label="插件开发计划">
+    <div className="plugin-progress-row"><strong>插件开发计划</strong><span>{items.length} 个插件 · 待确认</span></div>
+    {items.map((item, index) => <div className="plugin-plan-entry" key={index}>
+      {editing ? <div className="plugin-plan-name">
+        <input aria-label={`插件 ${index + 1}`} placeholder="输入插件名称" maxLength={40} disabled={disabled} value={item.name}
+          onChange={event => setItems(items.map((entry, position) => position === index ? { ...entry, name: event.target.value } : entry))} />
+        {items.length > 1 && <button className="btn" disabled={disabled} onClick={() => setItems(items.filter((_, position) => position !== index))}>移除</button>}
+      </div> : <strong>{item.name}</strong>}
+      {item.description && <span>{item.description}</span>}
+      {item.features.length > 0 && <ul>{item.features.map((feature, position) => <li key={position}>{feature}</li>)}</ul>}
+      {item.acceptance.length > 0 && <details><summary>验收标准 · {item.acceptance.length} 项</summary>
+        <ul>{item.acceptance.map((criterion, position) => <li key={position}>{criterion}</li>)}</ul></details>}
+      {item.capabilities.length > 0 && <details><summary>建议权限 · 尚未授权</summary>{item.capabilities.join('、')}</details>}
+    </div>)}
+    {error && <span role="alert">{error}</span>}
+    <span>可直接回复补充需求。确认项目信任前不会创建插件。</span>
+    <div className="plugin-card-actions">
+      {editing ? <>
+        <button className="btn" disabled={disabled || items.length >= 8} onClick={() => setItems([...items, manualPlugin()])}>添加插件</button>
+        {items.length > 1 && <button className="btn" disabled={disabled} onClick={() => setItems([mergePlugins(items)])}>合并为一个插件</button>}
+        <button className="btn" disabled={disabled} onClick={() => { setItems(initial); setEditing(false); }}>恢复原计划</button>
+      </> : <button className="btn" disabled={disabled} onClick={() => setEditing(true)}>调整计划</button>}
+      <button className="btn primary" disabled={disabled || !!error} onClick={() => void prepare(items)}>确认创建并开发</button>
+    </div>
   </section>;
 }
 
@@ -62,6 +97,11 @@ export function ProjectPlugin({ message }: { message: ChatMessage }) {
   if (!draft) return null;
   let batch: PluginEntry[];
   try { batch = pluginBatch(draft); } catch { return <p role="alert">项目关联已损坏，请检查本机插件项目。</p>; }
+  if (message.pluginDrafts) {
+    const targets = message.pluginDrafts;
+    batch = batch.filter(entry => targets.includes(entry.draft));
+    if (batch.length !== targets.length) return <p role="alert">插件目录与本轮交付清单不一致。</p>;
+  }
   if (batch.length && message.streaming) return <BatchProgress project={project} batch={batch} message={message} />;
   if (message.streaming) return null;
   if (batch.length) return <div aria-label="插件成果">{batch.map(entry => <PluginCard key={`${project.info.id}:${entry.draft}`} project={project} draft={entry.draft} chat={chat} name={entry.name} />)}</div>;
@@ -75,7 +115,7 @@ function BatchProgress({ project, batch, message }: { project: Project; batch: P
   useEffect(() => {
     let active = true;
     const timer = setTimeout(async () => {
-      const results = await Promise.all(ids.split(',').map(draft => project.call('plugin_check', draft).then(() => draft, () => '')));
+      const results = await Promise.all(ids.split(',').map(draft => project.call<Snapshot>('plugin_check', draft).then(snapshot => snapshot?.runnable ? draft : '', () => '')));
       if (active) setValid(results.filter(Boolean));
     }, 250);
     return () => { active = false; clearTimeout(timer); };

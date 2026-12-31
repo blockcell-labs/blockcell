@@ -9,6 +9,31 @@ export interface UsageReport {
   more: boolean;
 }
 
+export interface SessionReport {
+  usage: Counts & {
+    input: number | null; output: number | null; last_input: number | null; subagent_calls: number;
+    cache_input: number | null; cache_read: number | null; cache_write: number | null;
+  };
+  activity: { turns: number; tool_calls: number; tool_errors: number; compactions: number; model_errors: number } | null;
+  request: {
+    messages: number | null; tools: number | null;
+    system_bytes: number | null; tool_bytes: number | null; user_bytes: number | null; history_bytes: number | null;
+    tokens: {
+      system: number; tools: number; tool_results: number; user: number; assistant: number;
+      window: number; compact_at: number | null;
+    } | null;
+  } | null;
+}
+
+export function cacheBreakdown({ input, cache_input, cache_read }: Pick<SessionReport['usage'], 'input' | 'cache_input' | 'cache_read'>) {
+  const known = cache_input != null && cache_read != null && cache_read >= 0 && cache_read <= cache_input;
+  return {
+    uncached: known ? cache_input - cache_read : null,
+    hit: known && cache_input > 0 ? 100 * cache_read / cache_input : null,
+    partial: known && cache_input !== input,
+  };
+}
+
 export function usageSummary(rows: Bucket[]) {
   const periods = new Map<string, Counts>();
   const models = new Map<string, Counts>();

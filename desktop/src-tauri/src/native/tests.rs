@@ -38,6 +38,26 @@ fn cron_cursor_reads_only_new_unread_headers_and_survives_bad_data() {
 }
 
 #[test]
+fn desktop_theme_survives_restart_without_resetting_other_preferences() {
+    let prefs: Preferences =
+        serde_json::from_str(r#"{"theme":"light","notifications":true}"#).unwrap();
+    assert_eq!(
+        prefs.theme.background(),
+        tauri::window::Color(244, 241, 234, 255)
+    );
+    let saved = serde_json::to_value(prefs).unwrap();
+    assert_eq!(saved["theme"], "light");
+    assert_eq!(saved["notifications"], true);
+    let legacy: Preferences = serde_json::from_str(r#"{"background":false}"#).unwrap();
+    assert_eq!(
+        legacy.theme.background(),
+        tauri::window::Color(8, 11, 17, 255)
+    );
+    assert_eq!(serde_json::to_value(legacy).unwrap()["theme"], "dark");
+    assert!(!legacy.background);
+}
+
+#[test]
 fn defaults_are_silent_and_shortcuts_are_restricted() {
     let settings = Preferences::default();
     assert!(!settings.notifications);
@@ -57,6 +77,50 @@ fn notifications_require_a_new_background_approval() {
     assert!(!activity.should_notify(1, true, false));
     activity.connected = false;
     assert!(!activity.should_notify(0, true, false));
+}
+
+#[test]
+fn wake_preserves_visible_windows_and_clamps_disconnected_displays() {
+    let area = PhysicalRect {
+        position: PhysicalPosition::new(-2560, 48),
+        size: PhysicalSize::new(2560, 1500),
+    };
+    let adjustment = |left, top| {
+        wake_adjustment(
+            &area,
+            PhysicalPosition::new(left, top),
+            PhysicalSize::new(2100, 1280),
+        )
+    };
+    assert_eq!(adjustment(-2450, 150), None);
+    assert_eq!(adjustment(-2100, 268), None);
+    assert_eq!(
+        adjustment(1600, 120),
+        Some(WakeAdjustment::Move(PhysicalPosition::new(-2100, 120)))
+    );
+    assert_eq!(
+        adjustment(-2800, -40),
+        Some(WakeAdjustment::Move(PhysicalPosition::new(-2560, 48)))
+    );
+}
+
+#[test]
+fn wake_refits_only_when_the_outer_window_no_longer_fits() {
+    let mut area = PhysicalRect {
+        position: PhysicalPosition::new(0, 20),
+        size: PhysicalSize::new(1024, 600),
+    };
+    for dimensions in [(1440, 900), (1025, 600), (1024, 601)] {
+        assert_eq!(
+            wake_adjustment(&area, area.position, dimensions.into()),
+            Some(WakeAdjustment::Refit)
+        );
+    }
+    area.size.height = 0;
+    assert_eq!(
+        wake_adjustment(&area, area.position, (1440, 900).into()),
+        None
+    );
 }
 
 #[test]

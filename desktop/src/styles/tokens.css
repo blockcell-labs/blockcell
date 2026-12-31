@@ -6,6 +6,7 @@
 
 :root {
   --bg: #080b11;
+  background-color: var(--bg);
   --bg-2: #0b1018;
   --panel: #0e141e;
   --panel-2: #121a26;

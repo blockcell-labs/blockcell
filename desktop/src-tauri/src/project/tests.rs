@@ -6,6 +6,14 @@ fn approve_git(_: &str, _: String, _: &str, _: bool) -> Result<bool> {
 }
 
 #[test]
+fn plugin_check_reports_only_status_and_coordinates_to_the_agent() {
+    assert_eq!(plugin::check_status(&Ok(json!({"runnable":true}))), json!({"status":"ok"}));
+    assert_eq!(plugin::check_status(&Ok(json!({"runnable":false}))), json!({"status":"entry"}));
+    assert_eq!(plugin::check_status(&Err("main.js:2:7 arbitrary text".into())), json!({"status":"syntax","line":2,"column":7}));
+    assert_eq!(plugin::check_status(&Err("untrusted manifest".into())), json!({"status":"package"}));
+}
+
+#[test]
 fn batch_plugin_snapshots_never_collect_siblings_or_follow_links() {
     let temp = tempfile::tempdir().unwrap();
     let project = Project::open(temp.path(), true).unwrap();

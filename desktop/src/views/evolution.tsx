@@ -1,4 +1,6 @@
 import { Dropdown } from '../components/Dropdown';
+import { ContextTarget } from '../components/context-menu';
+import { copyText } from '../lib/clipboard';
 import { PageActions, RefreshAction } from '../components/page-actions';
 import { useEffect, useState } from 'react';
 import { Icon } from '../components/icons';
@@ -156,7 +158,12 @@ export function EvolutionView() {
         const resuming = app.pending[`evo:resume:${p.id}`];
         const deleting = app.pending[`evo:delete:${p.id}`];
         return (
-          <article className="evo" key={p.id}>
+          <ContextTarget key={p.id} label="技能进化操作" items={[
+            ['查看详情', () => setDetail(p)],
+            ['复制内容', () => void copyText(`${p.title}\n${p.desc}`, '进化记录')],
+            p.active ? ['停止', () => void store.stopEvolution(p.id), stopping, true]
+              : ['恢复', () => void store.resumeEvolution(p.id), resuming],
+          ]}><article className="evo">
             <div className="evo-top">
               <span className="e-ico">
                 <Icon name="i-dna" />
@@ -194,7 +201,7 @@ export function EvolutionView() {
                 删除
               </button>
             </div>
-          </article>
+          </article></ContextTarget>
         );
       })}
 
@@ -241,7 +248,10 @@ export function EvolutionView() {
           {tools.map((rec) => {
             const state = toolStatus(rec.status);
             return (
-              <article className="evo" key={rec.id}>
+              <ContextTarget key={rec.id} label="工具进化操作" items={[
+                ['查看详情', () => setToolDetail(rec)],
+                ['复制内容', () => void copyText(`${rec.capability_id}\n${rec.description ?? ''}`, '进化记录')],
+              ]}><article className="evo">
                 <div className="evo-top">
                   <span className="e-ico">
                     <Icon name="i-code" />
@@ -264,7 +274,7 @@ export function EvolutionView() {
                     详情
                   </button>
                 </div>
-              </article>
+              </article></ContextTarget>
             );
           })}
         </div>

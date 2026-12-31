@@ -1,13 +1,16 @@
-import { useLayoutEffect, useRef } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
 import { store } from '../../lib/store';
+import { copyText } from '../../lib/clipboard';
+import { Popup, type Point } from '../../components/context-menu';
 import type { ConsoleState, Project } from './model';
 
 export default function TerminalView({ project, slot, state }: { project: Project; slot: number; state: ConsoleState }) {
   const host = useRef<HTMLDivElement>(null);
   const terminal = useRef<Terminal | null>(null);
+  const [menu, show] = useState<{ point: Point; view: Terminal; text: string }>();
   const offset = useRef(0);
   const { running, session } = state;
   useLayoutEffect(() => {
@@ -16,6 +19,7 @@ export default function TerminalView({ project, slot, state }: { project: Projec
     const fit = new FitAddon();
     view.loadAddon(fit); view.open(element);
     terminal.current = view; offset.current = 0;
+    show(undefined);
     let active = true;
     let queue = Promise.resolve();
     view.onData(text => {
@@ -43,7 +47,29 @@ export default function TerminalView({ project, slot, state }: { project: Projec
     view.write(Uint8Array.from(bytes.slice(Math.max(0, offset.current - start)), char => char.charCodeAt(0)));
     offset.current = state.end;
   }, [state]);
-  return <div ref={host} className="project-pty" aria-label="交互终端" onKeyDown={event => {
+  async function paste(view: Terminal) {
+    try {
+      const text = await navigator.clipboard.readText();
+      if (!text || terminal.current !== view || !running) return;
+      if (/[\r\n]/.test(text) && !await store.confirmDialog({
+        title: '粘贴多行内容到终端？', body: '剪贴板包含换行符，可能会立即执行命令。请确认内容可信。', confirmLabel: '粘贴', danger: true,
+      })) return;
+      if (terminal.current !== view || store.output.project !== project) return;
+      view.focus();
+      view.paste(text);
+    } catch { store.toast('粘贴失败，请检查剪贴板权限'); }
+  }
+  return <><div ref={host} className="project-pty" aria-label="交互终端" onContextMenuCapture={event => {
+    event.preventDefault(); event.stopPropagation();
+    const view = terminal.current;
+    if (view) show({point: {x:event.clientX, y:event.clientY}, view, text:view.getSelection()});
+  }} onKeyDown={event => {
     if (!event.metaKey) event.stopPropagation();
-  }} />;
+  }} />
+  {menu && <Popup label="终端操作" point={menu.point} close={() => show(undefined)} items={[
+    ['复制', () => void copyText(menu.text, '终端选区'), !menu.text],
+    ['粘贴', () => void paste(menu.view), !running],
+    ['全选', () => { menu.view.focus(); menu.view.selectAll(); }],
+    ['清屏', () => { menu.view.clear(); menu.view.focus(); }],
+  ]} />}</>;
 }

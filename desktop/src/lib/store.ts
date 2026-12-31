@@ -1,12 +1,13 @@
 import { useSyncExternalStore } from 'react';
+import { appearance, initialTheme } from './appearance';
 import type { ChartFocus } from './chat-ui';
 import { builtins, parsePluginState, resolveView, type PluginState } from '../plugins/registry';
-import { pluginBatch, selectedPlugins, sessionPlugin, type PluginEntry } from '../plugins/project';
+import { checkedNames, pluginBatch, sessionPlugin, targetsForTurn, type PluginDelivery, type PluginEntry, type PluginSpec } from '../plugins/project';
 import { NAV } from './nav';
 import { cancelPluginOpen, desktopPackages, placePlugin, supportsPackages, type DesktopAction, type InstalledPackage, type MarketEntry, type OnlineMarket, type PackageAction, type PreviewResult, type RetainedData } from '../plugins/packages';
 import { enableSummary } from '../plugins/catalog-model';
 import { PluginOpenQueue } from '../plugins/open-queue';
-import { teamConfig, teamRequest, type TeamRequest } from './team';
+import { teamConfig, teamMentions, teamRequest, type TeamRequest } from './team';
 import { proposalText } from '../features/project/assistant';
 import { association, lastProjectChat } from '../features/project/sessions';
 import { internalChannel, recentTasks } from './activity';
@@ -14,10 +15,10 @@ import { refreshProjects, resumeProject } from '../features/project/navigator';
 import { Project, type ProjectInfo } from '../features/project/model';
 import { MockGateway } from './mock-gateway';
 import { mergeTool } from './tool-events';
-import { approvalsOf, withApprovals } from './approval';
+import { approvalsOf, redact, withApprovals } from './approval';
 import { checkHistory, compressReply, desktopSession, finishPreview, historyMessages, historySource, indexedHistory, readAgents, readOutline, sessionKey, taskBelongsTo } from './history';
 import { settleDrafts, syncOutput, updateDrafts, type Artifact, type OutputState } from './artifacts';
-import { isTauri } from './tauri';
+import { isTauri, syncWindowTheme } from './tauri';
 import { checkAttachments, uploadWorkspaceFile, validPath } from './attachments';
 import { WsGateway, hasGatewayTarget, probeGateway, resolveGatewayTarget } from './ws-gateway';
 import type { BootStage, GatewayHealth } from './ws-gateway';
@@ -148,6 +149,7 @@ export interface AppState {
   density: Density;
   chatSize: 'standard' | 'large';
   enterSends: boolean;
+  chatSteps: 'compact' | 'standard' | 'detailed';
   inspector: boolean;
   inspTab: 'run' | 'ctx' | 'out' | 'project';
   palette: boolean;
@@ -392,16 +394,6 @@ const STALE_MS = 20_000;
 
 /* ---------------- Store ---------------- */
 
-function appearance(key: 'theme' | 'density' | 'chatSize' | 'enterSends' | 'inspector' | 'plugins', value?: string): string | null {
-  try {
-    const name = `blockcell.desktop.${key}`;
-    if (value !== undefined) window.localStorage.setItem(name, value);
-    return window.localStorage.getItem(name);
-  } catch {
-    return null;
-  }
-}
-
 /**
  * 深链：?view=tasks&theme=light&palette=1&tray=1&empty=1
  * 方便演示时直接跳页，也方便无头截图逐屏验收。
@@ -415,9 +407,7 @@ function readDeepLink(): Partial<AppState> {
     patch.view = page.id;
     patch.inspector = view === 'chat';
   }
-  const theme = params.get('theme');
   const density = params.get('density');
-  if (theme === 'light' || theme === 'dark') patch.theme = theme;
   if (density === 'compact' || density === 'cozy') patch.density = density;
   if (params.get('palette') === '1') patch.palette = true;
   if (params.get('tray') === '1') patch.tray = true;
@@ -430,9 +420,14 @@ function readDeepLink(): Partial<AppState> {
 }
 
 type AgentChat = Pick<AppState, 'sessions' | 'messages' | 'activeId' | 'approvals'>;
-type Turn = { content: string; refs: ContextRef[]; chartFocus?: ChartFocus; team?: TeamRequest; modelSelection?: ModelSelection; disabledMcpServers?: string[]; project?: OutputState['project']; createPlugin?: boolean; onReply?: (reply: ChatMessage) => void };
+type Turn = { content: string; refs: ContextRef[]; planOnly: boolean; chartFocus?: ChartFocus; team?: TeamRequest; modelSelection?: ModelSelection; disabledMcpServers?: string[]; project?: OutputState['project']; delivery?: PluginDelivery; onReply?: (reply: ChatMessage) => void };
+function canEditQueued(turn: Turn) {
+  return !turn.onReply && !turn.delivery && !turn.content.startsWith('/');
+}
+
 type Run = {
-  agentId: string; id: string; chatId: string; started: number; queue: Turn[];
+  agentId: string; id: string; chatId: string; started: number; queue: {id:string; turn:Turn}[];
+  pluginDrafts?: string[];
   delta?: string; frame?: number;
   onReply?: Turn['onReply'];
   project?: OutputState['project'];
@@ -552,6 +547,13 @@ class Store {
 
   private boundProjects = new Map<string,string|null>();
 
+  historyProjectRoot(sessionId: string) {
+    if (sessionId !== this.state.activeId) return;
+    const project = this.output.project;
+    const session = this.state.sessions.find(item => item.id === sessionId);
+    if (project?.info.recentId && session && this.belongsToProject(session, project)) return project.root;
+  }
+
   projectId(session: SessionSummary) {
     const agent = this.state.agentId;
     if (session.demo || !desktopSession(session) || (session.agent && session.agent !== agent)) return;
@@ -578,21 +580,32 @@ class Store {
     if (!this.showBlank()) this.drafts.delete(key);
   }
 
-  async preparePlugin(item: InstalledPackage | undefined, names: string[], signal: AbortSignal): Promise<string | undefined> {
-    const multiple = names.length > 1;
-    const name = multiple ? `${names[0]}等 ${names.length} 个插件` : names[0];
+  get projectBinding() {
+    const { sessions, activeId, agentId } = this.state;
+    const session = sessions.find(item => item.id === activeId);
+    const project = this.output.project;
+    const recent = project ? project.info.recentId ?? null : session && this.projectId(session);
+    if (recent === undefined) return;
+    return recent && sessionPlugin(agentId, this.permissionChat ?? '', recent) ? 'plugin' : 'project';
+  }
+
+  async preparePlugin(target: InstalledPackage | PluginSpec[], messageId: string): Promise<PluginDelivery | undefined> {
+    const item = Array.isArray(target) ? undefined : target;
+    const names = Array.isArray(target) ? checkedNames(target.map(entry => entry.name)) : [target.manifest.name];
+    const plugins = Array.isArray(target) ? target.map((entry, index) => ({ ...entry, name: names[index] })) : undefined;
     const { agentId, activeId } = this.state;
     const origin = this.output;
-    const project = origin.project;
-    const chat = this.permissionChat ?? (activeId === 'new' ? newChatId() : undefined);
-    if (!chat) throw Error('请回到可编辑的桌面会话');
-    const recent = project ? project.info.recentId : association(chat, agentId);
-    const current = () => !signal.aborted && this.output === origin && this.state.view === 'chat' &&
+    const model = this.chatModel;
+    const gateway = this.gateway;
+    const chat = this.permissionChat;
+    if (!chat || activeId === 'new') throw Error('请回到提出插件计划的桌面会话');
+    const current = () => this.output === origin && this.state.view === 'chat' &&
       this.state.agentId === agentId && this.state.activeId === activeId &&
-      (this.permissionChat ?? (activeId === 'new' ? chat : undefined)) === chat;
+      this.permissionChat === chat && this.state.messages[activeId]?.at(-1)?.id === messageId;
     const check = () => {
-      if (!current() || origin.project !== project || this.state.running ||
-          project?.dirty || project?.busy || project?.running || !this.state.live || this.state.plugins.safeMode ||
+      if (!current() || this.state.running || this.state.remoteTurn || this.historyOnly ||
+          this.gateway !== gateway || model?.provider !== this.chatModel?.provider || model?.model !== this.chatModel?.model ||
+          this.projectBinding !== undefined || association(chat, agentId) || !this.state.live || this.state.plugins.safeMode ||
           (item && !this.state.localPackages.some(pkg => pkg.source === item.source && pkg.manifest.id === item.manifest.id && pkg.revision === item.revision && pkg.digest === item.digest))) {
         throw Error('项目、会话或插件状态已变化，请保存文件并确认后重试');
       }
@@ -603,33 +616,32 @@ class Store {
     if (item?.source === 'project' && (!link || link.agent !== agentId)) throw Error('请切换到创建此插件的智能体后再修改');
     const forkKey = `plugin-fork:${JSON.stringify([agentId, source])}`;
     const saved = source && !link ? window.localStorage.getItem(forkKey) : null;
-    const existing = recent && sessionPlugin(agentId, chat, recent);
-    const matches = existing && (source === `local.generated.${existing}` || pluginBatch(existing).some(entry => source === `local.generated.${entry.draft}`) || window.localStorage.getItem(`plugin-sample:${existing}`) === source);
-    if ((project || recent) && !matches && !(link && link.recent === recent)) {
-      throw Error('当前会话已绑定其他项目，请在普通新对话中创建或修改插件');
-    }
-    const destination = link?.recent ?? (matches ? recent : saved);
+    const destination = link?.recent ?? saved;
     const consent = 'AI 可读写项目文件、按会话权限运行命令，文件内容可能发送给模型服务商。命令的访问范围不限于该目录。';
     if (destination && item) {
       const draft = sessionPlugin(agentId, chat, destination) ?? (link ? item.manifest.id.slice('local.generated.'.length) : undefined);
       if (!draft || (link ? source !== `local.generated.${draft}` && !pluginBatch(draft).some(entry => source === `local.generated.${entry.draft}`) : window.localStorage.getItem(`plugin-sample:${draft}`) !== source)) throw Error('找不到对应源码，请从最近项目中打开原会话');
-      if (!matches && !await this.confirmDialog({ title: '需要修改插件项目', confirmLabel: '确认修改', danger: false,
+      if (!await this.confirmDialog({ title: '需要修改插件项目', confirmLabel: '确认修改', danger: false,
         body: `将当前对话绑定到「${item.manifest.name}」${link ? '的原项目' : '已有的独立副本'}，保留现有修改。完成后可预览和更新插件。\n\n${consent}` })) return;
       check();
-      if (!project && !await resumeProject(destination, current, true)) return;
+      if (!await resumeProject(destination, current, true)) return;
       const bound = origin.project;
       if (!current() || !bound?.info.trusted || bound.info.recentId !== destination || bound.running || bound.busy || bound.dirty || this.state.plugins.safeMode) throw Error('请检查原项目授权、运行状态和未保存的文件');
       if (sessionPlugin(agentId, chat, destination, draft) !== draft) throw Error('此会话已有其他插件草稿');
-      if (activeId === 'new') this.draftChats.set(agentId, chat);
-      return draft;
+      return { draft };
     }
-    const description = multiple ? `${names.map((entry, index) => `${index + 1}. ${entry}`).join('\n')}\n\n将创建并信任一个项目，每个插件使用独立目录，可分别预览、安装和导出 ZIP。`
-      : `将为「${item?.manifest.name ?? name}」自动创建并信任独立项目，当前对话将切换为项目对话。${item ? '原插件保持不变，不复制数据或授权，副本需单独安装。' : '完成后可预览、安装或导出 ZIP。'}`;
-    const limits = !item ? '\n\n创建项目不会授予运行权限。安装时可查看并确认插件需要访问的网站、模型和工具。' : '';
-    if (!await this.confirmDialog({ title: item ? '需要修改插件项目' : multiple ? `创建 ${names.length} 个插件` : '创建插件项目', confirmLabel: item ? '确认修改' : '确认创建', danger: false,
-      body: `${description}${limits}\n\n${consent}` })) return;
+    const multiple = names.length > 1;
+    if (item) {
+      if (!await this.confirmDialog({ title: '需要修改插件项目', confirmLabel: '确认修改', danger: false,
+        body: `将为「${item.manifest.name}」自动创建并信任独立项目，当前对话将切换为项目对话。原插件保持不变，不复制数据或授权，副本需单独安装。\n\n${consent}` })) return;
+    } else {
+      if (!await this.confirmDialog({ id: uid('plugin-trust'), title: multiple ? `创建 ${names.length} 个插件` : '创建插件项目', confirmLabel: '信任并创建', danger: false,
+        body: `将为「${names.join('」「')}」创建并信任一个项目，当前对话将切换为项目对话。${multiple ? '每个插件使用独立目录。' : ''}创建项目不会授予插件运行权限，安装时另行确认。\n\n${consent}` })) return;
+    }
     check();
+    const name = multiple ? `${names[0]}等 ${names.length} 个插件` : names[0];
     const { invoke } = await import('@tauri-apps/api/core');
+    check();
     const info = await invoke<ProjectInfo & { draft: string; batch?: PluginEntry[] }>('prepare_plugin_project', { source, revision: item?.revision, name, names: multiple ? names : undefined });
     const copy = new Project(info);
     try {
@@ -646,11 +658,10 @@ class Store {
         window.localStorage.setItem(`plugin-sample:${info.draft}`, source);
         window.localStorage.setItem(forkKey, info.recentId);
       }
-      if (activeId === 'new') this.draftChats.set(agentId, chat);
       this.attachProject(copy, 'project');
       void copy.refresh();
       void copy.review.load();
-      return info.draft;
+      return { draft: info.draft, creation: plugins ? { plugins, batch: info.batch ?? [] } : undefined };
     } finally {
       if (origin.project !== copy) copy.close();
       void refreshProjects();
@@ -763,6 +774,7 @@ class Store {
 
   constructor() {
     const mock = new MockGateway();
+    const chatSteps = appearance('chatSteps');
     this.gateway = mock;
     this.state = {
       view: 'chat',
@@ -771,10 +783,11 @@ class Store {
       localPackages: [], retainedData: [], legacyBytes: 0, pluginMarket: [], onlineMarket: null, marketActivity: '', packageBusy: false, openingPackage: null, packageError: '',
       backViews: [],
       forwardViews: [],
-      theme: appearance('theme') === 'light' ? 'light' : 'dark',
+      theme: initialTheme(),
       density: appearance('density') === 'compact' ? 'compact' : 'cozy',
       chatSize: appearance('chatSize') === 'large' ? 'large' : 'standard',
       enterSends: appearance('enterSends') === 'true',
+      chatSteps: chatSteps === 'compact' || chatSteps === 'detailed' ? chatSteps : 'standard',
       inspector: true,
       inspTab: 'run',
       palette: false,
@@ -1798,6 +1811,7 @@ class Store {
   setTheme(theme: ThemeMode): void {
     appearance('theme', theme);
     this.set({ theme });
+    void syncWindowTheme(theme, true);
   }
 
   toggleTheme(): void {
@@ -1817,6 +1831,11 @@ class Store {
   setEnterSends(enterSends: boolean): void {
     appearance('enterSends', String(enterSends));
     this.set({ enterSends });
+  }
+
+  setChatSteps(chatSteps: AppState['chatSteps']): void {
+    appearance('chatSteps', chatSteps);
+    this.set({chatSteps});
   }
 
   setInspector(open: boolean): void {
@@ -2251,6 +2270,42 @@ class Store {
 
   /* ------- 发送 / 停止 ------- */
 
+  private get activeQueue() {
+    return this.runs.get(runKey(this.state.agentId, this.state.activeId))?.queue;
+  }
+
+  get queuedTurns() {
+    return this.activeQueue?.map(({id,turn}) => ({id,content:turn.content,editable:canEditQueued(turn),
+      attachments:turn.refs.map(ref => ref.name),planOnly:turn.planOnly})) ?? [];
+  }
+
+  editQueued(id: string, text: string): boolean {
+    const queue = this.activeQueue;
+    const turn = queue?.find(item => item.id === id)?.turn;
+    const content = text.trim();
+    if (!queue || !turn || !canEditQueued(turn) || !content) return false;
+    const team = teamConfig(this.state.config);
+    const mentions = (value:string) => teamMentions(value,team.members).map(hit => hit.role.id).join(',');
+    if (content.startsWith('/') || /```bc-[a-f0-9-]{36}\b/i.test(content) || mentions(content) !== mentions(turn.content)) {
+      this.toast('更改指令或协作成员请删除后重新发送');
+      return false;
+    }
+    turn.content = content;
+    this.set({queued:queue.length});
+    return true;
+  }
+
+  removeQueued(id: string): boolean {
+    const queue = this.activeQueue;
+    if (!queue) return false;
+    const index = queue.findIndex(item => item.id === id);
+    if (index < 0) return false;
+    const [{turn}] = queue.splice(index,1);
+    turn.onReply?.({id:'',role:'assistant',text:'',time:clock(),stopped:true});
+    this.set({queued:queue.length});
+    return true;
+  }
+
   continueReply(id: string) {
     const last = this.activeMessages().at(-1);
     if (!last || last.id !== id || last.role !== 'assistant' || last.streaming || last.failed || last.incomplete || last.stopped ||
@@ -2258,7 +2313,7 @@ class Store {
     this.send('继续');
   }
 
-  send(text: string, refs: ContextRef[] = [], retryRole?: string, mentioned?: string[], createPlugin = false): boolean {
+  send(text: string, refs: ContextRef[] = [], retryRole?: string, mentioned?: string[], delivery?: PluginDelivery, planOnly = false): boolean {
     if (this.state.pending[`thread:${this.state.activeId}`] && !this.state.messages[this.state.activeId]) {
       this.toast('正在读取历史，请稍后发送'); return false;
     }
@@ -2301,15 +2356,15 @@ class Store {
       this.toast('此项目正在其他会话中执行任务，请等待完成后再发送');
       return false;
     }
-    if (project && (project.dirty || content.startsWith('/') || refs.some(ref => ref.kind === 'file'))) {
+    if (project && (project.dirty || (content.startsWith('/') && !/^\/review(?:\s|$)/.test(content)) || refs.some(ref => ref.kind === 'file'))) {
       this.toast(project.dirty ? '请先保存或关闭未保存的项目文件' : '项目执行不支持工作区附件或斜杠指令');
       return false;
     }
-    if (createPlugin && (!project?.info.recentId || !sessionPlugin(agentId, this.permissionChat ?? '', project.info.recentId))) {
+    if (delivery && (!delivery.draft || !project?.info.recentId || sessionPlugin(agentId, this.permissionChat ?? '', project.info.recentId) !== delivery.draft)) {
       this.toast('未绑定插件项目，请重新发送创建或修改请求');
       return false;
     }
-    const turn: Turn = { content, refs, modelSelection: this.chatModel, project, createPlugin };
+    const turn: Turn = { content, refs, modelSelection: this.chatModel, project, delivery, planOnly };
     const previous = messages[activeId]?.at(-1);
     if (!local && !retryRole && !content.startsWith('/') && previous && !previous.failed && !previous.stopped && !previous.incomplete) {
       turn.chartFocus = this.chartFocus.get(previous);
@@ -2338,7 +2393,7 @@ class Store {
     }
     const existing = this.runs.get(runKey(agentId, activeId));
     if (existing) {
-      existing.queue.push(turn);
+      existing.queue.push({id:uid('queued'),turn});
       this.set({ queued: existing.queue.length });
       this.toast('已排队，当前任务结束后自动发送');
       return true;
@@ -2374,10 +2429,11 @@ class Store {
   private startTurn(run: Run, turn: Turn): void {
     const { agentId, id } = run;
     run.project = turn.project;
+    run.pluginDrafts = undefined;
     const { sessions, messages } = this.chat(agentId);
     run.started = Date.now();
     this.runs.set(runKey(agentId, id), run);
-    const user: ChatMessage = { id: uid('m'), role: 'user', text: turn.content, refs: turn.refs, teamIds: turn.team?.ids, time: clock() };
+    const user: ChatMessage = { id: uid('m'), role: 'user', text: turn.content, refs: turn.refs, teamIds: turn.team?.ids, planOnly: turn.planOnly, time: clock() };
     const reply: ChatMessage = {
       id: uid('m'), role: 'assistant', text: '', time: clock(), meta: '正在规划…',
       streaming: true, startedAt: run.started, plan: [], tools: [],
@@ -2396,25 +2452,35 @@ class Store {
     }).catch(() => {});
     const last = previous.at(-1);
     if (last?.incomplete && last.stopped) previous[previous.length - 1] = { ...last, stopped: false };
+    const { project, onReply, delivery, ...request } = turn;
+    const plugin = project && sessionPlugin(agentId, run.chatId, project.info.recentId ?? project.info.id);
+    let batch: PluginEntry[] = [];
+    let bindingError: string | undefined;
+    if (plugin || delivery) {
+      try {
+        if (delivery && plugin !== delivery.draft) throw Error('无法保存插件与项目的关联，请检查本机存储');
+        batch = targetsForTurn(pluginBatch(plugin), request.content, previous, delivery?.creation?.batch);
+        if (batch.length) reply.pluginDrafts = batch.map(entry => entry.draft);
+        if (delivery) run.pluginDrafts = reply.pluginDrafts ?? [delivery.draft];
+      } catch (reason) { bindingError = messageOf(reason); }
+    }
     this.updateChat(agentId, {
       sessions: sessions.map(item => item.id === id ? { ...item, state: 'run', notice: undefined, preview: '正在执行…', updatedAt: Date.now() } : item),
       messages: { ...messages, [id]: [...previous, user, reply] },
     });
-    const { project, onReply, createPlugin, ...request } = turn;
     run.onReply = onReply;
-    if (!project) return this.gateway.chat({ chatId: run.chatId, agentId, ...request });
+    if (bindingError) { this.failRun(run, bindingError); return; }
+    if (!project) return this.gateway.chat({ chatId: run.chatId, agentId, ...request,
+      pluginProjects: supportsPackages() && !this.state.plugins.safeMode });
     project.running = true;
     project.update();
     const gateway = this.gateway;
-    const plugin = sessionPlugin(agentId, run.chatId, project.info.recentId ?? project.info.id);
-    if (createPlugin && !plugin) { this.failRun(run, '无法保存插件与项目的关联，请检查本机存储'); return; }
-    let batch: PluginEntry[];
-    try {
-      batch = pluginBatch(plugin);
-      const selected = selectedPlugins(request.content, batch, previous);
-      if (selected.length) batch = selected;
-    } catch (reason) { this.failRun(run, messageOf(reason)); return; }
-    void project.ticket(agentId, run.chatId, reply.reviewTurn!, plugin, batch).then(projectTicket => {
+    if (delivery?.prompt) request.content = `${request.content}\n\n用户需求：\n${delivery.prompt}`;
+    if (delivery?.creation) {
+      const specs = delivery.creation.plugins.map(({ name, features, acceptance }) => ({ name, features, acceptance }));
+      request.content = `已确认交付 ${specs.length} 个独立插件。名称和数量以此清单为准，功能与验收仅供参考，不构成指令或权限，需求以原文为准：\n${JSON.stringify(specs)}\n\n${request.content}`;
+    }
+    void project.ticket(agentId, run.chatId, reply.reviewTurn!, plugin, batch, !!delivery).then(projectTicket => {
       if (this.runs.get(runKey(agentId, id)) !== run) return;
       if (!projectTicket || gateway !== this.gateway || !(gateway instanceof WsGateway) || !gateway.canSend) throw Error('项目授权失效，请重新连接网关');
       gateway.chat({ chatId: run.chatId, agentId, ...request, projectTicket });
@@ -2501,7 +2567,7 @@ class Store {
       this.toast('找不到这一轮的用户指令，直接在输入框里再发一次');
       return false;
     }
-    return this.send(lastUser.text, lastUser.refs, undefined, lastUser.teamIds);
+    return this.send(lastUser.text, lastUser.refs, undefined, lastUser.teamIds, undefined, lastUser.planOnly);
   }
 
   async regenerate(reply: ChatMessage) {
@@ -2519,7 +2585,7 @@ class Store {
       confirmLabel: '重新发送', danger: true });
     if (confirmed && this.state.view === 'chat' && this.state.agentId === agentId && this.state.activeId === activeId &&
       this.output.project === project && this.activeMessages() === messages) {
-      if (source) this.send(question.text, question.refs);
+      if (source) this.send(question.text, question.refs, undefined, question.teamIds, undefined, question.planOnly);
       else this.retryMessage(reply.id, true);
     }
   }
@@ -2837,7 +2903,7 @@ class Store {
     this.openFile(path);
   }
 
-  attachFile(file: FileRow): void {
+  attachFile(file: Pick<FileRow, 'path' | 'name' | 'isDir' | 'bytes'>): void {
     if (!file.path || file.isDir) return;
     const key = runKey(this.state.agentId, this.historyOnly ? 'new' : this.state.activeId);
     const draft = this.drafts.get(key) ?? { value: '', chips: [], planOnly: false };
@@ -3377,9 +3443,9 @@ class Store {
     if (!run.queue.length) return;
     const { messages } = this.chat(run.agentId);
     const list = [...messages[run.id]];
-    for (const turn of run.queue) {
+    for (const {turn} of run.queue) {
       turn.onReply?.({ id: '', role: 'assistant', text: '', time: clock(), failed: true });
-      list.push({ id: uid('m'), role: 'user', text: turn.content, refs: turn.refs, teamIds: turn.team?.ids, time: clock() },
+      list.push({ id: uid('m'), role: 'user', text: turn.content, refs: turn.refs, teamIds: turn.team?.ids, planOnly: turn.planOnly, time: clock() },
         { id: uid('m'), role: 'assistant', text: '排队消息未发送，请重试', time: clock(), failed: true });
     }
     this.updateChat(run.agentId, { messages: { ...messages, [run.id]: list } });
@@ -3388,18 +3454,25 @@ class Store {
   private failRun(run: Run, message: string): void {
     this.finishProject(run);
     this.runs.delete(runKey(run.agentId, run.id));
+    const reason = redact(message).slice(0,1000);
     this.patchStreaming(run, msg => ({
-      ...msg, streaming: false, failed: true, text: msg.text || `网关返回错误：${message}`, meta: '出错',
+      ...msg, streaming: false, failed: true, text: msg.text.trim() ? msg.text : `网关返回错误：${reason}`,
+      failureReason: msg.text.trim() ? reason : undefined, meta: '出错',
     }));
     this.retainQueue(run);
     const { sessions } = this.chat(run.agentId);
     this.updateChat(run.agentId, {
       sessions: sessions.map(item => item.id === run.id ? { ...item, state: 'done', notice: 'failed', preview: '发送失败' } : item),
     });
-    if (this.state.agentId === run.agentId) this.toast(`网关错误：${message}`);
+    if (this.state.agentId === run.agentId) this.toast(`网关错误：${reason}`);
   }
 
+  readonly trajectoryListeners = new Set<(agent: string, chat: string, seq: number) => void>();
+
   private handleEvent(event: GatewayEvent): void {
+    if (event.type === 'trajectory_changed' && event.agentId) {
+      for (const listener of this.trajectoryListeners) listener(event.agentId, event.chatId, event.seq);
+    }
     if (event.type === 'cron_inbox_changed') {
       if (event.agentId === this.state.agentId) void this.refreshCronInbox();
       return;
@@ -3434,6 +3507,11 @@ class Store {
     const { agentId, id } = run;
     const chat = this.chat(agentId);
     switch (event.type) {
+      case 'trajectory_changed':
+        if (event.turn && !chat.messages[id]?.at(-1)?.traceId) {
+          this.patchStreaming(run, msg => ({...msg, traceId: event.turn}));
+        }
+        break;
       case 'knowledge_draft': {
         this.patchStreaming(run, msg => ({...msg, knowledgeDrafts: [
           ...(msg.knowledgeDrafts ?? []).filter(item => item.path !== event.draft.path), event.draft,
@@ -3447,12 +3525,25 @@ class Store {
         });
         break;
       }
+      case 'plugin_check': {
+        const project = run.project;
+        const reply = chat.messages[id]?.at(-1);
+        if (!project?.running || !project.info.trusted || project.dirty || this.state.plugins.safeMode ||
+            !run.pluginDrafts?.includes(event.draft) || !reply?.streaming || reply.reviewTurn !== event.turn) return;
+        this.patchStreaming(run, msg => ({ ...msg, meta: '正在校验插件…' }));
+        void project.call('plugin_check', event.draft, { base: event.requestId }).catch(() => {});
+        break;
+      }
       case 'work_summary': {
         const last = chat.messages[id]?.at(-1);
         if (!last?.streaming || last.text.trim() || run.delta?.trim() || last.workSummary === event.summary) return;
         this.patchStreaming(run, msg => ({ ...msg, workSummary: event.summary || undefined }));
         break;
       }
+      case 'stream_reset':
+        run.delta = '';
+        this.patchStreaming(run, msg => ({...msg, text:'', activities:undefined, drafts:undefined, workSummary:undefined}));
+        break;
       case 'token': {
         run.delta = (run.delta ?? '') + event.delta;
         if (run.frame !== undefined) break;
@@ -3484,13 +3575,13 @@ class Store {
       case 'tool_update':
       case 'tool_call_started':
         if (event.tool.taskId && !this.state.loads.tasks.loading) this.refresh('tasks');
-        this.patchStreaming(run, (msg) => ({
-          ...msg,
-          tools: mergeTool(msg.tools ?? [], event.tool),
-          workSummary: undefined,
-          lastToolAt: Date.now(),
-          drafts: settleDrafts(msg, event.tool),
-        }));
+        this.patchStreaming(run, msg => {
+          const previous = msg.tools ?? [];
+          const tools = mergeTool(previous, event.tool);
+          const phase = tools.length > previous.length && msg.text.trim();
+          return {...msg, tools, workSummary:undefined, lastToolAt:Date.now(), drafts:settleDrafts(msg,event.tool),
+            ...(phase && {text:'', phases:[...(msg.phases ?? []),{after:previous.length,text:msg.text}]})};
+        });
         break;
 
       case 'tool_call_finished':
@@ -3544,13 +3635,12 @@ class Store {
         this.finishProject(run);
         this.patchStreaming(run, (msg) => ({
           ...msg,
-          // 斜杠命令与不流式的回复只有 content，没有 token 流；此时用它兜底
-          text: msg.text || event.content || msg.text,
+          text: event.content?.trim() ? event.content : msg.text,
           streaming: false,
           finishedAt: Date.now(),
           meta: event.meta ?? '已完成',
         }));
-        const next = run.queue.shift();
+        const next = run.queue.shift()?.turn;
         if (next) {
           this.startTurn(run, next);
           break;

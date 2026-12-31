@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
 import { Icon } from '../components/icons';
 import { ActionMenu, RefreshAction } from '../components/page-actions';
+import { ContextTarget } from '../components/context-menu';
+import { copyText } from '../lib/clipboard';
 import { Questions } from './knowledge-questions';
 import { store, useApp } from '../lib/store';
 import { library, type Entry } from '../lib/knowledge';
@@ -131,8 +133,8 @@ export default function Knowledge() {
       }});
     } catch (reason) { store.toast(String(reason)); }
   }
-  function create(folderOnly=false) {
-    dialog({action:folderOnly ? 'mkdir' : 'save', path:join(folder,''), folder:folderOnly});
+  function create(folderOnly=false, directory=folder) {
+    dialog({action:folderOnly ? 'mkdir' : 'save', path:join(directory,''), folder:folderOnly});
   }
   async function importFiles(input: HTMLInputElement) {
     const batch = Array.from(input.files ?? []);
@@ -162,23 +164,31 @@ export default function Knowledge() {
     return tree.children.get(dir)?.map(item => {
       const {path:target,folder:isFolder} = item;
       const visible = expanded.has(target);
-      return <div key={target}><div className={`kb-item${target === selected ? ' active' : ''}`} style={{paddingLeft:Math.min(depth,6)*13}}
+      const visit = () => {
+        if (isFolder) {const next = new Set(expanded); if (visible) next.delete(target); else next.add(target); expand(next);}
+        open(target);
+      };
+      const actions = <>
+        <button role="menuitem" disabled={dirty} onClick={visit}>{isFolder ? visible ? '收起' : '展开' : '打开文档'}</button>
+        {isFolder && <>
+          <button role="menuitem" disabled={dirty} onClick={() => create(false, target)}>新建文档</button>
+          <button role="menuitem" disabled={dirty} onClick={() => create(true, target)}>新建文件夹</button>
+        </>}
+        <button role="menuitem" onClick={() => void copyText(target, '知识库路径')}>复制路径</button>
+        <button role="menuitem" disabled={dirty} onClick={() => dialog({action:'move',path:target,folder:isFolder})}>重命名或移动</button>
+        <button role="menuitem" disabled={dirty} className="danger" onClick={() => remove(target)}>移入回收站</button>
+      </>;
+      return <div key={target}><ContextTarget label={`${target} 操作`} menu={actions}><div className={`kb-item${target === selected ? ' active' : ''}`} style={{paddingLeft:Math.min(depth,6)*13}}
         draggable={!dirty} onDragStart={event => event.dataTransfer.setData('application/x-knowledge',target)}
         onDragOver={event => event.preventDefault()} onDrop={event => drop(event,isFolder ? target : dir)}>
-        <button title={target} aria-expanded={isFolder ? visible : undefined} aria-current={target === selected ? 'true' : undefined} onClick={() => {
-          if (isFolder) {const next = new Set(expanded); if (visible) next.delete(target); else next.add(target); expand(next);}
-          open(target);
-        }}>
+        <button title={target} data-context-target aria-expanded={isFolder ? visible : undefined} aria-current={target === selected ? 'true' : undefined} onClick={visit}>
           <span className="kb-caret">{isFolder && <Icon name={visible ? 'i-chev-d' : 'i-chev-r'} />}</span>
           <Icon name={isFolder ? 'i-folder' : 'i-doc'} />
           <span className="kb-name">{leaf(target)}</span>
           {isFolder && <small>{tree.counts.get(target) ?? 0}</small>}
         </button>
-        {!dirty && <ActionMenu label={`${target} 操作`}>
-          <button role="menuitem" onClick={() => dialog({action:'move',path:target,folder:isFolder})}>重命名或移动</button>
-          <button role="menuitem" onClick={() => remove(target)}>移入回收站</button>
-        </ActionMenu>}
-      </div>{isFolder && visible && rows(target,depth+1)}</div>;
+        {!dirty && <ActionMenu label={`${target} 操作`}>{actions}</ActionMenu>}
+      </div></ContextTarget>{isFolder && visible && rows(target,depth+1)}</div>;
     });
   }
   return <main className="kb" aria-label="知识库">

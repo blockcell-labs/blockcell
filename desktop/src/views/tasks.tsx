@@ -1,4 +1,5 @@
 import { ActionMenu, PageActions, RefreshAction } from '../components/page-actions';
+import { ContextTarget } from '../components/context-menu';
 import { useEffect, useState } from 'react';
 import { Dropdown } from '../components/Dropdown';
 import { taskRanges, taskSummary, taskWindow } from '../lib/activity';
@@ -93,8 +94,16 @@ export function TasksView() {
           {list.map((task) => {
             const stopping = app.pending[`task:cancel:${task.id}`];
             const deleting = app.pending[`task:delete:${task.id}`];
+            const details = () => { store.markActivityRead(task.id); setDetail(task.id); };
+            const canStop = task.state === 'run' || task.state === 'wait';
             return (
-              <article className="task-card" key={task.id}>
+              <ContextTarget key={task.id} label="任务操作" items={[
+                ['查看详情', details],
+                !!task.sessionId && ['打开会话', () => store.openTaskSession(task)],
+                !!task.result && ['复制结果', () => void copyText(task.result!, '结果')],
+                !!task.error && ['复制错误信息', () => void copyText(task.error!, '错误信息')],
+                canStop && ['停止', () => void store.cancelTask(task.id), stopping, true],
+              ]}><article className="task-card">
                 <div className="task-top">
                   <b title={task.desc || task.title}>{task.title}</b>
                   <span className={`pill ${PILL[task.state]}`}>
@@ -119,7 +128,7 @@ export function TasksView() {
                   <span className="mono">{task.stage || task.foot[1]}{task.stage && task.progress !== null && ` · ${task.progress}%`}</span>
                 </div>
                 <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                  {(task.state === 'run' || task.state === 'wait') && (
+                  {canStop && (
                     <button
                       className="btn"
                       onClick={() => void store.cancelTask(task.id)}
@@ -128,7 +137,7 @@ export function TasksView() {
                       {stopping ? '停止中…' : '停止'}
                     </button>
                   )}
-                  <button className="btn" onClick={() => { store.markActivityRead(task.id); setDetail(task.id); }}>
+                  <button className="btn" onClick={details}>
                     详情
                   </button>
                   {task.sessionId && (
@@ -146,7 +155,7 @@ export function TasksView() {
                     </button>
                   )}
                 </div>
-              </article>
+              </article></ContextTarget>
             );
           })}
         </div>

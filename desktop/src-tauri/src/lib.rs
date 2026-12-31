@@ -11,6 +11,7 @@ pub use plugins::run_market_publisher;
 mod project;
 mod workspace_files;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use tauri::menu::{Menu, MenuItem};
@@ -20,6 +21,7 @@ use tauri_plugin_global_shortcut::ShortcutState;
 
 struct DesktopState {
     gateway: Mutex<gateway::GatewayManager>,
+    pending_first_show: AtomicBool,
 }
 
 #[tauri::command]
@@ -77,10 +79,30 @@ async fn open_gateway_logs(window: tauri::WebviewWindow) -> Result<(), String> {
     .map_err(|error| error.to_string())?
 }
 
+fn show_startup(window: &tauri::WebviewWindow) {
+    let state = window.state::<DesktopState>();
+    if !state.pending_first_show.swap(false, Ordering::Relaxed) {
+        return;
+    }
+    if let Err(error) = window.show() {
+        state.pending_first_show.store(true, Ordering::Relaxed);
+        eprintln!("[blockcell] 启动窗口显示失败：{error}");
+        return;
+    }
+    let _ = window.set_focus();
+}
+
 fn show_main(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
+        let state = window.state::<DesktopState>();
+        if state.pending_first_show.load(Ordering::Relaxed) {
+            return;
+        }
         let _ = window.show();
         let _ = window.unminimize();
+        if let Err(error) = native::fit_on_wake(&window) {
+            eprintln!("[blockcell] 唤醒窗口适配失败：{error}");
+        }
         let _ = window.set_focus();
     }
 }
@@ -197,16 +219,22 @@ pub fn run() {
             project::project_action,
             workspace_files::workspace_file,
             native::desktop_settings,
+            native::sync_window_theme,
             native::sync_activity
         ]))
         .manage(DesktopState {
             gateway: Mutex::default(),
+            pending_first_show: AtomicBool::new(true),
         })
         .setup(|app| {
-            app.state::<DesktopState>().gateway.lock().unwrap().config_dir = app.path().app_config_dir().ok();
+            app.state::<DesktopState>()
+                .gateway
+                .lock()
+                .unwrap()
+                .config_dir = app.path().app_config_dir().ok();
             #[cfg(target_os = "macos")]
             app.manage(history_export::Exports::default());
-            native::setup(app.handle());
+            let theme = native::setup(app.handle());
             if let Err(error) = build_tray(app) {
                 eprintln!("[blockcell] 托盘不可用，关窗将退出：{error}");
             }
@@ -216,6 +244,11 @@ pub fn run() {
                     .inner_size(native::DEFAULT_SIZE.width, native::DEFAULT_SIZE.height)
                     .prevent_overflow()
                     .disable_drag_drop_handler()
+                    .background_color(theme.background())
+                    .initialization_script(format!(
+                        "window.__BLOCKCELL_THEME__ = {};",
+                        serde_json::to_string(&theme)?
+                    ))
                     .visible(false);
             #[cfg(target_os = "macos")]
             let builder = builder
@@ -230,8 +263,10 @@ pub fn run() {
             if let Err(error) = native::fit_startup(&window) {
                 eprintln!("[blockcell] 启动窗口适配失败：{error}");
             }
-            window.show()?;
-            let _ = window.set_focus();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                show_startup(&window);
+            });
             native::watch_reminders(app.handle().clone());
 
             Ok(())

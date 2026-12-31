@@ -2,7 +2,7 @@ import { Fragment, lazy, Suspense, useEffect, useLayoutEffect, useRef, useState,
 import { Icon } from '../../components/icons';
 import { useTabScroll } from '../../components/use-tab-scroll';
 import { store } from '../../lib/store';
-import { branchLabel, tabLabel, type Project, type Tab } from './model';
+import { branchLabel, tabLabel, type Project, type ProjectJump, type Tab } from './model';
 import { FileIcon, Popup, pathAction, type Point } from './Workbench';
 import { Files } from './Navigation';
 import { Search } from './SearchPanel';
@@ -74,7 +74,7 @@ export default function ProjectPanel({ project, active }: { project: Project; ac
     if (!compact) project.navHidden = hide;
     reveal(compact && !hide); concentrate(false); maximize(false); project.update();
   }
-  const [jump, locate] = useState<{ line: number; column?: number; length?: number }>();
+  const [jump, locate] = useState<ProjectJump>();
   const [searchKey, resetSearch] = useState(0);
   const [zen, concentrate] = useState(false);
   const history = useRef({ paths: project.active ? [project.active] : [] as string[], at: project.active ? 0 : -1, closed: [] as string[] }).current;
@@ -114,7 +114,18 @@ export default function ProjectPanel({ project, active }: { project: Project; ac
     if (!active || !target) return;
     project.locationRequest = undefined;
     if (target.diff) { void compare(target.diff, target.path, `差异 · ${target.path}`); return; }
-    void open(target.path, false, target.line, undefined, target.column);
+    if (!target.reference) { void open(target.path, false, target); return; }
+    const token = ++request.current;
+    void project.resolveReference(target.path, target.reference).then(result => {
+      if (token !== request.current) return;
+      if (result.path !== undefined) return open(result.path, false, target);
+      if (result.search) {
+        project.search.terms.names = target.path;
+        project.search.directory = project.search.include = project.search.exclude = '';
+        command('search');
+      }
+      store.toast(result.message);
+    }).catch(reason => { if (token === request.current) store.toast(String(reason)); });
   }, [active, project, project.locationRequest]);
   useEffect(() => {
     if (!active) return;
@@ -141,7 +152,7 @@ export default function ProjectPanel({ project, active }: { project: Project; ac
     return () => { window.removeEventListener('focus', refresh); request.current++; };
   }, [project]);
   function back() { request.current++; project.activeDiff = ''; project.update(); }
-  function activate(path: string, line?: number, position?: number, column?: number, length?: number) {
+  function activate(path: string, target?: ProjectJump, position?: number) {
     if (!path) concentrate(false);
     if (position !== undefined) history.at = position;
     else if (path && history.paths[history.at] !== path) {
@@ -149,7 +160,7 @@ export default function ProjectPanel({ project, active }: { project: Project; ac
       history.at = history.paths.length - 1;
     }
     history.closed = history.closed.filter(item => item !== path);
-    locate(line ? { line, column, length } : undefined);
+    locate(target);
     request.current++;
     if (project.split === path) project.split = project.tabs.some(item => item.path === project.active) ? project.active : '';
     project.activeDiff = '';
@@ -158,11 +169,11 @@ export default function ProjectPanel({ project, active }: { project: Project; ac
     project.track(path);
     project.rememberLayout();
   }
-  async function open(path: string, reload = false, line?: number, position?: number, column?: number, length?: number) {
+  async function open(path: string, reload = false, target?: ProjectJump, position?: number) {
     const review = project.review.files.get(path);
-    if (review && !line && position === undefined) line = review.blocks[0]?.line;
+    if (review?.blocks[0] && !target && position === undefined) target = { line: review.blocks[0].line };
     const existing = project.tabs.find(item => item.path === path);
-    if (existing && !reload) return activate(path, line, position, column, length);
+    if (existing && !reload) return activate(path, target, position);
     if (!existing && project.tabs.length >= 12) return store.toast('最多打开 12 个文件，请先关闭部分标签');
     const token = ++request.current;
     const before = existing?.text;
@@ -174,8 +185,8 @@ export default function ProjectPanel({ project, active }: { project: Project; ac
       const next = { path, base: text, text, media };
       if (existing) project.tabs.splice(project.tabs.indexOf(existing), 1, next);
       else project.tabs.push(next);
-      activate(path, line, position, column, length);
-    } catch (error) { store.toast(String(error)); }
+      activate(path, target, position);
+    } catch (error) { if (token === request.current) store.toast(String(error)); }
   }
   async function close(item: Tab) {
     if (item.saving || project.busy) return;
@@ -313,7 +324,7 @@ export default function ProjectPanel({ project, active }: { project: Project; ac
         <Divider vertical />
         <div className="project-nav" data-section={section} hidden={!visible}>
           {section === 'files' && <Files project={project} open={open} compare={compare} split={wide && tab ? splitFile : undefined} />}
-          {section === 'search' && visible && <Search key={searchKey} project={project} open={hit => hit.folder ? locateFile(hit.path) : void open(hit.path, false, hit.line, undefined, hit.column, hit.length)} />}
+          {section === 'search' && visible && <Search key={searchKey} project={project} open={hit => hit.folder ? locateFile(hit.path) : void open(hit.path, false, hit.line ? { line: hit.line, column: hit.column, length: hit.length } : undefined)} />}
           {section === 'git' && <GitPanel key={project.info.id} active={active && visible && !zen} project={project} open={open} compare={compare} />}
         </div>
       </div>

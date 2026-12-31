@@ -1,6 +1,7 @@
 import { Dropdown } from '../components/Dropdown';
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { ActionMenu, PageActions, RefreshAction } from '../components/page-actions';
+import { ContextTarget } from '../components/context-menu';
 import { finder, folderLabel, workspaceFile } from '../lib/native-files';
 import { isTauri } from '../lib/tauri';
 import { Icon, type IconName } from '../components/icons';
@@ -234,10 +235,21 @@ export default function FilesView() {
           <tbody>
             {list.map((file) => {
               const downloading = app.pending[`file:download:${file.path}`];
+              const label = `文件操作：${file.name}`;
+              const actions = <>
+                <button role="menuitem" onClick={() => void open(file)}>{file.isDir ? '进入目录' : '预览'}</button>
+                {app.live && !file.isDir && file.path && editable(file.path) && <button role="menuitem" onClick={() => store.editMarkdown(file.path!)}>编辑</button>}
+                {!file.isDir && <button role="menuitem" disabled={!file.path} onClick={() => store.attachFile(file)}>添加到对话</button>}
+                {isTauri() && file.path && <button role="menuitem" onClick={() => void workspaceFile(app.agentId,
+                  file.path!, file.isDir ? 'open_directory' : 'reveal_file')}>{file.isDir ? folderLabel : `在 ${finder} 中显示`}</button>}
+                <button role="menuitem" onClick={() => void workspaceFile(app.agentId, file.path ?? file.name, 'copy_path')}>复制路径</button>
+                {!file.isDir && <button role="menuitem" disabled={!file.path || downloading}
+                  onClick={() => file.path && void store.downloadFile(file.path)}>下载</button>}
+              </>;
               return (
-                <tr key={file.path ?? file.name} aria-selected={!!current && file.path === current.path}>
+                <ContextTarget key={file.path ?? file.name} label={label} menu={actions}><tr aria-selected={!!current && file.path === current.path}>
                   <td>
-                    <button className="fname" title={file.name} onClick={() => void open(file)} onDoubleClick={() => { if (!file.isDir) expand(true); }}>
+                    <button className="fname" data-context-target title={file.name} onClick={() => void open(file)} onDoubleClick={() => { if (!file.isDir) expand(true); }}>
                       {grid ? <Thumbnail file={file} agent={app.agentId} /> :
                       <Icon name={TYPE_ICON[file.type] ?? 'i-file'} />}
                       <b>{file.name}</b>
@@ -253,19 +265,10 @@ export default function FilesView() {
                   <td className="fsize">{file.time}</td>
                   <td>
                     <span className="f-act">
-                      <ActionMenu label={`文件操作：${file.name}`}>
-                        <button role="menuitem" onClick={() => void open(file)}>{file.isDir ? '进入目录' : '预览'}</button>
-                        {app.live && !file.isDir && file.path && editable(file.path) && <button role="menuitem" onClick={() => store.editMarkdown(file.path!)}>编辑</button>}
-                        {!file.isDir && <button role="menuitem" onClick={() => store.attachFile(file)}>添加到对话</button>}
-                        {isTauri() && file.path && <button role="menuitem" onClick={() => void workspaceFile(app.agentId,
-                          file.path!, file.isDir ? 'open_directory' : 'reveal_file')}>{file.isDir ? folderLabel : `在 ${finder} 中显示`}</button>}
-                        <button role="menuitem" onClick={() => void workspaceFile(app.agentId, file.path ?? file.name, 'copy_path')}>复制路径</button>
-                        {!file.isDir && <button role="menuitem" disabled={!file.path || downloading}
-                          onClick={() => file.path && void store.downloadFile(file.path)}>下载</button>}
-                      </ActionMenu>
+                      <ActionMenu label={label}>{actions}</ActionMenu>
                     </span>
                   </td>
-                </tr>
+                </tr></ContextTarget>
               );
             })}
           </tbody>

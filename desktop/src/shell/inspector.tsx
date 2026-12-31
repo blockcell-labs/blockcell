@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useContext, useEffect, useMemo, useState } from 'react';
 import { RunElapsed } from '../components/run-elapsed';
 import { Icon } from '../components/icons';
 import { store, useApp } from '../lib/store';
@@ -8,6 +8,9 @@ import type { CodeLocation } from '../lib/types';
 import { codingActivity, latestPlan } from '../lib/tool-events';
 import { taskBelongsTo } from '../lib/history';
 import { TeamTasks } from '../components/team-activity';
+import { SessionStats } from './session-stats';
+import { TraceContext, matchTurn } from './trace-data';
+import { Trajectory } from './trajectory';
 import { approvalsOf, decision } from '../lib/approval';
 import { association } from '../features/project/sessions';
 import { choose } from '../features/project/navigator';
@@ -72,8 +75,6 @@ export function Inspector({ files }: { files: Artifact[] }) {
   const plan = latestPlan(tools) ?? last?.plan ?? [];
   const completed = plan.filter(step => step.status === 'completed').length;
   const activity = codingActivity(tools.at(-1));
-  const changes = useMemo(() => app.inspTab === 'run' ? [] : messages.flatMap(message =>
-    message.tools?.flatMap(tool => tool.changes ?? []) ?? []), [messages, app.inspTab]);
   const session = app.sessions.find(item => item.id === app.activeId);
   const related = session ? app.tasks.filter(task => taskBelongsTo(task, session)) : [];
   const tasks = related.filter(task => !task.terminal && !task.agentType);
@@ -81,10 +82,17 @@ export function Inspector({ files }: { files: Artifact[] }) {
   const activeTeam = teamTasks.filter(task => !task.terminal).length;
   const previous = messages.slice(0, position).filter(message => message.tools?.length || message.approval || message.plan?.length);
   const runTarget = store.output.runTarget;
+  const trace = useContext(TraceContext);
+  const traced = !!trace?.turns.length;
+  const selected = runTarget && messages.find(message => message.id === runTarget);
+  const traceTarget = runTarget?.startsWith('trace:') ? runTarget.slice(6)
+    : selected && trace ? matchTurn(trace.turns, selected)?.id : undefined;
   const [expanded, expand] = useState(false);
   const targetingHistory = !!runTarget && previous.some(message=>message.id===runTarget);
   useEffect(() => {
     if (!runTarget || app.inspTab !== 'run') return;
+    if (traceTarget) { delete store.output.runTarget; return; }
+    if (trace?.loading && !traced) return;
     const target = Array.from(document.querySelectorAll<HTMLElement>('.insp-run [data-run-id]')).find(item => item.dataset.runId === runTarget);
     if (target) {
       const history = target.closest('details');
@@ -105,14 +113,21 @@ export function Inspector({ files }: { files: Artifact[] }) {
     store.ensureLoaded('memory');
   }, [app.inspTab, app.live, app.agentId]);
 
-  const { chars, mine } = useMemo(() => {
-    let chars = 0;
-    let mine = 0;
+  const { turns, calls, changes, rows, chars } = useMemo(() => {
+    let turns = messages[0]?.history?.count ?? 0;
+    let calls = 0, changes = 0, rows = 0, chars = 0;
     if (app.inspTab === 'ctx') for (const message of messages) {
-      chars += message.text.length;
-      if (message.role === 'user') mine++;
+      if (message.role === 'user' && !message.history?.count) turns++;
+      if (!message.history && !message.compressedText) {
+        rows++;
+        chars += message.text.length;
+      }
+      for (const tool of message.tools ?? []) {
+        calls++;
+        changes += tool.changes?.length ?? 0;
+      }
     }
-    return { chars, mine };
+    return { turns, calls, changes, rows, chars };
   }, [messages, app.inspTab]);
   const enabledSkills = app.inspTab === 'ctx' ? app.skills.filter(skill => skill.status === 'on').length : 0;
   const memoryTotal = app.memoryStats?.total_active;
@@ -168,7 +183,7 @@ export function Inspector({ files }: { files: Artifact[] }) {
         </button>
       </div>
 
-      {!!messages[0]?.history?.remaining && (app.inspTab==='out' || app.inspTab==='run') &&
+      {!!messages[0]?.history?.remaining && (app.inspTab==='out' || (app.inspTab==='run' && !traced)) &&
         <button className="btn" disabled={app.pending['older-tools']} onClick={()=>void store.loadOlderTools()}>
           {app.pending['older-tools'] ? '正在读取…' : `加载更早的运行与产出（${Math.min(100,messages[0].history.remaining)} 轮）`}
         </button>}
@@ -178,8 +193,8 @@ export function Inspector({ files }: { files: Artifact[] }) {
       {(app.inspTab === 'run' || (project && visitedRun)) && (
           <div className="insp-body insp-run" hidden={app.inspTab !== 'run'}>
             {!!teamTasks.length && <TeamTasks tasks={teamTasks} />}
-            <div className="insp-sec" data-run-id={last?.id} tabIndex={-1}>
-              <h4>运行时间线</h4>
+            {(!traced || !!plan.length || !!tasks.length || approvals.some(entry => !entry.resolution)) && <div className="insp-sec" data-run-id={last?.id} tabIndex={-1}>
+              {!traced && <h4>运行时间线</h4>}
               <div className="timeline">
                 {!!plan.length && <div className="run-plan">
                   <div className="tl-top"><b>任务计划</b><span>{plan.some(step => step.status) ? `已完成 ${completed}/${plan.length}` : `共 ${plan.length} 步`}</span></div>
@@ -187,22 +202,22 @@ export function Inspector({ files }: { files: Artifact[] }) {
                     <span>{step.status === 'completed' ? '✓' : step.n}</span><span>{step.title}</span><span>{step.desc}</span>
                   </div>)}
                 </div>}
-                {activity && <div className="tl-desc">{activity}</div>}
-                {tools.filter(tool => !tool.plan).map(tool => <ToolCard key={tool.id} tool={tool} onLocate={locateCode} />)}
-                {approvals.map(entry => <div key={entry.requestId} className="tl-desc">{entry.title ?? entry.tool} · {decision(entry)}</div>)}
+                {!traced && activity && <div className="tl-desc">{activity}</div>}
+                {!traced && tools.filter(tool => !tool.plan).map(tool => <ToolCard key={tool.id} tool={tool} onLocate={locateCode} />)}
+                {approvals.filter(entry => !traced || !entry.resolution).map(entry => <div key={entry.requestId} className="tl-desc">{entry.title ?? entry.tool} · {decision(entry)}</div>)}
                 {tasks.map(task => <div key={task.id} className="tl-item run">
                   <div className="tl-top"><b>{task.title}</b><span className="ms">{task.progress === null ? task.stateLabel : `${task.progress}%`}</span></div>
                   <div className="tl-desc">{task.stage || task.foot[1]}{task.totalTools !== undefined && ` · ${task.totalTools} 次工具调用`}</div>
                 </div>)}
                 {!plan.length && !tools.some(tool => !tool.plan) && !approvals.length && !tasks.length && !teamTasks.length && (
                   <div className="tl-empty">
-                    还没有工具调用。任务跑起来后，每一步都会出现在这里。
+                    {trace?.loading ? '正在读取运行轨迹…' : '暂无运行轨迹或工具记录。'}
                   </div>
                 )}
               </div>
-            </div>
-
-            <div className="insp-sec">
+            </div>}
+            {trace?.failed && <button className="btn" onClick={() => trace.refresh.current()}>轨迹读取失败 · 重试</button>}
+            {traced ? <Trajectory data={trace} target={traceTarget ? {id:traceTarget} : undefined} locate={locateCode} visible={app.inspTab === 'run'} /> : <div className="insp-sec">
               {previous.length > 0 && <details className="run-history" onToggle={event=>expand(event.currentTarget.open)}>
                 <summary>历史执行 · {previous.length} 轮</summary>
                 {(expanded || targetingHistory) && previous.map(message => <section key={message.id} data-run-id={message.id} tabIndex={-1}>
@@ -235,46 +250,17 @@ export function Inspector({ files }: { files: Artifact[] }) {
                   <b>{app.runSince !== null ? <RunElapsed since={app.runSince} /> : '—'}</b>
                 </div>
               </div>
-            </div>
+            </div>}
           </div>
         )}
 
-        {(project || app.inspTab === 'ctx') && (
-          <div className="insp-body insp-context" hidden={app.inspTab !== 'ctx'}>
-            {/*
-              网关不返回 token 计数（/v1/stats 里没有这一项），所以这里只摆算得出来的东西：
-              消息条数与字符数是本地就能数的，token 用量明确标成「粗估」，
-              不写 4.2K / 200K 这种看起来精确、实际是编的数字。
-            */}
+        {app.inspTab === 'ctx' && (
+          <div className="insp-body insp-context">
+            <SessionStats key={session?.chatId} agent={app.agentId} sessionId={session?.serverId}
+              chatId={session?.chatId} live={app.live} running={app.runSince !== null || !!app.remoteTurn}
+              turns={turns} tools={calls} rows={rows} chars={chars} partial={!!messages[0]?.history?.remaining} />
             <div className="insp-sec">
-              <h4>这一轮对话</h4>
-              <div className="ctx-card">
-                <div className="ctx-row">
-                  <span>消息</span>
-                  <b>
-                    {messages.length} 条 · 我 {mine} / 助手 {messages.length - mine}
-                  </b>
-                </div>
-                <div className="ctx-row">
-                  <span>字符</span>
-                  <b>{chars.toLocaleString('en-US')}</b>
-                </div>
-                <div className="ctx-row">
-                  <span>token 粗估</span>
-                  <b>≈ {Math.round(chars / 4).toLocaleString('en-US')}</b>
-                </div>
-                <div className="ctx-row">
-                  <span>工具调用</span>
-                  <b>{tools.length} 次</b>
-                </div>
-              </div>
-              <p className="insp-note">
-                token 按 4 字符 ≈ 1 token 粗估，只是量级参考；网关没有真实的用量接口。
-              </p>
-            </div>
-
-            <div className="insp-sec">
-              <h4>已加载</h4>
+              <h4>智能体资源</h4>
               <div className="ctx-card">
                 <div className="ctx-row">
                   <span>技能</span>
@@ -293,8 +279,8 @@ export function Inspector({ files }: { files: Artifact[] }) {
                   <b>{app.agentId}</b>
                 </div>
                 <div className="ctx-row">
-                  <span>会话文件变更</span>
-                  <b>{changes.length} 项</b>
+                  <span>文件变更{messages[0]?.history?.remaining ? '（已加载）' : ''}</span>
+                  <b>{changes} 项</b>
                 </div>
               </div>
             </div>

@@ -1,15 +1,30 @@
 <!doctype html>
-<html lang="zh-CN" data-theme="dark">
+<html lang="zh-CN">
   <head>
     <meta charset="utf-8" />
     <meta http-equiv="Content-Security-Policy" content="frame-src 'self' about: http://127.0.0.1:*" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="color-scheme" content="dark light" />
+    <meta name="color-scheme" content="light dark" />
+    <script src="/startup-theme.js"></script>
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="stylesheet" href="/src/styles/tokens.css" />
+    <link rel="stylesheet" href="/src/styles/app.css" />
     <title>BlockCell Desktop</title>
   </head>
   <body>
-    <div id="root"></div>
-    <script type="module" src="/src/main.tsx"></script>
+    <div id="root">
+      <div class="app boot-shell">
+        <header class="titlebar" data-tauri-drag-region="deep"></header>
+        <main class="boot-screen">
+          <section class="boot-content">
+            <img width="56" height="56" src="/favicon.svg" alt="" />
+            <h1>BlockCell</h1>
+            <div class="boot-track" role="progressbar" aria-label="启动进度" aria-valuenow="0" aria-valuetext="正在初始化"></div>
+            <p role="status">正在初始化</p>
+          </section>
+        </main>
+      </div>
+    </div>
+    <script type="module" src="/src/startup.ts"></script>
   </body>
 </html>

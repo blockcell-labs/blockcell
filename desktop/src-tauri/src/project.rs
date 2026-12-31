@@ -379,6 +379,7 @@ pub(super) async fn project_ticket(
     turn: String,
     plugin: Option<String>,
     batch: Option<Vec<Value>>,
+    plugin_delivery: Option<bool>,
 ) -> Result<String> {
     use tauri::Manager;
     if window.label() != "main"
@@ -400,7 +401,9 @@ pub(super) async fn project_ticket(
         return Err("只读项目不能执行任务".into());
     }
     let batch = batch.unwrap_or_default();
-    if batch.len() > 8 || (!batch.is_empty() && plugin.is_none()) {
+    let plugin_delivery = plugin_delivery.unwrap_or(false);
+    if batch.len() > 8 || ((plugin_delivery || !batch.is_empty()) && plugin.is_none())
+        || plugin.as_deref().is_some_and(|draft| !Uuid::parse_str(draft).is_ok_and(|id| id.to_string() == draft)) {
         return Err("无效的插件项目列表".into());
     }
     for item in &batch {
@@ -423,7 +426,7 @@ pub(super) async fn project_ticket(
             directory: project.review_dir.clone().ok_or("无法定位审阅目录")?,
             turn,
         };
-        let grant = json!({"token":token,"id":id,"agent":agent,"chat":chat,"root":project.root,"dev":current.dev(),"ino":current.ino(),"review":review,"plugin":plugin,"batch":batch});
+        let grant = json!({"token":token,"id":id,"agent":agent,"chat":chat,"root":project.root,"dev":current.dev(),"ino":current.ino(),"review":review,"plugin":plugin,"batch":batch,"plugin_delivery":plugin_delivery});
         let state = app.state::<crate::DesktopState>();
         let mut gateway = state.gateway.lock().map_err(error)?;
         gateway.grant_project(grant)?;
@@ -480,7 +483,27 @@ pub(super) async fn project_action(
         Ok(Prompt::new(title, body, button, danger).wait(channel)? == Choice::Confirm)
     };
     tauri::async_runtime::spawn_blocking(move || match action.as_str() {
-        "plugin_check" => crate::plugins::commands::inspect_project(&id, &path),
+        "plugin_check" => {
+            let result = crate::plugins::commands::inspect_project(&id, &path);
+            if let Some(request) = base {
+                use tauri::Manager;
+                if Uuid::parse_str(&request).is_err() {
+                    return Err("无效的插件校验请求".into());
+                }
+                let mut reply = if project.check_plugin_target(&path).is_ok() {
+                    plugin::check_status(&result)
+                } else {
+                    json!({"status":"unavailable"})
+                };
+                reply["plugin_check"] = json!(request);
+                reply["project"] = json!(id);
+                reply["draft"] = json!(path);
+                let state = window.state::<crate::DesktopState>();
+                state.gateway.lock().map_err(error)?.grant_project(reply)?;
+                return Ok(Value::Null);
+            }
+            result
+        }
         "review_list" | "review_decide" | "review_undo" => project.review(&action, text.as_deref()),
         "location" => Ok(json!(project.location(&path)?)),
         "open_document" => {

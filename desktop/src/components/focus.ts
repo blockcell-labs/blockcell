@@ -21,7 +21,7 @@ export function useDialogFocus(open: boolean, close: () => void) {
     first.focus({ preventScroll: true });
     function onKey(event: KeyboardEvent) {
       if (event.isComposing || event.keyCode === 229 || !root) return;
-      if (event.target instanceof Element && event.target.closest('.ui-options')) return;
+      if (event.target instanceof Element && event.target.closest('.ui-options, [role="menu"]')) return;
       const dialogs = document.querySelectorAll('[aria-modal="true"]');
       if (dialogs[dialogs.length - 1] !== root) return;
       if (event.key === 'Escape') {
@@ -55,7 +55,7 @@ export function useMenuFocus(open: boolean, close: () => void) {
     if (!open || !root) return;
     const trigger = document.activeElement;
     const items = available(root);
-    (items.find(item => item.getAttribute('aria-selected') === 'true') ?? items[0] ?? root).focus();
+    (items.find(item => item.getAttribute('aria-selected') === 'true') ?? items[0] ?? root).focus({preventScroll:true});
     const onKey = (event: KeyboardEvent) => {
       if (event.isComposing || event.keyCode === 229) return;
       if (event.key === 'Escape' || event.key === 'Tab') {
@@ -81,10 +81,17 @@ export function useMenuFocus(open: boolean, close: () => void) {
         dismiss.current();
       }
     };
+    const hide = () => dismiss.current();
+    window.addEventListener('blur', hide);
+    window.addEventListener('resize', hide);
+    document.addEventListener('desktop:close-menu', hide);
     root.addEventListener('keydown', onKey);
     document.addEventListener('pointerdown', outside, true);
     document.addEventListener('focusin', outside, true);
     return () => {
+      window.removeEventListener('blur', hide);
+      window.removeEventListener('resize', hide);
+      document.removeEventListener('desktop:close-menu', hide);
       root.removeEventListener('keydown', onKey);
       document.removeEventListener('pointerdown', outside, true);
       document.removeEventListener('focusin', outside, true);

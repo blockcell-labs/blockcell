@@ -84,6 +84,8 @@
 .project-layout > .project-divider { cursor: col-resize; }
 .project-divider:is(:hover, :focus-visible, :active) { background: var(--blue); }
 .project-nav { overflow: auto; padding: 6px; border-left: 1px solid var(--line); }
+.project-nav[data-section=files] { padding: 0; }
+.project-file-area { min-height: 100%; padding: 6px; }
 .project-tree .project-tree { padding-left: 12px; margin-left: 10px; border-left: 1px solid var(--line); }
 .project-row, .project-file-actions, .project-file-actions form { display: flex; align-items: center; }
 .project-row button:first-child { flex: 1; }
@@ -167,11 +169,6 @@
 .project-dropdown .ico { width: 12px; height: 12px; color: var(--fg-3); }
 .project-history .project-dropdown { flex: 1; justify-content: space-between; }
 .project-git-manager .project-dropdown { width: 100%; justify-content: space-between; }
-.project-options { position: fixed; z-index: 120; background: var(--panel); padding: 4px; min-width: min(154px, 90vw); width: max-content; max-width: min(380px, 90vw); max-height: 320px; border: 1px solid var(--line-2); border-radius: 9px; box-shadow: var(--shadow); overflow: auto; overscroll-behavior: contain; }
-.project-options button { display: block; width: 100%; text-align: left; padding: 7px 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--fg-2); font: 12px/1.45 var(--sans); border-radius: 5px; }
-.project-options button[aria-current=true] { color: var(--blue); }
-.project-options button:is(:hover, :focus):enabled { background: var(--panel-3); color: var(--fg); outline: none; }
-.project-options button:disabled { opacity: .5; }
 .project-patch { flex: 1; margin: 0; font: 12px/1.65 var(--mono); white-space: pre; }
 .project-patch span { display: block; min-width: 100%; width: max-content; padding: 0 10px; }
 .project-patch .added { color: var(--green); background: var(--green-soft); }

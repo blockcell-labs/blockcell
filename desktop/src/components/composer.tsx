@@ -13,8 +13,6 @@ import { API } from '../lib/api';
 import { library, reference, type Entry } from '../lib/knowledge';
 import { isTauri } from '../lib/tauri';
 import { ProjectMenu, ProjectBar } from '../features/project/controls';
-import { pluginForEdit, pluginNames, wantsPlugin } from '../plugins/project';
-import { supportsPackages } from '../plugins/packages';
 import { useProjectSearch } from '../features/project/search';
 import { checkAttachments, uploadWorkspaceFile } from '../lib/attachments';
 
@@ -91,6 +89,38 @@ function ChatModelMenu() {
     ]} />;
 }
 
+function QueuedTurns() {
+  const [edit, setEdit] = useState<{id:string; text:string}>();
+  const items = store.queuedTurns;
+  return <details className="queued-turns" open>
+    <summary>已排队 {items.length} · 当前任务结束后依次发送</summary>
+    <div>{items.map(item => {
+      const label = [item.planOnly && '仅计划', ...item.attachments].filter(Boolean).join(' · ');
+      return <div key={item.id} className="queued-turn">
+        {edit?.id === item.id ? <>
+          <div>
+            <textarea autoFocus aria-label="排队消息内容" rows={2} value={edit.text}
+              onChange={event => setEdit({id:item.id,text:event.target.value})}
+              onKeyDown={event => {
+                if (event.key === 'Escape') {event.stopPropagation(); setEdit(undefined);}
+              }} />
+            <small>保存前仍按原内容排队</small>
+          </div>
+          <button type="button" className="local-link" disabled={!edit.text.trim()}
+            onClick={() => { if (store.editQueued(item.id,edit.text)) setEdit(undefined); }}>保存</button>
+          <button type="button" className="local-link" onClick={() => setEdit(undefined)}>取消</button>
+        </> : <>
+          <div><span title={item.content}>{item.content}</span>{label && <small title={label}>{label}</small>}</div>
+          {item.editable && <button type="button" className="icon-btn" aria-label="编辑排队消息" title="编辑排队消息"
+            onClick={() => setEdit({id:item.id,text:item.content})}><Icon name="i-edit" /></button>}
+          <button type="button" className="icon-btn" aria-label="删除排队消息" title="删除排队消息"
+            onClick={() => store.removeQueued(item.id)}><Icon name="i-x" /></button>
+        </>}
+      </div>;
+    })}</div>
+  </details>;
+}
+
 export function Composer({ ref }: { ref: Ref<ComposerHandle> }) {
   const app = useApp();
   const sendKey = app.enterSends ? '回车' : '⌘⏎';
@@ -119,10 +149,6 @@ export function Composer({ ref }: { ref: Ref<ComposerHandle> }) {
   const transfer = useRef<AbortController | null>(null);
   const [uploading, setUploading] = useState(false);
   const project = store.output.project;
-  const pluginMode = supportsPackages() && !planOnly;
-  const creating = pluginMode && (!!cardPlugin || wantsPlugin(value));
-  const target = pluginMode && !creating ? pluginForEdit(value, app.messages[app.activeId] ?? [], app.localPackages) : undefined;
-  const pluginRequest = !!target || creating;
   const matches = useProjectSearch(project, menu?.kind === '@' ? menu.query : undefined);
   const append = useCallback((text: string) => {
       if (transfer.current) return store.toast('请等待附件上传完成');
@@ -262,6 +288,10 @@ export function Composer({ ref }: { ref: Ref<ComposerHandle> }) {
     const caret = menu.replaceTo ?? areaRef.current?.selectionStart ?? value.length;
     const member = item.ref?.kind === 'agent' && roles.find(role => `team-${role.id}` === item.id);
     let insert = item.insert ?? '';
+    if (insert === '先给计划，不要执行：') {
+      setPlanOnly(true);
+      insert = '';
+    }
     if (item.action === 'clear') {
       store.drafts.delete(draftKey);
       // 真的开一个新会话，而不是往正文里插一段文字
@@ -293,37 +323,13 @@ export function Composer({ ref }: { ref: Ref<ComposerHandle> }) {
     setMenu(item.id === 'kb-picker' ? {...menu, query:'知识库/', index:0} : null);
   }
 
-  async function submit(asChat = false) {
+  async function submit() {
     if (transfer.current) return;
     const snippets = project?.snippets.slice() ?? [];
     const prompt = [cardPlugin?.prompt, value.trim(), ...snippets.map(item => item.content)].filter(Boolean).join('\n\n') || (chips.some(chip => chip.kind === 'file') ? '请查看附件。' : '');
     if (!prompt) return;
     const text = [...quotes.map(quote => quote.replace(/^/gm, '> ')), prompt].join('\n\n');
     const refs = [...chips];
-    const createPlugin = pluginRequest && !asChat;
-    if (createPlugin && app.plugins.safeMode) return store.toast('请先退出插件安全模式');
-    if (createPlugin && refs.some(chip => chip.kind === 'file')) return store.toast('请移除工作区附件后再生成插件');
-    if (createPlugin) {
-      if (!app.live) return store.toast('请先连接本地网关');
-      const origin = store.output;
-      const controller = new AbortController();
-      transfer.current = controller;
-      setUploading(true);
-      try {
-        const names = cardPlugin ? [cardPlugin.name] : target ? [target.manifest.name] : pluginNames(value);
-        const draft = await store.preparePlugin(target, names, controller.signal);
-        if (!draft || controller.signal.aborted) return;
-        const current = store.getSnapshot();
-        if (origin !== store.output || current.agentId !== app.agentId || current.activeId !== app.activeId || current.view !== 'chat') return;
-        if (!store.output.project?.info.trusted) return store.toast('只读项目不能生成插件，请信任后再发送');
-      } catch (reason) {
-        store.toast(`未发送：${reason instanceof Error ? reason.message : String(reason)}`);
-        return;
-      } finally {
-        transfer.current = null;
-        if (!controller.signal.aborted) setUploading(false);
-      }
-    }
     if (project?.info.trusted && refs.some(chip => chip.kind === 'file')) return store.toast('项目执行不使用默认工作区附件，请从项目编辑器引用代码');
     if (refs.some(chip => chip.localFile)) {
       if (app.conn !== 'ready') return store.toast('请在网关连接后发送附件');
@@ -352,7 +358,7 @@ export function Composer({ ref }: { ref: Ref<ComposerHandle> }) {
         if (!controller.signal.aborted) setUploading(false);
       }
     }
-    if (!store.send(planOnly ? `先给计划，不要执行：${text}` : text, refs, undefined, mentioned, createPlugin)) return;
+    if (!store.send(text, refs, undefined, mentioned, undefined, planOnly)) return;
     if (project && snippets.length) { project.snippets = project.snippets.filter(item => !snippets.includes(item)); project.update(); }
     store.drafts.delete(draftKey);
     setValue('');
@@ -466,6 +472,7 @@ export function Composer({ ref }: { ref: Ref<ComposerHandle> }) {
         </div>
       )}
 
+      {app.queued > 0 && <QueuedTurns key={draftKey} />}
       <form
         className="composer"
         onSubmit={(e) => {
@@ -474,12 +481,9 @@ export function Composer({ ref }: { ref: Ref<ComposerHandle> }) {
         }}
       >
         {project && <ProjectBar project={project} />}
-        {cardPlugin ? <div className="reply-quote">
+        {cardPlugin && <div className="reply-quote">
           <Icon name="i-folder" /><span title={cardPlugin.prompt}>{planOnly ? '规划插件' : '制作插件'} · {cardPlugin.name}</span>
           <button type="button" className="icon-btn" disabled={uploading} aria-label="移除插件引用" onClick={() => setCardPlugin(undefined)}><Icon name="i-x" /></button>
-        </div> : pluginRequest && <div className="reply-quote">
-          <Icon name="i-folder" /><span>{target ? target.source === 'project' ? `修改「${target.manifest.name}」的原项目 · 已安装 v${target.manifest.version}` : `改编「${target.manifest.name}」的项目副本，保留原插件` : '自动创建独立插件项目，完成后可预览、安装或导出'}</span>
-          <button type="button" className="btn" disabled={uploading} onClick={() => void submit(true)}>普通发送</button>
         </div>}
         {quotes.map((quote, index) => <div key={index} className="reply-quote">
           <Icon name="i-quote" /><span title={quote}>{quote}</span>
@@ -542,7 +546,7 @@ export function Composer({ ref }: { ref: Ref<ComposerHandle> }) {
                 onClick={() => setPlanOnly(id)}
                 title={
                   id
-                    ? '只出计划不执行工具：正文会带上「先给计划，不要执行」'
+                    ? '仅根据已有信息制定计划，不执行工具'
                     : '正常执行，每一步都按准入链判断'
                 }
               >
@@ -562,8 +566,6 @@ export function Composer({ ref }: { ref: Ref<ComposerHandle> }) {
             items={[{value:'solo',label:'单智能体',detail:'仅主智能体执行'}, {value:'auto',label:'智能协作',detail:'按需分工，可 @多位角色'},
               ...roles.map(role => ({value:role.id, label:role.name, icon:role.icon, iconColor:colors[role.color], group:'指定智能体', detail:role.model ? `${role.provider} / ${role.model}` : '跟随会话'})),
               {value:':manage',label:'管理智能体',icon:'i-settings',group:'设置'}]} />
-
-          <span className={`queue-chip${app.queued ? ' show' : ''}`}>已排队 {app.queued}</span>
 
           <span className="spacer" />
 

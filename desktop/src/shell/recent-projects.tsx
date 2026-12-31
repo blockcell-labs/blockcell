@@ -181,7 +181,7 @@ export function RecentProjects({ items, groups, unlisted, error, sessionRow }: {
       ['修改显示名称', () => edit(menu.item.id)],
       ['在 Finder 中打开', () => void action(menu.item.id, 'reveal')],
       ['复制项目路径', () => void action(menu.item.id, 'location')],
-      ['从最近项目移除', () => void action(menu.item.id, 'remove')],
+      ['从最近项目移除', () => void action(menu.item.id, 'remove'), false, true],
     ]} />}
   </section>;
 }

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Dropdown } from '../components/Dropdown';
+import { ContextTarget } from '../components/context-menu';
 import { Icon } from '../components/icons';
 import { ActionSlot, RefreshAction } from '../components/page-actions';
 import { Busy, Empty, LoadError } from '../components/ui';
@@ -218,11 +219,18 @@ export default function SkillsTools() {
                 <div className="panel">{shown.map(server => {
                   const {access, reason} = serviceAccess(server, current);
                   const waiting = reason === '未授权';
-                  return <article className="mcp-service" key={server.name}>
+                  const details = () => expand(expanded === server.name ? '' : server.name);
+                  return <ContextTarget key={server.name} label="MCP 服务操作" items={[
+                    [expanded === server.name ? '收起详情' : '查看详情', details],
+                    ['idle','error','connected'].includes(server.state) && [server.state === 'idle' ? '连接' : '重新连接', () => manage('connect', server.name), busy],
+                    ['配置', () => edit(server.name), busy],
+                    !!current && !current.blocked && [waiting ? '立即授权' : '管理权限', () => setPanel({type:'permissions', service:server.name}), busy],
+                    [server.enabled ? '停用' : '启用', () => manage('toggle', server.name, !server.enabled), busy],
+                  ]}><article className="mcp-service">
                   <div className="mcp-row"><span className="ci"><Icon name={server.name==='filesystem'?'i-files':'i-code'}/></span>
                     <div className="mcp-title"><b>{server.name}</b><small>{server.url ? `Streamable HTTP · ${server.url}` : `stdio · ${server.command}`} · {server.source} · {server.autoStart ? '自动连接' : '手动连接'}</small></div>
                     <span className={`pill ${server.state==='connected'?'run':server.state==='error'?'bad':server.state==='pending'?'wait':'idle'}`}>{labels[server.state]}</span>
-                    <button className="btn ghost" aria-expanded={expanded===server.name} onClick={()=>expand(expanded===server.name?'':server.name)}>{server.state==='connected'?`${server.tools.length} 个工具`:'详情'} <Icon name="i-chev-d"/></button>
+                    <button className="btn ghost" aria-expanded={expanded===server.name} onClick={details}>{server.state==='connected'?`${server.tools.length} 个工具`:'详情'} <Icon name="i-chev-d"/></button>
                     {['idle','error'].includes(server.state) && <button className="btn" disabled={busy} onClick={()=>manage('connect',server.name)}>{server.state==='idle'?'连接':'重新连接'}</button>}
                     <button className="btn" disabled={busy} onClick={()=>edit(server.name)}>配置</button>
                     <button className={`switch${server.enabled?' on':''}`} role="switch" aria-label={`启用 ${server.name}`} aria-checked={server.enabled} disabled={busy} onClick={()=>manage('toggle',server.name,!server.enabled)}/>
@@ -237,7 +245,7 @@ export default function SkillsTools() {
                     {server.state==='connected' && <button className="btn ghost" disabled={busy} onClick={()=>manage('connect',server.name)}>重新连接</button>}
                     {server.tools.length ? server.tools.map(tool=><code key={tool}>{server.name}__{tool}</code>): <small>尚未发现可用工具。可在配置中单独测试连接。</small>}
                   </div>}
-                </article>;})}</div>}
+                </article></ContextTarget>;})}</div>}
               <p className="hint">服务在本机共享。启用服务和授权智能体是两个独立操作。</p>
             </>}
           </section>}

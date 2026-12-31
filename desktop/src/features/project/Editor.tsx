@@ -1,6 +1,7 @@
 import { lazy, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Icon } from '../../components/icons';
+import { useMenuFocus } from '../../components/focus';
 import { basicSetup } from 'codemirror';
 import { Compartment, EditorState, StateEffect } from '@codemirror/state';
 import { Decoration, EditorView, highlightWhitespace, ViewPlugin, type DecorationSet, type ViewUpdate } from '@codemirror/view';
@@ -21,7 +22,7 @@ import { markdown } from '@codemirror/lang-markdown';
 import { python } from '@codemirror/lang-python';
 import { rust } from '@codemirror/lang-rust';
 import { store } from '../../lib/store';
-import { isConflict, reference, type Project, type Tab } from './model';
+import { isConflict, reference, type Project, type ProjectJump, type Tab } from './model';
 import { symbols, conflictBlocks } from './code';
 import { sections, type Suggestion } from './assistant';
 import { InlineReview, reviewField } from './review/Inline';
@@ -136,26 +137,18 @@ const modes = ['ts','tsx','js','jsx','html','css','json','json5','md','py','rs',
 
 export default function Editor({ project, tab, save, saveAll, compare, reload, jump, footer, split, secondary, previewSide }: {
   footer: HTMLDivElement | null; split?: () => void; secondary: boolean; previewSide?: () => void;
-  jump?: { line: number; column?: number; length?: number };
+  jump?: ProjectJump;
   project: Project; tab: Tab; save: () => void; saveAll: () => void; compare: () => void; reload: () => void;
 }) {
   const parent = useRef<HTMLDivElement>(null);
   const editor = useRef<EditorView | null>(null);
   const mirrored = useRef('');
   const status = useRef<HTMLButtonElement>(null);
-  const popup = useRef<HTMLDivElement>(null);
   const [menu, showMenu] = useState<{ left?: number; top?: number }>();
+  const popup = useMenuFocus(!!menu, () => showMenu(undefined));
   const [filter, setFilter] = useState<string>();
   const prefs = project.preferences;
   function zoom(step: number) { project.configure({ font: step ? Math.min(26, Math.max(10, prefs.font + step)) : 13 }); }
-  useEffect(() => {
-    if (!menu) return;
-    function dismiss(event: Event) { if (!popup.current?.contains(event.target as Node)) showMenu(undefined); }
-    function escape(event: KeyboardEvent) { if (event.key === 'Escape') { showMenu(undefined); editor.current?.focus(); } }
-    document.addEventListener('pointerdown', dismiss);
-    document.addEventListener('keydown', escape);
-    return () => { document.removeEventListener('pointerdown', dismiss); document.removeEventListener('keydown', escape); };
-  }, [menu]);
   const mixed = /\r(?!\n)/.test(tab.base) || (tab.base.includes('\r\n') && /(^|[^\r])\n/.test(tab.base));
   const editable = project.info.trusted && !mixed;
   const selected = menu && editor.current?.state.selection.ranges.some(range => !range.empty);
@@ -300,6 +293,7 @@ export default function Editor({ project, tab, save, saveAll, compare, reload, j
   }, [tab, tab.base, tab.text, preview]);
   useLayoutEffect(() => {
     if (!jump) return;
+    if (jump.preview) { toggle({ jump }); return; }
     const view = editor.current;
     if (!view) return;
     const line = view.state.doc.line(Math.min(jump.line, view.state.doc.lines));

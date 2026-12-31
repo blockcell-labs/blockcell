@@ -12,6 +12,7 @@ import { store } from '../../lib/store';
 import { isTauri } from '../../lib/tauri';
 import { redact } from '../../lib/approval';
 import { renderer } from './registry';
+import { PreviewImage } from './PreviewImage';
 import { load, loadProject, MiB, segment, useBlob, useResource, type Content, type FileRef, type Location } from './source';
 import type { Project } from '../project/model';
 import { pathAction } from '../project/Workbench';
@@ -114,7 +115,7 @@ export function Viewer({ file, files, agent, output = false, member, revealChat,
           value.kind === 'pdf' ? <Pdf bytes={value.bytes!} /> :
           value.kind === 'sheet' || value.kind === 'csv' ? <Workbook location={location} text={text} /> :
           value.kind === 'archive' || value.kind === 'document' ? <Package location={location} documentMode={value.kind === 'document'} /> :
-          value.bytes ? <Media content={value} name={file.name} /> : <>
+          value.bytes ? <Media content={value} name={file.name} path={member ? undefined : file.path} project={project} agent={agent} /> : <>
             {value.kind === 'file' && <div className="pv-tools">暂不支持直接预览 · 仅显示前 512 字节</div>}
             <Code text={text ?? ''} name={file.name} json={value.kind === 'json'} toolbar={codeTools} />
           </>}
@@ -125,7 +126,7 @@ export function Viewer({ file, files, agent, output = false, member, revealChat,
   </div>;
 }
 
-function Media({ content, name }: { content: Content; name: string }) {
+function Media({ content, name, path, project, agent }: { content: Content; name: string; path?: string; project?: Project; agent: string }) {
   const [scale, zoom] = useState<number>();
   const image = useRef<HTMLImageElement>(null);
   const drag = useRef<{ left: number; top: number } | null>(null);
@@ -157,7 +158,8 @@ function Media({ content, name }: { content: Content; name: string }) {
       }} onLostPointerCapture={() => { drag.current = null; }} onPointerMove={event => {
         if (drag.current) event.currentTarget.scrollTo(drag.current.left - event.clientX, drag.current.top - event.clientY);
       }}>
-      <img ref={image} className="file-image" draggable={false} alt={name} src={url} onError={() => fail(true)} style={{ width: scale ? scale * (image.current?.naturalWidth ?? 0) : undefined, maxWidth: scale ? 'none' : '100%', maxHeight: scale ? 'none' : '100%', transform: `rotate(${angle}deg)` }}
+      <PreviewImage imageRef={image} name={name} path={path} project={project} agent={agent}
+        className="file-image" draggable={false} alt={name} src={url} onError={() => fail(true)} style={{ width: scale ? scale * (image.current?.naturalWidth ?? 0) : undefined, maxWidth: scale ? 'none' : '100%', maxHeight: scale ? 'none' : '100%', transform: `rotate(${angle}deg)` }}
         onLoad={({ currentTarget }) => setDimensions(`${currentTarget.naturalWidth} × ${currentTarget.naturalHeight}`)} />
     </div></>;
 }

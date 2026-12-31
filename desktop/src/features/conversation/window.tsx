@@ -18,6 +18,7 @@ export function useConversationWindow(count: number, identity: object | undefine
   const heights = useRef(new Map<number, number>());
   const width = useRef(0);
   const anchor = useRef<Anchor | undefined>(undefined);
+  const lastScrollTop = useRef(0);
   const [range, setRange] = useState({ start: Math.max(0, count - 12), end: count, top: 0, bottom: 0, paused: false });
   const controller = useRef<(index: number) => void>(() => {});
   const [pinned, pin] = useState<number>();
@@ -26,6 +27,7 @@ export function useConversationWindow(count: number, identity: object | undefine
   useLayoutEffect(() => {
     if (!visible || !list.current) return;
     anchor.current = identity && positions.get(identity);
+    lastScrollTop.current = 0;
     heights.current.clear();
     const selection = () => {
       const selected = document.getSelection();
@@ -50,6 +52,19 @@ export function useConversationWindow(count: number, identity: object | undefine
     const offsets = [0];
     let frame = 0;
     const origin = () => root.getBoundingClientRect().top - pane.getBoundingClientRect().top + pane.scrollTop;
+    function trackReadingPosition() {
+      if (!pane || !count || offsets.length <= count) return;
+      const movement = pane.scrollTop - lastScrollTop.current;
+      const distance = pane.scrollHeight - pane.clientHeight - pane.scrollTop;
+      if (distance <= 1 && movement >= 0) {
+        anchor.current = undefined;
+      } else if (movement < 0 || (anchor.current && movement > 0)) {
+        const top = pane.scrollTop - origin();
+        const index = locate(offsets, top);
+        anchor.current = {index, inset: top - offsets[index]};
+      }
+      lastScrollTop.current = pane.scrollTop;
+    }
     function measure() {
       if (!root || !pane || !pane.clientHeight) return;
       if (width.current !== root.clientWidth) {
@@ -60,6 +75,9 @@ export function useConversationWindow(count: number, identity: object | undefine
         heights.current.set(Number(node.dataset.turn), Math.max(1, node.getBoundingClientRect().height));
       }
       for (let index = 0; index < count; index++) offsets[index+1] = offsets[index] + (heights.current.get(index) ?? 220);
+      if (pane.scrollTop < lastScrollTop.current && pane.scrollTop + pane.clientHeight < pane.scrollHeight - 1) {
+        trackReadingPosition();
+      }
       const current = anchor.current;
       const screen = pane.clientHeight;
       const top = current && current.index <= count ? offsets[current.index] + current.inset : offsets[count] - screen;
@@ -70,18 +88,17 @@ export function useConversationWindow(count: number, identity: object | undefine
         setRange(next);
         return;
       }
-      const desired = current ? Math.max(0, top + origin()) : pane.scrollHeight;
+      const desired = current ? Math.max(0, top + origin()) : pane.scrollHeight - screen;
       if (Math.abs(pane.scrollTop - desired) > 0.75) pane.scrollTop = desired;
+      lastScrollTop.current = pane.scrollTop;
     }
     function scroll() {
-      if (!pane || offsets.length <= count) return;
-      const top = pane.scrollTop - origin();
-      const index = Math.max(0, locate(offsets, top));
-      anchor.current = pane.scrollHeight - pane.clientHeight - pane.scrollTop < 48 ? undefined : {index, inset: top - offsets[index]};
+      trackReadingPosition();
       cancelAnimationFrame(frame);
       frame = requestAnimationFrame(measure);
     }
     controller.current = index => {
+      lastScrollTop.current = pane.scrollTop;
       anchor.current = index < 0 ? undefined : {index, inset: -14};
       measure();
     };

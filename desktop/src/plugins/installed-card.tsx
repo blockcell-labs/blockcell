@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { createPortal } from 'react-dom';
 import { ActionMenu } from '../components/page-actions';
+import { ContextTarget } from '../components/context-menu';
 import { Modal } from '../components/ui';
 import { PluginDetails } from './details';
 import { PluginBadge } from './plugin-icon';
@@ -29,7 +30,8 @@ export function InstalledCard({ item, update }: { item: InstalledPackage; update
   const close = () => show(null);
   const sourceLabel = source === 'project' && item.adapted ? '本地改编' : sourceLabels[source];
   const incident = item.restriction || (stopped ? (exits >= 3 ? '累计异常退出 3 次，已自动停用' : '连续启动失败 3 次，已自动停用') : events[0] ? eventLabel(events[0]) : '启动异常');
-  const menu = <ActionMenu label={`${manifest.name} 更多操作`}>
+  const label = `${manifest.name} 更多操作`;
+  const actions = <>
     <button role="menuitem" onClick={() => show('details')}>插件详情与权限</button>
     <button role="menuitem" disabled={packageBusy} onClick={() => run('showFolder')}>打开安装目录</button>
     {project && item.origin && <button role="menuitem" onClick={() => void recentAction(item.origin!.recent, 'reveal').catch(reason => store.toast(String(reason)))}>打开源码目录</button>}
@@ -42,13 +44,14 @@ export function InstalledCard({ item, update }: { item: InstalledPackage; update
     {previous && <button role="menuitem" disabled={packageBusy} onClick={() => run('rollback')}>回滚至 {previous}</button>}
     <button role="menuitem" disabled={packageBusy || source === 'unknown'} onClick={() => run('export')}>导出 ZIP</button>
     <button role="menuitem" className="danger" disabled={packageBusy} onClick={() => run('remove')}>卸载</button>
-  </ActionMenu>;
+  </>;
+  const menu = <ActionMenu label={label}>{actions}</ActionMenu>;
   return <>
-    <article className={`panel plugin-entry installed-card${status.attention ? ' needs-attention' : ''}`}>
+    <ContextTarget label={label} menu={actions}><article className={`panel plugin-entry installed-card${status.attention ? ' needs-attention' : ''}`}>
       <div className="plugin-heading">
         <PluginBadge manifest={manifest} />
         <div>
-          <button className="plugin-name" title={manifest.name} onClick={() => show('details')}>{manifest.name}</button>
+          <button className="plugin-name" data-context-target title={manifest.name} onClick={() => show('details')}>{manifest.name}</button>
           <p title={sourceLabel}>v{manifest.version} · {source === 'project' ? sourceLabel : manifest.author}</p>
         </div>
         {runnable && !stopped && <button role="switch" className={`switch${enabled ? ' on' : ''}`} aria-checked={enabled}
@@ -65,7 +68,7 @@ export function InstalledCard({ item, update }: { item: InstalledPackage; update
           </button> : <button className="btn" disabled={packageBusy} onClick={() => run('enable')}>{stopped ? '重新启用' : '启用'}</button>)}
         {menu}
       </div>
-    </article>
+    </article></ContextTarget>
     {dialog === 'logs' && createPortal(<Modal title="运行日志" sub={manifest.name} width={560} onClose={close} footer={<>
       {events.length > 0 && <button className="btn danger" data-skip-focus disabled={packageBusy} onClick={() => { close(); run('clearDiagnostics'); }}>清空运行记录</button>}
       <span className="spacer" />

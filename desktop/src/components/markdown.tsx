@@ -1,6 +1,12 @@
 import { createContext, useContext, useMemo, useState, type ReactNode } from 'react';
 import { projectLocation } from '../lib/chat-output';
-import { artifactPath } from '../lib/artifacts';
+import { artifactPath, type Artifact } from '../lib/artifacts';
+import { copyText } from '../lib/clipboard';
+import { finder, workspaceFile } from '../lib/native-files';
+import { isTauri } from '../lib/tauri';
+import { pathAction } from '../features/project/Workbench';
+import { MessageComposer } from './composer';
+import { ContextTarget } from './context-menu';
 import { store } from '../lib/store';
 import { CopyButton } from './CopyButton';
 import { Diagram } from './diagram';
@@ -8,22 +14,44 @@ import { ChatCardView } from './chat-card';
 import { cardBlocks, cardText } from '../lib/chat-ui';
 import { usePreviewSelection } from './preview-selection';
 
-export const ArtifactLinks = createContext<string[]>([]);
+export const ArtifactLinks = createContext<Artifact[]>([]);
 export const CitationLinks = createContext<ReadonlyMap<number,()=>void> | undefined>(undefined);
 const Passive = createContext(false);
 const ProjectRoot = createContext<string | undefined>(undefined);
 
-function FileReference({text, children}: {text:string; children:ReactNode}) {
+function FileReference({text, children, preview}: {text:string; children:ReactNode; preview?: () => void}) {
   const root = useContext(ProjectRoot);
   const location = root && projectLocation(text);
-  if (!location) return children;
-  return <button className="local-link" title={`在项目中打开 ${text}`} onClick={() => {
+  if (!location) return preview ? <button className="local-link" onClick={preview}>{children}</button> : children;
+  const reference = text.includes('/') ? 'path' : 'name';
+  const open = () => {
     const project = store.output.project;
     if (!project || project.root !== root) return;
-    project.locationRequest = location;
+    project.locationRequest = { ...location, reference, preview: /\.svg$/i.test(text) };
     store.setInspTab('project');
     project.update();
-  }}>{children}</button>;
+  };
+  const perform = async (action: 'relative' | 'absolute' | 'reveal' | 'context') => {
+    const project = store.output.project;
+    if (!project || project.root !== root) return;
+    try {
+      const result = await project.resolveReference(location.path, reference);
+      if (store.output.project !== project) return;
+      if (!result.path) return store.toast(result.message!);
+      if (action !== 'context') return pathAction(project, result.path, action);
+      if (!project.contextFiles.includes(result.path)) project.toggleContext(result.path);
+      store.toast('已加入项目上下文');
+    } catch (reason) { store.toast(String(reason)); }
+  };
+  return <ContextTarget label="项目文件操作" items={[
+    ['在项目中打开', open],
+    preview && ['打开预览', preview],
+    ['复制文件名', () => void copyText(location.path.split('/').pop()!, '文件名')],
+    ['复制相对路径', () => perform('relative')],
+    ['复制完整路径', () => perform('absolute')],
+    [`在 ${finder} 中显示`, () => perform('reveal')],
+    !store.historyOnly && !/\.(png|jpe?g|gif|webp|avif|bmp|ico|pdf)$/i.test(location.path) && ['加入上下文', () => perform('context')],
+  ]}><button className="local-link" title={`在项目中打开 ${text}`} onClick={preview ?? open}>{children}</button></ContextTarget>;
 }
 
 function Prose({text}: {text:string}) {
@@ -44,11 +72,23 @@ function ExternalLink({ href, label }: { href: string; label?: string }) {
 }
 
 function LocalLink({ href, label }: { href: string; label?: string }) {
-  const paths = useContext(ArtifactLinks);
+  const files = useContext(ArtifactLinks);
   const passive = useContext(Passive);
   if (passive) return <span>{label}</span>;
   const path = artifactPath(href);
-  return path && paths.includes(path) ? <button className="local-link" onClick={() => store.openArtifact(path)}>{label}</button> : <FileReference text={href}><span>{label}</span></FileReference>;
+  const file = files.find(item => item.path === path);
+  if (!path || !file) return <FileReference text={href}><span>{label}</span></FileReference>;
+  const open = () => store.openArtifact(path);
+  if (file.project) return <FileReference text={path} preview={open}>{label}</FileReference>;
+  const agent = store.getSnapshot().agentId;
+  return <ContextTarget label="产出文件操作" items={[
+    ['打开预览', open],
+    ['复制文件名', () => void copyText(file.name, '文件名')],
+    ['复制相对路径', () => void copyText(path, '相对路径')],
+    isTauri() && ['复制完整路径', () => workspaceFile(agent, path, 'copy_path')],
+    isTauri() && [`在 ${finder} 中显示`, () => workspaceFile(agent, path, 'reveal_file')],
+    !store.historyOnly && ['添加到对话', () => store.attachFile(file)],
+  ]}><button className="local-link" onClick={open}>{label}</button></ContextTarget>;
 }
 
 /**
@@ -315,7 +355,8 @@ export function plainText(text: string) {
   }).join('\n\n');
 }
 
-export function Markdown({ text, foldCode = false, passive = false, compact, projectRoot, preview, cards, messageId }: { text: string; foldCode?: boolean; passive?: boolean; compact?:boolean; projectRoot?:string; preview?:boolean; messageId?:string; cards?:'streaming'|'ready'|'history' }) {
+export function Markdown({ text, foldCode = false, passive = false, compact, projectRoot, preview, cards, messageId, replyMenu }: { text: string; foldCode?: boolean; passive?: boolean; compact?:boolean; projectRoot?:string; preview?:boolean; messageId?:string; replyMenu?:ReactNode; cards?:'streaming'|'ready'|'history' }) {
+  const composer = useContext(MessageComposer);
   const [collapsed, collapse] = useState(false);
   const selection = usePreviewSelection();
   const {starts,blocks} = useMemo(() => {
@@ -330,7 +371,7 @@ export function Markdown({ text, foldCode = false, passive = false, compact, pro
     <ProjectRoot.Provider value={passive ? undefined : projectRoot}><Passive.Provider value={passive}>
     {long && <button className="reply-fold" aria-expanded={!collapsed} onClick={() => collapse(!collapsed)}>{collapsed ? '展开完整回复' : '收起长回复'}</button>}
     {selection.popup}
-    <div className="md" hidden={long && collapsed} onContextMenu={preview && !passive ? selection.onContextMenu : undefined}>
+    <ContextTarget label="回复操作" menu={replyMenu}><div className="md" hidden={long && collapsed} onContextMenu={preview && !passive ? selection.onContextMenu : undefined}>
       {blocks.map((block, idx) => {
         const key = `b${idx}`;
         const start = starts?.[idx];
@@ -362,10 +403,13 @@ export function Markdown({ text, foldCode = false, passive = false, compact, pro
               return start ? <div key={key} data-source-line={start}>{diagram}</div> : diagram;
             }
             const code = (
-              <div className="md-code-block" key={key} data-source-line={start}>
+              <ContextTarget key={key} label="代码操作" items={replyMenu ? [
+                ['复制代码', () => void copyText(block.text, '代码')],
+                !!composer && ['引用代码', () => composer.current?.quote(block.text)],
+              ] : undefined}><div className="md-code-block" data-source-line={start}>
                 <div className="md-code-tools"><span>{block.lang || '代码'}</span>{!passive && <CopyButton text={block.text} label="复制代码" />}</div>
                 <pre className="code md-pre"><code>{block.text}</code></pre>
-              </div>
+              </div></ContextTarget>
             );
             if (cards && !preview && !passive && block.lang === 'blockcell-ui') return <details className="folded-code chat-card-invalid" key={key}>
               <summary>卡片暂时无法展示 · 查看原文</summary>{code}
@@ -414,6 +458,6 @@ export function Markdown({ text, foldCode = false, passive = false, compact, pro
             return <p key={key}>{renderText(block.text, key, start)}</p>;
         }
       })}
-    </div></Passive.Provider></ProjectRoot.Provider>
+    </div></ContextTarget></Passive.Provider></ProjectRoot.Provider>
   );
 }

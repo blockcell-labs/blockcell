@@ -25,7 +25,7 @@ export function Rail() {
   );
 
   return (
-    <nav className="rail" aria-label="主导航">
+    <nav className="rail" aria-label="主导航" data-tip-inline="">
       {main.map(button)}
       <div className="rail-divider" />
       {capability.map(button)}

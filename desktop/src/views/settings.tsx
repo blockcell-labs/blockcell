@@ -415,6 +415,14 @@ export function SettingsView() {
                   ))}
                 </div>
               } />
+              <Row title="工作步骤" desc="简洁只显示摘要，标准展示当前步骤，详细保留展开的过程。阶段回复始终可见。" right={
+                <div className="seg" role="group" aria-label="工作步骤">
+                  {([['compact','简洁'], ['standard','标准'], ['detailed','详细']] as const).map(([mode,label]) => (
+                    <button key={mode} aria-label={`${label}步骤`} aria-pressed={app.chatSteps === mode} className={app.chatSteps === mode ? 'on' : ''}
+                      onClick={() => store.setChatSteps(mode)}>{label}</button>
+                  ))}
+                </div>
+              } />
               <Row title="输入方式" desc="⌘Enter 始终发送，Shift+Enter 换行" right={
                 <div className="seg" role="group" aria-label="输入方式">
                   {([false, true] as const).map(enabled => (

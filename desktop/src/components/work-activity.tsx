@@ -1,9 +1,11 @@
-import { useLayoutEffect, useRef, useState } from 'react';
+import { useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { store } from '../lib/store';
 import type { ChatMessage, ToolCall } from '../lib/types';
-import { workRow } from '../lib/work-log';
+import { processBlocks, workRow, workTitle } from '../lib/work-log';
 import { validPath } from '../lib/attachments';
 import { RunElapsed } from './run-elapsed';
+import { useMessageTrace } from '../shell/trace-data';
+import { duration, livePhase, elapsed, type TraceTurn } from '../lib/trajectory';
 import { collectArtifacts } from '../lib/artifacts';
 import { codingActivity, latestPlan } from '../lib/tool-events';
 import { redact } from '../lib/approval';
@@ -77,7 +79,61 @@ function WorkSummary({ text }: { text: string }) {
   </button>;
 }
 
-export function WorkActivity({ msg }: { msg: ChatMessage }) {
+function RunSummary({turn, msg}: {turn:TraceTurn; msg:ChatMessage}) {
+  if (!turn.end || !turn.start) return null;
+  return <button className="run-hint run-summary" onClick={() => {
+    store.output.runTarget = `trace:${turn.id}`; store.setInspTab('run');
+  }}>
+    {msg.stopped ? '已停止' : msg.failed || msg.incomplete || turn.end.payload.has_error ? '运行中断' : '已结束'} · {turn.requests} 次请求 · {turn.tools} 次工具调用
+    {turn.errors > 0 && ` · ${turn.errors} 项异常`}{turn.retries > 0 && ` · ${turn.retries} 次重试`}
+    {' · '}{elapsed(duration(turn.start,turn.end))} ›
+  </button>;
+}
+
+function WorkGroup({tools, root, limit, expanded}: {tools:ToolCall[]; root?:string; limit:number; expanded:boolean}) {
+  const [manual,toggle] = useState<boolean>();
+  const open = manual ?? expanded;
+  const title = useMemo(() => workTitle(tools),[tools]);
+  return <section className="work-group">
+    <button className="work-group-title" aria-expanded={open} onClick={() => toggle(!open)}>
+      <Icon name="i-chev-r" /><span>{title}</span>
+    </button>
+    {open && <WorkLog tools={tools} root={root} limit={limit} />}
+  </section>;
+}
+
+const stepPreference = () => store.getSnapshot().chatSteps;
+
+export function ConversationTurn({msg}: {msg:ChatMessage}) {
+  const turn = useMessageTrace(msg);
+  const mode = useSyncExternalStore(store.subscribe,stepPreference);
+  const blocks = useMemo(() => processBlocks(msg.tools,msg.phases), [msg.tools,msg.phases]);
+  const [manual,toggle] = useState<boolean>();
+  const waiting = msg.approval && !msg.approval.resolution;
+  const closed = !msg.streaming && !waiting;
+  const failed = !!(msg.failed || msg.stopped || msg.incomplete || turn?.end?.payload.has_error);
+  const foldable = closed && !failed && blocks.some(block => block.kind === 'work');
+  const open = !foldable || (manual ?? mode === 'detailed');
+  const limit = msg.activities?.length ? 3 : msg.workSummary ? 4 : 6;
+  return <>
+    {closed && (foldable || (turn?.start && turn.end)) && <div className="turn-receipt">
+      {foldable && <button className="turn-disclosure" aria-expanded={open} onClick={() => toggle(!open)}>
+        <Icon name="i-chev-r" />{open ? '收起过程' : '展开过程'}
+      </button>}
+      {turn && <RunSummary turn={turn} msg={msg} />}
+    </div>}
+    {blocks.map((block,index) => {
+      if (block.kind === 'phase') return <div key={index} className="turn-phase">{block.text}</div>;
+      if (!open) return null;
+      const current = !closed && index === blocks.length - 1 && !msg.text.trim();
+      return <WorkGroup key={block.tools[0].id} tools={block.tools} root={msg.projectTurn} limit={limit}
+        expanded={failed || mode === 'detailed' || closed || (current && mode === 'standard')} />;
+    })}
+    {msg.streaming && !waiting && <WorkActivity msg={msg} turn={turn ?? undefined} />}
+  </>;
+}
+
+function WorkActivity({msg, turn}: {msg:ChatMessage; turn?:TraceTurn}) {
   const [collapsed, collapse] = useState(false);
   const preview = msg.activities?.at(-1);
   const files = collectArtifacts([msg], store.output.project?.root);
@@ -85,16 +141,13 @@ export function WorkActivity({ msg }: { msg: ChatMessage }) {
   const drafts = files.filter(file => file.draft);
   const active = msg.tools?.find(tool => tool.status === 'run');
   const summary = !msg.text.trim() && !preview && !drafts.length ? progressSummary(msg) : '';
-  const log = !msg.text.trim() && msg.tools?.filter(tool => !tool.taskId);
-  const waiting = !preview && !active && !drafts.length && !msg.text && !msg.workSummary;
-  const label = preview ? `${preview.tool === 'edit_file' ? '正在修改' : '正在编写'} ${preview.filename || '文件'}`
-    : active ? codingActivity(active) ?? `正在${steps.get(active.name) ?? '处理'}` : drafts.length ? '正在整理文件' : msg.text.trim() ? '正在生成回复' : '思考中';
+  const label = preview ? `${preview.tool === 'write_file' ? '正在准备写入' : '正在准备修改'} ${preview.filename || '文件'}`
+    : active ? codingActivity(active) ?? `正在${steps.get(active.name) ?? '处理'}` : drafts.length ? '正在整理文件' : msg.text.trim() ? '正在生成回复' : livePhase(turn ?? undefined) ?? '思考中';
   return <div className="work-activity">
     <button className="run-hint" onClick={() => { store.output.runTarget = msg.id; store.setInspTab('run'); }}>
-      <span className="work-star" aria-hidden="true">✳</span>{label}{msg.startedAt && <> · <RunElapsed since={msg.startedAt} waitingSince={waiting ? msg.lastToolAt ?? msg.startedAt : undefined} /></>} ›
+      <span className="work-star" aria-hidden="true">✳</span>{label}{msg.startedAt && <> · <RunElapsed since={msg.startedAt} /></>} ›
     </button>
     {summary && <WorkSummary text={summary} />}
-    {log && log.length > 0 && <WorkLog tools={log} root={msg.projectTurn} limit={preview || drafts.length ? 3 : summary ? 4 : 6} />}
     {!!drafts.length && <div className="draft-progress">
       <span>已保存 {saved} 份 · {drafts.length} 份草稿</span>
       {drafts.slice(-3).map(file => <button key={file.path} data-tip={file.path} onClick={() => store.openArtifact(file.path)}>{file.name} · {file.action}</button>)}

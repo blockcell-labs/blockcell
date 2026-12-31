@@ -1,8 +1,7 @@
 import { Dropdown } from '../components/Dropdown';
 import { Markdown } from '../components/markdown';
 import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
-import { useMenuFocus } from '../components/focus';
+import { Popup } from '../components/context-menu';
 import { category, renderer } from '../features/preview/registry';
 import { copyText } from '../lib/clipboard';
 import { dirOf, formatBytes } from '../lib/format';
@@ -115,18 +114,10 @@ function fileIcon(path: string): IconName {
 }
 
 function ArtifactMenu({ target, agent, file, dismiss }: { target: MenuTarget; agent: string; file: Artifact; dismiss: () => void }) {
-  const menu = useMenuFocus(true, dismiss);
   const { path, left, top } = target;
   const { tabs, project } = store.output;
   const external = !file.draft && isTauri() && navigator.platform.includes('Mac') && /\.(pdf|docx|xlsx|pptx|txt|md|csv|png|jpe?g|gif|webp|mp3|wav|mp4|mov)$/i.test(path);
-  useLayoutEffect(() => {
-    const node = menu.current!;
-    node.style.left = `${Math.max(6, Math.min(left, innerWidth - node.offsetWidth - 6))}px`;
-    node.style.top = `${Math.max(6, Math.min(top, innerHeight - node.offsetHeight - 6))}px`;
-    window.addEventListener('resize', dismiss);
-    return () => window.removeEventListener('resize', dismiss);
-  }, [menu, left, top, dismiss]);
-  return createPortal(<div role="menu" aria-label={target.list ? '产出文件操作' : '产出标签操作'} className="ctx-menu" ref={menu} onClick={dismiss}>
+  return <Popup label={target.list ? '产出文件操作' : '产出标签操作'} point={{x:left, y:top}} close={dismiss} menu={<>
     {target.list ? <button role="menuitem" onClick={() => store.openArtifact(path)}>打开预览</button> : <>
     <button role="menuitem" onClick={() => store.closeArtifact(path)}>关闭</button>
     <button role="menuitem" disabled={tabs.length < 2} onClick={() => store.closeArtifact(path, 'others')}>关闭其他</button>
@@ -160,7 +151,7 @@ function ArtifactMenu({ target, agent, file, dismiss }: { target: MenuTarget; ag
       if (file.project && project) void pathAction(project, path, 'absolute');
       else if (!file.project) void workspaceFile(agent, path, 'copy_path');
     }}>复制绝对路径</button>
-  </div>, document.body);
+  </>} />;
 }
 
 function DraftPreview({ file, visible }: { file: Artifact; visible: boolean }) {

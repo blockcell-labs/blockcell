@@ -8,3 +8,10 @@
 .project-plugin .primary { margin-left: auto; }
 .plugin-progress-row { display: flex; justify-content: space-between; gap: 12px; font-size: var(--text-control); }
 .plugin-progress-row > span:last-child { color: var(--fg-3); flex-shrink: 0; }
+.plugin-plan-entry { display: grid; gap: 6px; padding: 12px 0; border-top: 1px solid var(--line); font-size: var(--text-control); }
+.plugin-plan-entry > strong { font-size: var(--text-section); }
+.plugin-plan-entry > span, .plugin-plan-entry details { color: var(--fg-2); }
+.plugin-plan-entry ul { padding-left: 18px; margin: 0; line-height: 1.65; }
+.plugin-plan-entry summary { cursor: pointer; }
+.plugin-plan-name { display: flex; gap: 8px; align-items: center; }
+.plugin-plan-name input { min-width: 0; flex: 1; padding: 6px 8px; color: var(--fg); background: var(--panel-2); border: 1px solid var(--line); border-radius: 6px; }

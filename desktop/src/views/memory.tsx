@@ -6,6 +6,7 @@ import { Icon } from '../components/icons';
 import { Busy, Empty, LoadError, Modal, Skeleton } from '../components/ui';
 import { store, useApp } from '../lib/store';
 import { copyText } from '../lib/clipboard';
+import { ContextTarget } from '../components/context-menu';
 import { MemoryEditModal, type MemoryKind } from './memory-edit-modal';
 
 /** memory_upsert 接受的 type，顺序按"人最可能想记的"排 */
@@ -185,7 +186,15 @@ function MemoryCenter() {
               <button className="btn" onClick={() => setEditing(kind)}>{profile ? '填写用户画像' : '添加长期记忆'}</button>
             </div>}
             {group.rows.map((row) => (
-              <div className="mem-row" key={row.id}>
+              <ContextTarget key={row.id} label="记忆操作" items={[
+                [row.canonical ? '查看与管理' : '查看全文', () => { setEdit(null); setDetail(row.id); }],
+                ['复制正文', () => void copyText(row.content ?? row.body, '正文')],
+                !!row.canonical && !!row.content && ['修正', () => {
+                  setDetail(row.id); setEdit({ original: row.content!, draft: row.content! });
+                }, app.pending[`memory:review:${row.id}`]],
+                row.canonical ? ['遗忘', () => void store.reviewMemory(row.id, 'forget'), app.pending[`memory:review:${row.id}`], true]
+                  : ['删除记忆', () => void store.deleteMemory(row.id), app.pending[`memory:delete:${row.id}`], true],
+              ]}><div className="mem-row">
                 <div className="m-txt">
                   {!row.canonical && <b>{row.title}</b>}
                   <p>{row.body}</p>
@@ -207,7 +216,7 @@ function MemoryCenter() {
                     <Icon name="i-x" />
                   </button>}
                 </div>
-              </div>
+              </div></ContextTarget>
             ))}
             {capacity && <div className="mem-capacity">
               <progress aria-label={`${group.title}容量`} max={capacity.limit} value={capacity.used} />

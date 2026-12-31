@@ -28,6 +28,7 @@ export type ConnState = 'connecting' | 'ready' | 'demo' | 'error';
 export interface CodeLocation { path: string; line: number; column?: number; message: string }
 
 export interface ToolCall {
+  pluginProposal?: import('../plugins/project').PluginProposal;
   work?: { paths?: string[]; target?: string; action?: string; line?: number; end?: number; detail?: string };
   exitCode?: number;
   checkKind?: '测试' | '构建';
@@ -70,7 +71,7 @@ export interface Approval {
 
 export interface WorkActivity {
   id: string;
-  tool: 'write_file' | 'edit_file';
+  tool: 'write_file' | 'edit_file' | 'apply_patch';
   filename?: string;
   lines: string[];
   count: number;
@@ -91,13 +92,17 @@ export interface ArtifactRef {
 }
 
 export interface ChatMessage {
+  traceId?: string;
+  planOnly?: boolean;
   coding_team?: import('./web-run-state').CodingTeam;
   codingTeamSeq?: number;
   compressedText?: Blob;
   preview?: { length: number; anchor?: string; question: string };
   history?: { turn: number; offset: number; id?: string; boundary: number; count?: number; generation?: string; remaining?: number };
+  historySessionId?: string;
   teamIds?: string[];
   projectTurn?: string;
+  pluginDrafts?: string[];
   reviewTurn?: string;
   refs?: ContextRef[];
   id: string;
@@ -107,6 +112,7 @@ export interface ChatMessage {
   meta?: string;
   plan?: PlanStep[];
   tools?: ToolCall[];
+  phases?: {after: number; text: string}[];
   approval?: Approval;
   approvalHistory?: Approval[];
   activities?: WorkActivity[];
@@ -125,6 +131,7 @@ export interface ChatMessage {
   streaming?: boolean;
   /** 失败后的恢复提示 */
   failed?: boolean;
+  failureReason?: string;
 }
 
 export interface SessionSummary {
@@ -187,7 +194,9 @@ export type GatewayEvent = { agentId?: string } & (
   | DraftEvent
   | { type: 'permission_state'; chatId: string; changeId: string; mode?: string; error?: string; approved: string[] }
   | { type: 'token'; chatId: string; delta: string }
+  | { type: 'stream_reset'; chatId: string }
   | { type: 'work_summary'; chatId: string; summary: string }
+  | { type: 'plugin_check'; chatId: string; draft: string; requestId: string; turn: string }
   | { type: 'knowledge_sources'; chatId: string; sources: KnowledgeSource[] }
   | { type: 'knowledge_draft'; chatId: string; draft: KnowledgeDraft }
   /** content 是网关给的整段最终文本（斜杠命令只有这个，没有 token 流） */
@@ -199,6 +208,7 @@ export type GatewayEvent = { agentId?: string } & (
   | { type: 'activity_start' | 'activity_update'; chatId: string; activity: WorkActivity }
   | { type: 'activity_end'; chatId: string; id: string }
   | { type: 'session_bound'; clientChatId: string; chatId: string }
+  | { type: 'trajectory_changed'; chatId: string; seq: number; turn?: string }
   | { type: 'agent_stage'; chatId: string; taskId?: string; stage: string; percent: number }
   | { type: 'agent_progress'; chatId: string; taskId: string; totalTokens: number; totalTools: number }
   | { type: 'tool_update'; chatId: string; tool: ToolCall }
@@ -219,6 +229,8 @@ export type GatewayEvent = { agentId?: string } & (
 export interface ModelSelection { provider: string; model: string }
 
 export interface ChatRequest {
+  planOnly?: boolean;
+  pluginProjects?: boolean;
   chartFocus?: import('./chat-ui').ChartFocus;
   disabledMcpServers?: string[];
   team?: import('./team').TeamRequest;

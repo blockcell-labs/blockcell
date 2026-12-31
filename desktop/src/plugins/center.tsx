@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Icon } from '../components/icons';
 import { Dropdown } from '../components/Dropdown';
 import { ActionMenu, PageActions, RefreshAction } from '../components/page-actions';
+import { ContextTarget } from '../components/context-menu';
 import { store, useApp } from '../lib/store';
 import { formatBytes } from '../lib/format';
 import { supportsPackages } from './packages';
@@ -163,20 +164,24 @@ export default function PluginCenter() {
       {visible.map(plugin => {
       const enabled = !plugins.disabled.includes(plugin.id);
       const active = pluginActive(plugin, plugins);
-      return <article className="panel plugin-entry" key={plugin.id}>
+      const toggle = () => store.setPluginEnabled(plugin.id, !enabled);
+      return <ContextTarget key={plugin.id} label="内置插件操作" items={[
+        ['打开', () => store.setView(plugin.view), !active],
+        [enabled ? '停用' : '启用', toggle, plugins.safeMode],
+      ]}><article className="panel plugin-entry">
         <div className="plugin-heading">
           <span className="plugin-icon"><Icon name={plugin.icon} /></span>
           <div><b>{plugin.name}</b><p>内置插件 · 随应用更新</p></div>
           <button role="switch" className={`switch${enabled ? ' on' : ''}`} aria-checked={enabled} title="仅影响桌面管理页面，不会更改后台进化策略或停止任务"
             aria-label={`启用${plugin.name}`} disabled={plugins.safeMode}
-            onClick={() => store.setPluginEnabled(plugin.id, !enabled)} />
+            onClick={toggle} />
         </div>
         <p className="plugin-description">{plugin.description}</p>
         <div className="plugin-footer">
           <span className={active ? 'available' : ''}>{!enabled ? '已停用' : active ? '已启用' : '安全模式已暂停'}</span>
           {active && <button className="btn primary" onClick={() => store.setView(plugin.view)}>打开</button>}
         </div>
-      </article>;
+      </article></ContextTarget>;
     })}</div>
     {!visible.length && !packages.length && !packageBusy && <div className="p-empty">{pageQuery ? '没有匹配的插件' : filters.plugins === 'attention' ? '暂无需要处理的插件' : filters.plugins === 'updates' ? '当前目录暂无可用更新' : '此分组暂无插件'}
       <button className="btn" onClick={() => select('all')}>查看全部</button>

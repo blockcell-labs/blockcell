@@ -30,9 +30,27 @@ impl WakeKey {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DesktopTheme {
+    #[default]
+    Dark,
+    Light,
+}
+
+impl DesktopTheme {
+    pub fn background(self) -> tauri::window::Color {
+        match self {
+            Self::Dark => tauri::window::Color(8, 11, 17, 255),
+            Self::Light => tauri::window::Color(244, 241, 234, 255),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(default)]
 struct Preferences {
+    theme: DesktopTheme,
     shortcut: WakeKey,
     notifications: bool,
     #[serde(rename = "cronNotifications")]
@@ -43,6 +61,7 @@ struct Preferences {
 impl Default for Preferences {
     fn default() -> Self {
         Self {
+            theme: DesktopTheme::default(),
             shortcut: WakeKey::default(),
             notifications: false,
             cron_notifications: false,
@@ -121,12 +140,13 @@ fn switch_key(app: &AppHandle, old: WakeKey, next: WakeKey) -> Result<(), String
     Ok(())
 }
 
-pub fn setup(app: &AppHandle) {
+pub fn setup(app: &AppHandle) -> DesktopTheme {
     let prefs: Preferences = read(app, "desktop.json").unwrap_or_default();
     if let Err(error) = switch_key(app, WakeKey::Off, prefs.shortcut) {
         eprintln!("[blockcell] {error}");
     }
     app.manage(Mutex::new(prefs));
+    prefs.theme
 }
 
 pub fn background(app: &AppHandle) -> bool {
@@ -142,6 +162,28 @@ fn main_app(window: &WebviewWindow) -> Result<&AppHandle, String> {
         return Err("仅主窗口可使用桌面集成".into());
     }
     Ok(window.app_handle())
+}
+
+#[tauri::command]
+pub fn sync_window_theme(
+    window: WebviewWindow,
+    theme: DesktopTheme,
+    persist: bool,
+) -> Result<(), String> {
+    let app = main_app(&window)?;
+    let result = window.set_background_color(Some(theme.background()));
+    crate::show_startup(&window);
+    result.map_err(|error| error.to_string())?;
+    if persist {
+        let state = app.state::<Mutex<Preferences>>();
+        let mut prefs = state.lock().map_err(|_| "桌面设置不可用")?;
+        if prefs.theme != theme {
+            let next = Preferences { theme, ..*prefs };
+            save(app, "desktop.json", &next)?;
+            *prefs = next;
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -436,6 +478,81 @@ pub fn fit_startup(window: &WebviewWindow) -> tauri::Result<()> {
     let Some(monitor) = startup_monitor(window) else {
         return window.center();
     };
+    fit_monitor(window, &monitor)
+}
+
+#[derive(Debug, PartialEq)]
+enum WakeAdjustment {
+    Move(PhysicalPosition<i32>),
+    Refit,
+}
+
+fn wake_adjustment(
+    area: &PhysicalRect<i32, u32>,
+    position: PhysicalPosition<i32>,
+    size: PhysicalSize<u32>,
+) -> Option<WakeAdjustment> {
+    if area.size.width == 0 || area.size.height == 0 {
+        return None;
+    }
+    if size.width > area.size.width || size.height > area.size.height {
+        return Some(WakeAdjustment::Refit);
+    }
+    let origin = area.position;
+    let right = origin
+        .x
+        .saturating_add_unsigned(area.size.width - size.width);
+    let bottom = origin
+        .y
+        .saturating_add_unsigned(area.size.height - size.height);
+    let clamped = PhysicalPosition::new(
+        position.x.clamp(origin.x, right),
+        position.y.clamp(origin.y, bottom),
+    );
+    (clamped != position).then_some(WakeAdjustment::Move(clamped))
+}
+
+pub fn fit_on_wake(window: &WebviewWindow) -> tauri::Result<()> {
+    if window.is_fullscreen()? || window.is_maximized()? {
+        return Ok(());
+    }
+    let Some(monitor) = window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| startup_monitor(window))
+    else {
+        return Ok(());
+    };
+    let position = window.outer_position()?;
+    let size = window.outer_size()?;
+    #[cfg(target_os = "macos")]
+    let (position, size) = {
+        let scale = window.scale_factor()?;
+        let target = monitor.scale_factor();
+        (
+            position.to_logical::<f64>(scale).to_physical(target),
+            size.to_logical::<f64>(scale).to_physical(target),
+        )
+    };
+    match wake_adjustment(monitor.work_area(), position, size) {
+        Some(WakeAdjustment::Move(target)) => move_window(window, target, monitor.scale_factor()),
+        Some(WakeAdjustment::Refit) => fit_monitor(window, &monitor),
+        None => Ok(()),
+    }
+}
+
+fn move_window(
+    window: &WebviewWindow,
+    position: PhysicalPosition<i32>,
+    _scale: f64,
+) -> tauri::Result<()> {
+    #[cfg(target_os = "macos")]
+    let position = position.to_logical::<f64>(_scale);
+    window.set_position(position)
+}
+
+fn fit_monitor(window: &WebviewWindow, monitor: &tauri::Monitor) -> tauri::Result<()> {
     let scale = monitor.scale_factor();
     let frame = match (
         window.outer_size(),
@@ -452,12 +569,9 @@ pub fn fit_startup(window: &WebviewWindow) -> tauri::Result<()> {
     let Some(layout) = startup_layout(monitor.work_area(), scale, frame) else {
         return window.center();
     };
-    window.set_size(layout.size)?;
-    #[cfg(target_os = "macos")]
-    window.set_position(layout.position.to_logical::<f64>(scale))?;
-    #[cfg(not(target_os = "macos"))]
-    window.set_position(layout.position)?;
     window.set_min_size(Some(layout.minimum))?;
+    window.set_size(layout.size)?;
+    move_window(window, layout.position, scale)?;
     if layout.maximized {
         window.maximize()?;
     }

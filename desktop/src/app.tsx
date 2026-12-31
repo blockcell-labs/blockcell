@@ -2,6 +2,7 @@ import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState }
 import { collectArtifacts } from './lib/artifacts';
 import { IconSprite } from './components/icons';
 import { Tooltip } from './components/Tooltip';
+import { useDesktopMenus } from './components/context-menu';
 import { MessageComposer, type ComposerHandle } from './components/composer';
 import { TitleBar } from './shell/titlebar';
 import { BootScreen } from './shell/boot-screen';
@@ -11,6 +12,7 @@ import { PluginMcpHost } from './plugins/mcp-host';
 import { ContextList } from './shell/context-list';
 import { SessionLayout, useSessionLayout } from './shell/project-layout';
 import { Workspace } from './shell/workspace';
+import { TraceProvider } from './shell/trace-data';
 import { StatusBar } from './shell/statusbar';
 import { CommandPalette } from './shell/palette';
 import { Toast, Tray } from './shell/tray';
@@ -33,8 +35,9 @@ export function App() {
   const composer = useRef<ComposerHandle>(null);
   const showInspector = app.view === 'chat' && app.inspector;
   const scope = JSON.stringify([app.agentId, app.activeId, store.output.project?.info.id]);
-  const layout = useSessionLayout(app.view === 'chat' && !!store.output.project, scope);
-  const bodyClass = ['body', !showInspector && 'no-insp', app.view === 'plugins' && 'plugins-mode', layout.enabled && 'project-mode',
+  const projectMode = app.view === 'chat' && !!store.output.project;
+  const layout = useSessionLayout(projectMode ? 'project' : app.view === 'chat' ? 'chat' : null, scope);
+  const bodyClass = ['body', !showInspector && 'no-insp', app.view === 'plugins' && 'plugins-mode', projectMode && 'project-mode',
     layout.pinned ? 'sessions-pinned' : layout.open && 'sessions-open'].filter(Boolean).join(' ');
   const previous = useRef('');
   const messages = app.view === 'chat' ? app.messages[app.activeId] : undefined;
@@ -45,6 +48,7 @@ export function App() {
     previous.current = app.view === 'chat' ? scope : '';
   }, [scope, files, app.view]);
   useShortcuts();
+  const selectionMenu = useDesktopMenus(`${app.view}:${scope}`, store.historyOnly ? undefined : text => composer.current?.quote(text));
 
   useEffect(() => {
     void store.managePackages({ kind: 'sync', paused: app.plugins.safeMode });
@@ -119,6 +123,7 @@ export function App() {
     <>
       <IconSprite />
       <Tooltip />
+      {selectionMenu}
       <div className="app">
         <TitleBar />
         <SessionLayout.Provider value={layout}>
@@ -131,8 +136,10 @@ export function App() {
             ) : <>
             {app.view === 'plugins' ? !app.pluginWorkspace && <PluginSidebar /> : <ContextList key={app.agentId} />}
             <MessageComposer.Provider value={store.historyOnly ? null : composer}>
+              <TraceProvider>
               <Workspace composer={composer} />
               {showInspector && <Suspense fallback={<aside className="insp" aria-busy="true" />}><Inspector key={scope} files={files} /></Suspense>}
+              </TraceProvider>
             </MessageComposer.Provider>
             </>}
           </div>

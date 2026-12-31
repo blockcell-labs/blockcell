@@ -157,6 +157,7 @@ export function historyMessages(id: string, messages: SessionMessage[], offset =
   const rows: ChatMessage[] = [];
   const pending = new Map<string, ToolCall>();
   let group: ChatMessage | undefined;
+  let traceId: string | undefined;
   for (const [index, message] of messages.entries()) {
     if (message.role === 'tool') {
       const callId = message.tool_call_id;
@@ -174,11 +175,13 @@ export function historyMessages(id: string, messages: SessionMessage[], offset =
     const base = { id: `${id}-m${position}`, time: '', text };
     if (message.role === 'user') {
       group = undefined;
+      traceId = message.id;
       const paths = Array.isArray(message.media) ? message.media.filter((path): path is string =>
         typeof path === 'string' && validPath(path)).slice(0, 8) : [];
       const refs = [...new Set(paths)].map(path => ({ id: path, path, kind: 'file' as const,
         icon: 'i-clip', name: path.split('/').pop()! }));
-      if (text.trim() || refs.length) rows.push({ ...base, role: 'user', refs });
+      if (text.trim() || refs.length) rows.push({ ...base, role: 'user', refs,
+        ...(message.execution_mode === 'plan_only' ? { planOnly: true } : {}) });
       continue;
     }
     if (message.role !== 'assistant') continue;
@@ -195,12 +198,13 @@ export function historyMessages(id: string, messages: SessionMessage[], offset =
     const incomplete = message.outcome === 'incomplete';
     if (!text.trim() && !tools.length && !incomplete) continue;
     if (!group) {
-      group = { ...base, role: 'assistant', meta: '历史消息', tools };
+      group = { ...base, text:'', role: 'assistant', meta: '历史消息', historySessionId: id, tools: [], ...(traceId && {traceId}) };
       rows.push(group);
-    } else {
-      group.tools?.push(...tools);
-      if (text.trim()) group.text = [group.text, text].filter(Boolean).join('\n\n');
     }
+    if (tools.length && text.trim() && !incomplete) {
+      (group.phases ??= []).push({after:group.tools!.length,text});
+    } else if (text.trim()) group.text = text;
+    group.tools!.push(...tools);
     if (incomplete) {
       group.meta = '未完成';
       group.incomplete = true;
@@ -234,7 +238,7 @@ export function matchesHistory(messages: ChatMessage[] | undefined, query: strin
   return !!messages?.some(message => {
     let text = searchable.get(message);
     if (text === undefined) {
-      text = [message.text, ...(message.refs ?? []).map(ref => ref.name),
+      text = [message.text, ...(message.phases ?? []).map(phase => phase.text), ...(message.refs ?? []).map(ref => ref.name),
         ...(message.tools ?? []).map(tool => tool.name)].join('\n').toLowerCase();
       searchable.set(message, text);
     }

@@ -434,10 +434,14 @@ export const PROPOSALS: Proposal[] = [
 
 /** 空会话的场景卡：点一下就能跑，避免白板。 */
 export const SCENARIOS = [
-  { id: 's1', icon: 'i-folder', title: '读本地文件', desc: '把 ~/Downloads 里的 CSV 合并去重' },
-  { id: 's2', icon: 'i-sheet', title: '查行情', desc: '监控 TSLA，跌破 200 提醒我' },
-  { id: 's3', icon: 'i-doc', title: '整理表格', desc: '整理 Q4 财务报表，出对比 PDF' },
-  { id: 's4', icon: 'i-clock', title: '定时任务', desc: '每天 8:45 生成盘前摘要' },
+  { id: 's1', icon: 'i-sheet', title: '个人记账本', desc: '记录收支，查看本月结余',
+    prompt: '帮我做一个可以直接打开的个人记账网页。能按日期、分类和金额记录收入和支出，支持删除明细，自动汇总本月收入、支出和结余。数据保存在本地，刷新后仍能查看。' },
+  { id: 's2', icon: 'i-clock', title: '番茄钟插件', desc: '专注 25 分钟，休息 5 分钟',
+    prompt: '帮我开发一个 BlockCell Desktop 番茄钟插件。专注 25 分钟后自动切换到 5 分钟休息，支持开始、暂停和重置，用进度环显示剩余时间，并记录今天完成的专注次数。' },
+  { id: 's3', icon: 'i-spark', title: '聚会抽奖', desc: '粘贴名单，分轮抽取幸运儿',
+    prompt: '帮我做一个适合投屏的聚会抽奖网页。粘贴每行一个名字的名单，去重后设置每轮中奖人数，点击开始滚动抽奖，停止后展示获奖名单。已中奖的人不再参与后续抽奖，附一组示例名单方便试用。' },
+  { id: 's4', icon: 'i-folder', title: '批量重命名', desc: '先预览文件名，再决定是否改名',
+    prompt: '帮我写一个 Python 批量重命名脚本，把指定目录的照片按文件名排序，改为“旅行_001”这样的连续编号并保留扩展名。默认只预览，显式传入 --apply 才执行，遇到重名不要覆盖。用临时样例验证，不要改动我的真实文件。' },
 ] as const;
 
 export const RECENT_FILES = ['订单合并-2026Q4.xlsx', 'Q4-财务报表.xlsx', '每日盘前摘要-12-11.md'];

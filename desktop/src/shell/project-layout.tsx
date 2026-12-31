@@ -1,10 +1,23 @@
 import { createContext, useContext, useEffect, useState } from 'react';
 import { Icon } from '../components/icons';
 
-export function useSessionLayout(enabled: boolean, scope: string) {
+function useScreen(query: string) {
+  const [screen] = useState(() => window.matchMedia(query));
+  const [matches, setMatches] = useState(screen.matches);
+  useEffect(() => {
+    const resize = () => setMatches(screen.matches);
+    screen.addEventListener('change', resize);
+    return () => screen.removeEventListener('change', resize);
+  }, [screen]);
+  return matches;
+}
+
+export function useSessionLayout(mode: 'project' | 'chat' | null, scope: string) {
   const [drawer, show] = useState(false);
-  const [screen] = useState(() => window.matchMedia('(min-width: 1280px)'));
-  const [canPin, allowPin] = useState(screen.matches);
+  const compact = useScreen('(max-width: 900px)');
+  const wide = useScreen('(min-width: 1280px)');
+  const enabled = mode === 'project' || (mode === 'chat' && compact);
+  const canPin = mode === 'project' && wide;
   const [preference, remember] = useState(() => {
     try { return localStorage.getItem('project-sessions-pinned') === 'true'; } catch { return false; }
   });
@@ -19,12 +32,7 @@ export function useSessionLayout(enabled: boolean, scope: string) {
     if (pinned) pin(false);
     else show(value => !value);
   }
-  useEffect(() => {
-    const resize = () => { allowPin(screen.matches); show(false); };
-    screen.addEventListener('change', resize);
-    return () => screen.removeEventListener('change', resize);
-  }, [screen]);
-  useEffect(() => { show(false); }, [scope, enabled]);
+  useEffect(() => { show(false); }, [scope, enabled, canPin]);
   useEffect(() => {
     if (!enabled) return;
     function key(event: KeyboardEvent) {

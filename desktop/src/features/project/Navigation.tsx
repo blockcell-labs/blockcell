@@ -161,7 +161,12 @@ export function Files({ project, open, compare, split }: Props & { compare: Comp
       if (store.output.project === project) project.quote(file, 1, text);
     } catch (reason) { store.toast(String(reason)); }
   }
-  return <>
+  return <div className="project-file-area" onContextMenu={event => {
+    if (event.defaultPrevented || event.currentTarget !== event.target) return;
+    event.preventDefault();
+    choose(undefined); edit(undefined);
+    popup({x:event.clientX, y:event.clientY});
+  }}>
     <div className="project-file-actions" {...drag()}>
       <b title={project.info.name}>{project.info.name}</b>
       {writable && <button title="新建文件" aria-label="新建文件" onClick={() => { choose(undefined); start('create'); }}><Icon name="i-plus" /></button>}
@@ -193,9 +198,10 @@ export function Files({ project, open, compare, split }: Props & { compare: Comp
         !!clipboard && ['粘贴', () => transfer(clipboard,folder), locked],
         !!clipboard && ['取消粘贴', () => clip(undefined)],
         !target && ['折叠全部', () => { project.expanded.clear(); project.rememberLayout(); }],
+        !target && ['刷新项目', () => void project.synchronize()],
         !!code && code !== '??' && !isConflict(code) && ['查看 Git 差异', () => compare(code[1] === ' ' ? 'staged' : 'working',file,`差异 · ${file}`)],
         !!file && !!project.status && ['文件历史', () => { project.historyPath = file; open(file); }],
-        writable && !!target && ['移至废纸篓', () => trash(target), locked],
+        writable && !!target && ['移至废纸篓', () => trash(target), locked, true],
       ]} />}
       {action && <form onSubmit={event => { event.preventDefault(); void submit(); }}>
         <input autoFocus aria-label="名称" placeholder={action === 'rename' ? '新名称' : '名称'} value={name} onChange={event => setName(event.target.value)} onKeyDown={event => { if (event.key === 'Escape') edit(undefined); }} />
@@ -205,7 +211,7 @@ export function Files({ project, open, compare, split }: Props & { compare: Comp
     <ReviewFiles project={project} />
     <Tree project={project} drag={drag} path="" open={open} version={project.treeVersion} menu={(item, point) => { choose(item); edit(undefined); popup(point); }} />
     <Shortcuts project={project} open={open} />
-  </>;
+  </div>;
 }
 
 const changeLabels: Record<string, string> = {

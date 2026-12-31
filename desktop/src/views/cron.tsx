@@ -1,4 +1,5 @@
 import { Dropdown } from '../components/Dropdown';
+import { ContextTarget } from '../components/context-menu';
 import { PageActions, RefreshAction } from '../components/page-actions';
 import { useEffect, useMemo, useState } from 'react';
 import { Icon } from '../components/icons';
@@ -38,19 +39,20 @@ function executionState(job: CronRow) {
   return '';
 }
 
-function CronAction({job, primary = false}: {job:CronRow; primary?:boolean}) {
+function CronAction({job, primary = false, menu = false}: {job:CronRow; primary?:boolean; menu?:boolean}) {
   const {pending} = useApp();
   const busy = ['run','retry','cancel','toggle','delete'].some(action => pending[`cron:${action}:${job.id}`]);
-  const style = primary ? 'btn primary' : 'btn';
-  if (job.running) return <button className="btn danger-text" disabled={busy || job.cancelling || !job.activeRunId}
+  const style = menu ? undefined : primary ? 'btn primary' : 'btn';
+  const role = menu ? 'menuitem' : undefined;
+  if (job.running) return <button role={role} className={menu ? 'danger' : 'btn danger-text'} disabled={busy || job.cancelling || !job.activeRunId}
     title="请求停止本次执行，已完成的操作无法撤销" onClick={() => void store.cancelCron(job)}>
     {job.cancelling || pending[`cron:cancel:${job.id}`] ? '正在取消…' : job.activeRunId ? '取消执行' : '运行中…'}
   </button>;
-  if (job.requiresReview || (!job.on && !!job.failures)) return <button className={style} disabled={busy}
+  if (job.requiresReview || (!job.on && !!job.failures)) return <button role={role} className={style} disabled={busy}
     onClick={() => void store.toggleCron(job.id, true)}>{job.requiresReview ? '核实并恢复' : '恢复运行'}</button>;
-  if (job.waitingRetry) return <button className={style} disabled={busy || (job.nextAt ?? 0) <= Date.now()}
+  if (job.waitingRetry) return <button role={role} className={style} disabled={busy || (job.nextAt ?? 0) <= Date.now()}
     title="提前原定重试，不额外执行一次" onClick={() => void store.retryCron(job)}>{(job.nextAt ?? 0) <= Date.now() ? '等待调度' : '立即重试'}</button>;
-  return <button className={style} disabled={busy} onClick={() => void store.runCron(job.id)}
+  return <button role={role} className={style} disabled={busy} onClick={() => void store.runCron(job.id)}
     title="手动执行一次，不改变原计划">{pending[`cron:run:${job.id}`] ? '提交中…' : '立即运行'}</button>;
 }
 
@@ -182,8 +184,17 @@ export function CronView() {
         const toggling = app.pending[`cron:toggle:${task.id}`];
         const running = app.pending[`cron:run:${task.id}`];
         const deleting = app.pending[`cron:delete:${task.id}`];
+        const toggleDisabled = toggling || task.cancelling || task.requiresReview;
+        const editDisabled = !app.live || task.running || running || task.requiresReview || toggling || deleting;
         return (
-          <div className={`cron-row${task.on ? '' : ' off'}`} key={task.id}>
+          <ContextTarget key={task.id} label="定时任务操作" menu={<>
+            <button role="menuitem" onClick={() => setDetail(task.id)}>查看详情</button>
+            <button role="menuitem" disabled={editDisabled} onClick={() => setEditing(task)}>编辑</button>
+            <CronAction job={task} menu />
+            {!task.requiresReview && (task.on || !task.failures || task.running) && <button role="menuitem" disabled={toggleDisabled}
+              onClick={() => void store.toggleCron(task.id, !task.on)}>{task.on ? '暂停' : '恢复'}</button>}
+            <button role="menuitem" className="danger" disabled={deleting} onClick={() => void store.deleteCron(task.id)}>删除</button>
+          </>}><div className={`cron-row${task.on ? '' : ' off'}`}>
             <span className="cron-ico">
               <Icon name={task.on ? 'i-clock' : 'i-stop'} />
             </span>
@@ -204,7 +215,7 @@ export function CronView() {
               className={`switch${task.on ? ' on' : ''}`}
               aria-label={task.on ? '暂停' : '启用'}
               aria-pressed={task.on}
-              disabled={toggling || task.cancelling || task.requiresReview}
+              disabled={toggleDisabled}
               onClick={() => void store.toggleCron(task.id, !task.on)}
             />
             <CronAction job={task} />
@@ -219,7 +230,7 @@ export function CronView() {
               className="btn ghost"
               title="编辑定时任务"
               aria-label={`编辑 ${task.name}`}
-              disabled={!app.live || task.running || running || task.requiresReview || toggling || deleting}
+              disabled={editDisabled}
               onClick={() => setEditing(task)}
             >
               <Icon name="i-edit" />
@@ -232,7 +243,7 @@ export function CronView() {
             >
               <Icon name="i-x" />
             </button>
-          </div>
+          </div></ContextTarget>
         );
       })}
 

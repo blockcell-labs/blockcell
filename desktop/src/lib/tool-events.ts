@@ -1,5 +1,6 @@
 import type { CodeLocation, PlanStep, ToolCall } from './types';
 import { workInput, workResult } from './work-log.ts';
+import { readPluginProposal } from '../plugins/project.ts';
 
 type Fields = Record<string, unknown>;
 const fields = (value: unknown): Fields => value && typeof value === 'object' && !Array.isArray(value) ? value as Fields : {};
@@ -148,6 +149,7 @@ export function decodeTool(data: Fields): ToolCall | null {
     : status === 'rejected' ? '未执行' : '执行失败';
   const plan = name === 'update_plan' && status === 'ok' ? planSteps(result.steps) : undefined;
   return { id, callId, name, status, changes: files, locations, plan, args: '', summary, body: name === 'update_plan' ? '' : display(data.result, 4096),
+    ...(name === 'plugin_project' && status === 'ok' && { pluginProposal: readPluginProposal(data.result) }),
     work: workResult(name, result),
     ...(commandTools.has(name) && result.running !== true && !result.timed_out && typeof result.exit_code === 'number' && {exitCode:result.exit_code}),
     ...(name === 'agent' && (status === 'ok' || status === 'unknown') && typeof result.task_id === 'string' && {taskId:result.task_id}),
