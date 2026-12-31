@@ -37,9 +37,11 @@ BlockCell 能在你授权的项目中读写代码、运行测试，也能分析�
 | --- | --- | --- |
 | macOS · Apple Silicon (`arm64`) / Intel (`amd64`) | `.dmg` | `.tar.gz` |
 | Linux · x86_64 | `.deb` / `.AppImage` | `.tar.gz` |
-| Windows · x86_64 | `.msi` / `.exe` | `.zip` |
+| Windows · x86_64 | `.exe` 免安装版 / `.msi` 安装版 | `.zip` |
 
-**Desktop**：打开应用，点击「配置模型」，选择供应商和模型，测试连接、保存并重启网关。原生项目授权和桌面插件目前仅支持 macOS。
+**Windows 单文件版**（v0.2.0 之后的版本）：下载 `blockcell-desktop-…-windows-amd64.exe`，可改名为 `BlockCell.exe`。双击打开桌面，或在 PowerShell 运行 `.\BlockCell.exe status`、`.\BlockCell.exe agent`。无需另外下载或解压 `blockcell.exe`。桌面界面依赖 WebView2；缺少运行时可选 MSI。配置与会话保存在 `%USERPROFILE%\.blockcell`，不会随 EXE 一起复制。升级请退出应用后更换 Desktop EXE 或安装新版 MSI，不要使用 CLI 的 `upgrade`。
+
+**Desktop**：未配置模型时，首次启动会打开配置向导。默认可直接填写 OpenAI 兼容接口的 API 地址、API Key 和模型 ID，也可选择官方供应商或本地模型。点击「测试连接并开始使用」会发出一条可能计费的短请求，成功后自动保存并重启本地网关。跳过后可从会话首页「配置模型」重新打开。macOS 和 Windows 支持对话开发插件。普通项目文件夹授权仍仅支持 macOS。
 
 **CLI**：解压后运行 `blockcell setup`。macOS 和 Linux 用户也可以先查看[安装脚本](install.sh)，再执行以下命令。开发者可直接[从源码构建](#从源码构建)。
 
@@ -112,7 +114,7 @@ blockcell agent --mode coding -m "修复 CSV 导出：备注里有换行、逗�
 
 ### 在对话里做一个个人记账插件
 
-在 macOS Desktop 新建对话，试着这样描述需求：
+在 macOS 或 Windows 桌面端新建对话，试着这样描述需求：
 
 > 帮我做一个个人记账插件。左侧录入日期、分类、金额和备注，右侧按月显示收入、支出和结余，用环形图展示各类支出占比。每笔记录都能修改或删除。金额精确到分，账本只保存在本机，关闭后重新打开还能继续记账。
 
@@ -128,7 +130,7 @@ blockcell agent --mode coding -m "修复 CSV 导出：备注里有换行、逗�
 
 也可以直接改造[个人记账模板](desktop/examples/templates/ledger)。[`manifest.json`](desktop/examples/templates/ledger/manifest.json) 只声明工作区界面和插件私有存储两项能力；[`main.js`](desktop/examples/templates/ledger/main.js) 用整数分保存金额、按月汇总收支；[`styles.css`](desktop/examples/templates/ledger/styles.css) 负责布局和样式。运行这个模板不需要联网或调用模型。
 
-在仓库根目录执行以下命令，然后在「插件中心」导入生成的 `desktop/examples/templates/ledger.zip`：
+在仓库根目录执行以下命令生成 `desktop/examples/templates/ledger.zip`。打开「插件中心」，点击「导入 ZIP」或把 ZIP 拖入页面，核对来源和权限后再确认安装。Windows 在线市场暂未开放。
 
 ```bash
 (cd desktop/examples/templates/ledger && zip -X ../ledger.zip manifest.json main.js styles.css)

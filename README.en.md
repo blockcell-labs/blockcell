@@ -37,9 +37,11 @@ Download a package from [GitHub Releases](https://github.com/blockcell-labs/bloc
 | --- | --- | --- |
 | macOS · Apple Silicon (`arm64`) / Intel (`amd64`) | `.dmg` | `.tar.gz` |
 | Linux · x86_64 | `.deb` / `.AppImage` | `.tar.gz` |
-| Windows · x86_64 | `.msi` / `.exe` | `.zip` |
+| Windows · x86_64 | Portable `.exe` / `.msi` installer | `.zip` |
 
-**Desktop:** Open the app, choose **Configure model**, select a provider and model, test the connection, save and restart the gateway. Native project authorization and Desktop plugins are currently macOS-only.
+**Single-file Windows edition** (releases after v0.2.0): download `blockcell-desktop-…-windows-amd64.exe` and optionally rename it to `BlockCell.exe`. Double-click to open Desktop or run `.\BlockCell.exe status` or `.\BlockCell.exe agent` in PowerShell. No separate `blockcell.exe` is needed. The GUI requires WebView2; use the MSI if the runtime is missing. Settings and sessions stay in `%USERPROFILE%\.blockcell`, not in the EXE. To update, quit the app and replace the Desktop EXE or install the new MSI instead of using the CLI's `upgrade` command.
+
+**Desktop:** If no model is configured, the setup wizard opens on first launch. Enter the API base URL, API key and model ID for an OpenAI-compatible endpoint, or choose a provider preset or local model. **Test connection and start** sends a short, potentially billable request. On success, Desktop saves the settings and restarts its local gateway. If you skip setup, choose **Configure model** on the new chat screen to reopen it. Desktop supports plugin development on macOS and Windows. Opening arbitrary project folders still requires macOS.
 
 **CLI:** Extract the archive and run `blockcell setup`. On macOS or Linux, you can also review the [install script](install.sh) and run the commands below. For development, [build from source](#build-from-source).
 
@@ -112,7 +114,7 @@ You can also ask for a change in ordinary chat. The agent can load coding contex
 
 ### Build a personal ledger in chat
 
-Start a new conversation in Desktop on macOS and try this prompt:
+Start a new conversation in Desktop on macOS or Windows and try this prompt:
 
 > Build a personal ledger plugin. Put a form for the date, category, amount, and note on the left. On the right, show monthly income, expenses, and balance, with a donut chart of spending by category. Let me edit or delete any entry. Track amounts to two decimal places. Keep the ledger on this computer so I can close it and pick up where I left off.
 
@@ -128,7 +130,7 @@ Start a new conversation in Desktop on macOS and try this prompt:
 
 You can also adapt the [personal ledger template](desktop/examples/templates/ledger). Its [`manifest.json`](desktop/examples/templates/ledger/manifest.json) requests only a workspace view and private plugin storage. [`main.js`](desktop/examples/templates/ledger/main.js) stores amounts as integer hundredths of a yuan and calculates monthly totals. [`styles.css`](desktop/examples/templates/ledger/styles.css) controls the layout and styling. The template runs without a network connection or model calls.
 
-Run this command from the repository root, then import `desktop/examples/templates/ledger.zip` in the Plugin Center:
+Run this command from the repository root to create `desktop/examples/templates/ledger.zip`. In the Plugin Center, choose **Import ZIP** or drag the archive onto the page. Review the source and permissions before confirming installation. The online marketplace is not yet available on Windows.
 
 ```bash
 (cd desktop/examples/templates/ledger && zip -X ../ledger.zip manifest.json main.js styles.css)

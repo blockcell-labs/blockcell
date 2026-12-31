@@ -1,6 +1,6 @@
 # BlockCell Desktop 插件开发指南 · SDK v1
 
-面向 macOS Desktop 的工作区插件。插件是一个独立的 JavaScript 应用，`manifest.json` 只描述入口、版本和能力，**业务逻辑和界面由代码实现**。这不是网关 Rust 插件或 Agent Skill 的开发接口。
+面向 macOS 和 Windows Desktop 的工作区插件。插件是一个独立的 JavaScript 应用，`manifest.json` 只描述入口、版本和能力，**业务逻辑和界面由代码实现**。这不是网关 Rust 插件或 Agent Skill 的开发接口。
 
 接口签名见 [index.d.ts](index.d.ts)，Agent 使用的能力摘要见 [capabilities.json](capabilities.json)，可用图标和颜色见 [icons.json](icons.json)。以下区分已安装运行与隔离预览；未列出的宿主接口不要假定可用。
 
@@ -18,7 +18,7 @@ SDK 维护者：修改组件注册表、图标或 `ui/index.d.ts` 后，在 `des
 4. 选择「安装插件」并启用，在安装版验证持久化、真实请求、拒绝授权和离线恢复。预览成功不代表这些功能已验证。
 5. 在原对话继续修改，或在插件中心选择「回到对话修改」。更新时递增版本。分享用「导出 ZIP」；包内根目录直接放入口文件，不要再套一层文件夹。第三方未签名 ZIP 默认停用。
 
-macOS 默认根目录为 `~/Library/Application Support/dev.blockcell.desktop/plugins/`。源码在 `projects/`，运行副本在 `installed/`，`registry.sqlite` 管理索引、授权和私有数据。项目关联不会随 ZIP 分享。更多操作见 [Desktop 使用说明](../README.md)。
+macOS 默认根目录为 `~/Library/Application Support/dev.blockcell.desktop/plugins/`，Windows 为 `%APPDATA%\dev.blockcell.desktop\plugins\`。源码在 `projects/`，运行副本在 `installed/`，`registry.sqlite` 管理索引、授权和私有数据。项目关联不会随 ZIP 分享。更多操作见 [Desktop 使用说明](../README.md)。
 
 ### 内置参考源码
 
@@ -196,6 +196,8 @@ container.append(ui.page({children: [
 - `split({main, side, sideFirst: true})` 可将列表置于详情左侧，窄屏按相同顺序堆叠。用 `ui.feedback({state: 'error', title: '更新失败', description: '保留上次结果', actions: [重试按钮]})` 提示局部失败；也支持 `empty`、`loading` 和 `success`。不要因服务离线而隐藏整个工作区。
 
 ## 4. 当前 SDK 能力表
+
+Windows 使用单独的 WebView2 窗口运行插件，暂不支持剪贴板读写和持久化插件密钥。跨平台插件请为这些操作提供替代方式，例如手动粘贴或导出文本文件。
 
 表中方法以 `ctx.` 为前缀。除了基础接口，能力必须在清单中声明；可选对象在预览等环境可能不存在。**声明不等于已获授权，授权不等于服务在线。**
 
