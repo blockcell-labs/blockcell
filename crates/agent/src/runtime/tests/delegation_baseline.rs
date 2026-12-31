@@ -701,6 +701,41 @@ async fn one_shot_dispatch_file_unit_exception_is_not_a_command_grant() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn plugin_parent_can_write_disjoint_files_but_must_wait_for_overlaps() {
+    use std::os::unix::fs::MetadataExt;
+    let mut parent = test_runtime_with_default_tools();
+    std::fs::create_dir_all(parent.paths.workspace()).unwrap();
+    let root = parent.paths.workspace().canonicalize().unwrap();
+    let meta = root.metadata().unwrap();
+    let grant = serde_json::from_value(serde_json::json!({
+        "root":root,"id":"fixture","agent":"default","chat":"plugin-write",
+        "dev":meta.dev(),"ino":meta.ino(),"plugin":uuid::Uuid::new_v4().to_string()
+    })).unwrap();
+    let msg = test_main_session_inbound("ws", "plugin-write");
+    crate::desktop_project::scope(grant, async {
+        parent.task_manager.try_acquire_workspace_scope("worker", &[root.join("styles.css")]).unwrap();
+        let write = |path: &str| tool_call("write_file", serde_json::json!({"path":path,"content":"ok"}));
+        let result = parent.execute_tool_call(&write("manifest.json"), &msg, None).await;
+        assert_eq!(result.outcome, ToolOutcome::Succeeded, "{}", result.text);
+        assert_eq!(std::fs::read_to_string(root.join("manifest.json")).unwrap(), "ok");
+        for call in [
+            write("styles.css"), write("folder/../main.js"),
+            tool_call("write_file", serde_json::json!({"files":[{"path":"main.js","content":"unused"},{"path":"styles.css","content":"unused"}]})),
+            tool_call("shell", serde_json::json!({"command":"pwd"})),
+        ] {
+            let result = parent.execute_tool_call(&call, &msg, None).await;
+            assert_eq!(result.outcome, ToolOutcome::Rejected);
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&result.text).unwrap()["code"], "WORKSPACE_BUSY");
+        }
+        assert!(!root.join("main.js").exists());
+        parent.task_manager.release_workspace_scope("worker");
+        let result = parent.execute_tool_call(&write("styles.css"), &msg, None).await;
+        assert_eq!(result.outcome, ToolOutcome::Succeeded, "{}", result.text);
+    }).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn team_project_writer_uses_parent_pipeline_and_rejects_sibling() {
     use std::os::unix::fs::MetadataExt;
     let paths = test_runtime_paths("team-project-writer");

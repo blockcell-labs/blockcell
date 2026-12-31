@@ -91,6 +91,47 @@ fn identity(root: &Path) -> (u64, u64) {
 }
 
 #[tokio::test]
+async fn plugin_delivery_is_explicit_scoped_and_uses_one_shot_native_results() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let (dev, ino) = identity(&root);
+    let draft = uuid::Uuid::new_v4().to_string();
+    let mut grant: Grant = serde_json::from_value(serde_json::json!({
+        "agent":"default","chat":"batch","id":"demo","root":root,"dev":dev,"ino":ino,"plugin":draft,
+        "review":{"directory":root,"turn":"turn-a"}
+    })).unwrap();
+    scope(grant.clone(), async { assert!(PluginDelivery::current().is_none()) }).await;
+    grant.plugin_delivery = true;
+    scope(grant.clone(), async {
+        let delivery = PluginDelivery::current().unwrap();
+        assert_eq!(delivery.missing(), ["manifest.json", "main.js", "styles.css"]);
+        for file in delivery.missing() {
+            std::fs::write(root.join(file), "fixture").unwrap();
+        }
+        let (events, mut inbox) = tokio::sync::broadcast::channel(2);
+        let check = delivery.check(Some(&events), Some("owner"));
+        let respond = async {
+            let frame: serde_json::Value = serde_json::from_str(&inbox.recv().await.unwrap()).unwrap();
+            assert_eq!(frame["ws_connection_id"], "owner");
+            assert_eq!(frame["turn"], "turn-a");
+            let reply = serde_json::json!({"plugin_check":frame["request_id"],"project":"demo","draft":draft,
+                "status":"syntax","line":8,"column":9,"error":"untrusted contents"});
+            register(reply.clone()).unwrap();
+            assert!(register(reply).is_err());
+        };
+        let (issues, ()) = tokio::join!(check, respond);
+        let issue = issues.unwrap().join(" ");
+        assert!(issue.contains("main.js:8:9") && !issue.contains("untrusted"));
+    }).await;
+    grant.batch = vec![PluginTarget { name:"selected".into(), draft:draft.clone() }];
+    scope(grant, async {
+        let delivery = PluginDelivery::current().unwrap();
+        assert_eq!(delivery.missing().len(), 3);
+        assert!(delivery.missing().iter().all(|file| file.starts_with(&format!("plugin-{draft}/"))));
+    }).await;
+}
+
+#[tokio::test]
 async fn batch_ticket_limits_edits_to_the_selected_plugin() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
@@ -155,6 +196,7 @@ async fn project_writes_are_scoped_without_creating_backups() {
     let (dev, ino) = identity(&root);
     let grant = Grant {
         plugin: None,
+        plugin_delivery: false,
         batch: vec![],
         root: root.clone(),
         id: "demo".into(),
@@ -205,6 +247,7 @@ async fn review_tracks_commits_inside_one_turn_and_preserves_uncommitted_files()
     let (dev, ino) = identity(&root);
     let grant = Grant {
         plugin: None,
+        plugin_delivery: false,
         batch: vec![],
         root: root.clone(),
         id: "demo".into(),
@@ -272,6 +315,7 @@ async fn review_only_publishes_successful_writes_and_keeps_original_baseline() {
     let (dev, ino) = identity(&root);
     let grant = Grant {
         plugin: None,
+        plugin_delivery: false,
         batch: vec![],
         root: root.clone(),
         id: "demo".into(),

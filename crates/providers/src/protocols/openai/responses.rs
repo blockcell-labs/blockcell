@@ -2,6 +2,7 @@ use async_trait::async_trait;
 use blockcell_core::config::ToolCallMode;
 use blockcell_core::types::{ChatMessage, LLMResponse, StreamChunk, ToolCallRequest};
 use blockcell_core::{Error, FailureKind, ProviderFailure, Result};
+use blockcell_model_api::attempt::Attempt;
 use futures::StreamExt;
 use reqwest::Client;
 use serde::{Serialize, Serializer};
@@ -9,7 +10,7 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 use tracing::{debug, error, info};
 
-use crate::client::{build_http_client, HTTP_REQUEST_TIMEOUT};
+use crate::client::{build_http_client, http_request_timeout};
 use crate::security::{
     consume_error_body, http_status_error_with_retry_after, read_response_limited, redact_url,
     request_error, StreamGuard, MAX_PROVIDER_RESPONSE_BYTES, MAX_STREAM_BUFFER_BYTES,
@@ -402,7 +403,9 @@ impl OpenAIResponsesProvider {
             .header("Content-Type", "application/json")
             .body(request_body);
         if !stream {
-            request = request.timeout(HTTP_REQUEST_TIMEOUT);
+            request = request.timeout(http_request_timeout());
+        } else {
+            request = request.header("Accept", "text/event-stream");
         }
         if !self.api_key.is_empty() {
             request = request.header("Authorization", format!("Bearer {}", self.api_key));
@@ -413,6 +416,14 @@ impl OpenAIResponsesProvider {
             .map_err(|e| request_error("Responses request failed", e))?;
 
         let status = response.status();
+        if let Some(trace) = Attempt::current() {
+            let content_type = response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default();
+            trace.headers(status.as_u16(), content_type);
+        }
         if !status.is_success() {
             let retry_after = crate::security::retry_after_from_headers(response.headers());
             let body_len = consume_error_body(response).await;
@@ -680,8 +691,9 @@ impl Provider for OpenAIResponsesProvider {
     ) -> Result<tokio::sync::mpsc::Receiver<StreamChunk>> {
         let response = self.request(messages, tools, true).await?;
         let (tx, rx) = tokio::sync::mpsc::channel(32);
+        let trace = Attempt::current();
         crate::stream_task::spawn_stream(tx.clone(), async move {
-            match read_responses_stream(response.bytes_stream(), &tx).await {
+            match read_responses_stream(response.bytes_stream(), &tx, trace.as_deref()).await {
                 Ok(response) => {
                     let _ = tx.send(StreamChunk::Done { response }).await;
                 }
@@ -764,6 +776,7 @@ async fn responses_event(
     data: &str,
     tx: &tokio::sync::mpsc::Sender<StreamChunk>,
     guard: &StreamGuard,
+    trace: Option<&Attempt>,
 ) -> std::result::Result<Option<LLMResponse>, ResponsesError> {
     if data.trim().is_empty() || data.trim() == "[DONE]" {
         return Ok(None);
@@ -771,6 +784,34 @@ async fn responses_event(
     let event: Value = serde_json::from_str(data)
         .map_err(|_| Error::Provider("Invalid Responses SSE event".into()))?;
     let event_type = event["type"].as_str().unwrap_or_default();
+    if let Some(trace) = trace {
+        trace.sse(match event_type {
+            "response.created" => "response.created",
+            "response.in_progress" => "response.in_progress",
+            "response.output_item.added" => "response.output_item.added",
+            "response.function_call_arguments.delta" => "response.function_call_arguments.delta",
+            "response.output_text.delta" => "response.output_text.delta",
+            "response.reasoning_text.delta" | "response.reasoning_summary_text.delta" => {
+                "reasoning"
+            }
+            "response.completed" => "response.completed",
+            "response.failed" | "error" => "error",
+            _ => "other",
+        });
+        match event_type {
+            "response.created" | "response.in_progress" | "response.output_item.added" => {
+                trace.generation();
+            }
+            "response.function_call_arguments.delta"
+                if event["delta"]
+                    .as_str()
+                    .is_some_and(|delta| !delta.is_empty()) =>
+            {
+                trace.tool_delta();
+            }
+            _ => {}
+        }
+    }
     if is_terminal_responses_event(event_type) {
         return terminal_responses_event(event);
     }
@@ -788,6 +829,9 @@ async fn responses_event(
         return Ok(None);
     }
     guard.check_buffer(data.len())?;
+    if event_type.ends_with(".delta") && event["delta"].as_str() == Some("") {
+        return Ok(None);
+    }
     let chunk = match event_type {
         "response.output_text.delta"
         | "response.reasoning_summary_text.delta"
@@ -835,6 +879,7 @@ async fn responses_event(
 async fn read_responses_stream(
     mut stream: impl futures::Stream<Item = reqwest::Result<bytes::Bytes>> + Unpin,
     tx: &tokio::sync::mpsc::Sender<StreamChunk>,
+    trace: Option<&Attempt>,
 ) -> std::result::Result<LLMResponse, ResponsesError> {
     let mut decoder = crate::utf8_stream::Utf8Stream::default();
     let mut guard = StreamGuard::new(MAX_PROVIDER_RESPONSE_BYTES);
@@ -848,6 +893,11 @@ async fn read_responses_stream(
         };
         let Some(chunk) = chunk else { break };
         let bytes = chunk.map_err(|error| request_error("Responses stream failed", error))?;
+        if !bytes.is_empty() {
+            if let Some(trace) = trace {
+                trace.first_byte();
+            }
+        }
         guard.observe(bytes.len())?;
         let decoded = decoder
             .push(&bytes)
@@ -855,6 +905,11 @@ async fn read_responses_stream(
         if json_mode.is_none() {
             if let Some(first) = decoded.trim_start().chars().next() {
                 json_mode = Some(first == '{');
+                if first == '{' {
+                    if let Some(trace) = trace {
+                        trace.generation();
+                    }
+                }
             } else {
                 continue;
             }
@@ -877,7 +932,7 @@ async fn read_responses_stream(
                 data.push_str(value.strip_prefix(' ').unwrap_or(value));
                 data.push('\n');
             } else if line.is_empty() && !data.is_empty() {
-                if let Some(response) = responses_event(&data, tx, &guard).await? {
+                if let Some(response) = responses_event(&data, tx, &guard, trace).await? {
                     return Ok(response);
                 }
                 data.clear();
@@ -898,10 +953,15 @@ async fn read_responses_stream(
     if let Some(value) = buffer.trim_end_matches('\r').strip_prefix("data:") {
         data.push_str(value.strip_prefix(' ').unwrap_or(value));
     }
-    if let Some(response) = responses_event(&data, tx, &guard).await? {
+    if let Some(response) = responses_event(&data, tx, &guard, trace).await? {
         return Ok(response);
     }
-    Err(Error::Provider("Responses stream ended before its completion marker".into()).into())
+    Err(responses_failure(
+        FailureKind::ProviderUnavailable,
+        "stream_incomplete",
+        "Responses stream ended before its completion marker",
+    )
+    .into())
 }
 
 #[cfg(test)]
@@ -939,6 +999,37 @@ mod tests {
                 "{status}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn responses_trace_records_wire_progress_without_turning_heartbeats_into_output() {
+        let body = concat!(
+            "data: {\"type\":\"response.created\"}\n\n: ping\n\n",
+            "data: {\"type\":\"response.in_progress\"}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"\"}\n\n",
+            "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"reasoning\"}}\n\n",
+            "data: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\"private contents\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"call_id\":\"call_a\",\"name\":\"read_file\",\"arguments\":\"{}\"}]}}\n\n",
+        );
+        let trace = blockcell_model_api::attempt::Attempt::new(false);
+        let chunks = trace.scope(collect_responses_stream(body.into())).await;
+        assert!(matches!(
+            chunks.as_slice(),
+            [StreamChunk::Activity, StreamChunk::Done { .. }]
+        ));
+        let timing = trace.snapshot();
+        assert_eq!(timing["http_status"], 200);
+        assert_eq!(timing["first_sse_type"], "response.created");
+        for field in [
+            "headers_ms",
+            "first_byte_ms",
+            "first_sse_ms",
+            "first_tool_delta_ms",
+        ] {
+            assert!(timing[field].is_number(), "{timing}");
+        }
+        assert!(trace.generation_started());
+        assert!(!timing.to_string().contains("private contents"));
     }
 
     #[tokio::test]
@@ -1037,7 +1128,7 @@ mod tests {
                 json!({"type":"response.incomplete","response":response}),
             );
             let stream = futures::stream::iter([Ok(bytes::Bytes::from(body))]);
-            let error = read_responses_stream(stream, &tx).await.unwrap_err();
+            let error = read_responses_stream(stream, &tx, None).await.unwrap_err();
             assert_eq!(error.failure.kind, kind);
             assert_eq!(error.failure.code.as_deref(), Some(code));
             assert_eq!(error.usage["output_tokens"], 5);
@@ -1138,7 +1229,7 @@ mod tests {
         let body = format!("data: {snapshot}\n\ndata: {terminal}\n\n");
         assert!(body.len() < MAX_PROVIDER_RESPONSE_BYTES);
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-        let response = read_responses_stream(snapshot_stream(body), &tx)
+        let response = read_responses_stream(snapshot_stream(body), &tx, None)
             .await
             .unwrap();
         assert_eq!(response.content.as_deref(), Some(large.as_str()));
@@ -1204,9 +1295,10 @@ mod tests {
         ] {
             let event = json!({"type":event_type,"delta":large,"item":{"type":"function_call","arguments":large}});
             let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-            let error = read_responses_stream(snapshot_stream(format!("data: {event}\n\n")), &tx)
-                .await
-                .unwrap_err();
+            let error =
+                read_responses_stream(snapshot_stream(format!("data: {event}\n\n")), &tx, None)
+                    .await
+                    .unwrap_err();
             assert!(
                 error
                     .failure
@@ -1224,7 +1316,7 @@ mod tests {
         let body = format!("data: {event}\n\n").repeat(32);
         assert!(body.len() > MAX_PROVIDER_RESPONSE_BYTES);
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
-        let error = read_responses_stream(snapshot_stream(body), &tx)
+        let error = read_responses_stream(snapshot_stream(body), &tx, None)
             .await
             .unwrap_err();
         assert!(
@@ -1250,16 +1342,20 @@ mod tests {
             "data: {}\n\n",
             json!({"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":large}]}]}})
         );
-        let response = read_responses_stream(fragment(body), &tx).await.unwrap();
+        let response = read_responses_stream(fragment(body), &tx, None)
+            .await
+            .unwrap();
         assert_eq!(response.content.as_deref(), Some(large.as_str()));
         let body = format!(
             "data: {}\n\n",
             json!({"type":"response.output_text.delta","delta":large})
         );
-        assert!(read_responses_stream(fragment(body), &tx).await.is_err());
+        assert!(read_responses_stream(fragment(body), &tx, None)
+            .await
+            .is_err());
         assert!(rx.try_recv().is_err());
         let oversized = bytes::Bytes::from(vec![b' '; MAX_PROVIDER_RESPONSE_BYTES + 1]);
-        let result = read_responses_stream(futures::stream::iter([Ok(oversized)]), &tx).await;
+        let result = read_responses_stream(futures::stream::iter([Ok(oversized)]), &tx, None).await;
         assert!(result
             .unwrap_err()
             .failure

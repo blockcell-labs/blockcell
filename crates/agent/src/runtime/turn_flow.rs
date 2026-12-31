@@ -33,8 +33,13 @@ impl AgentRuntime {
         usage: Option<&serde_json::Value>,
         duration_ms: u64,
         failure: Option<blockcell_core::FailureKind>,
+        timing: Option<serde_json::Value>,
     ) {
         let (input_tokens, output_tokens) = usage.map(extract_llm_usage_tokens).unwrap_or_default();
+        self.record_activity(session_key, serde_json::json!({
+            "phase":"attempt_end", "model":served.model, "provider":served.provider,
+            "failure":failure.map(|kind| kind.as_str()), "duration_ms":duration_ms, "timing":timing,
+        })).await;
         let price = self
             .config
             .agents
@@ -73,6 +78,7 @@ impl AgentRuntime {
             ),
             failure_kind: failure.map(|kind| kind.as_str().to_string()),
             cost_known: Some(cost_known && usage.is_some()),
+            timing,
         };
         let logger = Arc::clone(&self.audit_logger);
         let key = session_key.to_string();
@@ -258,6 +264,45 @@ impl AgentRuntime {
         }
     }
 
+    pub(super) fn model_request_event(
+        &self,
+        msg: &InboundMessage,
+        messages: &[ChatMessage],
+        tools: &[serde_json::Value],
+    ) -> AgentEvent {
+        let schemas = serde_json::to_string(tools).unwrap_or_default();
+        let (system_bytes, user_bytes, history_bytes) = super::request_part_bytes(messages);
+        let context = matches!(msg.channel.as_str(), "ws" | "coding_member").then(|| {
+            let mut counts = blockcell_memory::token::estimate_request_context(messages, &schemas);
+            counts.window = self.config.agents.defaults.max_context_tokens;
+            counts.compact_at = self.memory_system.as_ref().and_then(|memory| {
+                let config = memory.config();
+                config.compact_enabled.then(|| {
+                    (config.token_budget as f64 * config.layer4.compact_threshold_ratio) as usize
+                })
+            });
+            counts
+        });
+        AgentEvent::AgentRequest {
+            fingerprints: context.map(|_| {
+                use sha2::{Digest, Sha256};
+                let mut system = Sha256::new();
+                for message in messages.iter().filter(|message| message.role == "system") {
+                    system.update(serde_json::to_vec(&message.content).unwrap_or_default());
+                }
+                serde_json::json!({"system":format!("{:x}",system.finalize()),
+                    "tools":format!("{:x}",Sha256::digest(schemas.as_bytes()))})
+            }),
+            context,
+            message_count: messages.len(),
+            tool_count: tools.len(),
+            tool_schema_bytes: schemas.len(),
+            system_bytes,
+            user_bytes,
+            history_bytes,
+        }
+    }
+
     /// 带 agent/request、agent/request-error、model/response 事件的模型调用。
     pub(super) async fn chat_with_provider_observed(
         &self,
@@ -266,21 +311,8 @@ impl AgentRuntime {
         messages: &[ChatMessage],
         tools: &[serde_json::Value],
     ) -> Result<LLMResponse> {
-        let (system_bytes, user_bytes, history_bytes) =
-            crate::runtime::request_part_bytes(messages);
-        self.dispatch_event(
-            msg,
-            session_id,
-            &mut AgentEvent::AgentRequest {
-                message_count: messages.len(),
-                tool_count: tools.len(),
-                tool_schema_bytes: serde_json::to_vec(tools).map_or(0, |bytes| bytes.len()),
-                system_bytes,
-                user_bytes,
-                history_bytes,
-            },
-        )
-        .await;
+        let mut event = self.model_request_event(msg, messages, tools);
+        self.dispatch_event(msg, session_id, &mut event).await;
         let _reservation = self
             .budget_tracker_for_session(session_id)
             .try_reserve_request()
@@ -302,6 +334,7 @@ impl AgentRuntime {
                 response.as_ref().ok().map(|response| &response.usage),
                 started.elapsed().as_millis() as u64,
                 failure,
+                None,
             )
             .await;
             self.provider_pool.report(
@@ -318,7 +351,7 @@ impl AgentRuntime {
             ))
         };
         let mut event = match &result {
-            Ok((response, served_by)) => model_response_event(response, served_by),
+            Ok((response, served_by)) => model_response_event(&self.config, response, served_by),
             Err(error) => request_error_event(error),
         };
         self.dispatch_event(msg, session_id, &mut event).await;
@@ -722,11 +755,7 @@ impl AgentRuntime {
 
         let explicit_coding = static_scope && self.runtime_handle.is_some()
             && self.forced_interaction_mode.is_none() && matches!(msg.channel.as_str(), "cli" | "ws")
-            && if hints_enabled {
-                chat_intents.contains(&IntentCategory::Coding)
-            } else {
-                classifier.classify(&msg.content).contains(&IntentCategory::Coding)
-            };
+            && coding::explicit_request(&msg.content);
         let code_workspace_fallback = self.one_shot_cli_auto_coding
             && self.forced_interaction_mode.is_none()
             && (static_scope

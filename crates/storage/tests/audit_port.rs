@@ -82,6 +82,7 @@ fn sink_delegates_runtime_calls_and_keeps_fork_sessions_independent() {
                 outcome: Some("failed".into()),
                 failure_kind: Some("timeout".into()),
                 cost_known: Some(false),
+                timing: None,
             },
         )
         .unwrap();

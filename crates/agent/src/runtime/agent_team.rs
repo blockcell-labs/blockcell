@@ -47,6 +47,12 @@ pub(super) fn expose(
     let mut fields =
         json!({"name":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,48}$"},"task":text});
     let access = match team.gateway_writable {
+        Some(true) if crate::desktop_project::plugin_project_active() => {
+            fields["workspace_scope"] = json!({"type":"array","maxItems":crate::desktop_project::PLUGIN_FILES.len(),"uniqueItems":true,
+                "items":{"type":"string","enum":crate::desktop_project::PLUGIN_FILES},
+                "description":"Assign only the plugin files this member owns. Omit for read-only."});
+            " Members use project file tools only. Agree on shared interfaces before splitting files. Desktop checks the assembled plugin."
+        }
         Some(true) => {
             fields["workspace_scope"] = json!({"type":"array","maxItems":64,"items":{"type":"string","minLength":1},
                 "description":"Disjoint project-relative files or directories for edits. Omit for read-only. Scope persists across follow-ups."});
@@ -123,7 +129,7 @@ fn field<'a>(args: &'a Value, key: &str) -> std::result::Result<&'a str, String>
 impl AgentTeam {
     pub(super) fn automatic(runtime: &AgentRuntime, msg: &InboundMessage) -> bool {
         if runtime.turn.assignment.is_some()
-            || crate::desktop_project::plugin_project_active()
+            || crate::desktop_project::plugin_batch_active()
             || msg.metadata.get("markdown_scope").is_some()
             || msg.metadata["markdown_save"] == true
             || msg.metadata["ghost"] == true
@@ -501,7 +507,11 @@ impl AgentTeam {
         let mut goal = json!({"name":name,"task":task,"verification":session.msg.metadata["task_contract"]["verification"]});
         if session.scope.is_some() {
             goal["write_scope"] = session.msg.metadata["member_write_scope"].clone();
-            goal["permissions"] = json!("Only edit within write_scope; empty means read-only. Lead runs commands and verification.");
+            goal["permissions"] = if crate::desktop_project::plugin_project_active() {
+                json!("Only edit within write_scope; empty means read-only. Review source only. Desktop checks the assembled plugin.")
+            } else {
+                json!("Only edit within write_scope; empty means read-only. Lead runs commands and verification.")
+            };
         }
         loop {
             let Some(delivery) = session

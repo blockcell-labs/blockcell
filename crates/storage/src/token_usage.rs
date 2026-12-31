@@ -15,10 +15,54 @@ fn open(paths: &Paths, agent: &str) -> Result<Connection> {
             at INTEGER NOT NULL, turn TEXT NOT NULL, source TEXT NOT NULL, session TEXT,
             provider TEXT NOT NULL, model TEXT NOT NULL, total INTEGER,
             input INTEGER, output INTEGER, cache_read INTEGER, cache_write INTEGER
-        ); CREATE INDEX IF NOT EXISTS calls_at ON calls(at);",
+        ); CREATE INDEX IF NOT EXISTS calls_at ON calls(at);
+        CREATE INDEX IF NOT EXISTS calls_session_at ON calls(session,at) WHERE session IS NOT NULL;",
             )
             .map_err(failure)
     })
+}
+
+#[derive(Serialize)]
+pub struct SessionUsage {
+    calls: u64,
+    subagent_calls: u64,
+    reported: u64,
+    total: Option<u64>,
+    input: Option<u64>,
+    output: Option<u64>,
+    cache_input: Option<u64>,
+    cache_read: Option<u64>,
+    cache_write: Option<u64>,
+    last_input: Option<u64>,
+}
+
+pub fn session_usage(paths: &Paths, agent: &str, session: &str) -> Result<SessionUsage> {
+    open(paths, agent)?
+        .query_row(
+            "SELECT count(*), count(*) FILTER (WHERE source='subagent'), count(total),
+                    sum(total), sum(input), sum(output),
+                    sum(input) FILTER (WHERE cache_read BETWEEN 0 AND input),
+                    sum(cache_read) FILTER (WHERE cache_read BETWEEN 0 AND input), sum(cache_write),
+                    (SELECT input FROM calls WHERE session=?1 AND source IN ('chat','project')
+                     ORDER BY at DESC, rowid DESC LIMIT 1)
+             FROM calls WHERE session=?1",
+            [session],
+            |row| {
+                Ok(SessionUsage {
+                    calls: row.get(0)?,
+                    subagent_calls: row.get(1)?,
+                    reported: row.get(2)?,
+                    total: row.get(3)?,
+                    input: row.get(4)?,
+                    output: row.get(5)?,
+                    cache_input: row.get(6)?,
+                    cache_read: row.get(7)?,
+                    cache_write: row.get(8)?,
+                    last_input: row.get(9)?,
+                })
+            },
+        )
+        .map_err(failure)
 }
 
 pub fn append(paths: &Paths, record: &Record) -> Result<()> {
@@ -163,6 +207,49 @@ pub fn report_for(paths: &Paths, agent: &str, query: &Query) -> Result<Report> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_usage_pairs_cache_counts_and_isolates_sessions() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::with_base(temp.path().canonicalize().unwrap());
+        let mut record = Record::begin("work", "test", "demo");
+        record.session = Some("sid~ws_one".into());
+        record.source = "chat";
+        record.tokens = blockcell_core::token_usage::Tokens::parse(
+            &serde_json::json!({"input_tokens":50,"output_tokens":20,"cache_read_input_tokens":40,"cache_creation_input_tokens":10}),
+            true,
+        );
+        append(&paths, &record).unwrap();
+        record.source = "subagent";
+        record.tokens.cache_read = None;
+        append(&paths, &record).unwrap();
+        record.session = Some("sid~ws_two".into());
+        append(&paths, &record).unwrap();
+        record.session = None;
+        append(&paths, &record).unwrap();
+        let stats = session_usage(&paths, "work", "sid~ws_one").unwrap();
+        assert_eq!(
+            (stats.calls, stats.subagent_calls, stats.total),
+            (2, 1, Some(240))
+        );
+        assert_eq!(
+            (stats.input, stats.cache_input, stats.cache_read),
+            (Some(200), Some(100), Some(40))
+        );
+        assert_eq!(
+            session_usage(&paths, "default", "sid~ws_one")
+                .unwrap()
+                .total,
+            None
+        );
+        assert_eq!(
+            session_usage(&paths, "work", "sid~ws_two")
+                .unwrap()
+                .cache_input,
+            None
+        );
+    }
+
     #[test]
     fn token_usage_filters_periods_and_pages_without_changing_summary() {
         let temp = tempfile::tempdir().unwrap();

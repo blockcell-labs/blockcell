@@ -213,7 +213,8 @@ fn script_route_literals(command: &str) -> Option<String> {
         regex::Regex::new(concat!(
             r#"(?m)(?:^|:)[ \t]*assert[ \t]+\w+\.args[ \t]*==[ \t]*\([ \t]*"#,
             r#"(?:'(/[a-zA-Z][\w-]{0,62})'|"(/[a-zA-Z][\w-]{0,62})")[ \t]*,[ \t]*\)[ \t]*$"#,
-        )).unwrap()
+        ))
+        .unwrap()
     });
     let mut routes = HashSet::new();
     let mut ranges = Vec::new();
@@ -892,7 +893,10 @@ impl super::AgentRuntime {
                 return Err("path confirmation request could not be delivered".to_string());
             }
 
-            match tokio::time::timeout(CONFIRM_REQUEST_TIMEOUT, response_rx).await {
+            match self
+                .observe_confirmation(msg, tool_name, "path", CONFIRM_REQUEST_TIMEOUT, response_rx)
+                .await
+            {
                 Ok(Ok(true)) => {
                     if msg.channel != "ws" {
                         cacheable.extend(confirm_paths.iter().cloned());
@@ -1016,7 +1020,16 @@ impl super::AgentRuntime {
                 );
                 return false;
             }
-            match tokio::time::timeout(CONFIRM_REQUEST_TIMEOUT, response_rx).await {
+            match self
+                .observe_confirmation(
+                    msg,
+                    tool_name,
+                    "operation",
+                    CONFIRM_REQUEST_TIMEOUT,
+                    response_rx,
+                )
+                .await
+            {
                 Ok(Ok(allowed)) => allowed,
                 Ok(Err(_)) => {
                     warn!(
@@ -1040,6 +1053,41 @@ impl super::AgentRuntime {
             );
             false
         }
+    }
+
+    pub(super) async fn observe_confirmation(
+        &self,
+        msg: &InboundMessage,
+        tool: &str,
+        scope: &str,
+        timeout: std::time::Duration,
+        response: tokio::sync::oneshot::Receiver<bool>,
+    ) -> Result<Result<bool, tokio::sync::oneshot::error::RecvError>, tokio::time::error::Elapsed>
+    {
+        let started = tokio::time::Instant::now();
+        let key = persist_session_key_for(msg);
+        let id = uuid::Uuid::new_v4().to_string();
+        self.record_activity(
+            &key,
+            serde_json::json!({"phase":"approval_start",
+            "scope":scope,"tool":tool,"approval_id":id}),
+        )
+        .await;
+        let result = tokio::time::timeout_at(started + timeout, response).await;
+        let decision = match result {
+            Ok(Ok(true)) => "approved",
+            Ok(Ok(false)) => "denied",
+            Ok(Err(_)) => "closed",
+            Err(_) => "timeout",
+        };
+        self.record_activity(
+            &key,
+            serde_json::json!({"phase":"approval_end",
+            "scope":scope,"tool":tool,"approval_id":id,"decision":decision,
+            "duration_ms":started.elapsed().as_millis()}),
+        )
+        .await;
+        result
     }
 }
 

@@ -71,6 +71,11 @@ pub struct Record {
     pub tokens: Tokens,
 }
 
+pub fn web_session(key: &str) -> Option<String> {
+    key.starts_with("ws:")
+        .then(|| crate::session_id_from_file_stem(&crate::session_file_stem(key)))
+}
+
 tokio::task_local! { static TURN: (&'static str, String, Option<String>); }
 
 pub async fn scope<T>(

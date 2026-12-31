@@ -440,6 +440,19 @@ pub fn mask_secret_values(value: &mut Value) {
     }
 }
 
+pub fn redact_display_text(text: &str) -> String {
+    static SENSITIVE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?ix)
+            (?:authorization|cookie|set-cookie)["']?\s*[:=]\s*[^\r\n]+ |
+            (?:bearer|basic)\s+[^\s,;"']+ |
+            (?:api[_-]?key|password|passwd|token|secret|access[_-]?key|private[_-]?key|credential)["']?\s*(?:[:=]\s*|\s+)(?:"[^"]*"|'[^']*'|[^\s;,]+) |
+            sk-[a-zA-Z0-9_-]{12,} | https?://[^/\s@]+@ |
+            (?s:-----BEGIN\s+[^-]*PRIVATE\s+KEY-----.*?(?:-----END\s+[^-]*PRIVATE\s+KEY-----|$))
+        "#).unwrap()
+    });
+    SENSITIVE.replace_all(text, "[已隐藏]").into_owned()
+}
+
 /// Mask credential strings in editable configuration without changing numeric
 /// limits (such as maxTokens), booleans, or container types.
 pub fn mask_config_secret_values(value: &mut Value) {

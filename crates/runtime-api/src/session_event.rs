@@ -14,6 +14,17 @@ pub const SESSION_EVENT_RETENTION_DAYS: u64 = 30;
 /// 单个字符串字段写入 payload 时的最大字符数，避免大工具结果撑爆日志。
 pub const MAX_PAYLOAD_STRING_CHARS: usize = 8_000;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestContextTokens {
+    pub system: usize,
+    pub user: usize,
+    pub assistant: usize,
+    pub tool_results: usize,
+    pub tools: usize,
+    pub window: u32,
+    pub compact_at: Option<usize>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SessionEventKind {
     #[serde(rename = "session/start")]
@@ -35,6 +46,8 @@ pub enum SessionEventKind {
     StepEnd,
     #[serde(rename = "model/request")]
     ModelRequest,
+    #[serde(rename = "run/activity")]
+    RunActivity,
     #[serde(rename = "model/response")]
     ModelResponse,
     /// 模型请求最终失败：失败类型与 Runtime 选择的恢复策略。

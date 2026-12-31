@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 
-use crate::client::{build_http_client, HTTP_REQUEST_TIMEOUT};
+use crate::client::{build_http_client, http_request_timeout};
 use crate::security::{
     consume_error_body, http_status_error_with_retry_after, read_response_limited, redact_url,
     request_error, StreamGuard, MAX_PROVIDER_RESPONSE_BYTES,
@@ -360,7 +360,7 @@ impl OpenAIProvider {
         let mut request = self
             .client
             .post(&url)
-            .timeout(HTTP_REQUEST_TIMEOUT)
+            .timeout(http_request_timeout())
             .header("Content-Type", "application/json")
             .body(request_body);
         if !self.api_key.is_empty() {

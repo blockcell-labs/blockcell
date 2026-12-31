@@ -66,6 +66,7 @@ mod skills_install;
 mod startup_probe;
 mod streams;
 mod toggles;
+mod trajectory;
 mod util;
 mod web_access;
 mod web_push;
@@ -93,6 +94,7 @@ use login::*;
 use memory::*;
 use outbound::*;
 use sessions::*;
+use trajectory::*;
 use skills_install::*;
 use streams::*;
 use toggles::*;
@@ -1113,6 +1115,8 @@ pub(super) async fn run_with_plan(
         .route("/v1/health", get(handle_health))
         .route("/v1/tasks", get(handle_tasks))
         .route("/v1/token-usage", get(handle_token_usage))
+        .route("/v1/session-stats", get(handle_session_stats))
+        .route("/v1/session-trajectory", get(handle_trajectory))
         .route("/v1/web-runs", get(web_runs::list))
         .route("/v1/web-sessions/search", post(web_sessions::search).layer(DefaultBodyLimit::max(32768)))
         .route("/v1/web-sessions/remove", post(web_sessions::remove).layer(DefaultBodyLimit::max(4096)))

@@ -338,7 +338,8 @@ impl AgentRuntime {
         policy: Option<InvocationPolicy>,
     ) -> ToolCallOutput {
         let original_name = tool_call.name.clone();
-        if !self.tool_within_capability(&original_name, &tool_call.arguments) {
+        if self.turn.plan_only || (original_name == "plugin_project" && !crate::desktop_project::plugin_tool_available(msg))
+            || !self.tool_within_capability(&original_name, &tool_call.arguments) {
             let denied = scoped_tool_denied_result(&original_name);
             self.record_unexecuted_tool_call(tool_call, msg, ToolOutcome::Rejected, &denied)
                 .await;
@@ -701,6 +702,34 @@ impl AgentRuntime {
         Ok(())
     }
 
+    fn scoped_write_targets(&self, inv: &ToolInvocation<'_>) -> std::result::Result<Vec<PathBuf>, String> {
+        let files = team::write_targets(&inv.call.name, &inv.args).map_err(str::to_owned)?;
+        let root = crate::desktop_project::workspace(&self.paths);
+        let canonical_root = resolve_for_policy(&root);
+        let mut targets = Vec::with_capacity(files.len());
+        for file in files {
+            if file.get("file_path").is_some() && file.get("path").is_some() {
+                return Err("Ambiguous child write path".into());
+            }
+            let path = file["path"].as_str().ok_or("Missing child write path")?;
+            let requested = self.resolve_path(path);
+            let relative = requested
+                .strip_prefix(&root)
+                .or_else(|_| requested.strip_prefix(&canonical_root))
+                .map_err(|_| "Write outside delegated workspace")?;
+            let target = resolve_for_policy(&requested);
+            if file.get("delete").is_some()
+                || file.get("move_to").is_some()
+                || relative.components().any(|part| matches!(part, std::path::Component::ParentDir))
+                || canonical_root.join(relative) != target
+            {
+                return Err("Write outside delegated scope".into());
+            }
+            targets.push(target);
+        }
+        Ok(targets)
+    }
+
     fn guard_execution_contract(&self, inv: &ToolInvocation<'_>) -> GuardResult {
         if (self.turn.agent_team.is_some() || self.turn.workspace.is_some()) && matches!(inv.call.name.as_str(), "agent"|"spawn") {
             return Err(
@@ -721,49 +750,33 @@ impl AgentRuntime {
                 inv.call.name.as_str(),
                 "edit_file" | "write_file" | "apply_patch"
             ) {
-                let files =
-                    team::write_targets(&inv.call.name, &inv.args).map_err(str::to_owned)?;
-                let root = crate::desktop_project::workspace(&self.paths);
-                let canonical_root = resolve_for_policy(&root);
-                for file in files {
-                    if file.get("file_path").is_some() && file.get("path").is_some() {
-                        return Err("Ambiguous child write path".into());
-                    }
-                    let path = file["path"].as_str().ok_or("Missing child write path")?;
-                    let requested = self.resolve_path(path);
-                    let relative = requested
-                        .strip_prefix(&root)
-                        .or_else(|_| requested.strip_prefix(&canonical_root))
-                        .map_err(|_| "Write outside delegated workspace")?;
-                    let target = resolve_for_policy(&requested);
-                    if file.get("delete").is_some()
-                        || file.get("move_to").is_some()
-                        || relative
-                            .components()
-                            .any(|part| matches!(part, std::path::Component::ParentDir))
-                        || canonical_root.join(relative) != target
-                        || !scope.iter().any(|entry| entry.allows(&target))
-                    {
+                for target in self.scoped_write_targets(inv)? {
+                    if !scope.iter().any(|entry| entry.allows(&target)) {
                         return Err("Write outside delegated scope".into());
                     }
                 }
             }
         } else if (crate::desktop_project::active() || self.turn.agent_team.is_some() || self.turn.workspace.is_some())
-            && self
-                .task_manager
-                .workspace_busy(&crate::desktop_project::workspace(&self.paths))
             && matches!(
                 inv.call.name.as_str(),
                 "write_file"
                     | "edit_file"
                     | "apply_patch"
+                    | "file_ops"
                     | "shell"
                     | "exec"
                     | "shell_run"
                     | "shell_input"
             )
+            && self.task_manager.workspace_busy(&resolve_for_policy(&crate::desktop_project::workspace(&self.paths)))
+            && !self.scoped_write_targets(inv).is_ok_and(|targets| {
+                targets.iter().all(|target| !self.task_manager.workspace_busy(target))
+            })
         {
-            return Err("Project edits are in progress. Wait with list_tasks before writing or running commands.".into());
+            return Err(json!({
+                "code": "WORKSPACE_BUSY",
+                "error": "A delegated task is editing this scope. Wait with list_tasks, then re-read affected files before retrying. Independent file writes may proceed."
+            }).to_string());
         }
         if self.turn.coding.review && !coding_workflow::review_allows(&inv.call.name, &inv.args) {
             return Err("Read-only review rejected the final tool arguments".into());
@@ -1538,7 +1551,7 @@ impl AgentRuntime {
                         .into(),
                 );
             }
-            match tokio::time::timeout(std::time::Duration::from_secs(120), response_rx).await {
+            match self.observe_confirmation(inv.msg, &inv.call.name, "skill", std::time::Duration::from_secs(120), response_rx).await {
                 Ok(Ok(true)) if inv.msg.channel == "ws" => {}
                 Ok(Ok(true)) => {
                     let mut approvals = self

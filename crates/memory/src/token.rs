@@ -188,13 +188,18 @@ fn estimate_message_tokens_uncached(msg: &ChatMessage) -> usize {
 /// fingerprint hashing — avoiding the previous O(N) tiktoken re-encode on every
 /// agent loop iteration.
 pub fn estimate_messages_tokens(messages: &[ChatMessage]) -> usize {
+    let mut total = 0;
+    count_messages(messages, |_, tokens| total += tokens);
+    total
+}
+
+fn count_messages(messages: &[ChatMessage], mut add: impl FnMut(&str, usize)) {
     let mut cache = TOKEN_MEMO
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if cache.len() >= TOKEN_MEMO_CAP {
         cache.clear();
     }
-    let mut total = 0;
     for msg in messages {
         let fingerprint = message_fingerprint(msg);
         let tokens = match cache.get(&fingerprint) {
@@ -205,9 +210,33 @@ pub fn estimate_messages_tokens(messages: &[ChatMessage]) -> usize {
                 tokens
             }
         };
-        total += tokens;
+        add(&msg.role, tokens);
     }
-    total
+}
+
+pub fn estimate_request_context(
+    messages: &[ChatMessage],
+    schemas: &str,
+) -> blockcell_runtime_api::session_event::RequestContextTokens {
+    let mut context = blockcell_runtime_api::session_event::RequestContextTokens::default();
+    count_messages(messages, |role, tokens| {
+        let part = match role {
+            "system" | "developer" => &mut context.system,
+            "user" => &mut context.user,
+            "tool" | "function" => &mut context.tool_results,
+            _ => &mut context.assistant,
+        };
+        *part += tokens;
+    });
+    if !schemas.is_empty() && schemas != "[]" {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        ("tool_schemas", schemas).hash(&mut hasher);
+        let mut cache = TOKEN_MEMO.lock().unwrap_or_else(|error| error.into_inner());
+        context.tools = *cache
+            .entry(hasher.finish())
+            .or_insert_with(|| estimate_tokens(schemas));
+    }
+    context
 }
 
 /// Check if tiktoken encoder is available.

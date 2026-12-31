@@ -3,6 +3,38 @@ use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 
+pub(super) fn explicit_request(text: &str) -> bool {
+    static REQUEST: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?i)^(?:(?:请|麻烦|帮我|你|把|再)\s*)*(?:修改代码|修复代码|重构代码|调试代码|写单元测试|运行测试|编译项目|构建项目|",
+            r"(?:修复|修改|编辑|重构|调试|实现|新增|创建|fix\b|edit\b|modify\b|refactor\b|implement\b|create\b).{0,80}(?:\.(?:rs|py|go|[jt]sx?|java|kt|c|cpp|h|swift|rb|php|sh)\b|\b(?:bug|API)\b)|",
+            r"(?:cargo\s+(?:test|check|build)|go test|npm (?:test|run build)|pytest|fix (?:a |the )?bug|write (?:unit )?tests)\b)"
+        )).unwrap()
+    });
+    REQUEST.is_match(text.trim_start())
+}
+
+pub(super) fn source_write(call: &ToolCallRequest) -> bool {
+    if !matches!(call.name.as_str(), "write_file" | "edit_file" | "apply_patch") {
+        return false;
+    }
+    std::iter::once(&call.arguments)
+        .chain(call.arguments["files"].as_array().into_iter().flatten())
+        .flat_map(|file| ["path", "file_path", "move_to"].map(|key| file[key].as_str()))
+        .flatten()
+        .any(|path| {
+            let path = Path::new(path);
+            matches!(path.file_name().and_then(|name| name.to_str()),
+                Some("Cargo.toml" | "go.mod" | "package.json" | "pyproject.toml" | "Makefile"))
+                || path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "rs" | "py" | "go" | "js" | "ts" | "jsx" | "tsx" | "cjs" | "mjs" | "vue"
+                    | "svelte" | "html" | "css" | "scss" | "java" | "kt" | "c" | "cpp" | "h" | "hpp"
+                    | "cs" | "swift" | "rb" | "php" | "sh" | "lua" | "dart" | "zig"
+                ))
+        })
+}
+
 #[derive(Default)]
 pub(super) struct CodingState {
     pub(super) context: Option<std::sync::Arc<super::coding_context::CodingContext>>,
@@ -312,6 +344,16 @@ pub(super) fn git_command(args: &Value) -> Option<String> {
 }
 
 impl View {
+    pub(super) fn expose_entry(&mut self, tools: &mut Vec<Value>) {
+        self.context = true;
+        tools.push(schema(
+            "project_context",
+            "Inspect the current workspace. For building or changing software, scripts, games or websites, use purpose=implement before editing to load project rules, coding tools and verification. Use inspect for read-only exploration. Not for documents or Desktop plugin proposals. Does not grant access.",
+            json!({"path":{"type":"string","minLength":1,"description":". or a workspace subdirectory"},"purpose":{"type":"string","enum":["inspect","implement"]}}),
+            &["path", "purpose"],
+        ));
+    }
+
     pub(super) fn refresh_checks(
         &self,
         tools: &mut Vec<Value>,
@@ -404,7 +446,12 @@ impl View {
                 *args = json!({"command":command,"sandbox_policy":"read-only"});
                 "shell_run"
             }
-            "project_context" if self.context => "list_dir",
+            "project_context" if self.context => {
+                if let Some(fields) = args.as_object_mut() {
+                    fields.remove("purpose");
+                }
+                "list_dir"
+            }
             "find_references" if self.references => {
                 let Some(symbol) = args["symbol"].as_str().filter(|symbol| {
                     !symbol.is_empty()

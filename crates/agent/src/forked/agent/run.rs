@@ -33,7 +33,11 @@ use std::path::Path;
 pub async fn run_forked_agent(
     params: ForkedAgentParams,
 ) -> Result<ForkedAgentResult, ForkedAgentError> {
-    blockcell_core::token_usage::scope("subagent", None, run_metered_fork(params)).await
+    let session = params
+        .observation
+        .as_ref()
+        .and_then(|origin| blockcell_core::token_usage::web_session(&origin.session_key));
+    blockcell_core::token_usage::scope("subagent", session, run_metered_fork(params)).await
 }
 
 async fn run_metered_fork(params: ForkedAgentParams) -> Result<ForkedAgentResult, ForkedAgentError> {
@@ -379,6 +383,7 @@ async fn run_metered_fork(params: ForkedAgentParams) -> Result<ForkedAgentResult
                     .err()
                     .map(|error| error.provider_failure_kind().as_str().to_string()),
                 cost_known: Some(cost_known && provider_result.is_ok()),
+                timing: None,
             };
             let mut logger = sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             logger.set_session_id(&observation.session_key);

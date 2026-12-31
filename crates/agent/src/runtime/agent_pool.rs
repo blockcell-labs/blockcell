@@ -101,6 +101,7 @@ impl AgentRuntime {
         let mut session = self.fork_for_message_task(steering, sender, self.abort_token.child());
         session.background_tasks_enabled = false;
         session.forced_interaction_mode = Some(InteractionMode::Coding);
+        session.turn.plugin_fallback.clone_from(&self.turn.plugin_fallback);
         session.outbound_tx = None;
         session.event_tx = None;
         session
@@ -154,6 +155,7 @@ impl MemberSession {
                 },
             )
             .await;
+        let usage_session = blockcell_core::token_usage::web_session(&parent_key);
         let identity = AgentIdentity::fork_child(session_id.to_owned(), parent_key);
         let driver = child.agent_loop.clone();
         let token = child.abort_token.clone();
@@ -163,7 +165,7 @@ impl MemberSession {
                 token.clone(),
                 blockcell_core::token_usage::scope(
                     "subagent",
-                    None,
+                    usage_session,
                     driver.run(agent_loop::TurnContext::new(&mut child, msg.clone())),
                 ),
             ),
@@ -178,9 +180,11 @@ impl MemberSession {
         delivery.failed |= result.is_err() || child.turn.llm_failure.is_some();
         let error = result.as_ref().err().map(ToString::to_string);
         delivery.summary = result.unwrap_or_else(|err| err.to_string());
-        child
-            .end_turn(&msg, &key, delivery.summary.clone(), error)
-            .await;
+        if child.turn.id.is_some() {
+            child
+                .end_turn(&msg, &key, delivery.summary.clone(), error)
+                .await;
+        }
         Some(delivery)
     }
 

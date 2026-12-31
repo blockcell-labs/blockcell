@@ -239,6 +239,80 @@ fn message(chat: &str) -> InboundMessage {
 }
 
 #[tokio::test]
+async fn web_approval_timeout_is_paired_and_does_not_grant_access() {
+    let mut fixture = Fixture::new();
+    let mut msg = message("trace-approval");
+    msg.channel = "ws".into();
+    fixture.runtime.turn.id = Some("approval-test".into());
+    fixture.runtime.begin_step();
+    let (_sender, receiver) = tokio::sync::oneshot::channel();
+    let outcome = fixture
+        .runtime
+        .observe_confirmation(
+            &msg,
+            "shell",
+            "path",
+            std::time::Duration::from_millis(5),
+            receiver,
+        )
+        .await;
+    assert!(outcome.is_err());
+    let events = fixture.events(&msg.session_key());
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].payload["phase"], "approval_start");
+    assert_eq!(events[1].payload["decision"], "timeout");
+    assert_eq!(
+        events[0].payload["approval_id"],
+        events[1].payload["approval_id"]
+    );
+    assert!(events[1].payload["duration_ms"].as_u64().unwrap() >= 5);
+}
+
+#[tokio::test]
+async fn web_requests_record_context_sizes_without_prompt_text() {
+    let mut fixture = Fixture::new();
+    let mut msg = message("context-sizes");
+    msg.channel = "ws".into();
+    let key = persist_session_key_for(&msg);
+    assert_eq!(fixture.runtime.process_message(msg).await.unwrap(), ANSWER);
+    let events = fixture.events(&key);
+    let attempts: Vec<_> = events
+        .iter()
+        .filter(|event| event.payload["phase"] == "attempt_end")
+        .collect();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0].step, Some(1));
+    assert!(attempts
+        .iter()
+        .all(|event| event.payload["duration_ms"].is_number()));
+    for event in events
+        .iter()
+        .filter(|event| event.kind == SessionEventKind::ModelRequest)
+    {
+        assert!(event.payload["fingerprints"]["tools"].is_string());
+        assert!(!event.payload.to_string().contains(CONTENT));
+    }
+    let sizes: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind == SessionEventKind::ModelRequest)
+        .map(|event| &event.payload["context"])
+        .collect();
+    assert_eq!(sizes.len(), 2);
+    assert_eq!(sizes[0]["tool_results"], 0);
+    for field in [
+        "system",
+        "user",
+        "assistant",
+        "tools",
+        "tool_results",
+        "window",
+    ] {
+        assert!(sizes[1][field].as_u64().unwrap() > 0, "{field}");
+    }
+    assert!(!sizes[1].to_string().contains(CONTENT));
+}
+
+#[tokio::test]
 async fn model_and_tool_events_use_host_session_event_backend() {
     let mut fixture = Fixture::new();
     let msg = message("session-port-model");

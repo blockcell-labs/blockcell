@@ -436,183 +436,110 @@ pub(super) fn hide_runtime_handle_tools(
     }
 }
 
-impl AgentRuntime {
-    pub(crate) async fn process_message_inner(&mut self, msg: InboundMessage) -> Result<String> {
-        let mut metrics = ProcessingMetrics::new();
-        let session_key = msg.session_key();
-        let cron_deliver_target = resolve_cron_deliver_target(&msg);
-        let persist_session_key = persist_session_key_for(&msg);
-        let _history = self.session_state.claim_history(&persist_session_key).await;
-        let _job_turn = self
-            .services
-            .tool_runtime()
-            .job_turn_lease(&session_key, &persist_session_key);
-        info!(session_key = %session_key, channel = %msg.channel, "Processing message");
-        info!(target: "chat::user", content = %msg.content, "User input");
-        if self.turn.assignment.is_none() {
-            self.prepare_turn_start(&msg, &persist_session_key).await;
-        }
+struct TurnSetup<'a> {
+    msg: &'a InboundMessage,
+    available_tools: &'a HashSet<String>,
+    disabled_skills: &'a HashSet<String>,
+    skill_cards: &'a [SkillCard],
+    recent_skill_name: Option<&'a str>,
+    library_schemas: &'a [serde_json::Value],
+    task_context: Option<String>,
+    adaptive: bool,
+}
 
-        // ── Cron reminder fast path: deliver directly without LLM ──
-        if let Some(final_response) = self.try_cron_reminder_fast_path(&msg).await {
-            return Ok(final_response);
-        }
+#[derive(Default)]
+struct TurnSurface {
+    tools: Vec<serde_json::Value>,
+    tool_names: Vec<String>,
+    routing_catalog_names: HashSet<String>,
+    coding_view: coding::View,
+    automatic: bool,
+    rules_added: bool,
+}
 
-        // ── Handle manual compact request from /compact command ──
-        if msg.content == "__COMPACT_REQUEST__" {
-            self.handle_manual_compact_request(
-                &msg,
-                &session_key,
-                &persist_session_key,
-                &mut metrics,
+fn install_upgrade(
+    current: &mut Vec<ChatMessage>,
+    runtime_id: Option<&str>,
+    mut prepared: Vec<ChatMessage>,
+) {
+    prepared.pop();
+    current[0] = prepared.remove(0);
+    let runtime = runtime_id.and_then(|id| current.iter().position(|row| row.id.as_deref() == Some(id)));
+    let range = runtime.map_or(1..1, |index| index..index + 1);
+    current.splice(range, prepared);
+}
+
+fn restrict_review(tools: &mut Vec<serde_json::Value>) {
+    tools.retain(|schema| {
+        matches!(
+            schema["function"]["name"].as_str(),
+            Some(
+                "read_file"
+                    | "list_dir"
+                    | "glob"
+                    | "grep"
+                    | "code_intelligence"
+                    | "find_references"
+                    | "project_context"
+                    | "git_inspect"
             )
-            .await?;
-            return Ok(String::new());
-        }
-
-        // 使用 persist_session_key 加载历史：cron 转发场景下 persist_session_key 是目标会话，
-        // session_key 是来源会话。历史应从目标会话加载，避免源会话历史覆盖目标会话。
-        let (mut history, mut session_metadata) =
-            self.session_store.load_turn(&persist_session_key)?;
-        let project_root = crate::desktop_project::workspace(&self.paths);
-        let changed = coding_workflow::project_changed(&session_metadata, &project_root);
-        let mut task_context = if changed {
-            crate::task_context::TaskContext::default()
-        } else {
-            crate::task_context::TaskContext::from_metadata(&session_metadata)
-        };
-        let task_continues = task_context.observe_user(&msg.content) && !changed;
-        let recovered = if msg.channel == "ws" && task_continues && !msg.content.trim().is_empty() {
-            recovery::Journal::resume(&session_metadata, &history, &project_root)
-        } else {
-            recovery::Journal::default()
-        };
-        if session_metadata.get("pending_reply").is_some() {
-            blockcell_runtime_api::session::materialize_pending_reply(
-                &mut history,
-                &mut session_metadata,
-            );
-        }
-        let mut journal = recovered.clone();
-        if msg.channel == "ws" {
-            journal.save(&mut session_metadata, &project_root);
-        }
-        let prior = task_continues
-            .then(|| coding_workflow::resume(&session_metadata, &project_root))
-            .flatten();
-        let review = coding_workflow::review_request(&msg.content)
-            || prior.as_ref().is_some_and(|state| state["review"] == true);
-        self.turn.coding = coding::CodingState::default();
-        self.turn.coding.review = review;
-        if prior.is_none() {
-            coding_workflow::clear(&mut session_metadata);
-        }
-        let is_new_session = history.is_empty();
-
-        let turn_id = uuid::Uuid::new_v4().to_string();
-        self.turn.id = Some(turn_id.clone());
-        self.prepare_session_history(&msg, &persist_session_key, &mut history);
-        let mut user_message = ChatMessage::user(&msg.content);
-        user_message.id = Some(turn_id.clone());
-        let mut annotations = serde_json::Map::new();
-        let mut team_calls = std::collections::HashMap::new();
-        if msg.channel == "ws" && !msg.media.is_empty() {
-            annotations.insert(turn_id.clone(), serde_json::json!({"media": msg.media}));
-        }
-        let checkpoint = !matches!(
-            msg.channel.as_str(),
-            "cron" | "system" | "heartbeat" | "ghost"
-        );
-        if checkpoint {
-            task_context.write_metadata(&mut session_metadata);
-            if review && prior.is_none() {
-                self.turn.coding.enabled = true;
-                self.turn
-                    .coding
-                    .save(&mut session_metadata, &project_root, "review requested");
-            }
-            if let Some(metadata) = session_metadata.as_object_mut().filter(|_| !task_continues) {
-                metadata.remove("runtime_task_contract");
-            }
-            history.push(user_message.clone());
-            self.checkpoint_conversation(
-                &persist_session_key,
-                &history,
-                &mut session_metadata,
-                &annotations,
-            )?;
-            history.pop();
-        }
-        self.sync_tool_scope_view(&persist_session_key);
-        self.dispatch_event(
-            &msg,
-            &persist_session_key,
-            &mut AgentEvent::TurnStart {
-                user_input: msg.content.clone(),
-                is_new_session,
-            },
         )
-        .await;
+    });
+    for schema in tools
+        .iter_mut()
+        .filter(|schema| schema["function"]["name"] == "git_inspect")
+    {
+        schema["function"]["description"] = serde_json::json!("Read-only Git inspection, repository-wide. Filter results using the review request.");
+        schema["function"]["parameters"]["properties"] = serde_json::json!({"operation":{"type":"string","enum":["status","diff","staged","show","log"]}});
+    }
+}
 
-        self.prepare_loaded_session(&msg, &persist_session_key, &mut session_metadata)
-            .await;
-
-        let classifier = self.services.intent_classifier(&self.config);
-
-        // Load disabled toggles for filtering
-        let (mut disabled_tools, disabled_skills) = load_disabled_toggles_pair(
-            &self.services.toggle_settings(&self.paths),
-            "tools",
-            "skills",
-        );
-        let recent_skill_name = continued_skill_name(&session_metadata, &history);
-        self.sync_skill_tools(&disabled_tools);
-        self.context_builder.reload_skills();
-        self.context_builder.refresh_skill_index_summary();
-        let skill_cards = self
-            .context_builder
-            .skill_manager()
-            .map(|manager| manager.list_enabled_skill_cards(&disabled_skills))
-            .unwrap_or_default();
-
-        let decision_timer = ScopedTimer::new();
-        let decision = if review {
-            InteractionDecision {
-                active_skill: None,
-                chat_intents: vec![IntentCategory::Coding],
-                mode: InteractionMode::Coding,
+impl AgentRuntime {
+    async fn settle_delegations(&self, group: &HashSet<String>) -> Result<bool> {
+        tokio::select! {
+            biased;
+            _ = self.abort_token.cancelled() => Err(blockcell_core::Error::Other("Delegation wait cancelled".into())),
+            result = tokio::time::timeout(
+                std::time::Duration::from_secs(300),
+                self.task_manager.wait_for_group(group),
+            ) => {
+                if result.is_err() {
+                    warn!(count = group.len(), "Timed out waiting for delegated tasks");
+                    if self.turn.team.is_some() {
+                        for id in group { let _ = self.task_manager.cancel_task(id).await; }
+                    }
+                }
+                Ok(result.is_ok())
             }
-        } else {
-            self.decide_interaction(
-                &msg,
-                &disabled_skills,
-                &classifier,
-                recent_skill_name.as_deref(),
-            )
-            .await?
-        };
-        metrics.record_decision(decision_timer.elapsed_ms());
-        if let Some(result) = self
-            .execute_decided_skill_route(
-                &decision,
-                &msg,
-                &persist_session_key,
-                recent_skill_name.as_deref(),
-            )
-            .await
-        {
-            return result;
         }
+    }
 
-        let available_tools: HashSet<String> = if uses_static_tool_scope(&self.config) {
-            self.available_capability_tools()
-        } else {
-            self.tool_registry
-                .model_visible_tool_names()
-                .into_iter()
-                .collect()
-        };
-
+    async fn prepare_surface(
+        &mut self,
+        setup: &TurnSetup<'_>,
+        decision: &InteractionDecision,
+        disabled_tools: &mut HashSet<String>,
+        history: &[ChatMessage],
+        prior: Option<serde_json::Value>,
+        recovery_hint: Option<String>,
+    ) -> (TurnSurface, Vec<ChatMessage>) {
+        let msg = setup.msg;
+        let available_tools = setup.available_tools;
+        let disabled_skills = setup.disabled_skills;
+        let skill_cards = setup.skill_cards;
+        let session_key = msg.session_key();
+        let persist_session_key = persist_session_key_for(msg);
+        let project_root = crate::desktop_project::workspace(&self.paths);
+        let review = self.turn.coding.review;
+        if self.turn.plan_only {
+            let mut messages = self.context_builder.build_messages_for_session_mode_with_channel(
+                &persist_session_key, history, &msg.content, &msg.media, decision.mode, None,
+                disabled_skills, disabled_tools, &msg.channel, false, &[], &[],
+            );
+            append_ephemeral_context_in_place(&mut messages,
+                "Plan only. Use existing information to propose a plan, noting assumptions and missing information. Do not call tools, delegate, submit a proposal, or claim work was performed.");
+            return (TurnSurface::default(), messages);
+        }
         let routed_agent_id = self.agent_id.as_deref();
         let runtime_granted = self.runtime_granted_tools();
         let mut tool_names = resolve_effective_tool_names_with_grants(
@@ -622,7 +549,7 @@ impl AgentRuntime {
             routed_agent_id,
             decision.active_skill.as_ref(),
             &decision.chat_intents,
-            &available_tools,
+            available_tools,
             &msg.content,
             &runtime_granted,
         );
@@ -679,8 +606,8 @@ impl AgentRuntime {
             }
         }
         let coding_request = decision.mode == InteractionMode::Coding || prior.is_some() || crate::desktop_project::active();
-        let automatic = coding_request && !review && agent_team::AgentTeam::automatic(self, &msg);
-        let auto_team = automatic && agent_team::AgentTeam::available(self, &msg)
+        let automatic = coding_request && !review && agent_team::AgentTeam::automatic(self, msg);
+        let auto_team = automatic && agent_team::AgentTeam::available(self, msg)
             && available_tools.contains("agent") && !disabled_tools.contains("agent")
             && !disabled_tools.contains("dispatch_team")
             && !profile_denies_tool(&self.config, routed_agent_id, "dispatch_team")
@@ -706,7 +633,8 @@ impl AgentRuntime {
             })
             .collect::<Vec<_>>();
         tool_names.extend(provider_tool_names);
-        if msg.channel != "ws" || (crate::desktop_project::active() && !crate::desktop_project::plugin_project_active()) {
+        let plugin_project = crate::desktop_project::plugin_project_active();
+        if !crate::desktop_project::plugin_tool_available(msg) {
             tool_names.retain(|name| name != "plugin_project");
         } else if available_tools.contains("plugin_project") && !uses_static_tool_scope(&self.config)
             && !profile_denies_tool(&self.config, routed_agent_id, "plugin_project") {
@@ -721,14 +649,14 @@ impl AgentRuntime {
         }
         self.filter_capability_tools(&mut tool_names);
         if auto_team && tool_names.iter().any(|name| name == "agent") {
-            self.turn.agent_team = Some(Arc::new(agent_team::AgentTeam::new(self, &msg)));
+            self.turn.agent_team = Some(Arc::new(agent_team::AgentTeam::new(self, msg)));
         }
-        if automatic {
+        let plugin_batch = crate::desktop_project::plugin_batch_active();
+        if automatic || plugin_batch {
             self.turn.team = None;
         }
         let team_coding = self.turn.agent_team.is_some();
-        let coding_review = self.one_shot_cli_auto_coding || team_coding;
-        if team_coding || automatic {
+        if team_coding || automatic || plugin_batch {
             tool_names.retain(|name| !agent_team::is_tool(name) && !matches!(name.as_str(), "agent" | "spawn" | "dispatch_team" | "list_tasks" | "cancel_task"));
         }
         if review {
@@ -753,6 +681,12 @@ impl AgentRuntime {
         } else {
             decision.mode
         };
+        if (coding_enabled || setup.adaptive) && ["edit_file", "write_file"].iter().any(|base| {
+            disabled_tools.contains(*base) || !tool_names.iter().any(|name| name == base)
+        }) {
+            disabled_tools.insert("apply_patch".into());
+            tool_names.retain(|name| name != "apply_patch");
+        }
         if coding_enabled {
             for name in coding::PROJECTED_NAMES
                 .iter()
@@ -763,11 +697,6 @@ impl AgentRuntime {
                     disabled_tools.insert(name.to_owned());
                 }
             }
-            if ["edit_file", "write_file"].iter().any(|base| {
-                disabled_tools.contains(*base) || !tool_names.iter().any(|name| name == base)
-            }) {
-                disabled_tools.insert("apply_patch".into());
-            }
             if self.one_shot_cli_auto_coding
                 && self.confirm_tx.is_none()
                 && !msg.content.trim_start().starts_with("确认执行 lsp ")
@@ -777,12 +706,6 @@ impl AgentRuntime {
             }
             tool_names.retain(|name| !disabled_tools.contains(name));
         }
-        let library = markdown_library::scope(&msg)?;
-        let library_schemas = self.library_schemas(
-            &disabled_tools,
-            library.is_some(),
-            msg.metadata["markdown_save"] == true && !review,
-        );
         // Get tool schemas from resolved tool names
         let searchable_names: Vec<String> = tool_names
             .iter()
@@ -949,7 +872,7 @@ impl AgentRuntime {
             .iter()
             .any(|name| name == ACTIVATE_SKILL_TOOL_NAME)
         {
-            if let Some(schema) = build_activate_skill_tool_schema(&skill_cards) {
+            if let Some(schema) = build_activate_skill_tool_schema(skill_cards) {
                 tools.push(schema);
             }
         }
@@ -965,7 +888,15 @@ impl AgentRuntime {
             .filter(|name| !disabled_tools.contains(*name))
             .cloned()
             .collect::<Vec<_>>();
-        let coding_view = coding::project(&mut tools, &coding_names, coding_enabled);
+        let mut coding_view = coding::project(&mut tools, &coding_names, coding_enabled);
+        if setup.adaptive && !coding_enabled
+            && coding_names.iter().any(|name| name == "list_dir")
+            && !coding_names.iter().any(|name| name == "project_context")
+            && !disabled_tools.contains("project_context")
+            && !profile_denies_tool(&self.config, routed_agent_id, "project_context")
+        {
+            coding_view.expose_entry(&mut tools);
+        }
         if coding_enabled {
             tools.retain(|schema| {
                 !schema["function"]["name"]
@@ -1011,35 +942,11 @@ impl AgentRuntime {
                 }
             }
         }
-        let restrict_review = |tools: &mut Vec<serde_json::Value>| {
-            tools.retain(|schema| {
-                matches!(
-                    schema["function"]["name"].as_str(),
-                    Some(
-                        "read_file"
-                            | "list_dir"
-                            | "glob"
-                            | "grep"
-                            | "code_intelligence"
-                            | "find_references"
-                            | "project_context"
-                            | "git_inspect"
-                    )
-                )
-            });
-            for schema in tools
-                .iter_mut()
-                .filter(|schema| schema["function"]["name"] == "git_inspect")
-            {
-                schema["function"]["description"] = serde_json::json!("Read-only Git inspection, repository-wide. Filter results using the review request.");
-                schema["function"]["parameters"]["properties"] = serde_json::json!({"operation":{"type":"string","enum":["status","diff","staged","show","log"]}});
-            }
-        };
         if review {
             restrict_review(&mut tools);
         }
         if !review {
-            for schema in &library_schemas {
+            for schema in setup.library_schemas {
                 tools.push(schema.clone());
             }
         }
@@ -1105,17 +1012,8 @@ impl AgentRuntime {
             .get("media_pending_intent")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        // 使用 persist_session_key 构建上下文：cron delivery 下 file memory snapshot
-        // 应基于目标会话而非来源会话
-        // 先异步预取项目环境探测（git 子进程），避免同步构建阻塞 executor
-        self.context_builder
-            .prefetch_project_environment(&persist_session_key)
-            .await;
         let mut user_content = msg.content.clone();
-        if msg.channel == "ws" && !crate::desktop_project::active() && (msg.content.contains("插件") || msg.content.to_ascii_lowercase().contains("plugin")) {
-            user_content.push_str("\n\nFor BlockCell Desktop plugin development only: no plugin project is authorized yet. For creation use plugin_project(action=create,names=[...]) once with all independent names; for edits use open with the exact installed name. Ask if ambiguous. After proposing, stop for Desktop confirmation. If unavailable, explain the missing project binding. Never write into the default workspace, create a standalone HTML substitute, or claim installation. Installed plugins support scoped HTTPS, model inference, private files, SQLite and read-only MCP via the SDK; query plugin_project(action=capabilities) for details. Do not propose for questions, planning or other platforms.");
-        }
-        if let Some(hint) = recovered.hint() {
+        if let Some(hint) = recovery_hint {
             user_content.push_str(&hint);
         }
         self.turn.coding.enabled = coding_enabled;
@@ -1142,13 +1040,13 @@ impl AgentRuntime {
             .context_builder
             .build_messages_for_session_mode_with_channel(
                 &persist_session_key,
-                &history,
+                history,
                 &user_content,
-                &msg.media,
+                if setup.adaptive && coding_enabled { &[] } else { &msg.media },
                 prompt_mode,
                 decision.active_skill.as_ref(),
-                &disabled_skills,
-                &disabled_tools,
+                disabled_skills,
+                disabled_tools,
                 &msg.channel,
                 pending_intent,
                 prompt_names,
@@ -1160,24 +1058,23 @@ impl AgentRuntime {
         {
             inject_skill_cards_into_system_prompt(
                 &mut messages,
-                &skill_cards,
-                recent_skill_name.as_deref(),
+                skill_cards,
+                setup.recent_skill_name,
                 SkillCatalogBudget::for_context_window(
                     self.config.agents.defaults.max_context_tokens,
                 ),
             );
         }
 
+        let rules_added = !repository_rules.is_empty();
         if let Some(assignment) = &self.turn.assignment {
             assignment.context.share_with_member(&mut messages);
             tools.clone_from(&assignment.tools);
             tool_names.clone_from(&assignment.names);
             self.turn.coding.context = Some(assignment.context.clone());
         } else if coding_enabled {
-            if task_continues {
-                if let Some(task) = task_context.render() {
-                    project_context.push_str(&format!("\n{task}"));
-                }
+            if let Some(task) = &setup.task_context {
+                project_context.push_str(&format!("\n{task}"));
             }
             let mut context = coding_context::CodingContext::new(
                 &messages,
@@ -1187,7 +1084,7 @@ impl AgentRuntime {
                 project_context,
                 self.turn.coding.baseline.clone(),
             );
-            if !crate::desktop_project::plugin_project_active()
+            if !plugin_project
                 && (decision.mode == InteractionMode::Coding || crate::desktop_project::active())
                 && !history.iter().any(|message| message.role == "user")
                 && ["read_file", "list_dir"]
@@ -1200,7 +1097,7 @@ impl AgentRuntime {
             }
             if decision.active_skill.is_none() && !disabled_tools.contains(ACTIVATE_SKILL_TOOL_NAME)
             {
-                if (!crate::desktop_project::active() || team_coding)
+                if (!crate::desktop_project::active() || (team_coding && !plugin_project))
                     && tools
                         .iter()
                         .any(|tool| tool["function"]["name"] == "read_file")
@@ -1215,7 +1112,7 @@ impl AgentRuntime {
                     .iter()
                     .any(|tool| tool["function"]["name"] == ACTIVATE_SKILL_TOOL_NAME)
                 {
-                    skill_cards.as_slice()
+                    skill_cards
                 } else {
                     &[]
                 };
@@ -1228,6 +1125,278 @@ impl AgentRuntime {
             messages[0] = context.system_for(false);
             context.install_guidance(&mut messages, repository_rules);
             self.turn.coding.context = Some(Arc::new(context));
+        }
+        if !review {
+            tool_names.extend(crate::forked::tool_names_from_schemas(setup.library_schemas));
+        }
+        if team_coding && msg.channel == "ws" && self.turn.assignment.is_none() {
+            let roles = &self.config.agents.team;
+            if !roles.lead_prompt.trim().is_empty() {
+                append_ephemeral_user_context(&mut messages, roles.lead_prompt.trim());
+            }
+            match roles.strategy.as_str() {
+                "parallel" => append_ephemeral_user_context(&mut messages, "Prefer parallel teammates for independent outcomes."),
+                "minimal" => append_ephemeral_user_context(&mut messages, "Delegate only when collaboration is clearly useful."),
+                _ => {}
+            }
+        }
+        (TurnSurface { tools, tool_names, routing_catalog_names, coding_view, automatic, rules_added }, messages)
+    }
+
+    fn development_action(
+        &self,
+        call: &ToolCallRequest,
+        names: &[String],
+        disabled: &HashSet<String>,
+        entry_exposed: bool,
+    ) -> bool {
+        if disabled.contains(&call.name) {
+            return false;
+        }
+        let name = match call.name.as_str() {
+            "project_context" if entry_exposed && call.arguments["purpose"] == "implement"
+                && call.arguments["path"].as_str().is_some_and(|path| !path.trim().is_empty()) => "list_dir",
+            "shell" | "shell_run" | "exec" if self.services.tool_runtime().command_intent(&call.arguments).is_some() => &call.name,
+            _ if coding::source_write(call) => &call.name,
+            _ => return false,
+        };
+        !disabled.contains(name) && names.iter().any(|allowed| allowed == name)
+            && self.tool_within_capability(name, &call.arguments)
+    }
+
+    pub(crate) async fn process_message_inner(&mut self, msg: InboundMessage) -> Result<String> {
+        let plan_only = msg.metadata["execution_mode"] == "plan_only"
+            || (msg.metadata.get("execution_mode").is_none()
+                && matches!(msg.channel.as_str(), "cli" | "ws")
+                && msg.content.starts_with("先给计划，不要执行："));
+        self.turn.plan_only = plan_only;
+        if plan_only {
+            self.turn.team = None;
+        }
+        let mut metrics = ProcessingMetrics::new();
+        let session_key = msg.session_key();
+        let cron_deliver_target = resolve_cron_deliver_target(&msg);
+        let persist_session_key = persist_session_key_for(&msg);
+        let _history = self.session_state.claim_history(&persist_session_key).await;
+        let _job_turn = self
+            .services
+            .tool_runtime()
+            .job_turn_lease(&session_key, &persist_session_key);
+        info!(session_key = %session_key, channel = %msg.channel, "Processing message");
+        info!(target: "chat::user", content = %msg.content, "User input");
+        if self.turn.assignment.is_none() {
+            self.prepare_turn_start(&msg, &persist_session_key).await;
+        }
+
+        // ── Cron reminder fast path: deliver directly without LLM ──
+        if let Some(final_response) = self.try_cron_reminder_fast_path(&msg).await {
+            return Ok(final_response);
+        }
+
+        // ── Handle manual compact request from /compact command ──
+        if !plan_only && msg.content == "__COMPACT_REQUEST__" {
+            self.handle_manual_compact_request(
+                &msg,
+                &session_key,
+                &persist_session_key,
+                &mut metrics,
+            )
+            .await?;
+            return Ok(String::new());
+        }
+
+        // 使用 persist_session_key 加载历史：cron 转发场景下 persist_session_key 是目标会话，
+        // session_key 是来源会话。历史应从目标会话加载，避免源会话历史覆盖目标会话。
+        let (mut history, mut session_metadata) =
+            self.session_store.load_turn(&persist_session_key)?;
+        let project_root = crate::desktop_project::workspace(&self.paths);
+        let changed = coding_workflow::project_changed(&session_metadata, &project_root);
+        let mut task_context = if changed {
+            crate::task_context::TaskContext::default()
+        } else {
+            crate::task_context::TaskContext::from_metadata(&session_metadata)
+        };
+        let task_continues = task_context.observe_user(&msg.content) && !changed;
+        let recovered = if msg.channel == "ws" && task_continues && !msg.content.trim().is_empty() {
+            recovery::Journal::resume(&session_metadata, &history, &project_root)
+        } else {
+            recovery::Journal::default()
+        };
+        if session_metadata.get("pending_reply").is_some() {
+            blockcell_runtime_api::session::materialize_pending_reply(
+                &mut history,
+                &mut session_metadata,
+            );
+        }
+        let mut journal = recovered.clone();
+        if msg.channel == "ws" {
+            journal.save(&mut session_metadata, &project_root);
+        }
+        let prior = task_continues
+            .then(|| coding_workflow::resume(&session_metadata, &project_root))
+            .flatten();
+        let review = !plan_only && (coding_workflow::review_request(&msg.content)
+            || prior.as_ref().is_some_and(|state| state["review"] == true));
+        self.turn.coding = coding::CodingState::default();
+        self.turn.coding.review = review;
+        if prior.is_none() {
+            coding_workflow::clear(&mut session_metadata);
+        }
+        let is_new_session = history.is_empty();
+
+        let turn_id = uuid::Uuid::new_v4().to_string();
+        self.turn.id = Some(turn_id.clone());
+        self.prepare_session_history(&msg, &persist_session_key, &mut history);
+        let mut user_message = ChatMessage::user(&msg.content);
+        user_message.id = Some(turn_id.clone());
+        let mut annotations = serde_json::Map::new();
+        let mut team_calls = std::collections::HashMap::new();
+        if msg.channel == "ws" && !msg.media.is_empty() {
+            annotations.insert(turn_id.clone(), serde_json::json!({"media": msg.media}));
+        }
+        if plan_only {
+            annotations.entry(turn_id.clone()).or_insert_with(|| serde_json::json!({}))["execution_mode"] = "plan_only".into();
+        }
+        let checkpoint = !matches!(
+            msg.channel.as_str(),
+            "cron" | "system" | "heartbeat" | "ghost"
+        );
+        if checkpoint {
+            task_context.write_metadata(&mut session_metadata);
+            if review && prior.is_none() {
+                self.turn.coding.enabled = true;
+                self.turn
+                    .coding
+                    .save(&mut session_metadata, &project_root, "review requested");
+            }
+            if let Some(metadata) = session_metadata.as_object_mut().filter(|_| !task_continues) {
+                metadata.remove("runtime_task_contract");
+            }
+            history.push(user_message.clone());
+            self.checkpoint_conversation(
+                &persist_session_key,
+                &history,
+                &mut session_metadata,
+                &annotations,
+            )?;
+            history.pop();
+        }
+        self.sync_tool_scope_view(&persist_session_key);
+        self.dispatch_event(
+            &msg,
+            &persist_session_key,
+            &mut AgentEvent::TurnStart {
+                user_input: msg.content.clone(),
+                is_new_session,
+            },
+        )
+        .await;
+
+        self.prepare_loaded_session(&msg, &persist_session_key, &mut session_metadata)
+            .await;
+
+        let classifier = self.services.intent_classifier(&self.config);
+
+        // Load disabled toggles for filtering
+        let (mut disabled_tools, disabled_skills) = load_disabled_toggles_pair(
+            &self.services.toggle_settings(&self.paths),
+            "tools",
+            "skills",
+        );
+        let recent_skill_name = continued_skill_name(&session_metadata, &history);
+        self.sync_skill_tools(&disabled_tools);
+        self.context_builder.reload_skills();
+        self.context_builder.refresh_skill_index_summary();
+        let skill_cards = self
+            .context_builder
+            .skill_manager()
+            .map(|manager| manager.list_enabled_skill_cards(&disabled_skills))
+            .unwrap_or_default();
+
+        let decision_timer = ScopedTimer::new();
+        let decision = if plan_only {
+            InteractionDecision {
+                active_skill: None,
+                chat_intents: vec![],
+                mode: if crate::desktop_project::active() || prior.is_some() || self.forced_interaction_mode == Some(InteractionMode::Coding) {
+                    InteractionMode::Coding
+                } else {
+                    InteractionMode::General
+                },
+            }
+        } else if review {
+            InteractionDecision {
+                active_skill: None,
+                chat_intents: vec![IntentCategory::Coding],
+                mode: InteractionMode::Coding,
+            }
+        } else {
+            self.decide_interaction(
+                &msg,
+                &disabled_skills,
+                &classifier,
+                recent_skill_name.as_deref(),
+            )
+            .await?
+        };
+        metrics.record_decision(decision_timer.elapsed_ms());
+        if let Some(result) = self
+            .execute_decided_skill_route(
+                &decision,
+                &msg,
+                &persist_session_key,
+                recent_skill_name.as_deref(),
+            )
+            .await
+        {
+            return result;
+        }
+
+        let available_tools: HashSet<String> = if uses_static_tool_scope(&self.config) {
+            self.available_capability_tools()
+        } else {
+            self.tool_registry
+                .model_visible_tool_names()
+                .into_iter()
+                .collect()
+        };
+
+        let library = if plan_only || review { None } else { markdown_library::scope(&msg)? };
+        let library_schemas = self.library_schemas(
+            &disabled_tools, library.is_some(), msg.metadata["markdown_save"] == true && !review && !plan_only,
+        );
+        let plugin_project = crate::desktop_project::plugin_project_active();
+        let adaptive = matches!(msg.channel.as_str(), "cli" | "ws")
+            && uses_static_tool_scope(&self.config) && self.forced_interaction_mode.is_none()
+            && decision.mode == InteractionMode::General && prior.is_none()
+            && !plan_only && !review && !crate::desktop_project::active()
+            && self.turn.assignment.is_none() && self.turn.child_scope.is_none()
+            && msg.metadata.get("subagent_session_key").is_none();
+        let setup = TurnSetup {
+            msg: &msg, available_tools: &available_tools, disabled_skills: &disabled_skills,
+            skill_cards: &skill_cards, recent_skill_name: recent_skill_name.as_deref(),
+            library_schemas: &library_schemas,
+            task_context: task_continues.then(|| task_context.render()).flatten(), adaptive,
+        };
+        if !plan_only {
+            self.context_builder.prefetch_project_environment(&persist_session_key).await;
+        }
+        let (surface, mut messages) = Box::pin(self.prepare_surface(
+            &setup, &decision, &mut disabled_tools, &history, prior, recovered.hint(),
+        )).await;
+        let TurnSurface { mut tools, mut tool_names, mut routing_catalog_names, mut coding_view, mut automatic, .. } = surface;
+        let mut coding_enabled = self.turn.coding.enabled;
+        let mut team_coding = self.turn.agent_team.is_some();
+        let mut coding_review = self.one_shot_cli_auto_coding || team_coding;
+        let entry_exposed = adaptive && tools.iter().any(|schema| {
+            schema["function"]["name"] == "project_context"
+                && schema["function"]["parameters"]["properties"]["purpose"].is_object()
+        });
+        if entry_exposed {
+            append_ephemeral_user_context(&mut messages, "Answer directly when possible. For software changes start with project_context(path=\".\", purpose=\"implement\"). Ask only if ambiguity affects the deliverable.");
+            if tool_names.iter().any(|name| name == "plugin_project") {
+                append_ephemeral_user_context(&mut messages, "For installable BlockCell Desktop products use plugin_project instead.");
+            }
         }
 
         if let Some(scope) = &library {
@@ -1254,16 +1423,16 @@ impl AgentRuntime {
             messages = append_ephemeral_context_to_latest_user_message(&messages, Some(&hint))
                 .into_owned();
         }
-        if !review && !coding_enabled && !crate::desktop_project::active() {
+        if !review && !plan_only && !coding_enabled && !crate::desktop_project::active() {
             if let Some(hint) = desktop_chat_ui_hint(
                 &msg.channel, msg.metadata["chat_ui"].as_u64(), decision.mode,
                 &msg.content, &msg.metadata["chat_ui_focus"],
             ) {
-                append_ephemeral_context_in_place(&mut messages, hint.trim());
+                append_ephemeral_user_context(&mut messages, hint.trim());
             }
         }
 
-        if coding_enabled && !review && crate::desktop_project::active() && self.turn.assignment.is_none() {
+        if coding_enabled && !review && crate::desktop_project::active() && !plugin_project && self.turn.assignment.is_none() {
             if tool_names.iter().any(|name| name == "update_plan") {
                 messages = append_ephemeral_context_to_latest_user_message(
                     &messages,
@@ -1284,20 +1453,15 @@ impl AgentRuntime {
         }
 
         if let Some(team) = self.turn.team.as_ref().filter(|_| !review) {
-            messages =
-                append_ephemeral_context_to_latest_user_message(&messages, Some(&team.instruction))
-                    .into_owned();
-        } else if team_coding && msg.channel == "ws" && self.turn.assignment.is_none() {
-            let roles = &self.config.agents.team;
-            if !roles.lead_prompt.trim().is_empty() {
-                append_ephemeral_context_in_place(&mut messages, roles.lead_prompt.trim());
-            }
-            match roles.strategy.as_str() {
-                "parallel" => append_ephemeral_context_in_place(&mut messages, "Prefer parallel teammates for independent outcomes."),
-                "minimal" => append_ephemeral_context_in_place(&mut messages, "Delegate only when collaboration is clearly useful."),
-                _ => {}
+            if adaptive && agent_team::AgentTeam::automatic(self, &msg) {
+                append_ephemeral_user_context(&mut messages, &team.instruction);
+            } else {
+                append_ephemeral_context_in_place(&mut messages, &team.instruction);
             }
         }
+        let runtime_id = messages.iter().rev().nth(1).filter(|row| {
+            row.role == "user" && row.content.as_str().is_some_and(|text| text.starts_with("<runtime-context>"))
+        }).and_then(|row| row.id.clone());
         if decision.mode != InteractionMode::Coding || !is_new_session || task_continues {
             if let Some(context) = task_context.render() {
                 messages = append_ephemeral_context_to_latest_user_message(&messages, Some(&context))
@@ -1358,10 +1522,6 @@ impl AgentRuntime {
             }
         }
 
-        if !review {
-            tool_names.extend(crate::forked::tool_names_from_schemas(&library_schemas));
-        }
-
         // Main loop with max iterations
         let max_iterations = self.config.agents.defaults.max_tool_iterations;
         let mut loop_guard = ToolLoopGuard::new(max_iterations);
@@ -1392,17 +1552,24 @@ impl AgentRuntime {
         let mut task_progress = super::task_progress::TaskProgress::default()
             .with_file_observation(self.services.tool_file_observation());
         task_progress.verification_policy = self.config.agents.defaults.verification.clone();
+        let plugin_delivery = crate::desktop_project::PluginDelivery::current().filter(|_| {
+            coding_enabled && !review && self.turn.assignment.is_none() && self.turn.child_scope.is_none()
+                && coding_workflow::implementation_requested(&msg.content, true)
+        });
         if let Some(contract) = msg.metadata.get("task_contract").or_else(|| {
-            task_continues
+            (task_continues && !plugin_project)
                 .then(|| session_metadata.get("runtime_task_contract"))
                 .flatten()
-        }) {
+        }).filter(|_| !plan_only && !review) {
             task_progress.register_contract_value(
                 contract,
                 &crate::desktop_project::workspace(&self.paths),
             )?;
         }
-        if coding_enabled
+        if let Some(delivery) = &plugin_delivery {
+            task_progress.register_contract(&delivery.contract, &project_root);
+        }
+        if (coding_enabled || adaptive)
             && !task_continues
             && self.turn.assignment.is_none()
             && task_progress.contract.verification
@@ -1488,13 +1655,16 @@ impl AgentRuntime {
         let mut message_tool_sent_media = false;
         let mut tool_fail_counts: HashMap<String, u32> = HashMap::new();
         let mut cron_correction_offered = false;
+        let mut plugin_correction_offered = false;
         let mut turn_guidance = super::task_progress::TurnGuidance::default();
         let mut resource_missing_hints_sent: HashSet<String> = HashSet::new();
         // finish_reason=stop 却给出空内容且没有工具调用：模型"说完就停"（实测发生在
         // 长上下文任务里）。追问一次让它给结论；第二次仍为空则按原样结束。
         let mut empty_response_nudges: u32 = 0;
         // 交付物契约：记录已经追问过的缺失产物，避免同一轮反复追问。
-        let mut deliverable_nudge_sent: Option<String> = None;
+        let mut deliverable_nudge_sent = false;
+        let mut plugin_issue = None;
+        let mut plugin_repair_blocked = false;
         // 同一 turn 内被策略/技能上下文拒绝的次数。达到阈值后只提醒一次"收尾"，
         // 避免模型把拒绝当成工具缺失、连续换工具硬试（工具漂移）。
         let mut policy_rejection_streak = 0_u32;
@@ -1602,21 +1772,8 @@ impl AgentRuntime {
                 } else {
                     std::borrow::Cow::Borrowed(current_messages.as_slice())
                 };
-            let (system_bytes, user_bytes, history_bytes) =
-                crate::runtime::request_part_bytes(&request_messages);
-            self.dispatch_event(
-                &msg,
-                &persist_session_key,
-                &mut AgentEvent::AgentRequest {
-                    message_count: current_messages.len(),
-                    tool_count: tools.len(),
-                    tool_schema_bytes: serde_json::to_vec(&tools).map_or(0, |bytes| bytes.len()),
-                    system_bytes,
-                    user_bytes,
-                    history_bytes,
-                },
-            )
-            .await;
+            let mut event = self.model_request_event(&msg, &request_messages, &tools);
+            self.dispatch_event(&msg, &persist_session_key, &mut event).await;
 
             // Call LLM with extracted sub-function (#15)
             let llm_timer = ScopedTimer::new();
@@ -1700,7 +1857,15 @@ impl AgentRuntime {
                     self.turn.llm_failure = Some(e.to_string());
                     warn!(error = %e, iteration = ?loop_guard.call_counts(), retries = retry_count, max_retries, "LLM call failed after all retries");
                     final_response = llm_exhausted_error(retry_count, &e);
-                    self.report_provider_failure(&e.to_string()).await;
+                    if plugin_project
+                        && msg.metadata.get("model_selection").is_some()
+                        && matches!(e.provider_failure_kind(), FailureKind::ProviderUnavailable | FailureKind::ModelTimeout)
+                    {
+                        final_response.push_str("\n当前会话指定了模型，未自动切换。可切回自动路由后继续当前插件项目。");
+                    }
+                    if e.provider_failure_kind() != FailureKind::ModelTimeout {
+                        self.report_provider_failure(&e.to_string()).await;
+                    }
                     // Preserve reasoning_content: None here since this is a synthetic error
                     // message, not an LLM response. DeepSeek requires consistent reasoning_content
                     // across assistant messages, but this error fallback has no reasoning to preserve.
@@ -1723,7 +1888,7 @@ impl AgentRuntime {
             self.dispatch_event(
                 &msg,
                 &persist_session_key,
-                &mut model_response_event(&response, &served_by),
+                &mut model_response_event(&self.config, &response, &served_by),
             )
             .await;
 
@@ -1758,6 +1923,47 @@ impl AgentRuntime {
 
             // Handle tool calls
             if !response.tool_calls.is_empty() {
+                if plan_only {
+                    for call in &response.tool_calls {
+                        self.record_unexecuted_tool_call(call, &msg, ToolOutcome::Rejected, "Plan only: no tools allowed.").await;
+                    }
+                    self.end_step(&msg, &persist_session_key, step, response.tool_calls.len()).await;
+                    final_response = "只出计划模式已阻止模型请求的工具调用，未执行操作。".into();
+                    history.push(ChatMessage::assistant_with_reasoning(&final_response, None));
+                    break;
+                }
+                let proposal = response.tool_calls.iter().position(|call| {
+                    call.name == "plugin_project" && matches!(call.arguments["action"].as_str(), Some("create" | "open"))
+                        && tool_names.contains(&call.name) && !disabled_tools.contains(&call.name)
+                });
+                let mut proposal_accepted = false;
+                let mut pending_rules = false;
+                if adaptive && !coding_enabled && proposal.is_none()
+                    && !response.tool_calls.iter().any(|call| call.name == ACTIVATE_SKILL_TOOL_NAME)
+                    && response.tool_calls.iter().any(|call| self.development_action(call, &tool_names, &disabled_tools, entry_exposed))
+                {
+                    let coding = InteractionDecision {
+                        mode: InteractionMode::Coding, active_skill: None, chat_intents: vec![IntentCategory::Coding],
+                    };
+                    let (next, prepared) = Box::pin(self.prepare_surface(
+                        &setup, &coding, &mut disabled_tools, &[], None, None,
+                    )).await;
+                    pending_rules = next.rules_added;
+                    tools = next.tools;
+                    tool_names = next.tool_names;
+                    coding_view = next.coding_view;
+                    routing_catalog_names = next.routing_catalog_names;
+                    automatic = next.automatic;
+                    coding_enabled = self.turn.coding.enabled;
+                    team_coding = self.turn.agent_team.is_some();
+                    coding_review = self.one_shot_cli_auto_coding || team_coding;
+                    let implementing = response.tool_calls.iter().any(|call| {
+                        coding::source_write(call) || (call.name == "project_context" && call.arguments["purpose"] == "implement")
+                    });
+                    self.turn.coding.implementation_requested = coding_workflow::implementation_requested(&msg.content, implementing);
+                    install_upgrade(&mut current_messages, runtime_id.as_deref(), prepared);
+                    info!(target: "blockcell.routing", session_key = %session_key, stage = "coding_upgrade", step, pending_rules, "Loaded development context");
+                }
                 let short_circuit_after_tools = is_im_channel(&msg.channel)
                     && response.tool_calls.iter().all(|c| c.name == "message")
                     && response.tool_calls.iter().all(|c| {
@@ -1770,7 +1976,7 @@ impl AgentRuntime {
                     .tool_calls
                     .iter()
                     .find(|call| {
-                        call.name == ACTIVATE_SKILL_TOOL_NAME
+                        proposal.is_none() && call.name == ACTIVATE_SKILL_TOOL_NAME
                             && tool_names.contains(&call.name)
                             && !disabled_tools.contains(&call.name)
                     })
@@ -1798,7 +2004,7 @@ impl AgentRuntime {
                 current_messages.push(assistant_msg.clone());
                 history.push(assistant_msg);
 
-                let coding_skill = prompt_mode == InteractionMode::Coding;
+                let coding_skill = coding_enabled;
                 if let Some(skill_call) = activate_skill_call
                     .filter(|_| !coding_skill || loop_guard.would_admit_batch(0))
                 {
@@ -2006,7 +2212,7 @@ impl AgentRuntime {
                 for (call_index, tool_call) in resolved_calls.iter().enumerate() {
                     let requested = &response.tool_calls[call_index];
                     let direct_delegation = (coding_review || automatic) && matches!(tool_call.name.as_str(), "agent" | "spawn" | "dispatch_team");
-                    if !review && self.turn.workspace.is_none() && call_index == batch.ends_at {
+                    if !review && !pending_rules && proposal.is_none() && self.turn.workspace.is_none() && call_index == batch.ends_at {
                         batch = self
                             .prefetch_read_only_tools(
                                 &resolved_calls[call_index..],
@@ -2019,7 +2225,7 @@ impl AgentRuntime {
                             .await;
                         batch.ends_at += call_index;
                     }
-                    if tool_call.name == "web_search" || tool_call.name == "web_fetch" {
+                    if !coding_enabled && matches!(tool_call.name.as_str(), "web_search" | "web_fetch") {
                         wants_forced_answer = true;
                     }
                     // Check message tool has media BEFORE execution (for message_tool_sent_media flag only)
@@ -2069,7 +2275,17 @@ impl AgentRuntime {
                     let mut tracking_action = false;
                     let awaiting_read = !self.turn.coding.required_reads.is_empty()
                         && matches!(tool_call.name.as_str(), "edit_file" | "write_file" | "apply_patch");
-                    let tool_output = if review
+                    let tool_output = if proposal.is_some_and(|index| index != call_index)
+                        || (pending_rules && !matches!(tool_call.name.as_str(), "list_dir" | "grep" | "glob" | "read_file"))
+                    {
+                        let denied = if pending_rules {
+                            "PROJECT_RULES_CHANGED: Read the newly loaded repository guidance and reconsider the operation. Not executed."
+                        } else {
+                            "Not executed: a Desktop plugin proposal must be submitted alone."
+                        };
+                        self.record_unexecuted_tool_call(tool_call, &msg, ToolOutcome::Rejected, denied).await;
+                        ToolCallOutput::rejected(denied.to_owned())
+                    } else if review
                         && (!coding_workflow::review_tool(&tool_call.name)
                             || (tool_call.name == "shell_run" && requested.name != "git_inspect"))
                     {
@@ -2235,6 +2451,10 @@ impl AgentRuntime {
                     tracing::info!(target: "blockcell.routing", session_key = %persist_session_key,
                         turn_id = ?self.turn.id, stage = "outcome", tool = %tool_call.name,
                         outcome = ?routing_outcome, "Tool routing outcome");
+                    if proposal == Some(call_index) && tool_output.outcome == ToolOutcome::Succeeded {
+                        proposal_accepted = serde_json::from_str::<serde_json::Value>(&tool_output.text)
+                            .is_ok_and(|data| data["status"] == "awaiting_desktop_confirmation" && data["proposal"] == requested.arguments["action"]);
+                    }
                     let evidence = tool_output.evidence;
                     if !is_error
                         && requested.name == "find_references"
@@ -2420,11 +2640,14 @@ impl AgentRuntime {
                     );
                     let edit_precondition =
                         is_edit_precondition(&tool_call.name, routing_outcome, &result);
-                    let correctable = coding_review
-                        && coding_enabled
-                        && !review
-                        && (awaiting_read || (requested.name == "update_plan" && routing_outcome == ToolOutcome::Rejected)
-                            || is_correctable_rejection(&tool_call.name, routing_outcome, &result));
+                    let failure = is_error.then(|| classify_tool_failure(&result));
+                    let plugin_validation = tool_call.name == "plugin_project"
+                        && routing_outcome == ToolOutcome::Rejected
+                        && failure == Some(ToolFailureKind::Validation);
+                    let correctable = plugin_validation
+                        || (coding_review && coding_enabled && !review
+                            && (awaiting_read || (requested.name == "update_plan" && routing_outcome == ToolOutcome::Rejected)
+                                || is_correctable_rejection(&tool_call.name, routing_outcome, &result)));
                     let optional_inspection =
                         requested.name == "git_inspect" && tool_call.name == "shell_run";
                     let invalid_delegation = direct_delegation && !verification_forbidden;
@@ -2519,7 +2742,13 @@ impl AgentRuntime {
                     }
 
                     // Track tool failures with transient/permanent classification (#6)
-                    if loop_guard.record(tool_call, is_error) {
+                    if matches!(failure, Some(ToolFailureKind::ApprovalRequired | ToolFailureKind::PathRejected))
+                        || (plugin_delivery.is_some() && tool_output.outcome == ToolOutcome::Rejected
+                            && serde_json::from_str::<serde_json::Value>(&result).is_ok_and(|value| value["policy"] == "tool_policy"))
+                    {
+                        plugin_repair_blocked = true;
+                    }
+                    if loop_guard.record(tool_call, is_error && failure != Some(ToolFailureKind::WorkspaceBusy)) {
                         over_iteration = true;
                         warn!(
                             tool = %tool_call.name,
@@ -2538,6 +2767,14 @@ impl AgentRuntime {
                     } else if correctable {
                         tool_fail_counts.remove(&tool_call.name);
                         match tool_call.name.as_str() {
+                            "plugin_project" => {
+                                result.push_str(if plugin_correction_offered {
+                                    "\n参数仍未通过校验。停止重试，说明具体字段或询问缺少的信息。"
+                                } else {
+                                    "\n本次调用未生效。若用户意图明确且允许，请按上述错误修正参数后重新提交一次，不要重复原参数或已成功的提案。信息不足时询问用户。"
+                                });
+                                plugin_correction_offered = true;
+                            }
                             "read_file" => result.push_str("\nLocate the actual path with glob or list_dir before reading again. Continue other work."),
                             "update_plan" => {
                                 result.push_str("\nThe previous plan is unchanged.");
@@ -2548,7 +2785,7 @@ impl AgentRuntime {
                     } else if edit_precondition {
                         tool_fail_counts.remove(&tool_call.name);
                         result.push_str("\nCorrect the failed edit and resubmit the uncommitted batch, or split it into smaller edits. Do not repeat unchanged arguments or reapply successful calls.");
-                    } else if is_error {
+                    } else if let Some(failure_kind) = failure {
                         if !coding_enabled && is_policy_rejection(&result) {
                             policy_rejection_streak = policy_rejection_streak.saturating_add(1);
                             if policy_rejection_streak >= POLICY_REJECTION_WRAP_UP_THRESHOLD
@@ -2567,9 +2804,8 @@ impl AgentRuntime {
                                 ));
                             }
                         }
-                        let failure_kind = classify_tool_failure(&result);
                         match failure_kind {
-                            ToolFailureKind::ApprovalRequired | ToolFailureKind::PathRejected => {
+                            ToolFailureKind::WorkspaceBusy | ToolFailureKind::ApprovalRequired | ToolFailureKind::PathRejected => {
                                 // The structured result explains the refusal. Do not
                                 // turn a denied operation into a tool outage or add
                                 // a redundant user message that invites workarounds.
@@ -2589,7 +2825,7 @@ impl AgentRuntime {
                                 info!(tool = %tool_call.name, "Skill context missing — suggesting activate_skill");
                                 tool_round_hints.push(ChatMessage::user(&hint));
                             }
-                            ToolFailureKind::Permanent | ToolFailureKind::Transient => {
+                            ToolFailureKind::Validation | ToolFailureKind::Permanent | ToolFailureKind::Transient => {
                                 let count =
                                     tool_fail_counts.entry(tool_call.name.clone()).or_insert(0);
                                 *count += 1;
@@ -2775,6 +3011,12 @@ impl AgentRuntime {
                 )
                 .await;
 
+                if proposal_accepted {
+                    final_response = "请在插件卡片中核对并确认，确认前不会修改文件。".into();
+                    history.push(ChatMessage::assistant_with_reasoning(&final_response, None));
+                    break;
+                }
+
                 if wants_forced_answer && !over_iteration {
                     if !web_search_thin_results.is_empty() {
                         // Thin results: guide LLM to fetch actual page content instead of giving up
@@ -2915,7 +3157,7 @@ impl AgentRuntime {
                     None
                 } else if let Some(team) = &self.turn.agent_team {
                     if team.solo() || self.turn.coding.restored(task_progress.revision()) {
-                        work_queue.delivery_hint(&self.turn.coding, &project_root, true, task_progress.revision())
+                        work_queue.delivery_hint(&self.turn.coding, &project_root, plugin_delivery.is_none(), task_progress.revision())
                     } else if task_progress.revision() == 0 {
                         work_queue.no_write_review(&self.turn.coding, true)
                     } else {
@@ -2949,7 +3191,7 @@ impl AgentRuntime {
                         self.turn.coding.restored(task_progress.revision()),
                     )
                     && self.config.agents.defaults.verification.should_gate(
-                        self.one_shot_cli_auto_coding || (team_coding && self.turn.assignment.is_none()),
+                        self.one_shot_cli_auto_coding || (team_coding && self.turn.assignment.is_none() && plugin_delivery.is_none()),
                         task_progress.contract.verification
                             == blockcell_core::task_contract::VerificationPolicy::Required,
                     )
@@ -2985,13 +3227,40 @@ impl AgentRuntime {
                     continue;
                 }
 
-                // Requirements come from an explicit contract, never a filename regex.
-                if deliverable_nudge_sent.is_none() {
+                if let Some(delivery) = &plugin_delivery {
+                    let group = self.turn.delegations.snapshot();
+                    let check = if self.settle_delegations(&group).await? {
+                        tokio::select! {
+                            biased;
+                            _ = self.abort_token.cancelled() => return Err(blockcell_core::Error::Other("Plugin check cancelled".into())),
+                            result = delivery.check(self.event_tx.as_ref(), msg.metadata["ws_connection_id"].as_str()) => result,
+                        }
+                    } else {
+                        None
+                    };
+                    plugin_issue = match check {
+                        Some(issues) if issues.is_empty() => None,
+                        Some(issues) => {
+                            let issue = issues.join("；");
+                            if !deliverable_nudge_sent && remaining_calls > 0 && !wrap_up_hint_sent && !plugin_repair_blocked {
+                                deliverable_nudge_sent = true;
+                                answer_before_verification = None;
+                                current_messages.push(ChatMessage::assistant_with_reasoning(&response_content, response.reasoning_content.clone()));
+                                current_messages.push(ChatMessage::user(&format!(
+                                    "Desktop 插件校验未通过：{issue}。请在原目录补齐或修复，保留已有功能和插件标识，不安装、不执行。若受阻请说明原因。"
+                                )));
+                                continue;
+                            }
+                            Some(issue)
+                        }
+                        None => Some("未收到桌面端校验结果，请在插件卡片核对".to_owned()),
+                    };
+                } else if !deliverable_nudge_sent {
                     if let Some(missing) = task_progress
                         .first_incomplete_output(&crate::desktop_project::workspace(&self.paths))
                     {
-                        deliverable_nudge_sent = Some(missing.clone());
-                            warn!(
+                        deliverable_nudge_sent = true;
+                        warn!(
                             missing = %missing,
                             "Explicitly requested output missing; asking the model to finish"
                         );
@@ -3069,18 +3338,8 @@ impl AgentRuntime {
                     .budget_tracker_for_session(&persist_session_key)
                     .is_exhausted()
             {
-                tokio::select! {
-                    biased;
-                    _ = self.abort_token.cancelled() => return Err(blockcell_core::Error::Other("Delegation wait cancelled".into())),
-                    result = tokio::time::timeout(
-                        std::time::Duration::from_secs(300),
-                        self.task_manager.wait_for_group(&group),
-                    ) => if result.is_err() {
-                        warn!(count = group.len(), "Timed out waiting for delegated tasks");
-                        if self.turn.team.is_some() {
-                            for id in &group { let _ = self.task_manager.cancel_task(id).await; }
-                        }
-                    }
+                if plugin_delivery.is_none() || !member_reported {
+                    self.settle_delegations(&group).await?;
                 }
                 // 收集已完成的结果，做一次汇总LLM调用
                 let completed_tasks = self
@@ -3109,7 +3368,11 @@ impl AgentRuntime {
                     })
                     .collect();
 
-                if !uninject_completed.is_empty() {
+                if plugin_delivery.is_some() && member_reported && plugin_issue.is_none() {
+                    for task in &uninject_completed {
+                        self.task_manager.mark_result_injected(&task.id).await;
+                    }
+                } else if !llm_failed_after_retries && plugin_delivery.is_none() && !uninject_completed.is_empty() {
                     info!(
                         completed_count = uninject_completed.len(),
                         "Making summary LLM call with sub-agent results"
@@ -3234,6 +3497,23 @@ impl AgentRuntime {
             }
         }
 
+        if let Some(delivery) = &plugin_delivery {
+            if !member_reported {
+                let missing = delivery.missing();
+                plugin_issue = Some(if missing.is_empty() { "未完成桌面端校验".to_owned() } else { format!("缺少文件：{}", missing.join("、")) });
+            }
+            if let Some(issue) = &plugin_issue {
+                let notice = format!("插件交付未通过：{issue}。");
+                final_response = if !member_reported || plugin_repair_blocked {
+                    format!("{final_response}\n\n{notice}")
+                } else {
+                    notice
+                };
+                if let Some(answer) = history.last_mut().filter(|row| row.role == "assistant") {
+                    answer.content = serde_json::json!(final_response);
+                }
+            }
+        }
         if !final_response.is_empty() {
             self.dispatch_deferred_review(
                 deferred_review,
@@ -3280,7 +3560,7 @@ impl AgentRuntime {
             &history,
             &final_response,
             loop_guard.call_counts(),
-            !llm_failed_after_retries,
+            !llm_failed_after_retries && plugin_issue.is_none(),
         ) {
             warn!(%error, session_key = %session_key, "Ghost learning turn-end capture failed");
         }
@@ -3288,7 +3568,7 @@ impl AgentRuntime {
         self.run_post_sampling(&msg, &persist_session_key, &mut history, &mut metrics)
             .await;
 
-        if llm_failed_after_retries || team_incomplete || missing_review {
+        if llm_failed_after_retries || team_incomplete || missing_review || plugin_issue.is_some() {
             if let Some(id) = history
                 .last()
                 .filter(|row| row.role == "assistant")

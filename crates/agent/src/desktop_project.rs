@@ -12,6 +12,8 @@ use std::{
 
 #[cfg(test)]
 mod tests;
+mod plugin_delivery;
+pub(crate) use plugin_delivery::PluginDelivery;
 mod web_files;
 
 #[derive(Clone, Deserialize)]
@@ -23,6 +25,8 @@ struct PluginTarget {
 #[derive(Clone, Deserialize)]
 pub(crate) struct Grant {
     plugin: Option<String>,
+    #[serde(default)]
+    plugin_delivery: bool,
     #[serde(default)]
     batch: Vec<PluginTarget>,
     root: PathBuf,
@@ -57,6 +61,9 @@ pub fn listen_to_desktop() {
 }
 
 fn register(value: serde_json::Value) -> Result<()> {
+    if let Some(request) = value["plugin_check"].as_str() {
+        return plugin_delivery::receive(request, &value);
+    }
     let token = value["token"].as_str().ok_or_else(denied)?.to_owned();
     uuid::Uuid::parse_str(&token).map_err(|_| denied())?;
     let grant: Grant = serde_json::from_value(value).map_err(|_| denied())?;
@@ -88,7 +95,7 @@ impl WebProject {
         Ok(Self(Grant {
             id: format!("web-{:x}", Sha256::digest(identity)),
             root, dev, ino, agent: agent.into(), chat: String::new(),
-            plugin: None, batch: Vec::new(), review: None,
+            plugin: None, plugin_delivery: false, batch: Vec::new(), review: None,
         }))
     }
 
@@ -178,11 +185,23 @@ pub(crate) fn active() -> bool {
     CURRENT.try_with(|_| ()).is_ok()
 }
 
+pub(crate) fn plugin_tool_available(msg: &blockcell_core::InboundMessage) -> bool {
+    msg.channel == "ws" && (plugin_project_active() || (!active() && msg.metadata["plugin_projects"] == 1))
+}
+
 pub(crate) fn plugin_project_active() -> bool {
     CURRENT
         .try_with(|grant| grant.plugin.is_some() || !grant.batch.is_empty())
         .unwrap_or(false)
 }
+
+pub(crate) fn plugin_batch_active() -> bool {
+    CURRENT
+        .try_with(|grant| !grant.batch.is_empty())
+        .unwrap_or(false)
+}
+
+pub(crate) const PLUGIN_FILES: [&str; 3] = ["manifest.json", "main.js", "styles.css"];
 
 pub(crate) fn plugin_rules() -> Option<String> {
     let grant = current_grant()?;
@@ -195,12 +214,7 @@ pub(crate) fn plugin_rules() -> Option<String> {
 fn batch_path(batch: &[PluginTarget], path: &Path) -> bool {
     batch.iter().any(|target| {
         path.strip_prefix(format!("plugin-{}", target.draft))
-            .is_ok_and(|file| {
-                matches!(
-                    file.to_str(),
-                    Some("manifest.json" | "main.js" | "styles.css")
-                )
-            })
+            .is_ok_and(|file| file.to_str().is_some_and(|name| PLUGIN_FILES.contains(&name)))
     })
 }
 
@@ -346,6 +360,12 @@ impl Grant {
         }
         for raw in paths {
             let path = Path::new(raw);
+            if !self.batch.is_empty()
+                || (self.plugin.is_some()
+                    && (!PLUGIN_FILES.contains(&raw.as_str()) || self.root.join(path).is_dir()))
+            {
+                return Err(denied());
+            }
             if raw.trim().is_empty()
                 || raw.contains('\\')
                 || path

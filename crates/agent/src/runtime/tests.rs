@@ -8,6 +8,7 @@ mod acceptance_memory_learning;
 mod acceptance_state;
 mod agent_pool;
 mod agent_team;
+mod adaptive_entry;
 mod budget_ledger;
 mod coding_context;
 mod cron_accounts;
@@ -15,6 +16,7 @@ mod delegation_baseline;
 mod final_arguments;
 mod markdown_library_turn;
 mod memory_review;
+mod plugin_project;
 mod provider_usage;
 mod registration_authority;
 mod skill_data;
@@ -687,6 +689,101 @@ fn legacy_gate_keeps_chat_tool_gating() {
 
 struct TestProvider;
 
+async fn desktop_plugin_proposal_requests(reject_twice: bool) -> Vec<Vec<ChatMessage>> {
+    struct ProposalProvider {
+        requests: Mutex<Vec<Vec<ChatMessage>>>,
+        reject_twice: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for ProposalProvider {
+        async fn chat(
+            &self,
+            messages: &[ChatMessage],
+            _: &[serde_json::Value],
+        ) -> Result<LLMResponse> {
+            let mut requests = self.requests.lock().unwrap();
+            requests.push(messages.to_vec());
+            let attempt = requests.len();
+            if attempt > 2 {
+                return Ok(LLMResponse {
+                    content: Some("请确认插件方案".into()),
+                    finish_reason: "stop".into(),
+                    ..Default::default()
+                });
+            }
+            let name = if attempt == 1 || self.reject_twice {
+                "另一插件"
+            } else {
+                "城市天气看板"
+            };
+            let args = serde_json::json!({"action":"create", "template":"weather", "names":[name],
+                "plugins":[{"name":"城市天气看板", "description":"展示真实天气", "features":["七日预报"],
+                    "acceptance":["展示高低温"], "capabilities":["ui.workspace", "http.request:api.open-meteo.com"]}]});
+            Ok(LLMResponse {
+                tool_calls: vec![tool_call_with_id(
+                    &format!("proposal-{attempt}"),
+                    "plugin_project",
+                    args,
+                )],
+                finish_reason: "tool_calls".into(),
+                ..Default::default()
+            })
+        }
+    }
+
+    let provider = Arc::new(ProposalProvider {
+        requests: Mutex::default(),
+        reject_twice,
+    });
+    let mut runtime = test_runtime_with_provider(provider.clone());
+    runtime.tool_registry = ToolRegistry::with_defaults().into();
+    runtime.set_background_tasks_enabled(false);
+    let mut msg = test_main_session_inbound("ws", "plugin-proposal");
+    msg.metadata["plugin_projects"] = serde_json::json!(1);
+    msg.content = "帮我开发一个城市天气看板插件".into();
+    let reply = runtime.process_message(msg.clone()).await.unwrap();
+    if !reject_twice {
+        assert!(reply.contains("确认"));
+        let history = runtime.session_store.load(&msg.session_key()).unwrap();
+        let result = history.iter().rev().find(|row| row.role == "tool").unwrap();
+        let data: serde_json::Value = serde_json::from_str(&chat_message_text(result)).unwrap();
+        assert_eq!(data["status"], "awaiting_desktop_confirmation");
+        assert_eq!(data["plugins"][0]["name"], "城市天气看板");
+        assert!(data.get("names").is_none() && data.get("template").is_none());
+    }
+    let mut requests = provider.requests.lock().unwrap();
+    std::mem::take(&mut *requests)
+}
+
+#[tokio::test]
+async fn desktop_plugin_proposal_corrects_rejection_without_a_fake_user_instruction() {
+    let requests = desktop_plugin_proposal_requests(false).await;
+    assert_eq!(requests.len(), 2);
+    let user_count = |messages: &[ChatMessage]| {
+        messages
+            .iter()
+            .filter(|message| message.role == "user")
+            .count()
+    };
+    assert_eq!(user_count(&requests[0]), user_count(&requests[1]));
+    let rejection = requests[1]
+        .iter()
+        .find(|message| message.role == "tool")
+        .unwrap();
+    let error = chat_message_text(rejection);
+    assert!(error.contains("names") && error.contains("修正"), "{error}");
+}
+
+#[tokio::test]
+async fn desktop_plugin_proposal_stops_after_one_failed_correction() {
+    let requests = desktop_plugin_proposal_requests(true).await;
+    assert_eq!(requests.len(), 3);
+    let last = requests[2].last().unwrap();
+    assert_eq!(last.role, "tool");
+    assert!(chat_message_text(last).contains("停止重试"));
+}
+
 #[derive(Default)]
 struct ScopeSchemaProvider {
     schemas: Mutex<Vec<Vec<serde_json::Value>>>,
@@ -1270,6 +1367,56 @@ async fn invalid_task_contract_is_rejected_by_both_message_and_skill_loops() {
             .unwrap();
         assert_eq!(message_error.to_string(), skill_error.to_string());
     }
+}
+
+#[tokio::test]
+async fn plugin_fetch_does_not_force_an_answer_and_missing_files_get_one_repair() {
+    #[derive(Default)]
+    struct FetchThenStop(Mutex<Vec<Vec<ChatMessage>>>);
+
+    #[async_trait::async_trait]
+    impl Provider for FetchThenStop {
+        async fn chat(&self, messages: &[ChatMessage], _: &[serde_json::Value]) -> Result<LLMResponse> {
+            let mut turns = self.0.lock().unwrap();
+            turns.push(messages.to_vec());
+            let fetch = turns.len() == 1;
+            Ok(LLMResponse {
+                content: (!fetch).then(|| "插件已完成".into()),
+                reasoning_content: None,
+                tool_calls: if fetch { vec![tool_call("web_fetch", serde_json::json!({"url":"https://example.invalid/"}))] } else { vec![] },
+                finish_reason: if fetch { "tool_calls" } else { "stop" }.into(),
+                usage: serde_json::Value::Null,
+            })
+        }
+    }
+
+    let provider = Arc::new(FetchThenStop::default());
+    let mut runtime = test_runtime_with_provider(provider.clone());
+    runtime.tool_registry = ToolRegistry::with_defaults().into();
+    runtime.tool_registry.register(Arc::new(FixedResultTool("web_fetch", serde_json::json!({"status":200,"text":"fixture"}))));
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    std::fs::write(root.join("styles.css"), "body{}").unwrap();
+    let meta = root.metadata().unwrap();
+    #[cfg(unix)]
+    let (dev, ino) = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    };
+    #[cfg(not(unix))]
+    let (dev, ino) = (0, 0);
+    let grant = serde_json::from_value(serde_json::json!({
+        "root":root,"id":"fixture","agent":"default","chat":"plugin-fetch","dev":dev,"ino":ino,
+        "plugin":uuid::Uuid::new_v4().to_string(),"plugin_delivery":true
+    })).unwrap();
+    let mut msg = test_main_session_inbound("ws", "plugin-fetch");
+    msg.content = "把这个功能开发成插件".into();
+    let answer = crate::desktop_project::scope(grant, runtime.process_message(msg)).await.unwrap();
+    let turns = provider.0.lock().unwrap();
+    assert_eq!(turns.len(), 3, "{answer}");
+    assert!(!turns[1].iter().any(|message| message.content.to_string().contains("请基于刚才工具返回的结果直接给出最终答案")));
+    assert!(turns[2].iter().any(|message| message.content.to_string().contains("缺少文件：manifest.json、main.js")));
+    assert!(answer.contains("插件交付未通过") && !answer.contains("插件已完成"), "{answer}");
 }
 
 #[tokio::test]
@@ -5266,6 +5413,53 @@ async fn test_stream_close_without_done_is_treated_as_interruption() {
         "partial stream must not be delivered: {result}"
     );
     assert!(result.contains("Stream interrupted"), "{result}");
+}
+
+#[tokio::test]
+async fn coding_stream_interruption_keeps_tools_and_selected_model_on_retry() {
+    struct Interrupted(AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl Provider for Interrupted {
+        async fn chat_stream(&self, _: &[ChatMessage], _: &[serde_json::Value]) -> Result<mpsc::Receiver<StreamChunk>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            let (sender, receiver) = mpsc::channel(1);
+            sender.send(StreamChunk::TextDelta { delta: "discard me".into() }).await.unwrap();
+            Ok(receiver)
+        }
+
+        async fn chat(&self, messages: &[ChatMessage], tools: &[serde_json::Value]) -> Result<LLMResponse> {
+            assert_eq!(self.0.load(Ordering::SeqCst), 2);
+            tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+            assert_eq!(messages.last().unwrap().content, "write plugin");
+            assert_eq!(tools[0]["function"]["name"], "write_file");
+            Ok(LLMResponse {
+                content: None,
+                reasoning_content: None,
+                tool_calls: vec![tool_call("write_file", serde_json::json!({"path":"main.js","content":"ok"}))],
+                finish_reason: "tool_calls".into(),
+                usage: serde_json::json!({"prompt_tokens":10,"completion_tokens":5}),
+            })
+        }
+    }
+
+    let mut runtime = test_runtime_with_provider(Arc::new(Interrupted(AtomicUsize::new(0))));
+    runtime.config.agents.defaults.llm_retry_delay_ms = 0;
+    runtime.config.agents.defaults.llm_max_retries = 2;
+    runtime.config.agents.defaults.stream_first_event_timeout_secs = 1;
+    runtime.turn.coding.enabled = true;
+    let mut msg = test_main_session_inbound("ws", "coding-recovery");
+    msg.metadata = serde_json::json!({"model_selection":{"provider":"test","model":"test/mock"}});
+    let mut requests = 0;
+    let (answer, route) = runtime.call_llm_with_retry(
+        &[ChatMessage::user("write plugin")],
+        &[serde_json::json!({"function":{"name":"write_file"}})],
+        &msg, None, &HashMap::new(), &mut false, &mut requests,
+    ).await.unwrap();
+    assert_eq!(route.model, "test/mock");
+    assert_eq!(requests, 3);
+    assert_eq!(answer.tool_calls[0].name, "write_file");
+    assert!(answer.content.is_none());
 }
 
 #[tokio::test]

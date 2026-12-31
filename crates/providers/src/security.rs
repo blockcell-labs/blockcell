@@ -272,6 +272,11 @@ pub(crate) async fn read_response_limited(response: Response, max_bytes: usize) 
     while let Some(chunk) = stream.next().await {
         let chunk =
             chunk.map_err(|error| request_error("Failed to read provider response", error))?;
+        if data.is_empty() && !chunk.is_empty() {
+            if let Some(trace) = blockcell_model_api::attempt::Attempt::current() {
+                trace.first_byte();
+            }
+        }
         append_limited(&mut data, &chunk, max_bytes)?;
     }
     Ok(data)

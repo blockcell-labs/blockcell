@@ -386,6 +386,25 @@ impl<'a> Activities<'a> {
         }
     }
 
+    pub(super) async fn waiting_for_model<Output>(
+        &mut self,
+        retry: Option<&str>,
+        request: impl std::future::Future<Output = Output>,
+    ) -> Output {
+        tokio::pin!(request);
+        if let Some(message) = retry {
+            self.summary(message);
+        } else {
+            tokio::select! {
+                result = &mut request => return result,
+                _ = tokio::time::sleep(Duration::from_secs(15)) => {
+                    self.summary("正在等待模型返回首个结果，尚未收到输出。")
+                }
+            }
+        }
+        request.await
+    }
+
     pub(super) fn summary(&mut self, delta: &str) {
         let Some((tx, connection)) = self.route else {
             return;

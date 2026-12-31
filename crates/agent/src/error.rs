@@ -115,6 +115,19 @@ pub(crate) fn path_access_denied(tool_name: &str, path: &str) -> String {
 
 /// Format the user-friendly LLM error message after all retries are exhausted.
 pub(crate) fn llm_exhausted_error(retry_count: u32, error: &blockcell_core::Error) -> String {
+    if let blockcell_core::Error::ProviderFailure(failure) = error {
+        if failure.kind == blockcell_core::FailureKind::ModelTimeout {
+            let stage = match failure.code.as_deref() {
+                Some("headers") => "等待服务响应头超时",
+                Some("first_output") => "已建立响应，但等待首段内容或工具参数超时",
+                Some("generation") => "已收到处理进度，但等待模型输出达到时限",
+                Some("idle") => "模型已开始输出，但后续数据等待超时",
+                Some("buffered") => "等待非流式完整回复超时",
+                _ => "模型请求已达到总时限",
+            };
+            return format!("{stage}（已重试 {retry_count} 次）。本次响应中的工具调用未执行，可以继续当前任务。");
+        }
+    }
     format!(
         "抱歉，我在处理你的请求时遇到了问题（已重试 {} 次）。\n\n\
          错误信息：{}\n\n\
@@ -125,16 +138,16 @@ pub(crate) fn llm_exhausted_error(retry_count: u32, error: &blockcell_core::Erro
 
 // ── Tool failure classification ──
 
-/// Classify whether a tool error is transient (retryable) or permanent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ToolFailureKind {
     /// Temporary error — network timeout, rate limit, etc.
     Transient,
-    /// Permanent error — missing API key, validation failure, etc.
+    Validation,
     Permanent,
     /// This operation needs approval; the tool itself remains available.
     ApprovalRequired,
     PathRejected,
+    WorkspaceBusy,
     /// Domain/resource-level miss — the requested object/path/page does not exist.
     ResourceMissing,
     /// Skill context missing — need to call activate_skill first.
@@ -157,11 +170,13 @@ pub(crate) fn is_policy_rejection(result: &str) -> bool {
     lower.contains("requires an active skill context") || lower.contains("skill context")
 }
 
-/// Classify a tool error result string into transient or permanent.
 pub(crate) fn classify_tool_failure(result: &str) -> ToolFailureKind {
     // A policy rejection describes these arguments, not tool availability.
     // Only recognize structured runtime errors, not arbitrary matching prose.
     if let Ok(value) = serde_json::from_str::<serde_json::Value>(result) {
+        if value["code"] == "WORKSPACE_BUSY" {
+            return ToolFailureKind::WorkspaceBusy;
+        }
         if value["code"] == "PATH_ACCESS_DENIED"
             || (value["code"] == "NEEDS_CONFIRMATION_NONINTERACTIVE" && value["paths"].is_array())
         {
@@ -172,6 +187,13 @@ pub(crate) fn classify_tool_failure(result: &str) -> ToolFailureKind {
         }
     }
     let lower = result.to_ascii_lowercase();
+    if lower
+        .strip_prefix("error: ")
+        .unwrap_or(&lower)
+        .starts_with("validation error:")
+    {
+        return ToolFailureKind::Validation;
+    }
 
     // Skill context missing — needs activate_skill first
     // This is a recoverable error: LLM just needs to activate the skill before retrying
@@ -191,7 +213,6 @@ pub(crate) fn classify_tool_failure(result: &str) -> ToolFailureKind {
         || lower.contains("authentication")
         || lower.contains("unauthorized")
         || lower.contains("forbidden")
-        || lower.contains("validation error")
         || lower.contains("config error")
         || lower.contains("missing required")
         || lower.contains("permission denied")
@@ -235,6 +256,14 @@ pub(crate) fn classify_tool_failure(result: &str) -> ToolFailureKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_contention_does_not_disable_a_tool() {
+        let busy = r#"{"code":"WORKSPACE_BUSY","error":"Wait with list_tasks"}"#;
+        assert_eq!(classify_tool_failure(busy), ToolFailureKind::WorkspaceBusy);
+        assert!(!is_policy_rejection(busy));
+        assert_eq!(classify_tool_failure("WORKSPACE_BUSY: permission denied"), ToolFailureKind::Permanent);
+    }
 
     #[test]
     fn policy_rejections_are_counted_separately_from_tool_outages() {
@@ -333,8 +362,18 @@ mod tests {
             classify_tool_failure("Error: Unauthorized"),
             ToolFailureKind::Permanent
         );
+    }
+
+    #[test]
+    fn validation_is_not_a_permanent_tool_outage() {
+        for error in [
+            "Validation error: missing required parameter 'query'",
+            "Error: Validation error: plugins[0].acceptance 不能为空",
+        ] {
+            assert_eq!(classify_tool_failure(error), ToolFailureKind::Validation);
+        }
         assert_eq!(
-            classify_tool_failure("Validation error: missing required parameter 'query'"),
+            classify_tool_failure("Error: Permission denied: validation error"),
             ToolFailureKind::Permanent
         );
     }

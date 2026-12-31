@@ -135,6 +135,85 @@ pub(super) async fn handle_sessions_list(
 }
 
 #[derive(Deserialize, Default)]
+pub(super) struct SessionStatsQuery {
+    agent: Option<String>,
+    session_id: Option<String>,
+    chat_id: Option<String>,
+}
+
+pub(super) fn session_report_key(session_id: Option<&str>, chat_id: Option<&str>) -> Result<String, axum::response::Response> {
+    match (session_id, chat_id) {
+        (Some(id), None) => {
+            let Some(stem) = id.strip_prefix("sid~") else {
+                return Err(StatusCode::BAD_REQUEST.into_response());
+            };
+            resolve_session_key_from_id(id, [stem]).map_err(session_resolution_error)
+        }
+        (None, Some(chat)) if !chat.is_empty() && !chat.starts_with("account:") => {
+            Ok(blockcell_core::build_session_key("ws", chat))
+        }
+        _ => Err(StatusCode::BAD_REQUEST.into_response()),
+    }
+}
+
+pub(super) async fn handle_session_stats(
+    State(state): State<GatewayState>,
+    Query(query): Query<SessionStatsQuery>,
+) -> axum::response::Response {
+    use blockcell_runtime_api::session_event::RequestContextTokens;
+    use blockcell_storage::{
+        JsonlSessionEventLog, SessionEventKind, SessionEventReader, SessionMetrics,
+    };
+
+    let Ok(agent) = resolve_requested_agent_id(&state.config, query.agent.as_deref()) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let key = match session_report_key(query.session_id.as_deref(), query.chat_id.as_deref()) {
+        Ok(key) => key,
+        Err(response) => return response,
+    };
+    let result = tokio::task::spawn_blocking(move || -> blockcell_core::Result<_> {
+        let session = session_id_from_file_stem(&session_file_stem(&key));
+        let usage = blockcell_storage::token_usage::session_usage(&state.paths, &agent, &session)?;
+        let events = JsonlSessionEventLog::new(state.paths.for_agent(&agent)).read(&key)?;
+        let activity = (!events.is_empty()).then(|| {
+            let metrics = SessionMetrics::from_events(&events);
+            serde_json::json!({
+                "turns": metrics.turns,
+                "tool_calls": metrics.completed_tool_calls,
+                "tool_errors": metrics.unsuccessful_tool_calls(),
+                "compactions": metrics.compactions,
+                "model_errors": metrics.model_request_errors,
+            })
+        });
+        let request = events
+            .iter()
+            .rev()
+            .find(|event| event.kind == SessionEventKind::ModelRequest)
+            .map(|event| {
+                let payload = &event.payload;
+                let tokens =
+                    serde_json::from_value::<RequestContextTokens>(payload["context"].clone()).ok();
+                serde_json::json!({
+                    "messages": payload["message_count"].as_u64(),
+                    "tools": payload["tool_count"].as_u64(),
+                    "system_bytes": payload["system_bytes"].as_u64(),
+                    "tool_bytes": payload["tool_schema_bytes"].as_u64(),
+                    "user_bytes": payload["user_bytes"].as_u64(),
+                    "history_bytes": payload["history_bytes"].as_u64(),
+                    "tokens": tokens,
+                })
+            });
+        Ok(serde_json::json!({"usage": usage, "activity": activity, "request": request}))
+    })
+    .await;
+    match result {
+        Ok(Ok(stats)) => Json(stats).into_response(),
+        _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+#[derive(Deserialize, Default)]
 pub(super) struct HistoryQuery {
     agent: Option<String>,
     limit: Option<usize>,
@@ -274,6 +353,7 @@ fn session_history(
                         "role": message.role, "content": message.content, "tool_calls": message.tool_calls,
                         "tool_call_id": message.tool_call_id, "reasoning_content": message.reasoning_content,
                         "media": annotation.and_then(|entry| entry.get("media")),
+                        "execution_mode": annotation.and_then(|entry| entry.get("execution_mode")),
                         "outcome": annotation.and_then(|entry| entry.get("outcome")),
                         "collaboration_task": annotation.and_then(|entry| entry.get("collaboration_task")),
                     })
@@ -501,6 +581,89 @@ mod tests {
         )
         .await
         .1
+    }
+
+    #[tokio::test]
+    async fn session_stats_match_live_and_archived_handles_without_exposing_content() {
+        use blockcell_storage::{
+            JsonlSessionEventLog, NewSessionEvent, SessionEventKind, SessionEventWriter,
+        };
+        let fixture = SessionFixture::new();
+        let state = &fixture.state;
+        let key = "ws:a_b";
+        let id = session_id_from_file_stem(&session_file_stem(key));
+        let mut record = blockcell_core::token_usage::Record::begin("default", "test", "demo");
+        record.session = blockcell_core::token_usage::web_session(key);
+        record.tokens.total = Some(42);
+        blockcell_storage::token_usage::append(&state.paths, &record).unwrap();
+        let log = JsonlSessionEventLog::new(state.paths.clone());
+        for kind in [
+            SessionEventKind::TurnStart,
+            SessionEventKind::ModelRequest,
+            SessionEventKind::ToolResult,
+        ] {
+            log.append(key, NewSessionEvent {
+                turn_id: None, step: None, kind,
+                payload: serde_json::json!({"system_bytes":88,"content":"private-text","outcome":"succeeded"}),
+            }).unwrap();
+        }
+        let fetch = |session_id, chat_id| {
+            handle_session_stats(
+                State(state.clone()),
+                Query(SessionStatsQuery {
+                    agent: None,
+                    session_id,
+                    chat_id,
+                }),
+            )
+        };
+        let (status, live) = json(fetch(None, Some("a_b".into())).await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(live, json(fetch(Some(id), None).await).await.1);
+        assert_eq!(live["usage"]["total"], 42);
+        assert_eq!(live["activity"]["turns"], 1);
+        assert_eq!(live["activity"]["tool_calls"], 1);
+        assert_eq!(live["request"]["system_bytes"], 88);
+        assert!(live["request"]["tokens"].is_null());
+        assert!(!live.to_string().contains("private-text"));
+        let other = json(fetch(None, Some("a:b".into())).await).await.1;
+        assert!(other["activity"].is_null());
+        assert_eq!(other["usage"]["calls"], 0);
+        assert_eq!(fetch(None, None).await.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn trajectory_limits_payloads_and_checks_child_ownership() {
+        use blockcell_storage::{JsonlSessionEventLog, NewSessionEvent, SessionEventKind, SessionEventWriter};
+        let fixture = SessionFixture::new();
+        let log = JsonlSessionEventLog::new(fixture.state.paths.clone());
+        let child = format!("team-{}", uuid::Uuid::new_v4());
+        let append = |key: &str, kind, payload| log.append(key, NewSessionEvent {
+            turn_id: Some("turn-one".into()), step: Some(1), kind, payload,
+        }).unwrap();
+        append("ws:one", SessionEventKind::ToolCall, serde_json::json!({"tool":"shell", "arguments":{"password":"secret-one","command":"echo hello --token secret-two"}}));
+        append("ws:one", SessionEventKind::SubagentSpawn, serde_json::json!({"task_id":child}));
+        append(&format!("coding_member:{child}"), SessionEventKind::ModelResponse, serde_json::json!({"content":"private-answer","reasoning_content":"never-show","usage":{"input_tokens":72}}));
+        let get = |chat: &str, detail, child| handle_trajectory(State(fixture.state.clone()), Query(TrajectoryQuery {
+            chat_id: Some(chat.into()), detail, child, ..Default::default()
+        }));
+        let (status, page) = json(get("one", None, None).await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(page["events"].as_array().unwrap().len(), 2);
+        assert!(!page.to_string().contains("echo hello"));
+        let detail = json(get("one", Some(1), None).await).await.1;
+        assert!(detail.to_string().contains("echo hello"));
+        assert!(!detail.to_string().contains("secret-"));
+        assert_eq!(get("two", None, Some(2)).await.status(), StatusCode::NOT_FOUND);
+        assert_eq!(get("one", None, Some(1)).await.status(), StatusCode::NOT_FOUND);
+        assert_eq!(get(&child, None, None).await.status(), StatusCode::NOT_FOUND);
+        assert_eq!(get("team-notes", None, None).await.status(), StatusCode::OK);
+        let page = json(get("one", None, Some(2)).await).await.1;
+        assert_eq!(page["events"][0]["payload"]["usage"]["input_tokens"],72);
+        assert!(!page.to_string().contains("private-answer"));
+        let detail = json(get("one", Some(1), Some(2)).await).await.1;
+        assert!(detail.to_string().contains("private-answer"));
+        assert!(!detail.to_string().contains("never-show"));
     }
 
     #[tokio::test]

@@ -32,6 +32,61 @@ impl JsonlSessionEventLog {
         Self { paths }
     }
 
+    pub fn window(
+        &self,
+        session_id: &str,
+        after: Option<u64>,
+        before: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<SessionEvent>> {
+        let path = self.paths.session_events_file(session_id);
+        let file = match File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        let last = last_seq(&path)?;
+        let end = before.map_or(last, |seq| last.min(seq.saturating_sub(1)));
+        let cursor = after.unwrap_or_else(|| end.saturating_sub(limit as u64));
+        if cursor >= end || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut high = file.metadata()?.len();
+        let mut low = 0;
+        let mut reader = BufReader::new(file);
+        let mut line = Vec::new();
+        while cursor > 0 && high - low > 32 * 1024 {
+            let mid = low + (high - low) / 2;
+            reader.seek(SeekFrom::Start(mid))?;
+            reader.skip_until(b'\n')?;
+            line.clear();
+            reader.read_until(b'\n', &mut line)?;
+            match serde_json::from_slice::<SessionEvent>(&line) {
+                Ok(row) if row.seq <= cursor => low = reader.stream_position()?.min(high),
+                Ok(_) => high = mid,
+                Err(_) if line.is_empty() => high = mid,
+                Err(_) => break,
+            }
+        }
+        reader.seek(SeekFrom::Start(low))?;
+        let mut rows = Vec::new();
+        for line in reader.split(b'\n') {
+            let Ok(event) = serde_json::from_slice::<SessionEvent>(&line?) else {
+                continue;
+            };
+            if event.seq > end {
+                break;
+            }
+            if event.seq > cursor && event.session_id == session_id {
+                rows.push(event);
+                if rows.len() == limit {
+                    break;
+                }
+            }
+        }
+        Ok(rows)
+    }
+
     /// 删除最后写入时间早于 `max_age` 的会话事件日志，返回删除的日志数。
     pub fn cleanup_older_than(&self, max_age: std::time::Duration) -> Result<usize> {
         let dir = self.paths.session_events_dir();
@@ -228,6 +283,48 @@ mod tests {
             step: None,
             kind,
             payload,
+        }
+    }
+
+    #[test]
+    fn trajectory_window_seeks_to_sequence_without_losing_boundaries() {
+        let (_dir, log) = log();
+        let key = "ws:window";
+        assert!(log.window(key, None, None, 2).unwrap().is_empty());
+        for index in 1..=12 {
+            log.append(
+                key,
+                event(
+                    SessionEventKind::StepStart,
+                    json!({"value":"测".repeat(index * 470)}),
+                ),
+            )
+            .unwrap();
+            if index == 6 {
+                writeln!(
+                    OpenOptions::new()
+                        .append(true)
+                        .open(log.paths.session_events_file(key))
+                        .unwrap(),
+                    "bad row"
+                )
+                .unwrap();
+            }
+        }
+        let page = |after, before, limit| {
+            log.window(key, after, before, limit)
+                .unwrap()
+                .into_iter()
+                .map(|row| row.seq)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(page(None, None, 3), [10, 11, 12]);
+        assert_eq!(page(None, Some(10), 4), [6, 7, 8, 9]);
+        assert_eq!(page(Some(5), None, 2), [6, 7]);
+        assert_eq!(page(None, Some(2), 5), [1]);
+        assert!(page(Some(12), None, 1).is_empty());
+        for seq in 1..=12 {
+            assert_eq!(page(Some(seq - 1), None, 1), [seq]);
         }
     }
 

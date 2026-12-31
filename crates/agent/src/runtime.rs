@@ -461,7 +461,7 @@ fn request_error_event(error: &blockcell_core::Error) -> AgentEvent {
     }
 }
 
-fn model_response_event(response: &LLMResponse, served_by: &ServedBy) -> AgentEvent {
+fn model_response_event(config: &Config, response: &LLMResponse, served_by: &ServedBy) -> AgentEvent {
     AgentEvent::ModelResponse {
         content: response.content.clone().unwrap_or_default(),
         tool_calls: serde_json::to_value(&response.tool_calls).unwrap_or_default(),
@@ -469,6 +469,8 @@ fn model_response_event(response: &LLMResponse, served_by: &ServedBy) -> AgentEv
         model: served_by.model.clone(),
         provider: served_by.provider.clone(),
         usage: response.usage.clone(),
+        separate_cache: config.get_provider(&served_by.provider)
+            .is_some_and(|provider| provider.api_type == blockcell_core::config::ApiType::Anthropic),
     }
 }
 
@@ -2583,6 +2585,7 @@ fn task_wait_targets_are_local_bounded_and_opt_in() {
 
 #[derive(Default)]
 struct TurnState {
+    plan_only: bool,
     agent_team: Option<Arc<agent_team::AgentTeam>>,
     assignment: Option<agent_pool::Assignment>,
     workspace: Option<workspace_coordinator::SharedWorkspace>,
@@ -2598,6 +2601,7 @@ struct TurnState {
     verification_command: Option<String>,
     verification_reason: Option<String>,
     llm_failure: Option<String>,
+    plugin_fallback: Option<ServedBy>,
 }
 
 pub struct AgentRuntime {
@@ -2836,6 +2840,9 @@ impl AgentRuntime {
     /// Unknown but configured tools still reach normal validation/Unknown-tool
     /// errors; the registry remains the authority on whether they can execute.
     fn tool_within_capability(&self, name: &str, args: &serde_json::Value) -> bool {
+        if self.turn.plan_only {
+            return false;
+        }
         if let Some(assignment) = self.turn.assignment.as_ref().filter(|_| self.turn.child_scope.is_some()) {
             if !assignment.names.iter().any(|allowed| allowed == name) {
                 return false;
@@ -3008,13 +3015,14 @@ impl AgentRuntime {
             )));
         }
         let session_event_log = services.session_event_log(&paths);
+        let event_tx_slot: event_listeners::EventTxSlot = Arc::default();
         event_bus.register_observer(
             blockcell_kernel::ListenerSpec::new("session_event_log").priority(i32::MAX - 1),
             Arc::new(event_listeners::SessionEventRecorder::new(
                 session_event_log.clone(),
+                event_tx_slot.clone(),
             )),
         );
-        let event_tx_slot: event_listeners::EventTxSlot = Arc::default();
         event_bus.register_observer(
             blockcell_kernel::ListenerSpec::new("ws_tool_events").priority(i32::MAX),
             Arc::new(event_listeners::WsToolEventListener::new(

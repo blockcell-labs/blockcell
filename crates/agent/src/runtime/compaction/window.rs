@@ -1,6 +1,8 @@
 use super::{coding_workflow, estimate_messages_tokens, ChatMessage};
 use std::borrow::Cow;
 
+const MAX_EXCERPT_TOKENS: usize = 1024;
+
 pub(super) struct CompactWindow {
     pub prefix: Vec<ChatMessage>,
     pub recent: Vec<ChatMessage>,
@@ -19,6 +21,48 @@ fn complete_group(group: &[ChatMessage]) -> bool {
         })
 }
 
+fn message_tokens(message: &ChatMessage) -> usize {
+    estimate_messages_tokens(std::slice::from_ref(message))
+}
+
+fn fit_text(message: &mut ChatMessage, limit: usize) -> bool {
+    if message_tokens(message) <= limit {
+        return true;
+    }
+    let Some(text) = message.content.as_str() else {
+        return false;
+    };
+    let mut side_bytes = (text.len().saturating_sub(1) / 2).min(limit * 2);
+    let mut excerpt = message.clone();
+    while side_bytes >= 16 {
+        let head = &text[..text.floor_char_boundary(side_bytes)];
+        let tail = &text[text.ceil_char_boundary(text.len() - side_bytes)..];
+        excerpt.content = format!("{head}\n[… middle omitted …]\n{tail}").into();
+        let cost = message_tokens(&excerpt);
+        if cost <= limit {
+            *message = excerpt;
+            return true;
+        }
+        side_bytes = side_bytes * limit / cost * 9 / 10;
+    }
+    false
+}
+
+fn fit_dialogue(group: &mut [ChatMessage], limit: usize) -> bool {
+    if group[0].role != "user" || limit < 64 {
+        return false;
+    }
+    match group {
+        [request] => fit_text(request, limit),
+        [request, reply] if reply.role == "assistant" => {
+            reply.reasoning_content = None;
+            let reserve = message_tokens(reply).min(limit / 2);
+            fit_text(request, limit - reserve) && fit_text(reply, limit - message_tokens(request))
+        }
+        _ => false,
+    }
+}
+
 impl CompactWindow {
     pub fn prepare(messages: &[ChatMessage], keep: usize, budget: usize) -> Self {
         let mut tail_budget = if keep == 0 { 0 } else { budget / 8 };
@@ -34,13 +78,22 @@ impl CompactWindow {
             while start > 0 && messages[start].role == "tool" {
                 start -= 1;
             }
-            let group = &messages[start..end];
-            end = start;
-            if !complete_group(group) {
+            if !complete_group(&messages[start..end]) {
+                end = start;
                 omitted = true;
                 retaining = false;
                 continue;
             }
+            if end == start + 1
+                && messages[start].role == "assistant"
+                && start > 0
+                && messages[start - 1].role == "user"
+                && complete_group(&messages[start - 1..start])
+            {
+                start -= 1;
+            }
+            let group = &messages[start..end];
+            end = start;
             if retaining {
                 let limit = if recent.len() < keep {
                     tail_budget + remaining.saturating_sub(4096)
@@ -49,7 +102,13 @@ impl CompactWindow {
                 };
                 let mut retained = Cow::Borrowed(group);
                 let mut cost = estimate_messages_tokens(group);
-                if recent.len() < keep && cost > limit {
+                let pending = recent.is_empty() && group.len() == 1 && group[0].role == "user";
+                if cost > limit && pending {
+                    if fit_text(&mut retained.to_mut()[0], limit) {
+                        cost = estimate_messages_tokens(&retained);
+                        omitted = true;
+                    }
+                } else if recent.len() < keep && cost > limit {
                     let mut reads: Vec<_> = (1..group.len())
                         .filter(|&index| group[index].name.as_deref() == Some("read_file"))
                         .collect();
@@ -88,13 +147,17 @@ impl CompactWindow {
         priority
             .sort_by_key(|index| (Some(*index) != first_user, groups[*index][0].role != "user"));
         for index in priority {
-            let cost = estimate_messages_tokens(&groups[index]);
-            if cost <= remaining {
-                remaining -= cost;
-                selected.push(index);
-            } else {
+            let group = &mut groups[index];
+            let mut cost = estimate_messages_tokens(group);
+            if cost > remaining {
                 omitted = true;
+                if !fit_dialogue(group, remaining.min(MAX_EXCERPT_TOKENS)) {
+                    continue;
+                }
+                cost = estimate_messages_tokens(group);
             }
+            remaining -= cost;
+            selected.push(index);
         }
         selected.sort_unstable_by(|left, right| right.cmp(left));
         let prefix = selected

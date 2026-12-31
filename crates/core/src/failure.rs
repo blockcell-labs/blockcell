@@ -15,6 +15,7 @@ pub enum FailureKind {
     ContextOverflow,
     RateLimited,
     ProviderUnavailable,
+    ModelTimeout,
     AuthenticationFailed,
     /// 请求本身不合法（参数、格式），原样重试不会成功。
     InvalidRequest,
@@ -131,7 +132,9 @@ impl FailureKind {
     pub fn request_recovery(self) -> RequestRecovery {
         let (switch_provider, retry) = match self {
             Self::ContextOverflow => (false, RequestRetry::CompactFirst),
-            Self::RateLimited | Self::ProviderUnavailable => (true, RequestRetry::Backoff),
+            Self::RateLimited | Self::ProviderUnavailable | Self::ModelTimeout => {
+                (true, RequestRetry::Backoff)
+            }
             // 凭据只对当前 provider 失效：换 provider，但不在退避后重试。
             Self::AuthenticationFailed => (true, RequestRetry::Never),
             Self::Unknown => (false, RequestRetry::Once),
@@ -152,6 +155,7 @@ impl FailureKind {
             Self::ContextOverflow => "context_overflow",
             Self::RateLimited => "rate_limited",
             Self::ProviderUnavailable => "provider_unavailable",
+            Self::ModelTimeout => "model_timeout",
             Self::AuthenticationFailed => "authentication_failed",
             Self::InvalidRequest => "invalid_request",
             Self::ToolRejected => "tool_rejected",
@@ -174,7 +178,7 @@ impl FailureKind {
             | Self::ToolRejected => false,
             Self::Cancelled => false,
             Self::RateLimited | Self::ProviderUnavailable => true,
-            Self::ToolFailed | Self::ToolTimedOut | Self::Unknown => {
+            Self::ToolFailed | Self::ToolTimedOut | Self::ModelTimeout | Self::Unknown => {
                 idempotency == Idempotency::Safe
             }
         }

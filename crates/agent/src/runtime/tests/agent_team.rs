@@ -224,6 +224,30 @@ async fn coding_gateway_members_keep_project_scope_review_and_progress_on_resume
         assert_eq!(member["tokens"], 60);
         assert_eq!(member["tools"], 3);
         assert_eq!(member["files"], 2);
+        use blockcell_runtime_api::session_event::SessionEventKind;
+        let rows = runtime.session_event_log.read("ws:coding-project").unwrap();
+        let spawns: Vec<_> = rows
+            .iter()
+            .filter(|row| row.kind == SessionEventKind::SubagentSpawn)
+            .collect();
+        assert_eq!(spawns.len(), 2);
+        let task = spawns[0].payload["task_id"].as_str().unwrap();
+        assert_eq!(spawns[1].payload["task_id"], task);
+        let child = runtime
+            .session_event_log
+            .read(&format!("coding_member:{task}"))
+            .unwrap();
+        assert_eq!(
+            child
+                .iter()
+                .filter(|event| event.kind == SessionEventKind::TurnEnd)
+                .count(),
+            2
+        );
+        assert!(child
+            .iter()
+            .any(|event| event.kind == SessionEventKind::ModelRequest
+                && event.payload["context"].is_object()));
     }
 }
 

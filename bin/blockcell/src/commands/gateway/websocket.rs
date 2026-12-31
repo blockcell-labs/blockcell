@@ -147,7 +147,7 @@ fn ws_event_visible_to_connection(
     if (event_type.starts_with("artifact_")
         || matches!(
             event_type,
-            "work_summary" | "knowledge_sources" | "knowledge_draft" | "coding_team"
+            "work_summary" | "knowledge_sources" | "knowledge_draft" | "coding_team" | "plugin_check"
         ))
         && (event.ws_connection_id.as_deref() != Some(connection_id)
             || connection_id.is_empty()
@@ -664,6 +664,16 @@ async fn handle_ws_connection(
                             };
 
                             let project = parsed.get("project_ticket");
+                            let review = content.split_whitespace().next() == Some("/review");
+                            let plan_only = match parsed.get("execution_mode") {
+                                None => content.starts_with("先给计划，不要执行："),
+                                Some(mode) if mode == "plan_only" => true,
+                                Some(mode) if mode == "execute" => false,
+                                _ => {
+                                    let _ = direct_tx.send(serde_json::json!({"type":"error","channel":"ws","chat_id":client_chat_id,"agent_id":resolved_agent_id,"message":"不支持的执行模式"}).to_string()).await;
+                                    continue;
+                                }
+                            };
                             if let Some(scope) = parsed.get("knowledge") {
                                 if content.starts_with('/')
                                     || blockcell_markdown_library::Scope::parse(scope).is_err()
@@ -677,7 +687,7 @@ async fn handle_ws_connection(
                                     .as_str()
                                     .is_some_and(|value| uuid::Uuid::parse_str(value).is_ok())
                                     || !media.is_empty()
-                                    || content.starts_with('/')
+                                    || (content.starts_with('/') && !review)
                                     || client_chat_id.trim().is_empty()
                                     || client_chat_id == "default"
                                 {
@@ -770,7 +780,9 @@ async fn handle_ws_connection(
                             let mut ws_metadata = serde_json::json!({
                                 "ws_connection_id": connection_id.clone(),
                             });
-                            if content.starts_with('/') {
+                            if plan_only {
+                                ws_metadata["execution_mode"] = serde_json::json!("plan_only");
+                            } else if content.starts_with('/') && !review {
                                 let session_key = format!("ws:{}", chat_id);
                                 let ctx = CommandContext::for_websocket(
                                     state.paths.clone(),
@@ -874,13 +886,19 @@ async fn handle_ws_connection(
                                 }
                             }
 
+                            if parsed["execution_mode"] == "execute" {
+                                ws_metadata["execution_mode"] = serde_json::json!("execute");
+                            }
+                            if !plan_only && !web_run && project.is_none() && parsed["plugin_projects"] == 1 {
+                                ws_metadata["plugin_projects"] = serde_json::json!(1);
+                            }
                             if let Some(route) = selection {
                                 ws_metadata["model_selection"] = serde_json::json!({"provider":route["provider"], "model":route["model"]});
                             }
                             if let Some(servers) = disabled_mcp {
                                 ws_metadata["disabled_mcp_servers"] = servers.clone();
                             }
-                            if let Some(team) = parsed.get("team") {
+                            if let Some(team) = parsed.get("team").filter(|_| !plan_only && !review) {
                                 let path = state.paths.config_file();
                                 let request = team.clone();
                                 let selected =
@@ -1327,6 +1345,8 @@ mod tests {
         let visible = |event: &serde_json::Value| {
             ws_event_visible_to_connection(&scopes, "owner", &event.to_string())
         };
+        assert!(!visible(&frame));
+        frame["type"] = serde_json::json!("plugin_check");
         assert!(!visible(&frame));
         frame["ws_connection_id"] = serde_json::json!("owner");
         assert!(visible(&frame));

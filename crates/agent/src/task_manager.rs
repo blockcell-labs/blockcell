@@ -208,7 +208,7 @@ impl TaskManager {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .keys()
-            .any(|path| path.starts_with(&root))
+            .any(|path| path.starts_with(&root) || root.starts_with(path))
     }
 
     /// Atomically claim a set of file/directory paths for a background coder.

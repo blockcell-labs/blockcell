@@ -105,7 +105,8 @@ impl AgentEventObserver for WsToolEventListener {
             } => {
                 let paths;
                 let params = if tool_name == "spawn_agent" || tool_name == "send_message" {
-                    paths = serde_json::json!({"name":arguments["name"],"agent":arguments["agent"]});
+                    paths =
+                        serde_json::json!({"name":arguments["name"],"agent":arguments["agent"]});
                     &paths
                 } else if tool_name == "write_file" {
                     paths = if let Some(files) = arguments["files"].as_array() {
@@ -166,11 +167,57 @@ impl AgentEventObserver for WsToolEventListener {
 /// 文件 I/O（加锁、读尾部 seq、追加）在 blocking 线程池执行，不占用 async worker。
 pub(crate) struct SessionEventRecorder {
     writer: Arc<dyn SessionEventWriter>,
+    events: EventTxSlot,
 }
 
 impl SessionEventRecorder {
-    pub(crate) fn new(writer: Arc<dyn SessionEventWriter>) -> Self {
-        Self { writer }
+    pub(crate) fn new(writer: Arc<dyn SessionEventWriter>, events: EventTxSlot) -> Self {
+        Self { writer, events }
+    }
+}
+
+fn notify(events: &EventTxSlot, agent: &str, key: &str, seq: u64, turn: Option<&str>) {
+    let Some(chat) = key.strip_prefix("ws:") else {
+        return;
+    };
+    if let Some(tx) = events
+        .read()
+        .unwrap_or_else(|err| err.into_inner())
+        .as_ref()
+    {
+        let _ = tx.send(
+            serde_json::json!({"type":"trajectory_changed", "channel":"ws",
+            "agent_id":agent,"chat_id":chat,"seq":seq,"turn_id":turn})
+            .to_string(),
+        );
+    }
+}
+
+impl super::AgentRuntime {
+    pub(super) async fn record_activity(&self, key: &str, payload: serde_json::Value) {
+        if self.turn.id.is_none() || !(key.starts_with("ws:") || key.starts_with("coding_member:"))
+        {
+            return;
+        }
+        let event = NewSessionEvent {
+            turn_id: self.turn.id.clone(),
+            step: self.turn.current_step,
+            kind: SessionEventKind::RunActivity,
+            payload,
+        };
+        let writer = Arc::clone(&self.session_event_log);
+        let session = key.to_owned();
+        match blockcell_core::blocking::spawn_blocking(move || writer.append(&session, event)).await
+        {
+            Ok(Ok(row)) => notify(
+                &self.event_tx_slot,
+                self.agent_id.as_deref().unwrap_or("default"),
+                key,
+                row.seq,
+                row.turn_id.as_deref(),
+            ),
+            _ => tracing::warn!("Could not record session activity"),
+        }
     }
 }
 
@@ -217,6 +264,8 @@ fn session_events_for(event: &AgentEvent) -> Vec<(SessionEventKind, serde_json::
             json!({ "iteration": iteration, "tool_calls": tool_calls }),
         )],
         AgentEvent::AgentRequest {
+            context,
+            fingerprints,
             message_count,
             tool_count,
             tool_schema_bytes,
@@ -226,6 +275,8 @@ fn session_events_for(event: &AgentEvent) -> Vec<(SessionEventKind, serde_json::
         } => vec![(
             SessionEventKind::ModelRequest,
             json!({
+                "context": context,
+                "fingerprints": fingerprints,
                 "message_count": message_count,
                 "tool_count": tool_count,
                 "tool_schema_bytes": tool_schema_bytes,
@@ -249,9 +300,9 @@ fn session_events_for(event: &AgentEvent) -> Vec<(SessionEventKind, serde_json::
             model,
             provider,
             usage,
+            separate_cache,
         } => {
-            let (input_tokens, output_tokens) = super::extract_llm_usage_tokens(usage);
-            let (cache_read_tokens, cache_creation_tokens) = super::extract_llm_cache_tokens(usage);
+            let tokens = blockcell_core::token_usage::Tokens::parse(usage, *separate_cache);
             vec![(
                 SessionEventKind::ModelResponse,
                 json!({
@@ -261,10 +312,11 @@ fn session_events_for(event: &AgentEvent) -> Vec<(SessionEventKind, serde_json::
                     "model": model,
                     "provider": provider,
                     "usage": {
-                        "input_tokens": input_tokens,
-                        "output_tokens": output_tokens,
-                        "cache_read_tokens": cache_read_tokens,
-                        "cache_creation_tokens": cache_creation_tokens,
+                        "input_tokens": tokens.input,
+                        "output_tokens": tokens.output,
+                        "cache_read_tokens": tokens.cache_read,
+                        "cache_creation_tokens": tokens.cache_write,
+                        "total_tokens": tokens.total,
                     },
                 }),
             )]
@@ -415,13 +467,22 @@ impl AgentEventObserver for SessionEventRecorder {
         }
         let writer = Arc::clone(&self.writer);
         let session_id = ctx.session_id.clone();
-        blockcell_core::blocking::spawn_blocking(move || {
-            events
-                .into_iter()
-                .try_for_each(|event| writer.append(&session_id, event).map(|_| ()))
+        let seq = blockcell_core::blocking::spawn_blocking(move || {
+            events.into_iter().try_fold(0, |_, event| {
+                writer.append(&session_id, event).map(|row| row.seq)
+            })
         })
         .await
         .map_err(|error| blockcell_core::Error::Storage(error.to_string()))??;
+        if ctx.channel == "ws" {
+            notify(
+                &self.events,
+                &ctx.agent_id,
+                &ctx.session_id,
+                seq,
+                ctx.turn_id.as_deref(),
+            );
+        }
         Ok(())
     }
 }

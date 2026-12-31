@@ -134,6 +134,7 @@ fn render_event(event: &SessionEvent, full: bool) -> String {
         SessionEventKind::UserMessage => format!("  user: {}", text("content")),
         SessionEventKind::AssistantMessage => format!("  assistant: {}", text("content")),
         SessionEventKind::StepStart => format!("  -- step {step}"),
+        SessionEventKind::RunActivity => format!("    · {}", text("phase")),
         SessionEventKind::StepEnd => format!(
             "  -- step {step} end ({} tool calls)",
             u64_at(payload, &["tool_calls"])

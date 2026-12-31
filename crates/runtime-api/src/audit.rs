@@ -63,6 +63,8 @@ pub enum AuditEvent {
         failure_kind: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cost_known: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timing: Option<serde_json::Value>,
     },
     HookExecution {
         session_key: String,

@@ -178,6 +178,7 @@ impl AuditLogger {
             outcome: Some("succeeded".to_string()),
             failure_kind: None,
             cost_known: Some(true),
+            timing: None,
         };
         self.write_event(event)
     }

@@ -647,6 +647,89 @@ mod tests {
     }
 
     #[test]
+    fn compact_window_pairs_large_requests_with_their_acknowledgements() {
+        let checklist = |batch: &str| {
+            ChatMessage::user(&format!(
+                "清单{batch}，与活动无关\n{}\n只回复收到{batch}",
+                "样本🙂 12345\n".repeat(1500)
+            ))
+        };
+        let messages = vec![
+            ChatMessage::user("青岚读书会，联系人许宁"),
+            ChatMessage::assistant("已记录"),
+            checklist("A"),
+            ChatMessage::assistant("收到A"),
+            ChatMessage::user("改到三楼"),
+            ChatMessage::assistant("已补充"),
+            checklist("B"),
+            ChatMessage::assistant("收到B"),
+            ChatMessage::user("现在在哪一层？"),
+        ];
+        let window = CompactWindow::prepare(&messages, 2, 12000);
+        assert_eq!(window.recent.len(), 1);
+        assert_eq!(window.recent[0].content, messages[8].content);
+        assert_eq!(window.prefix.len(), 8);
+        assert!(estimate_messages_tokens(&window.prefix) <= 3000);
+        for (index, batch) in [(2, "A"), (6, "B")] {
+            let request = &window.prefix[index];
+            let text = request.content.as_str().unwrap();
+            assert_eq!(request.id, messages[index].id);
+            assert!(text.starts_with(&format!("清单{batch}，与活动无关")));
+            assert!(text.ends_with(&format!("只回复收到{batch}")));
+            assert!(text.contains("omitted"));
+            assert_eq!(window.prefix[index + 1].content, format!("收到{batch}"));
+            assert_eq!(messages[index].content, checklist(batch).content);
+        }
+        assert_eq!(window.prefix[4].content, "改到三楼");
+        assert_eq!(window.prefix[5].content, "已补充");
+    }
+
+    #[test]
+    fn compact_window_keeps_the_request_when_the_answer_is_oversized() {
+        let mut reply = ChatMessage::assistant(&format!("开始\n{}\n结束", "示例 ".repeat(5000)));
+        reply.reasoning_content = Some("reasoning ".repeat(2000));
+        let messages = vec![ChatMessage::user("请列出示例"), reply];
+        let window = CompactWindow::prepare(&messages, 0, 8000);
+        assert_eq!(window.prefix.len(), 2);
+        assert_eq!(window.prefix[0].content, messages[0].content);
+        let answer = window.prefix[1].content.as_str().unwrap();
+        assert!(answer.starts_with("开始") && answer.ends_with("结束"));
+        assert!(window.prefix[1].reasoning_content.is_none());
+        assert!(messages[1].reasoning_content.is_some());
+        assert!(estimate_messages_tokens(&window.prefix) <= 2000);
+    }
+
+    #[test]
+    fn compact_window_does_not_keep_an_answer_without_room_for_the_question() {
+        let messages = vec![
+            ChatMessage::user(&"test ".repeat(1000)),
+            ChatMessage::assistant("ok"),
+        ];
+        let window = CompactWindow::prepare(&messages, 0, 40);
+        assert!(window.prefix.is_empty());
+        assert!(window.recent.is_empty());
+    }
+
+    #[test]
+    fn compact_window_keeps_an_oversized_pending_request_out_of_the_summary() {
+        let messages = vec![
+            ChatMessage::user(&"previous request ".repeat(4000)),
+            ChatMessage::assistant("done"),
+            ChatMessage::user(&format!("清单开始\n{}\n请核对总数", "样本 ".repeat(12000))),
+        ];
+        let window = CompactWindow::prepare(&messages, 2, 24000);
+        assert_eq!(window.prefix.len(), 2);
+        assert_eq!(window.recent.len(), 1);
+        let request = &window.recent[0];
+        assert_eq!(request.id, messages[2].id);
+        assert_eq!(request.role, "user");
+        let text = request.content.as_str().unwrap();
+        assert!(text.starts_with("清单开始"));
+        assert!(text.ends_with("请核对总数"));
+        assert!(estimate_messages_tokens(&window.recent) <= 4904);
+    }
+
+    #[test]
     fn compact_window_shortens_old_reads_without_splitting_recent_tools() {
         let old = serde_json::json!({"files":[{"path":"src/main.rs","content":"old ".repeat(9000), "start_line":1,"end_line":100}]}).to_string();
         let mut messages = vec![ChatMessage::user("keep the original constraints")];

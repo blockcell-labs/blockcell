@@ -1,10 +1,31 @@
 use super::*;
+use blockcell_model_api::attempt::{Attempt, BUFFERED_TIMEOUT};
 use rand::Rng;
 
 /// 连接层失败在 `llmMaxRetries` 之上额外允许的尝试次数。
 ///
 /// 上界必须确定：provider 彻底不可用时，重试次数不能无限增长。
 const TRANSPORT_EXTRA_ATTEMPTS: u32 = 3;
+
+fn first_event_timeout(configured: u64, coding: bool) -> std::time::Duration {
+    let seconds = if coding && configured == 60 {
+        120
+    } else {
+        configured.max(1)
+    };
+    std::time::Duration::from_secs(seconds)
+}
+
+fn model_timeout(trace: &Attempt, phase: &'static str) -> blockcell_core::Error {
+    let _ = trace.timeout_phase.set(phase);
+    blockcell_core::Error::ProviderFailure(blockcell_core::ProviderFailure {
+        kind: FailureKind::ModelTimeout,
+        code: Some(phase.into()),
+        status: None,
+        retry_after_ms: None,
+        message: format!("Model timeout ({phase}), elapsed {} ms", trace.elapsed_ms()),
+    })
+}
 
 struct StreamDraft {
     store: SessionStoreHandle,
@@ -165,8 +186,9 @@ impl AgentRuntime {
         let selection = msg
             .metadata
             .get("model_selection")
-            .filter(|_| msg.channel == "ws");
+            .filter(|_| self.policy_channel(&msg.channel) == "ws");
         let retry_policy = self.config.agents.defaults.llm_retry_policy.clone();
+        let trace_session = persist_session_key_for(msg);
         let request_started = std::time::Instant::now();
         let remaining_deadline = || {
             retry_policy.deadline_ms.map(|limit| {
@@ -178,6 +200,15 @@ impl AgentRuntime {
         let base_delay_ms = self.config.agents.defaults.llm_retry_delay_ms;
         let mut last_error = None;
         let mut last_failure: Option<FailureKind> = None;
+        let coding = self.turn.coding.enabled && !tools.is_empty();
+        let plugin = crate::desktop_project::plugin_project_active();
+        let configured_start = self.config.agents.defaults.stream_first_event_timeout_secs;
+        let header_timeout = std::time::Duration::from_secs(configured_start.max(1));
+        let first_event_timeout = first_event_timeout(configured_start, coding);
+        let mut silent_timeouts = 0;
+        let mut previous_route = None;
+        let mut interruptions = HashMap::<usize, u32>::new();
+        let mut buffered_retry_used = false;
         let mut backoff_so_far_ms = 0;
         let api_messages = append_ephemeral_context_to_latest_user_message(
             current_messages,
@@ -198,7 +229,7 @@ impl AgentRuntime {
             .clone()
             .unwrap_or_else(|| "default".to_string());
 
-        for attempt in 0..=max_attempts {
+        'retry: for attempt in 0..=max_attempts {
             let transport_failure = last_error.as_ref().is_some_and(is_transport_failure);
             let scheduled_recovery = max_retries > 0
                 && last_error
@@ -250,6 +281,8 @@ impl AgentRuntime {
                     break;
                 }
                 backoff_so_far_ms = backoff_so_far_ms.saturating_add(delay_ms);
+                self.record_activity(&trace_session, serde_json::json!({"phase":"retry",
+                    "failure":last_failure.map(|kind| kind.as_str()), "delay_ms":delay_ms, "attempt":attempt})).await;
                 warn!(
                     attempt,
                     max_attempts,
@@ -266,17 +299,34 @@ impl AgentRuntime {
             let mut excluded_provider_indices = Vec::new();
 
             loop {
+                if plugin && silent_timeouts >= 2 {
+                    break 'retry;
+                }
                 if remaining_deadline().is_some_and(|remaining| remaining.is_zero()) {
                     return Err(blockcell_core::Error::Timeout(
                         "LLM request deadline exhausted".into(),
                     ));
                 }
+                let preferred = self
+                    .turn
+                    .plugin_fallback
+                    .as_ref()
+                    .filter(|_| plugin && selection.is_none() && previous_route.is_none())
+                    .and_then(|route| {
+                        self.provider_pool.acquire_matching(
+                            Some(&route.provider),
+                            &route.model,
+                            &excluded_provider_indices,
+                        )
+                    });
                 let provider_candidate = if let Some(route) = selection {
                     self.provider_pool.acquire_matching(
                         Some(route["provider"].as_str().unwrap_or_default()),
                         route["model"].as_str().unwrap_or_default(),
                         &excluded_provider_indices,
                     )
+                } else if preferred.is_some() {
+                    preferred
                 } else {
                     self.provider_pool
                         .acquire_with_strategy_excluding(
@@ -314,51 +364,91 @@ impl AgentRuntime {
                 };
 
                 *requests_sent = (*requests_sent).saturating_add(1);
+                self.record_activity(&trace_session, serde_json::json!({"phase":"attempt_start"})).await;
                 let stream_started = std::time::Instant::now();
-                let first_event_timeout = std::time::Duration::from_secs(
-                    self.config
-                        .agents
-                        .defaults
-                        .stream_first_event_timeout_secs
-                        .max(1),
-                );
-                match tokio::time::timeout(
-                    remaining_deadline().map_or(first_event_timeout, |remaining| {
-                        first_event_timeout.min(remaining)
-                    }),
-                    provider.chat_stream(&api_messages, tools),
-                )
-                .await
-                {
+                let buffered = coding
+                    && !buffered_retry_used
+                    && interruptions.get(&pool_idx).copied().unwrap_or_default() >= 2;
+                buffered_retry_used |= buffered;
+                let trace = Attempt::new(buffered);
+                let limit = if buffered {
+                    BUFFERED_TIMEOUT
+                } else {
+                    header_timeout
+                };
+                let timeout = remaining_deadline().map_or(limit, |remaining| limit.min(remaining));
+                let request = async {
+                    if !buffered {
+                        return provider.chat_stream(&api_messages, tools).await;
+                    }
+                    info!(
+                        attempt,
+                        pool_idx,
+                        "Retrying interrupted coding stream with the same tools in buffered mode"
+                    );
+                    let response = provider.chat(&api_messages, tools).await?;
+                    let (sender, receiver) = tokio::sync::mpsc::channel(1);
+                    let _ = sender.send(StreamChunk::Done { response }).await;
+                    Ok(receiver)
+                };
+                let retry = previous_route.replace(pool_idx).map(|previous| {
+                    if previous != pool_idx {
+                        "上一个模型未完成响应，正在切换到备用模型。"
+                    } else if selection.is_some() {
+                        "正在重试指定模型。切回自动路由后可使用备用模型。"
+                    } else {
+                        "模型未完成响应，正在重试。"
+                    }
+                });
+                let activity_tx = self.event_tx.clone();
+                let mut waiting = (plugin && activity_tx.is_some())
+                    .then(|| work_activity::Activities::new(activity_tx.as_ref(), &agent_id, msg));
+                let opened = tokio::select! {
+                    biased;
+                    _ = self.abort_token.cancelled() => return Err(blockcell_core::Error::Other("Model request cancelled".into())),
+                    result = tokio::time::timeout(timeout, trace.scope(async {
+                        if let Some(waiting) = &mut waiting {
+                            waiting.waiting_for_model(retry, request).await
+                        } else {
+                            request.await
+                        }
+                    })) => result,
+                };
+                match opened {
                     Err(_) => {
-                        let message = format!(
-                            "Stream header timeout after {} seconds",
-                            first_event_timeout.as_secs()
-                        );
+                        silent_timeouts += 1;
+                        let phase = if timeout < limit {
+                            "deadline"
+                        } else if buffered {
+                            "buffered"
+                        } else {
+                            "headers"
+                        };
+                        let error = model_timeout(&trace, phase);
+                        warn!(%phase, ?timeout, pool_idx, pinned = selection.is_some(), "Model request timed out");
+                        last_failure = Some(FailureKind::ModelTimeout);
                         self.audit_provider_attempt(
                             &persist_session_key_for(msg),
                             &self.served_by(pool_idx),
                             None,
                             stream_started.elapsed().as_millis() as u64,
-                            Some(blockcell_core::FailureKind::classify_provider_message(
-                                &message,
-                            )),
+                            last_failure,
+                            Some(trace.snapshot()),
                         )
                         .await;
-                        last_error = Some(blockcell_core::Error::Provider(message));
-                        self.provider_pool.report(pool_idx, CallResult::Transient);
+                        if phase != "headers" {
+                            return Err(error);
+                        }
+                        last_error = Some(error);
                         excluded_provider_indices.push(pool_idx);
                         continue;
                     }
                     Ok(Ok(mut stream_rx)) => {
-                        if attempt > 0 {
-                            info!(
-                                attempt,
-                                ?iteration,
-                                pool_idx,
-                                "LLM stream call succeeded after retry"
-                            );
-                        }
+                        let headers_at = std::time::Instant::now();
+                        let mut extended = false;
+                        let mut notify_wait = waiting.is_some()
+                            && retry.is_none()
+                            && stream_started.elapsed() < std::time::Duration::from_secs(15);
                         let mut draft = StreamDraft {
                             store: self.session_store.clone(),
                             key: persist_session_key_for(msg),
@@ -368,7 +458,6 @@ impl AgentRuntime {
                             last_write: std::time::Instant::now(),
                         };
                         let mut accumulated_reasoning = String::new();
-                        let activity_tx = self.event_tx.clone();
                         let mut activities =
                             work_activity::Activities::new(activity_tx.as_ref(), &agent_id, msg);
                         let mut tool_call_accumulators: HashMap<usize, ToolCallAccumulator> =
@@ -377,52 +466,78 @@ impl AgentRuntime {
                         let mut stream_error: Option<blockcell_core::Error> = None;
                         let mut failed_usage = None;
 
-                        let first_event_timeout = std::time::Duration::from_secs(
-                            self.config
-                                .agents
-                                .defaults
-                                .stream_first_event_timeout_secs
-                                .max(1),
-                        );
                         let idle_timeout = std::time::Duration::from_secs(
                             self.config.agents.defaults.stream_idle_timeout_secs.max(1),
                         );
-                        let mut received_event = false;
                         // 首包延迟（TTFT）与总耗时是判断 provider 卡顿的主要依据。
-                        let mut first_event_ms: Option<u128> = None;
+                        let mut first_event_ms = None;
+                        let mut received_delta = false;
 
                         loop {
-                            let timeout = if received_event {
+                            let limit = if first_event_ms.is_some() {
                                 idle_timeout
+                            } else if extended {
+                                BUFFERED_TIMEOUT.saturating_sub(stream_started.elapsed())
                             } else {
-                                first_event_timeout
+                                first_event_timeout.saturating_sub(headers_at.elapsed())
                             };
                             let timeout = remaining_deadline()
-                                .map_or(timeout, |remaining| timeout.min(remaining));
-                            let recv_result = tokio::time::timeout(timeout, stream_rx.recv()).await;
+                                .map_or(limit, |remaining| limit.min(remaining));
+                            let recv_result = tokio::select! {
+                                biased;
+                                _ = self.abort_token.cancelled() => return Err(blockcell_core::Error::Other("Model request cancelled".into())),
+                                result = tokio::time::timeout(timeout, stream_rx.recv()) => result,
+                                _ = tokio::time::sleep_until((stream_started + std::time::Duration::from_secs(15)).into()), if notify_wait => {
+                                    notify_wait = false;
+                                    if let Some(waiting) = &mut waiting {
+                                        waiting.summary("已收到响应头，正在等待模型输出。");
+                                    }
+                                    continue;
+                                }
+                            };
 
                             match recv_result {
                                 Ok(Some(chunk)) => {
-                                    if first_event_ms.is_none() {
-                                        first_event_ms = Some(stream_started.elapsed().as_millis());
+                                    let output = match &chunk {
+                                        StreamChunk::Error { .. }
+                                        | StreamChunk::RequestFailed { .. } => false,
+                                        StreamChunk::ToolPreview { delta, .. } => {
+                                            !coding || !delta.is_empty()
+                                        }
+                                        _ => true,
+                                    };
+                                    if output && first_event_ms.is_none() {
+                                        notify_wait = false;
+                                        drop(waiting.take());
+                                        trace.first_output();
+                                        first_event_ms = Some(trace.elapsed_ms());
                                         debug!(
-                                            ttft_ms = first_event_ms.unwrap_or_default() as u64,
+                                            ttft_ms = first_event_ms.unwrap_or_default(),
                                             attempt,
                                             ?iteration,
                                             pool_idx,
                                             "LLM stream first event"
                                         );
                                     }
+                                    if !received_delta && match &chunk {
+                                        StreamChunk::TextDelta { delta } | StreamChunk::ReasoningDelta { delta }
+                                        | StreamChunk::SummaryDelta { delta } | StreamChunk::ToolCallDelta { delta, .. } => !delta.is_empty(),
+                                        StreamChunk::ToolCallStart { .. } => true,
+                                        _ => false,
+                                    } {
+                                        received_delta = true;
+                                        self.record_activity(&trace_session, serde_json::json!({
+                                            "phase":"first_delta", "elapsed_ms":trace.elapsed_ms()
+                                        })).await;
+                                    }
                                     match chunk {
-                                        StreamChunk::Activity => received_event = true,
+                                        StreamChunk::Activity => {}
                                         StreamChunk::SummaryDelta { delta } => {
-                                            received_event = true;
                                             if !emitted_text_delta {
                                                 activities.summary(&delta);
                                             }
                                         }
                                         StreamChunk::ToolPreview { index, name, delta } => {
-                                            received_event = true;
                                             activities.update(
                                                 index,
                                                 name.as_deref().unwrap_or_default(),
@@ -430,7 +545,6 @@ impl AgentRuntime {
                                             );
                                         }
                                         StreamChunk::TextDelta { delta } => {
-                                            received_event = true;
                                             draft.push(&delta);
                                             emitted_text_delta = true;
                                             if let Some(ref event_tx) = self.event_tx {
@@ -445,7 +559,6 @@ impl AgentRuntime {
                                             }
                                         }
                                         StreamChunk::ReasoningDelta { delta } => {
-                                            received_event = true;
                                             accumulated_reasoning.push_str(&delta);
                                             if let Some(ref event_tx) = self.event_tx {
                                                 let event = serde_json::json!({
@@ -459,7 +572,6 @@ impl AgentRuntime {
                                             }
                                         }
                                         StreamChunk::ToolCallStart { index, id, name } => {
-                                            received_event = true;
                                             let acc =
                                                 tool_call_accumulators.entry(index).or_default();
                                             if acc.id.is_empty() && !id.is_empty() {
@@ -471,7 +583,6 @@ impl AgentRuntime {
                                             }
                                         }
                                         StreamChunk::ToolCallDelta { index, id, delta } => {
-                                            received_event = true;
                                             let acc =
                                                 tool_call_accumulators.entry(index).or_default();
                                             if acc.id.is_empty() && !id.is_empty() {
@@ -523,8 +634,16 @@ impl AgentRuntime {
 
                                             self.provider_pool
                                                 .report(pool_idx, CallResult::Success);
+                                            if plugin
+                                                && selection.is_none()
+                                                && (silent_timeouts > 0
+                                                    || self.turn.plugin_fallback.is_some())
+                                            {
+                                                self.turn.plugin_fallback =
+                                                    Some(self.served_by(pool_idx));
+                                            }
                                             info!(
-                                                ttft_ms = first_event_ms.unwrap_or_default() as u64,
+                                                ttft_ms = first_event_ms.unwrap_or_default(),
                                                 total_ms =
                                                     stream_started.elapsed().as_millis() as u64,
                                                 attempt,
@@ -538,6 +657,7 @@ impl AgentRuntime {
                                                 Some(&response.usage),
                                                 stream_started.elapsed().as_millis() as u64,
                                                 None,
+                                                Some(trace.snapshot()),
                                             )
                                             .await;
                                             return Ok((
@@ -558,6 +678,10 @@ impl AgentRuntime {
                                             break;
                                         }
                                         StreamChunk::RequestFailed { mut failure, usage } => {
+                                            if failure.code.as_deref() == Some("stream_incomplete")
+                                            {
+                                                *interruptions.entry(pool_idx).or_default() += 1;
+                                            }
                                             if failure.code.as_deref() == Some("content_filter")
                                                 && !retry_policy.retry_content_filter
                                             {
@@ -572,17 +696,39 @@ impl AgentRuntime {
                                     }
                                 }
                                 Ok(None) => {
+                                    *interruptions.entry(pool_idx).or_default() += 1;
                                     break;
                                 }
                                 Err(_) => {
+                                    let phase = if timeout < limit {
+                                        "deadline"
+                                    } else if first_event_ms.is_some() {
+                                        *interruptions.entry(pool_idx).or_default() += 1;
+                                        "idle"
+                                    } else if extended {
+                                        "generation"
+                                    } else if coding
+                                        && configured_start == 60
+                                        && trace.generation_started()
+                                    {
+                                        extended = true;
+                                        if let Some(waiting) = &mut waiting {
+                                            waiting.summary(
+                                                "已收到处理进度，正在等待首段内容或工具参数。",
+                                            );
+                                        }
+                                        continue;
+                                    } else {
+                                        silent_timeouts += 1;
+                                        "first_output"
+                                    };
                                     warn!(
-                                        "Stream receive timeout after {} seconds",
-                                        timeout.as_secs()
+                                        phase,
+                                        pool_idx,
+                                        elapsed_ms = trace.elapsed_ms(),
+                                        "Model stream timed out"
                                     );
-                                    stream_error = Some(blockcell_core::Error::Provider(format!(
-                                        "Stream timeout after {} seconds",
-                                        timeout.as_secs()
-                                    )));
+                                    stream_error = Some(model_timeout(&trace, phase));
                                     break;
                                 }
                             }
@@ -643,13 +789,22 @@ impl AgentRuntime {
                             failed_usage.as_ref(),
                             stream_started.elapsed().as_millis() as u64,
                             Some(err.provider_failure_kind()),
+                            Some(trace.snapshot()),
                         )
                         .await;
+                        if matches!(
+                            trace.timeout_phase.get().copied(),
+                            Some("deadline" | "generation")
+                        ) {
+                            return Err(err);
+                        }
                         let call_result = ProviderPool::classify_failure(&err);
                         if matches!(&call_result, CallResult::RateLimit) {
                             *saw_rate_limit_this_turn = true;
                         }
-                        self.provider_pool.report(pool_idx, call_result);
+                        if err.provider_failure_kind() != FailureKind::ModelTimeout {
+                            self.provider_pool.report(pool_idx, call_result);
+                        }
                         if let Some(Err(exhausted)) = budget_result {
                             return Err(blockcell_core::Error::Provider(exhausted.message));
                         }
@@ -669,6 +824,7 @@ impl AgentRuntime {
                             None,
                             stream_started.elapsed().as_millis() as u64,
                             Some(e.provider_failure_kind()),
+                            Some(trace.snapshot()),
                         )
                         .await;
                         let err_str = format!("{}", e);
@@ -757,10 +913,7 @@ impl AgentRuntime {
             .unwrap_or_else(|| "default".to_string());
         let identity = AgentIdentity::lead(agent_id, "lead".to_string());
         let agent_loop = Arc::clone(&self.agent_loop);
-        let session = (msg.channel == "ws").then(|| {
-            use blockcell_core::session_key::{session_file_stem, session_id_from_file_stem};
-            session_id_from_file_stem(&session_file_stem(&persist_session_key_for(&msg)))
-        });
+        let session = blockcell_core::token_usage::web_session(&msg.session_key());
         let source = match msg.channel.as_str() {
             "cron" => "cron",
             "system" | "heartbeat" | "ghost" => "background",
@@ -860,6 +1013,14 @@ impl AgentRuntime {
 #[cfg(test)]
 mod retry_delay_tests {
     use super::*;
+
+    #[test]
+    fn coding_first_event_timeout_only_extends_the_default() {
+        assert_eq!(first_event_timeout(60, true).as_secs(), 120);
+        assert_eq!(first_event_timeout(60, false).as_secs(), 60);
+        assert_eq!(first_event_timeout(5, true).as_secs(), 5);
+        assert_eq!(first_event_timeout(180, true).as_secs(), 180);
+    }
 
     #[test]
     fn transport_failures_are_recognised_by_code() {

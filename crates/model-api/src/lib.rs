@@ -1,5 +1,6 @@
 //! Model provider contracts, pool routing, and stream lifecycle mechanisms.
 
+pub mod attempt;
 pub mod pool;
 #[doc(hidden)]
 pub mod stream_task;

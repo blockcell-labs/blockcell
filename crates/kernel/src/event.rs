@@ -60,6 +60,8 @@ pub enum AgentEvent {
         tool_calls: usize,
     },
     AgentRequest {
+        context: Option<blockcell_runtime_api::session_event::RequestContextTokens>,
+        fingerprints: Option<Value>,
         message_count: usize,
         tool_count: usize,
         tool_schema_bytes: usize,
@@ -86,6 +88,7 @@ pub enum AgentEvent {
         provider: String,
         /// provider 返回的原始 usage。
         usage: Value,
+        separate_cache: bool,
     },
     /// 模型产生但被丢弃的输出（流式中断后重试），用于对比"模型想做什么"与"最终做了什么"。
     AssistantAttempt {

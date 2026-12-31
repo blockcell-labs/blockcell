@@ -106,7 +106,13 @@ fn resolve_proxy(
     ProxyResolution::None
 }
 
-pub(crate) const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+pub(crate) fn http_request_timeout() -> Duration {
+    if blockcell_model_api::attempt::Attempt::current().is_some_and(|trace| trace.buffered) {
+        blockcell_model_api::attempt::BUFFERED_TIMEOUT
+    } else {
+        Duration::from_secs(120)
+    }
+}
 
 /// 构建带代理配置的 reqwest::Client。
 ///
@@ -196,6 +202,19 @@ pub fn build_blocking_http_client(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn only_buffered_recovery_uses_full_generation_timeout() {
+        let trace = blockcell_model_api::attempt::Attempt::new(true);
+        assert_eq!(
+            trace
+                .scope(async { http_request_timeout() })
+                .await
+                .as_secs(),
+            300
+        );
+        assert_eq!(http_request_timeout().as_secs(), 120);
+    }
 
     #[test]
     fn test_is_no_proxy_exact() {
