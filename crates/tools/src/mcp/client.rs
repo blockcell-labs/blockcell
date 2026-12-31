@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
@@ -225,7 +225,7 @@ impl McpClient {
         if !blockcell_core::mcp_config::valid_mcp_server_name(server_name) {
             return Err(Error::Config("Invalid MCP server name".into()));
         }
-        let mut cmd = Command::new(command);
+        let mut cmd = blockcell_core::background::command(command);
         cmd.args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

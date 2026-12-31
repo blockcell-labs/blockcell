@@ -196,16 +196,13 @@ pub struct LocalHookExecutor;
 #[async_trait]
 impl HookExecutorOps for LocalHookExecutor {
     async fn execute(&self, command: &str, cwd: &str, timeout_secs: f64) -> HookResult {
-        let mut process = if cfg!(windows) {
-            let mut cmd = tokio::process::Command::new("cmd");
-            cmd.arg("/C").arg(command);
-            cmd
+        let (shell, flag) = if cfg!(windows) {
+            ("cmd", "/C")
         } else {
-            let mut cmd = tokio::process::Command::new("sh");
-            cmd.arg("-c").arg(command);
-            cmd
+            ("sh", "-c")
         };
-        process.kill_on_drop(true);
+        let mut process = blockcell_core::background::async_command(shell);
+        process.arg(flag).arg(command).kill_on_drop(true);
         if !cwd.trim().is_empty() {
             process.current_dir(cwd);
         }

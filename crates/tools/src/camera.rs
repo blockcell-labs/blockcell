@@ -19,6 +19,7 @@ async fn camera_output(
     command: &mut tokio::process::Command,
     limit: Duration,
 ) -> std::io::Result<std::process::Output> {
+    blockcell_core::background::configure(command.as_std_mut());
     command
         .kill_on_drop(true)
         .stdin(std::process::Stdio::null());

@@ -1101,7 +1101,7 @@ impl CoreEvolution {
                 // 语法验证：Unix 用 bash -n，Windows 跳过（bash 不可用）
                 #[cfg(unix)]
                 {
-                    let output = tokio::process::Command::new("bash")
+                    let output = blockcell_core::background::async_command("bash")
                         .arg("-n")
                         .arg(&script_path)
                         .output()
@@ -1135,7 +1135,7 @@ impl CoreEvolution {
                 std::fs::write(&script_path, code)?;
 
                 // 使用 python3 -m py_compile 验证语法
-                let output = tokio::process::Command::new("python3")
+                let output = blockcell_core::background::async_command("python3")
                     .arg("-m")
                     .arg("py_compile")
                     .arg(&script_path)

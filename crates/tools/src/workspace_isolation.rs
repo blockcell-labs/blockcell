@@ -242,7 +242,7 @@ async fn create_worktree(workspace: &std::path::Path, task_id: &str) -> Result<P
         .await
         .map_err(blockcell_core::Error::Io)?;
 
-    let output = tokio::process::Command::new("git")
+    let output = blockcell_core::background::async_command("git")
         .args([
             "worktree",
             "add",
@@ -283,7 +283,7 @@ struct GitCleanupRunner;
 #[async_trait::async_trait]
 impl WorktreeCleanupRunner for GitCleanupRunner {
     async fn run(&self, directory: &Path, args: &[&str]) -> std::io::Result<CleanupOutput> {
-        let output = tokio::process::Command::new("git")
+        let output = blockcell_core::background::async_command("git")
             .args(args)
             .current_dir(directory)
             .output()

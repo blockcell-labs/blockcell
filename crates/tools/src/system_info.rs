@@ -293,7 +293,7 @@ async fn probe_tools(ctx: &ToolContext, hardware: Option<&Value>) -> Value {
 // === Helper functions ===
 
 async fn run_command(cmd: &str, args: &[&str]) -> std::result::Result<String, ()> {
-    let output = tokio::process::Command::new(cmd)
+    let output = blockcell_core::background::async_command(cmd)
         .args(args)
         .output()
         .await

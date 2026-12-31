@@ -557,6 +557,7 @@ dependencies = [
 name = "blockcell-change-review"
 version = "0.2.0"
 dependencies = [
+ "blockcell-core",
  "serde",
  "serde_json",
  "sha2",

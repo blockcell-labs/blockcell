@@ -1262,7 +1262,7 @@ fn python_syntax_check(py_path: &std::path::Path) -> std::result::Result<(), Str
     let mut has_runtime = false;
 
     for bin in candidates {
-        match std::process::Command::new(bin)
+        match blockcell_core::background::command(bin)
             .arg("-m")
             .arg("py_compile")
             .arg(py_path)

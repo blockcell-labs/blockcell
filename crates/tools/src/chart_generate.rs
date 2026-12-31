@@ -127,7 +127,7 @@ async fn action_info() -> Result<Value> {
 
     if has_python {
         // Check matplotlib
-        if let Ok(output) = tokio::process::Command::new(python_bin)
+        if let Ok(output) = blockcell_core::background::async_command(python_bin)
             .args(["-c", "import matplotlib; print(matplotlib.__version__)"])
             .output()
             .await
@@ -136,7 +136,7 @@ async fn action_info() -> Result<Value> {
         }
 
         // Check plotly
-        if let Ok(output) = tokio::process::Command::new(python_bin)
+        if let Ok(output) = blockcell_core::background::async_command(python_bin)
             .args(["-c", "import plotly; print(plotly.__version__)"])
             .output()
             .await
@@ -270,7 +270,7 @@ async fn action_generate(ctx: &ToolContext, params: &Value) -> Result<Value> {
     info!(chart_type = %chart_type, output = %output_path, backend = if use_plotly { "plotly" } else { "matplotlib" }, "📊 Generating chart");
 
     // Execute
-    let output = tokio::process::Command::new(python_bin)
+    let output = blockcell_core::background::async_command(python_bin)
         .arg(&script_path)
         .output()
         .await

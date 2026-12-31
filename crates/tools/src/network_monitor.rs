@@ -126,7 +126,7 @@ async fn action_ping(params: &Value) -> Result<Value> {
         .unwrap_or(10)
         .clamp(1, MAX_NETWORK_TIMEOUT_SECS);
 
-    let output = tokio::process::Command::new("ping")
+    let output = blockcell_core::background::async_command("ping")
         .args([
             "-c",
             &count.to_string(),
@@ -195,7 +195,7 @@ async fn action_traceroute(params: &Value) -> Result<Value> {
         .unwrap_or(5)
         .clamp(1, MAX_NETWORK_TIMEOUT_SECS);
 
-    let output = tokio::process::Command::new("traceroute")
+    let output = blockcell_core::background::async_command("traceroute")
         .args([
             "-m",
             &max_hops.to_string(),
@@ -393,7 +393,7 @@ fn guess_service(port: u16) -> &'static str {
 async fn openssl_x509_summary(pem: &[u8]) -> Result<Vec<u8>> {
     use tokio::io::AsyncWriteExt;
 
-    let mut child = tokio::process::Command::new("openssl")
+    let mut child = blockcell_core::background::async_command("openssl")
         .args([
             "x509",
             "-noout",
@@ -433,7 +433,7 @@ async fn run_openssl_s_client(
     if host.starts_with('-') {
         return Err(Error::Tool("Invalid host for ssl_check".to_string()));
     }
-    let child = tokio::process::Command::new("openssl")
+    let child = blockcell_core::background::async_command("openssl")
         .arg("s_client")
         .arg("-connect")
         .arg(format!("{}:{}", host, port))
@@ -572,7 +572,7 @@ async fn action_dns_lookup(params: &Value) -> Result<Value> {
     args.push("+answer".to_string());
     args.push("+stats".to_string());
 
-    let output = tokio::process::Command::new(&args[0])
+    let output = blockcell_core::background::async_command(&args[0])
         .args(&args[1..])
         .output()
         .await
@@ -630,7 +630,7 @@ async fn action_whois(params: &Value) -> Result<Value> {
         .and_then(|v| v.as_str())
         .ok_or_else(|| Error::Tool("host is required for whois".into()))?;
 
-    let output = tokio::process::Command::new("whois")
+    let output = blockcell_core::background::async_command("whois")
         .arg(host)
         .output()
         .await

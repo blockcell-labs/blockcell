@@ -202,7 +202,7 @@ impl HealthChecker {
     async fn check_version(&self, timeout_secs: u64, expected_version: Option<&str>) -> Check {
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(timeout_secs),
-            tokio::process::Command::new(&self.binary_path)
+            blockcell_core::background::async_command(&self.binary_path)
                 .kill_on_drop(true)
                 .arg("--version")
                 .output(),
@@ -254,7 +254,7 @@ impl HealthChecker {
     async fn check_self_test(&self, timeout_secs: u64) -> Check {
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(timeout_secs),
-            tokio::process::Command::new(&self.binary_path)
+            blockcell_core::background::async_command(&self.binary_path)
                 .kill_on_drop(true)
                 .arg("--self-check")
                 .output(),

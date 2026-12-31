@@ -168,23 +168,17 @@ pub(crate) enum LocalScriptSyntaxCheck {
 
 impl LocalScriptSyntaxCheck {
     fn run(self, skill_path: &Path) -> std::io::Result<std::process::Output> {
+        use blockcell_core::background::command;
+
         let path = skill_path.to_str().unwrap_or("");
         match self {
-            LocalScriptSyntaxCheck::Shell(shell) => std::process::Command::new(shell)
-                .args(["-n", path])
-                .output(),
-            LocalScriptSyntaxCheck::Node => std::process::Command::new("node")
-                .args(["--check", path])
-                .output(),
-            LocalScriptSyntaxCheck::Php => std::process::Command::new("php")
-                .args(["-l", path])
-                .output(),
-            LocalScriptSyntaxCheck::Ruby => std::process::Command::new("ruby")
-                .args(["-c", path])
-                .output(),
-            LocalScriptSyntaxCheck::Python => std::process::Command::new("python3")
-                .args(["-m", "py_compile", path])
-                .output(),
+            LocalScriptSyntaxCheck::Shell(shell) => command(shell).args(["-n", path]).output(),
+            LocalScriptSyntaxCheck::Node => command("node").args(["--check", path]).output(),
+            LocalScriptSyntaxCheck::Php => command("php").args(["-l", path]).output(),
+            LocalScriptSyntaxCheck::Ruby => command("ruby").args(["-c", path]).output(),
+            LocalScriptSyntaxCheck::Python => {
+                command("python3").args(["-m", "py_compile", path]).output()
+            }
         }
     }
 }

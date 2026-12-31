@@ -82,6 +82,7 @@ async fn run_bounded_process(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     configure_process_group(command);
+    blockcell_core::background::configure(command.as_std_mut());
 
     let mut child = command
         .spawn()

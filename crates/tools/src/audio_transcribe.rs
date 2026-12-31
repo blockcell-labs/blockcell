@@ -167,7 +167,7 @@ async fn action_info() -> Result<Value> {
     // Check whisper version if available
     let mut whisper_version = None;
     if has_whisper {
-        if let Ok(output) = tokio::process::Command::new("whisper")
+        if let Ok(output) = blockcell_core::background::async_command("whisper")
             .arg("--help")
             .output()
             .await
@@ -269,7 +269,7 @@ async fn try_whisper(
         dir.to_string_lossy().to_string()
     };
 
-    let mut cmd = tokio::process::Command::new("whisper");
+    let mut cmd = blockcell_core::background::async_command("whisper");
     cmd.arg(path);
     cmd.args(["--model", model]);
     cmd.args(["--output_format", format]);
@@ -381,7 +381,7 @@ async fn try_whisper_cpp(
         .cloned()
         .unwrap_or_else(|| model_name.clone());
 
-    let mut cmd = tokio::process::Command::new(binary);
+    let mut cmd = blockcell_core::background::async_command(binary);
     cmd.args(["-m", &model_path]);
     cmd.args(["-f", &wav_path]);
 
@@ -604,7 +604,7 @@ async fn action_extract_audio(
 
     info!(input = %path, output = %out, "🎤 Extracting audio");
 
-    let output = tokio::process::Command::new("ffmpeg")
+    let output = blockcell_core::background::async_command("ffmpeg")
         .args([
             "-i",
             path,
@@ -670,7 +670,7 @@ async fn ensure_wav(path: &str, ctx: &ToolContext) -> Result<String> {
     let wav_path = tmp_dir.join(format!("{}_tmp.wav", stem));
     let wav_str = wav_path.to_string_lossy().to_string();
 
-    let output = tokio::process::Command::new("ffmpeg")
+    let output = blockcell_core::background::async_command("ffmpeg")
         .args(["-i", path, "-ar", "16000", "-ac", "1", "-y", &wav_str])
         .output()
         .await

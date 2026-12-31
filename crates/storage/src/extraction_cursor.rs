@@ -137,6 +137,7 @@ impl Drop for CrossProcessLock {
 /// 1. 在锁获取循环内简单缓存本次结果（不跨重试）
 /// 2. 仅在第一次检查到 PID 存活后缓存，避免重复创建子进程
 fn is_pid_alive(pid: u32) -> bool {
+    #[cfg(not(windows))]
     use std::process::Command;
 
     #[cfg(unix)]
@@ -152,7 +153,7 @@ fn is_pid_alive(pid: u32) -> bool {
     #[cfg(windows)]
     {
         // 使用 tasklist 检查进程是否存在
-        Command::new("tasklist")
+        blockcell_core::background::command("tasklist")
             .args(["/FI", &format!("PID eq {pid}"), "/NH"])
             .output()
             .map(|o| {

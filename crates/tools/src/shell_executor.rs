@@ -145,6 +145,18 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_background_shell_preserves_one_shot_exit_code() {
+        let workspace = tempfile::tempdir().unwrap();
+        let result = LocalShellExecutor::default()
+            .execute(request("exit 19", workspace.path().to_path_buf()))
+            .await
+            .unwrap();
+        assert_eq!(result.exit_code, Some(19));
+        assert!(!result.truncated);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn piped_builtin_uses_pipefail_and_preserves_runner_failure() {

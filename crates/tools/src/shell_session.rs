@@ -858,10 +858,10 @@ impl ShellSessionManager {
         let stderr_bytes: Vec<u8> = shared.stderr_bytes.iter().copied().collect();
         let combined_bytes: Vec<u8> = shared.combined_bytes.iter().copied().collect();
         let marker_prefix = format!("{marker}:");
-        let text = String::from_utf8_lossy(&bytes);
-        let combined_text = String::from_utf8_lossy(&combined_bytes);
-        let marker_position = text.find(&marker_prefix);
-        let combined_marker_position = combined_text.find(&marker_prefix);
+        let find_marker = |data: &[u8]| {
+            data.windows(marker_prefix.len())
+                .rposition(|window| window == marker_prefix.as_bytes())
+        };
         let available_start = delivered_offset.max(shared.start_offset);
         let relative_start = available_start.saturating_sub(shared.start_offset) as usize;
         let stderr_start = stderr_delivered_offset.max(shared.stderr_start_offset);
@@ -871,11 +871,13 @@ impl ShellSessionManager {
         let combined_relative_start =
             combined_start.saturating_sub(shared.combined_start_offset) as usize;
 
-        if let Some(marker_start) = marker_position {
+        if let Some(marker_start) = find_marker(&bytes) {
             let status_start = marker_start + marker_prefix.len();
-            if let Some(line_end) = text[status_start..].find(['\r', '\n']) {
-                let status_text = &text[status_start..status_start + line_end];
-                let exit_code = status_text.trim().parse::<i32>().ok();
+            let status = &bytes[status_start..];
+            if let Some(line_end) = status.iter().position(|byte| matches!(byte, b'\r' | b'\n')) {
+                let exit_code = std::str::from_utf8(&status[..line_end])
+                    .ok()
+                    .and_then(|text| text.trim().parse::<i32>().ok());
                 let mut stdout =
                     String::from_utf8_lossy(&bytes[relative_start.min(marker_start)..marker_start])
                         .trim_start_matches(['\r', '\n'])
@@ -888,7 +890,7 @@ impl ShellSessionManager {
                 } else {
                     String::new()
                 };
-                let output = if let Some(combined_marker_start) = combined_marker_position {
+                let output = if let Some(combined_marker_start) = find_marker(&combined_bytes) {
                     String::from_utf8_lossy(
                         &combined_bytes[combined_relative_start.min(combined_marker_start)
                             ..combined_marker_start],
@@ -1760,7 +1762,7 @@ fn terminate_process_group(pid: Option<u32>) {
     }
     #[cfg(windows)]
     if let Some(pid) = pid {
-        let _ = std::process::Command::new("taskkill")
+        let _ = blockcell_core::background::command("taskkill")
             .args(["/F", "/T", "/PID", &pid.to_string()])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -2336,6 +2338,57 @@ mod tests {
         let mut small = String::new();
         assert!(!append_capped(&mut small, "ok"));
         assert_eq!(small, "ok");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn non_utf8_shell_output_does_not_leak_the_completion_marker() {
+        let workspace = tempfile::tempdir().unwrap();
+        let manager = ShellSessionManager::new();
+        let session_id = manager
+            .create(
+                workspace.path(),
+                SandboxPolicy::FullAccess,
+                SessionOwner::default(),
+            )
+            .await
+            .unwrap();
+        let result = manager
+            .run_command(&session_id, r"printf '\377ok\n'", Duration::from_secs(5))
+            .await
+            .unwrap();
+        manager.close(&session_id).await.unwrap();
+        assert_eq!(result.exit_code, Some(0));
+        assert_eq!(result.stdout.trim(), "�ok");
+        assert_eq!(result.output.trim(), "�ok");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_background_shell_keeps_exit_codes_and_closes() {
+        let workspace = tempfile::tempdir().unwrap();
+        let manager = ShellSessionManager::new();
+        let session_id = manager
+            .create(
+                workspace.path(),
+                SandboxPolicy::FullAccess,
+                SessionOwner::default(),
+            )
+            .await
+            .unwrap();
+        let result = manager
+            .run_command(
+                &session_id,
+                "echo background-ok & cmd.exe /D /C exit 37",
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+        manager.close(&session_id).await.unwrap();
+        assert!(manager.get(&session_id).await.is_err());
+        assert_eq!(result.exit_code, Some(37), "{result:?}");
+        assert!(result.stdout.contains("background-ok"));
+        assert!(!result.output.contains("__BLOCKCELL_SHELL_DONE_"));
     }
 
     #[tokio::test]

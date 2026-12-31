@@ -189,7 +189,7 @@ async fn action_recognize(ctx: &ToolContext, params: &Value) -> Result<Value> {
 
 /// Tesseract OCR
 async fn ocr_tesseract(path: &str, language: Option<&str>, params: &Value) -> Result<String> {
-    let mut cmd = tokio::process::Command::new("tesseract");
+    let mut cmd = blockcell_core::background::async_command("tesseract");
     cmd.arg(path);
     cmd.arg("stdout"); // Output to stdout
 
@@ -280,7 +280,7 @@ if results:
         lang_array = lang_array
     );
 
-    let output = tokio::process::Command::new("python3")
+    let output = blockcell_core::background::async_command("python3")
         .arg("-c")
         .arg(&script)
         .output()
@@ -390,7 +390,7 @@ fn resolve_api_key(ctx: &ToolContext) -> Result<String> {
 }
 
 async fn get_tesseract_languages() -> Result<Vec<String>> {
-    let output = tokio::process::Command::new("tesseract")
+    let output = blockcell_core::background::async_command("tesseract")
         .arg("--list-langs")
         .output()
         .await
@@ -407,7 +407,7 @@ async fn get_tesseract_languages() -> Result<Vec<String>> {
 }
 
 async fn check_command(cmd: &str) -> bool {
-    tokio::process::Command::new("which")
+    blockcell_core::background::async_command("which")
         .arg(cmd)
         .output()
         .await

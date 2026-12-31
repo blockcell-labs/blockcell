@@ -39,6 +39,7 @@ uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(windows)'.dependencies]
 blockcell = { path = "../../bin/blockcell", features = ["compact-assets"] }
+blockcell-core = { path = "../../crates/core" }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]

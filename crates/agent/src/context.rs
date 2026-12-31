@@ -338,7 +338,7 @@ fn git_output(workspace: &Path, args: &[&str]) -> Option<String> {
     {
         return None;
     }
-    let output = std::process::Command::new("git")
+    let output = blockcell_core::background::command("git")
         .args(["--no-optional-locks", "-c", "core.fsmonitor=false"])
         .args(args)
         .current_dir(workspace)

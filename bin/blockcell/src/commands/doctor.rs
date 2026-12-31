@@ -3,7 +3,6 @@ use blockcell_channels::account::{channel_configured, listener_labels};
 use blockcell_core::{Config, Paths};
 
 use super::{agent_catalog::load_host_tools, plugin_plan::HostPluginPlan};
-use std::process::Command;
 
 use blockcell_channels::account::{enabled_account_ids, known_account_ids};
 
@@ -566,7 +565,7 @@ fn check_command(
     ok: &mut u32,
     warn: &mut u32,
 ) {
-    match Command::new(cmd).args(args).output() {
+    match blockcell_core::background::command(cmd).args(args).output() {
         Ok(output) if output.status.success() => {
             let version = String::from_utf8_lossy(&output.stdout);
             let ver_line = version.lines().next().unwrap_or("").trim().to_string();

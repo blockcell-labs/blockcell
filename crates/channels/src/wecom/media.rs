@@ -836,7 +836,7 @@ pub(crate) async fn ensure_wecom_voice_amr(file_path: &str) -> Result<String> {
     let ts = chrono::Utc::now().timestamp_millis();
     let output = media_dir.join(format!("{}_{}.amr", stem, ts));
 
-    let mut cmd = Command::new("ffmpeg");
+    let mut cmd = blockcell_core::background::async_command("ffmpeg");
     cmd.arg("-y")
         .arg("-i")
         .arg(input)
@@ -875,7 +875,7 @@ pub(crate) async fn ensure_wecom_voice_amr(file_path: &str) -> Result<String> {
 
 /// Probe audio duration in seconds using ffprobe. Returns None on failure.
 pub(crate) async fn probe_audio_duration(file_path: &str) -> Option<f64> {
-    let output = Command::new("ffprobe")
+    let output = blockcell_core::background::async_command("ffprobe")
         .args([
             "-v",
             "error",

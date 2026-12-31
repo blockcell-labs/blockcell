@@ -424,7 +424,7 @@ impl TelegramChannel {
     /// Priority: local `whisper` CLI → OpenAI Whisper API → None (caller shows raw path).
     async fn transcribe_voice(&self, path: &str) -> Option<String> {
         // 1. Try local whisper CLI
-        if let Ok(output) = tokio::process::Command::new("whisper")
+        if let Ok(output) = blockcell_core::background::async_command("whisper")
             .args([
                 path,
                 "--model",

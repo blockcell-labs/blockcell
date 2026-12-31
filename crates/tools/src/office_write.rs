@@ -150,7 +150,7 @@ async fn action_info() -> Result<Value> {
 
     if has_python {
         for (pkg, import) in &[("python-pptx", "pptx"), ("openpyxl", "openpyxl")] {
-            let check = tokio::process::Command::new(python_bin)
+            let check = blockcell_core::background::async_command(python_bin)
                 .args([
                     "-c",
                     &format!("import {}; print({}.__version__)", import, import),
@@ -767,7 +767,7 @@ async fn run_python_script(
 
     info!(format = %format, output = %output_path, items = item_count, "📄 Generating Office document");
 
-    let output = tokio::process::Command::new(python_bin)
+    let output = blockcell_core::background::async_command(python_bin)
         .arg(&script_path)
         .output()
         .await

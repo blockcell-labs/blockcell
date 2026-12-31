@@ -121,6 +121,19 @@ pub(crate) async fn run_command_bounded(
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_background_process_keeps_bounded_output() {
+        let mut command = blockcell_core::background::async_command("cmd.exe");
+        command.args(["/D", "/C", "echo", "bounded-output"]);
+        let output = run_command_bounded(command, Duration::from_secs(10), 7)
+            .await
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"bounded");
+        assert!(output.truncated);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn timeout_kills_background_process_group() {

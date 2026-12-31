@@ -204,7 +204,7 @@ impl Tool for VideoProcessTool {
 
     async fn execute(&self, ctx: ToolContext, params: Value) -> Result<Value> {
         // Check ffmpeg availability
-        let ffmpeg_check = tokio::process::Command::new("ffmpeg")
+        let ffmpeg_check = blockcell_core::background::async_command("ffmpeg")
             .arg("-version")
             .output()
             .await;
@@ -255,7 +255,7 @@ impl VideoProcessTool {
 
     async fn run_ffmpeg(args: &[&str]) -> Result<(String, String)> {
         debug!(args = ?args, "Running ffmpeg");
-        let output = tokio::process::Command::new("ffmpeg")
+        let output = blockcell_core::background::async_command("ffmpeg")
             .args(args)
             .output()
             .await
@@ -275,7 +275,7 @@ impl VideoProcessTool {
 
     async fn ensure_ffmpeg_filter_available(filter_name: &str) -> Result<()> {
         let arg = format!("filter={}", filter_name);
-        let output = tokio::process::Command::new("ffmpeg")
+        let output = blockcell_core::background::async_command("ffmpeg")
             .args(["-hide_banner", "-h", &arg])
             .output()
             .await
@@ -313,7 +313,7 @@ impl VideoProcessTool {
     }
 
     async fn run_ffprobe(input: &str) -> Result<Value> {
-        let output = tokio::process::Command::new("ffprobe")
+        let output = blockcell_core::background::async_command("ffprobe")
             .args([
                 "-v",
                 "quiet",
@@ -335,7 +335,7 @@ impl VideoProcessTool {
         let input = params.get("input").and_then(|v| v.as_str()).unwrap_or("");
         if input.is_empty() {
             // Return ffmpeg version info
-            let output = tokio::process::Command::new("ffmpeg")
+            let output = blockcell_core::background::async_command("ffmpeg")
                 .arg("-version")
                 .output()
                 .await

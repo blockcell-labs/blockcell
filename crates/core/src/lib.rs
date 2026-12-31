@@ -3,6 +3,7 @@ pub mod abort_token_context;
 pub mod agent_context;
 pub mod agent_identity;
 pub mod agent_result;
+pub mod background;
 pub mod blocking;
 pub mod budget;
 pub mod capability;

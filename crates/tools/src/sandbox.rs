@@ -469,7 +469,7 @@ impl SandboxProvider for NativeSandboxProvider {
         let backend = native_backend(policy);
         let mut command = match backend {
             SandboxBackend::FullAccess => {
-                let mut command = Command::new(&program);
+                let mut command = blockcell_core::background::async_command(&program);
                 command.args(&args);
                 command
             }

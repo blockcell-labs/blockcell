@@ -562,7 +562,7 @@ fn passphrase_stdin(password: &str) -> Vec<u8> {
 async fn run_openssl_enc(args: &[String], stdin_payload: Option<Vec<u8>>) -> Result<Vec<u8>> {
     use tokio::io::AsyncWriteExt;
 
-    let mut command = tokio::process::Command::new("openssl");
+    let mut command = blockcell_core::background::async_command("openssl");
     command.args(args);
     command.stdin(std::process::Stdio::piped());
     command.stdout(std::process::Stdio::piped());

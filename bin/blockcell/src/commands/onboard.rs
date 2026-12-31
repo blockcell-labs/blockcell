@@ -5,7 +5,6 @@ use blockcell_core::{
     Paths,
 };
 use std::io::{self, Write};
-use std::process::Command;
 
 use super::provider_defaults::default_model_for_provider;
 
@@ -532,7 +531,7 @@ fn write_if_not_exists(path: &std::path::Path, content: &str) -> io::Result<()> 
 
 /// Run a shell command and return trimmed stdout, or None on failure.
 fn sh(cmd: &str, args: &[&str]) -> Option<String> {
-    Command::new(cmd)
+    blockcell_core::background::command(cmd)
         .args(args)
         .output()
         .ok()
@@ -542,7 +541,7 @@ fn sh(cmd: &str, args: &[&str]) -> Option<String> {
 }
 
 fn check_bin(name: &str) -> &'static str {
-    if std::process::Command::new("which")
+    if blockcell_core::background::command("which")
         .arg(name)
         .output()
         .map(|o| o.status.success())

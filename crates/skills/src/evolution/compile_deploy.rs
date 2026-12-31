@@ -53,7 +53,7 @@ impl SkillEvolution {
                     );
                     std::fs::write(temp_guard.path(), &final_script)?;
 
-                    let output = std::process::Command::new("python3")
+                    let output = blockcell_core::background::command("python3")
                         .args(["-m", "py_compile", temp_guard.path().to_str().unwrap_or("")])
                         .output();
                     // TempFileGuard's Drop handles cleanup even on panic/cancellation

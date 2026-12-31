@@ -130,6 +130,8 @@ fn object(output: &[u8], path: &str, index: bool) -> Result<Option<String>> {
 fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
     const LIMIT: u64 = 2 * 1024 * 1024;
     let mut command = Command::new("/usr/bin/git");
+    #[cfg(windows)]
+    blockcell_core::background::configure(&mut command);
     for (name, _) in std::env::vars_os() {
         if name.to_string_lossy().starts_with("GIT_") {
             command.env_remove(name);

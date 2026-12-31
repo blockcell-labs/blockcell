@@ -119,10 +119,8 @@ impl GatewayHandle {
         let mut command = Command::new(&binary);
         #[cfg(windows)]
         {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            blockcell_core::background::configure(&mut command);
             command
-                .creation_flags(CREATE_NO_WINDOW)
                 .arg(crate::launch::GATEWAY_FLAG)
                 .arg(port.to_string());
         }

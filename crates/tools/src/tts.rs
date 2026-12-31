@@ -163,7 +163,7 @@ async fn action_list_voices(params: &Value) -> Result<Value> {
 
     // Edge TTS voices
     if check_command("edge-tts").await {
-        let output = tokio::process::Command::new("edge-tts")
+        let output = blockcell_core::background::async_command("edge-tts")
             .arg("--list-voices")
             .output()
             .await
@@ -341,7 +341,7 @@ async fn speak_say(
         }
 
         // Convert with ffmpeg
-        let ffmpeg = tokio::process::Command::new("ffmpeg")
+        let ffmpeg = blockcell_core::background::async_command("ffmpeg")
             .args(["-y", "-i"])
             .arg(&temp_aiff)
             .arg(output_path)
@@ -377,7 +377,7 @@ async fn speak_piper(
     voice: Option<&str>,
     output_path: &std::path::Path,
 ) -> Result<String> {
-    let mut cmd = tokio::process::Command::new("piper");
+    let mut cmd = blockcell_core::background::async_command("piper");
 
     if let Some(v) = voice {
         cmd.arg("--model").arg(v);
@@ -420,7 +420,7 @@ async fn speak_edge(
     speed: f64,
     output_path: &std::path::Path,
 ) -> Result<String> {
-    let mut cmd = tokio::process::Command::new("edge-tts");
+    let mut cmd = blockcell_core::background::async_command("edge-tts");
 
     let default_voice = if text.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)) {
         "zh-CN-XiaoxiaoNeural"
@@ -531,7 +531,7 @@ fn resolve_api_key(ctx: &ToolContext) -> Result<String> {
 }
 
 async fn check_command(cmd: &str) -> bool {
-    tokio::process::Command::new("which")
+    blockcell_core::background::async_command("which")
         .arg(cmd)
         .output()
         .await
