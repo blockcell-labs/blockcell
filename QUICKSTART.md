@@ -1,23 +1,30 @@
 # Quick Start
 
-This repo contains **blockcell**, a self-evolving AI agent framework in Rust.
+**BlockCell v0.2.0** runs on the desktop, in a terminal or in a browser. Pick one way to start. Existing users should read the [upgrade notes](RELEASE_NOTES_v0.2.0.en.md).
 
-- It runs as an interactive CLI (`blockcell agent`) or a daemon (`blockcell gateway`).
-- It supports tool-calling, a built-in tool registry, background tasks/subagents, and a WebUI.
+## Start with Desktop
 
-This guide is the recommended **single-agent best practice**.
+1. Choose a `blockcell-desktop-` package from [GitHub Releases](https://github.com/blockcell-labs/blockcell/releases): `.dmg` for macOS, `.deb` or `.AppImage` for Linux x86_64, or `.msi` or `.exe` for Windows x86_64. Verify the SHA-256 digest against `checksums.txt` from the same release.
+2. Open Desktop, choose **Configure model**, test the connection, save and restart the gateway. Start a conversation and ask “What is the percentage increase from 930 to 1,185?” Expect about **27.4%**.
+3. Inspect requests and tools in **Run** and token usage in **Context**. For phone access on a trusted network, enable **Settings → Web Remote Access**.
 
-If you want multi-agent routing with multiple channel accounts, use `QUICKSTART.multi-agent.md` instead.
+Desktop bundles its own gateway, so do not start a second `blockcell gateway`. Native project authorization and plugins are currently macOS-only. See the [Desktop guide](desktop/README.md).
 
-## 1) Install
+## 1) Install the CLI
 
-### Option A: Install script (recommended)
+The remaining steps cover a single agent on the CLI and standalone gateway. For multiple channel accounts and agent routing, see the [multi-agent guide](QUICKSTART.multi-agent.md).
+
+### Option A: Download or use the install script
+
+Download a `blockcell-v` archive from [GitHub Releases](https://github.com/blockcell-labs/blockcell/releases), extract it and add the executable's directory to `PATH`. On macOS and Linux, you can also use the install script:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/blockcell-labs/blockcell/refs/heads/main/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
+blockcell --version
 ```
 
-By default, this installs `blockcell` to `~/.local/bin`.
+The script installs the latest release to `~/.local/bin` by default. To pin v0.2.0 once published, replace the final `sh` in the pipeline with `BLOCKCELL_VERSION=v0.2.0 sh`.
 
 ### Option B: Build from source
 

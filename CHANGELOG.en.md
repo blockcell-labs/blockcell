@@ -7,14 +7,43 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
-## [0.2.0] - 2026-12-29
+## [0.2.0] - 2026-12-31
 
-### Gateway and clients
+[Release notes and downloads](RELEASE_NOTES_v0.2.0.en.md) · [Quick start](QUICKSTART.md) · [简体中文](CHANGELOG.md)
+
+### Upgrade notes
 
 - `blockcell gateway` now serves only [WebUI V2](docs/en/08_gateway_mode.md) by default. `/` redirects to `/v2/`. The old client and `/v1/auth/login` require a compatibility build and may be removed in a future release. `--no-webui` still skips the web listener.
+- Move custom login pages to `/v1/auth/web-login`. Reverse proxies must preserve the `/v2/` prefix and forward the required API and WebSocket requests.
 - CLI and Desktop generate 12-character web passwords with letters and digits and no prefix. Existing passwords and API tokens are unchanged. After five failed passwords from an IP, the sixth attempt requires a server-verified image CAPTCHA. Further failures remain rate-limited.
+- Ghost, automatic memory and automatic learning start disabled in new configurations. Explicit settings are preserved. Change them under Desktop → Settings → Evolution & Memory, then restart the gateway and any running CLI sessions.
+- `intentRouter.toolSelection` defaults to `rank`. Follow-ups such as “continue” keep the agent's configured tool set. If you rely on per-turn intent filtering, set `gate` explicitly and review [tool access](docs/en/21_intent_router_profiles.md).
 - Run `npm --prefix webui-v2 ci` and `npm --prefix webui-v2 run build` before a default source build. Release, container and installation workflows now use V2 assets.
-- CLI, Desktop and WebUI V2 share coding context, delegation and project inspection. Ghost, automatic memory and automatic learning start disabled in new configurations and can be managed in Desktop settings.
+
+### Added
+
+- **Desktop**: a standalone app with interactive cards, collapsible steps, editable and removable queued messages, and file and image previews. The Run panel groups model requests, retries, tools, approvals, subtasks and compactions by turn.
+- **Session reporting**: Desktop separates cumulative usage from context estimates for the latest primary request. Cache hit rate, reads, writes, uncached input and output distinguish missing data from zero. The gateway adds `GET /v1/session-stats` and `GET /v1/session-trajectory`. CLI replay shows run phases.
+- **Plugin development (macOS)**: ordinary chat can propose a plugin plan. Adjust or merge items, then confirm project creation. Delivery checks cover files, manifest, script syntax and entry point. Development, isolated preview and installed execution use separate grants. See [SDK v1, UI components and examples](desktop/plugin-sdk/README.md).
+- **WebUI V2**: follow sessions, tasks, approvals and outputs from a browser or phone on the same gateway. Share projects through `BLOCKCELL_WEB_PROJECTS` on standalone gateways or Web Remote Access in Desktop.
+- **Coding team**: all three clients share coding context, grant-filtered snapshots, Git inspection and LSP queries. The lead can handle small edits or delegate modules and verify the integrated result. `agents.defaults.codingWorkers` defaults to `3` and accepts `1` through `4`.
+- **Distribution**: one release workflow packages the CLI and Desktop for macOS arm64 / x86_64, Linux x86_64 and Windows x86_64. Desktop includes a matching gateway. Release assets include `checksums.txt` and a CLI updater manifest.
+
+### Improvements and fixes
+
+- Chat can load coding context for a source edit or project check in the current turn. Project rules are loaded before relevant writes; plan-only requests do not gain write access. Improved LSP server reuse, timeouts and diagnostic refresh.
+- Desktop synchronizes the startup theme and improves small-screen layout, context menus and image path resolution. Progress updates no longer pull readers back to the bottom. Retries, stops and disconnects distinguish temporary drafts from received content.
+- Compaction keeps questions with answers where possible, leaves pending requests outside the summary and retains both ends of oversized messages within budget. Requests distinguish headers, first usable output and stream interruptions. Diagnostics redact common credentials.
+- Failed checks retain the command, execution context and workspace revision. `exec` normalizes working directories, and shell inspection before edits no longer closes baseline collection. Repeated tool failures are deduplicated per recovery cycle.
+- The Responses client streams SSE text, reasoning and tool progress, accepts JSON responses and preserves error categories and reported usage. It rejects incomplete tool arguments. Complete snapshots use the overall response cap while deltas and unknown events retain per-event limits.
+- Recursive `grep` checks read access for each file, bounds metadata and supports workspace-relative `path` and `glob`. Unknown arguments and out-of-scope paths are rejected.
+- Verification covers related entry points, branches, exit codes and test filters. CLI `check-passed` indicates a successful check, not full task completion. The local evaluation watchdog cleans up process groups and enforces deadlines even if the parent exits first.
+
+### Tool permissions
+
+- Static mode keeps tool order stable and removes extra schema filtering in Coding. Discovery can expand a lightweight schema within the same turn without granting access.
+- Profile denies and capability limits apply to Skills, MCP discovery, Ghost, provider additions, read-only prefetch and execution. Shell aliases and canonical names honor policy. Host-registered tools, including scoped tools, are included subject to `denyTools`.
+- `exec` is excluded when a sandbox backend is active to prevent bypassing it. It remains available on the full-access backend under the configured approval policy.
 
 ## [0.1.8] - 2026-10-22
 

@@ -153,6 +153,21 @@ curl http://localhost:18790/v1/tasks \
 }
 ```
 
+### Session statistics and run history
+
+Use the administrative API token. Set `SESSION_ID` to the `id` returned by `GET /v1/sessions?agent=default` (starting with `sid~`), not a name supplied when sending a message. For a live WebSocket conversation, you can pass `chat_id` instead. Supply exactly one of these identifiers.
+
+```bash
+curl -fsSG http://localhost:18790/v1/session-stats \
+  -H "Authorization: Bearer $BLOCKCELL_API_TOKEN" \
+  --data-urlencode 'agent=default' --data-urlencode "session_id=$SESSION_ID"
+```
+
+- `GET /v1/session-stats` returns session activity, cumulative usage and estimated context for the latest primary request. Missing metrics may be null; do not treat them as zero.
+- `GET /v1/session-trajectory` takes the same session parameters and returns `events` and `more`, up to 160 events per page. Use `before` for older events, `after` for newer events or `detail` for one event. These parameters are mutually exclusive and take an event `seq`. To inspect a subtask, also pass `child` with the `seq` of its spawn event in the parent session.
+
+Event details redact common credentials but may still contain messages, paths, tool arguments and results. Do not publish or log full responses.
+
 ### WebSocket authentication
 
 Non-browser clients can send a Bearer header during the handshake. Browser clients use the `blockcell-auth.` subprotocol followed by the hexadecimal UTF-8 bytes of the token. Pass the session token obtained at login to this local example, never a hard-coded administrative credential. Wait for the open event before sending messages.

@@ -124,6 +124,10 @@ For documentation changes, also verify that relative links resolve and command e
 
 Under **Actions → Build & Release CLI + Desktop → Run workflow**, select `main` and enter the version shared by Cargo, Desktop and WebUI V2 (e.g. `v0.2.0`). By default, download the packages from the run's **Artifacts** without creating a tag. Enable `publish` or push a matching `v*` tag to publish both products in one GitHub Release with `checksums.txt` and the CLI-only `manifest.json`.
 
+**发布正文 / Release body**：工作流使用 GitHub 自动生成的变更列表，不会自动读取仓库里的发布说明。发布 v0.2.0 时，在 GitHub 的 **Edit release** 中将[中文说明](RELEASE_NOTES_v0.2.0.md)或[英文说明](RELEASE_NOTES_v0.2.0.en.md)放在变更列表前，核对下载附件及版本链接。
+
+The workflow generates a GitHub change list; it does not import the release notes from the repository. For v0.2.0, use **Edit release** to place the [Chinese](RELEASE_NOTES_v0.2.0.md) or [English](RELEASE_NOTES_v0.2.0.en.md) notes above that list, then verify the attached packages and versioned links.
+
 | 平台 / Platform | CLI | Desktop |
 | --- | --- | --- |
 | macOS arm64 / x86_64 | `.tar.gz` | `.dmg` |

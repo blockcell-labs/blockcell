@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <a href="CHANGELOG.en.md">v0.2.0</a> · Rust · <a href="LICENSE">MIT</a>
+  <a href="RELEASE_NOTES_v0.2.0.en.md">v0.2.0 release notes and upgrade guide</a> · Rust · <a href="LICENSE">MIT</a>
 </p>
 
 BlockCell can edit code and run tests in projects you authorize. It can also analyze spreadsheets, operate a browser, and send scheduled reports to a team chat. You choose the model, the working directory, and which actions need approval.
@@ -29,9 +29,19 @@ BlockCell can edit code and run tests in projects you authorize. It can also ana
 
 ## Quick start
 
-### 1. Install the CLI and connect a model
+### 1. Choose Desktop or the CLI
 
-On macOS or Linux, review the [install script](install.sh) before running it, or download a CLI binary for your platform from [GitHub Releases](https://github.com/blockcell-labs/blockcell/releases). To run the code on this branch, [build from source](#build-from-source) instead.
+Download a package from [GitHub Releases](https://github.com/blockcell-labs/blockcell/releases) and verify its SHA-256 digest against `checksums.txt` from the same release. Desktop includes its own gateway. **No separate CLI installation is required.**
+
+| Platform | Desktop · `blockcell-desktop-…` | CLI · `blockcell-v…` |
+| --- | --- | --- |
+| macOS · Apple Silicon (`arm64`) / Intel (`amd64`) | `.dmg` | `.tar.gz` |
+| Linux · x86_64 | `.deb` / `.AppImage` | `.tar.gz` |
+| Windows · x86_64 | `.msi` / `.exe` | `.zip` |
+
+**Desktop:** Open the app, choose **Configure model**, select a provider and model, test the connection, save and restart the gateway. Native project authorization and Desktop plugins are currently macOS-only.
+
+**CLI:** Extract the archive and run `blockcell setup`. On macOS or Linux, you can also review the [install script](install.sh) and run the commands below. For development, [build from source](#build-from-source).
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/blockcell-labs/blockcell/main/install.sh | sh
@@ -42,7 +52,9 @@ blockcell setup
 
 The wizard initializes a workspace under `~/.blockcell/` and saves your model settings in `config.json5`. Start with one model and skip messaging channels for now. Options include DeepSeek, Anthropic, OpenAI-compatible endpoints, and local Ollama. See [providers and proxies](docs/en/18_proxy_and_provider_config.md).
 
-### 2. Try a one-shot task
+### 2. Check the model connection
+
+Send the order question below in a new Desktop conversation, or run this in a terminal:
 
 ```bash
 blockcell agent -m "We had 930 orders last week and 1,185 this week. Calculate the increase in orders and the growth rate. Show your work."
@@ -54,9 +66,19 @@ Expect **255 more orders** and about **27.4% growth**. Run `blockcell agent` wit
 
 | Interface | How to start | Best for |
 | --- | --- | --- |
-| [Desktop](desktop/README.md) | For development on macOS, run `cd desktop && ./dev.sh` from the repository root | Granting project access, reviewing changes, and managing models and plugins |
+| [Desktop](desktop/README.md) | Open the BlockCell app | Tracing runs, checking usage, previewing files and managing models |
 | [WebUI V2](webui-v2/README.md) | Run `blockcell gateway` or enable **Settings → Web remote access** in Desktop | Finding conversations, handling approvals, and reviewing outputs from a browser or phone |
 | [CLI](docs/en/17_cli_reference.md) | Run `blockcell agent` in a terminal | Interactive coding, one-shot tasks, scripts, and session replay |
+
+## Inspect progress and usage in Desktop
+
+Scroll back through a long conversation without losing your place, or queue another ordinary message for the next turn. **Settings → Appearance → Work steps** lets you choose compact, standard or detailed steps without changing the final answer.
+
+| Question | Where to look in the conversation sidebar |
+| --- | --- |
+| What took so long? | **Run** groups requests, tools, approvals and subtasks by turn. Filter for errors and retries. |
+| How many tokens did this conversation use? | **Context** reports cumulative input, cache reads and writes, uncached input, output and cache hit rate. Missing values appear as `—`. |
+| What is filling the context window? | **Context usage** estimates the system prompt, tool definitions, tool results and messages for the **latest primary request**, not the entire session. |
 
 ## Follow work from a browser
 
@@ -82,7 +104,7 @@ blockcell agent --mode coding -m "Fix CSV export so a note containing line break
 - **Delegate when useful.** The lead agent can handle a small fix directly. For work spanning multiple modules, it can assign independent parts to subagents, integrate their changes, and check the result against the original request.
 - **Inspect the evidence.** Review the patch with `git diff`. Run `blockcell session list` to find sessions with event logs, then `blockcell session replay <session-id>` to inspect model requests, tool calls, and results.
 
-The lead and subagents share project context and tool instructions. Access policies still determine which files and tools they can use. See [subagent collaboration](docs/en/11_subagents.md) and [path access policies](docs/en/22_path_access_policy.md).
+You can also ask for a change in ordinary chat. The agent can load coding context for the current turn when editing source files or running checks. The lead and subagents share project rules and tool instructions. Access policies still determine which files and tools they can use. See [subagent collaboration](docs/en/11_subagents.md) and [path access policies](docs/en/22_path_access_policy.md).
 
 ## Desktop plugin development
 
@@ -94,7 +116,9 @@ Start a new conversation in Desktop on macOS and try this prompt:
 
 > Build a personal ledger plugin. Put a form for the date, category, amount, and note on the left. On the right, show monthly income, expenses, and balance, with a donut chart of spending by category. Let me edit or delete any entry. Track amounts to two decimal places. Keep the ledger on this computer so I can close it and pick up where I left off.
 
-Once you confirm, Desktop links the conversation to the plugin’s source project. Choose **Preview plugin** and check the totals with sample data. Review the code and permissions before installing and enabling the plugin. **Preview data is temporary.** Close and reopen the installed plugin to verify that your entries persist.
+1. Review the features, acceptance criteria and suggested permissions in the plugin plan. The form, totals and chart belong in one ledger. If you see multiple plugins, choose **Adjust plan → Merge into one plugin**.
+2. Confirm creation and project trust to link the conversation to the source project. Development access does not grant runtime permissions.
+3. After the source checks pass, choose **Preview plugin** and verify the totals with sample data. Review the code and permissions before installing and enabling the plugin. **Preview data is temporary.** Close and reopen the installed plugin to verify that your entries persist.
 
 ![Personal ledger plugin preview with an entry form, monthly totals, a spending breakdown, and editable transactions](screenshot/desktop-ledger.png)
 

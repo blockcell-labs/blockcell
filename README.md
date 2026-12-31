@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <a href="CHANGELOG.md">v0.2.0</a> · Rust · <a href="LICENSE">MIT</a>
+  <a href="RELEASE_NOTES_v0.2.0.md">v0.2.0 发布说明与升级指南</a> · Rust · <a href="LICENSE">MIT</a>
 </p>
 
 BlockCell 能在你授权的项目中读写代码、运行测试，也能分析表格、操作浏览器，或按计划把报告发到邮箱。你选择模型和工作目录，决定哪些操作需要先确认。
@@ -29,9 +29,19 @@ BlockCell 能在你授权的项目中读写代码、运行测试，也能分析�
 
 ## 快速开始
 
-### 1. 安装并连接模型
+### 1. 选择 Desktop 或 CLI
 
-在 macOS 或 Linux 上，先查看[安装脚本](install.sh)，或从 [GitHub Releases](https://github.com/blockcell-labs/blockcell/releases) 下载适合你平台的 CLI。需要运行当前分支的代码？请直接[从源码构建](#从源码构建)。
+从 [GitHub Releases](https://github.com/blockcell-labs/blockcell/releases) 下载一个适合你的包，用同一版本的 `checksums.txt` 核对 SHA-256。Desktop 自带网关，**不需要另装 CLI**。
+
+| 平台 | Desktop · `blockcell-desktop-…` | CLI · `blockcell-v…` |
+| --- | --- | --- |
+| macOS · Apple Silicon (`arm64`) / Intel (`amd64`) | `.dmg` | `.tar.gz` |
+| Linux · x86_64 | `.deb` / `.AppImage` | `.tar.gz` |
+| Windows · x86_64 | `.msi` / `.exe` | `.zip` |
+
+**Desktop**：打开应用，点击「配置模型」，选择供应商和模型，测试连接、保存并重启网关。原生项目授权和桌面插件目前仅支持 macOS。
+
+**CLI**：解压后运行 `blockcell setup`。macOS 和 Linux 用户也可以先查看[安装脚本](install.sh)，再执行以下命令。开发者可直接[从源码构建](#从源码构建)。
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/blockcell-labs/blockcell/main/install.sh | sh
@@ -42,7 +52,9 @@ blockcell setup
 
 向导会在 `~/.blockcell/` 下初始化工作区，并将模型配置写入 `config.json5`。第一次使用只需配置一个模型，可以跳过消息渠道。支持 DeepSeek、Anthropic、OpenAI 兼容接口和本地 Ollama 等，详见[模型与代理配置](docs/18_proxy_and_provider_config.md)。
 
-### 2. 先跑一个单次任务
+### 2. 验证模型连接
+
+在 Desktop 新会话里发送下面的订单问题，或在终端运行：
 
 ```bash
 blockcell agent -m "上周有 930 笔订单，本周有 1185 笔。算出新增订单数和增长率，列出计算过程。"
@@ -54,9 +66,19 @@ blockcell agent -m "上周有 930 笔订单，本周有 1185 笔。算出新增�
 
 | 入口 | 如何启动 | 适合做什么 |
 | --- | --- | --- |
-| [Desktop](desktop/README.md) | macOS 开发环境在仓库根目录执行 `cd desktop && ./dev.sh` | 授权本机项目、审阅改动、管理模型和插件 |
+| [Desktop](desktop/README.md) | 打开 BlockCell 桌面应用 | 查看运行轨迹、核对用量、预览文件、管理模型 |
 | [WebUI V2](webui-v2/README.md) | 运行 `blockcell gateway`，或在 Desktop 开启「设置 → Web 远程访问」 | 从浏览器或手机查找会话、处理审批、查看产出 |
 | [CLI](docs/17_cli_reference.md) | 在终端执行 `blockcell agent` | 交互开发、单次任务、脚本和会话回放 |
+
+## 在 Desktop 查看任务进度和用量
+
+长任务开始后，可以向上翻看之前的对话，或将下一条普通消息排队，等当前轮结束再发送。在「设置 → 外观 → 工作步骤」选择简洁、标准或详细，不影响最终回答。
+
+| 想知道什么 | 打开会话右侧面板 |
+| --- | --- |
+| 为什么这一步等了很久？ | 「运行」按轮次展示模型请求、工具、审批和子任务。点「异常」筛选错误和重试。 |
+| 这个会话一共用了多少 Token？ | 「上下文」查看累计输入、缓存读写、未缓存输入、输出和缓存命中率。未上报的值显示 `—`。 |
+| 是什么占满了上下文？ | 「上下文占用」按系统提示词、工具定义、工具结果和消息拆分**最近一次主请求**的估算值，不是会话累计用量。 |
 
 ## 在浏览器里跟进任务
 
@@ -82,7 +104,7 @@ blockcell agent --mode coding -m "修复 CSV 导出：备注里有换行、逗�
 - **按需分工**：小改动由主 Agent 直接处理。涉及多个模块时，主 Agent 可以把独立部分分给子 Agent，再整合改动，按原始要求验收。
 - **检查结果**：用 `git diff` 审阅补丁。运行 `blockcell session list` 查找有事件日志的会话，再用 `blockcell session replay <会话 ID>` 查看模型请求、工具调用和执行结果。
 
-主 Agent 和子 Agent 共享项目上下文与工具规范，实际可用的文件和工具仍受授权策略约束。详见[子 Agent 协作](docs/11_subagents.md)和[路径访问策略](docs/22_path_access_policy.md)。
+也可以直接在普通对话中提出修改需求。涉及源码写入或运行验证时，Agent 可按需加载本轮的编程上下文。主、子 Agent 共享项目规则和工具规范，实际可用的文件和工具仍受授权策略约束。详见[子 Agent 协作](docs/11_subagents.md)和[路径访问策略](docs/22_path_access_policy.md)。
 
 ## Desktop 插件开发
 
@@ -94,7 +116,9 @@ blockcell agent --mode coding -m "修复 CSV 导出：备注里有换行、逗�
 
 > 帮我做一个个人记账插件。左侧录入日期、分类、金额和备注，右侧按月显示收入、支出和结余，用环形图展示各类支出占比。每笔记录都能修改或删除。金额精确到分，账本只保存在本机，关闭后重新打开还能继续记账。
 
-确认创建后，Desktop 会把对话关联到插件源码项目。先选择「预览插件」，用示例数据核对结果，再审阅源码和权限，安装并启用。**预览数据是临时的**，请在安装版中关闭并重新打开账本，确认记录能保留。
+1. 在「插件开发计划」核对功能、验收标准和建议权限。这里的表单、统计和图表应属于同一个账本；若列出多个插件，可点「调整计划 → 合并为一个插件」。
+2. 选择「确认创建并开发」，确认项目信任后，Desktop 会把对话关联到源码项目。开发授权不等于授予插件运行权限。
+3. 源码校验通过后，点「预览插件」核对示例数据，再审阅源码和权限，安装并启用。**预览数据是临时的**，请在安装版中关闭并重新打开账本，确认记录能保留。
 
 ![个人记账插件预览：左侧录入收支，右侧展示月度结余、分类支出环形图和可编辑的流水明细](screenshot/desktop-ledger.png)
 

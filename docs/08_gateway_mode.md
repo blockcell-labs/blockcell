@@ -152,6 +152,21 @@ curl http://localhost:18790/v1/tasks \
 }
 ```
 
+### 会话统计与运行轨迹
+
+使用管理 API 令牌查询。将 `SESSION_ID` 设为 `GET /v1/sessions?agent=default` 返回的 `id`（以 `sid~` 开头），而不是提交消息时自定义的名称。查询当前 WebSocket 会话时，也可改传 `chat_id`。两个参数必须且只能提供一个。
+
+```bash
+curl -fsSG http://localhost:18790/v1/session-stats \
+  -H "Authorization: Bearer $BLOCKCELL_API_TOKEN" \
+  --data-urlencode 'agent=default' --data-urlencode "session_id=$SESSION_ID"
+```
+
+- `GET /v1/session-stats` 返回会话活动、累计用量和最近一次主请求的上下文估算。未记录的指标可能为空，不要按零处理。
+- `GET /v1/session-trajectory` 使用同一会话参数，按页返回 `events` 和 `more`，每页最多 160 条。`before` 查更早事件，`after` 查后续事件，`detail` 查一条事件的详情，三者互斥，值为事件 `seq`。查看子任务时，另传 `child`，值为父会话派工事件的 `seq`。
+
+轨迹详情会遮蔽常见凭据，但仍可能包含消息、路径、工具参数和结果。请勿公开转发或记录完整响应。
+
 ### WebSocket 认证
 
 非浏览器客户端可在握手中使用 Bearer 头。浏览器使用 `Sec-WebSocket-Protocol`，值为 `blockcell-auth.` 加令牌 UTF-8 字节的十六进制编码。示例仅演示本机连接，传入登录后取得的短期令牌，不要硬编码长期密钥。连接建立后才能发送消息。

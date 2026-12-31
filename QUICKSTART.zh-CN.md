@@ -1,23 +1,30 @@
 # 快速开始
 
-本仓库包含 **blockcell**：一个 Rust 自进化智能体框架。
+**BlockCell v0.2.0** 可以从桌面、终端或浏览器使用。先选一个入口，不必同时安装所有客户端。已有用户请先看[升级说明](RELEASE_NOTES_v0.2.0.md)。
 
-- 你可以用交互式 CLI 运行（`blockcell agent`），也可以用守护进程模式运行（`blockcell gateway`）。
-- 支持 Tool Calling（工具调用）、内置工具注册表、子任务/子代理后台执行、以及 WebUI。
+## 直接使用 Desktop
 
-本指南是推荐的 **单 agent 最佳实践**。
+1. 在 [GitHub Releases](https://github.com/blockcell-labs/blockcell/releases) 选择 `blockcell-desktop-` 开头的安装包：macOS 用 `.dmg`，Linux x86_64 用 `.deb` 或 `.AppImage`，Windows x86_64 用 `.msi` 或 `.exe`。用同版本的 `checksums.txt` 核对 SHA-256。
+2. 打开 Desktop，选择「配置模型」，测试连接、保存并重启网关。新建会话，发送「把 930 增长到 1185 的增长率算出来」，预期约为 **27.4%**。
+3. 右侧「运行」查看请求和工具记录，「上下文」查看用量。需要手机访问时，在「设置 → Web 远程访问」开启，限可信网络使用。
 
-如果你需要多 agent 路由和多渠道账号，请改看 `QUICKSTART.multi-agent.zh-CN.md`。
+Desktop 已内置网关，无需再运行 `blockcell gateway`。原生项目授权和插件目前仅支持 macOS。详见 [Desktop 指南](desktop/README.md)。
 
-## 1）安装
+## 1）安装 CLI
 
-### 方式 A：安装脚本（推荐）
+以下步骤介绍单 Agent 的 CLI 和独立网关。多渠道账号与多 Agent 路由见[多 Agent 指南](QUICKSTART.multi-agent.zh-CN.md)。
+
+### 方式 A：下载或使用安装脚本
+
+从 [GitHub Releases](https://github.com/blockcell-labs/blockcell/releases) 下载 `blockcell-v` 开头的压缩包并解压，将可执行文件所在目录加入 `PATH`。macOS 和 Linux 也可以使用安装脚本：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/blockcell-labs/blockcell/refs/heads/main/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
+blockcell --version
 ```
 
-默认安装到 `~/.local/bin`。
+脚本默认安装最新发布版到 `~/.local/bin`。v0.2.0 发布后，如需固定版本，将管道末尾的 `sh` 改为 `BLOCKCELL_VERSION=v0.2.0 sh`。
 
 ### 方式 B：源码编译
 
