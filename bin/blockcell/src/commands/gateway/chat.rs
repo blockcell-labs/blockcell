@@ -44,6 +44,7 @@ struct ChatResponse {
 
 #[derive(Serialize)]
 struct HealthResponse {
+    needs_model_setup: bool,
     conversation_watch: u8,
     web_runs: u8,
     web_activity: u8,
@@ -144,6 +145,7 @@ pub(super) async fn handle_health(State(state): State<GatewayState>) -> impl Int
     let (active_model, _, _) = active_model_and_provider(&state.config);
 
     Json(HealthResponse {
+        needs_model_setup: state.needs_model_setup,
         conversation_watch: 1,
         web_runs: 1,
         web_activity: 1,

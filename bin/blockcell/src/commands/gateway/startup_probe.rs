@@ -6,6 +6,16 @@ use serde_json::json;
 const DIRECTORY: &str = "BLOCKCELL_TEST_STARTUP_DIR";
 const PHASE: &str = "BLOCKCELL_TEST_STARTUP_PHASE";
 
+async fn run_local_gateway(port: u16) -> anyhow::Result<()> {
+    super::run(
+        Some("127.0.0.1".into()),
+        Some(port),
+        false,
+        crate::Distribution::Standalone,
+    )
+    .await
+}
+
 async fn wait_for(path: &Path, seconds: u64) -> anyhow::Result<()> {
     tokio::time::timeout(Duration::from_secs(seconds), async {
         while !path.exists() {
@@ -67,7 +77,7 @@ async fn run_cancelled_entry() -> anyhow::Result<()> {
         .map_err(anyhow::Error::msg)?;
     let metrics = tokio::runtime::Handle::current().metrics();
     let baseline = metrics.num_alive_tasks();
-    let entry = tokio::spawn(super::run(Some("127.0.0.1".into()), Some(port), false));
+    let entry = tokio::spawn(run_local_gateway(port));
     wait_for_port(port).await?;
     write_json(
         &directory.join("ready.json"),
@@ -107,7 +117,7 @@ async fn run_startup_entry() -> anyhow::Result<()> {
         .map_err(anyhow::Error::msg)?;
     let metrics = tokio::runtime::Handle::current().metrics();
     let baseline = metrics.num_alive_tasks();
-    let error = super::run(Some("127.0.0.1".into()), Some(port), false)
+    let error = run_local_gateway(port)
         .await
         .expect_err("the occupied listener must fail startup");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -123,7 +133,7 @@ async fn run_startup_entry() -> anyhow::Result<()> {
     wait_for(&directory.join("retry"), 30).await?;
     std::env::remove_var(DIRECTORY);
     std::env::remove_var(PHASE);
-    super::run(Some("127.0.0.1".into()), Some(port), false).await?;
+    run_local_gateway(port).await?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while metrics.num_alive_tasks() > baseline && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(25)).await;

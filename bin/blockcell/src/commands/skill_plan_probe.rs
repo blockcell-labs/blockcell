@@ -36,6 +36,7 @@ async fn run_skill_entry() -> anyhow::Result<()> {
                 host,
                 local,
                 false,
+                crate::Distribution::Standalone,
             )
             .await
         }

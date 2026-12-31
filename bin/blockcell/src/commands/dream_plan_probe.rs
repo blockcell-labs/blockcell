@@ -28,6 +28,7 @@ async fn run_dream_entry() -> anyhow::Result<()> {
                 host,
                 Selection::default(),
                 false,
+                crate::Distribution::Standalone,
             )
             .await
         }

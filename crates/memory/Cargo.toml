@@ -6,7 +6,17 @@ authors.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+compact-tokenizer = ["dep:tiktoken-rs", "dep:flate2", "dep:anyhow"]
+
+[build-dependencies]
+anyhow = { workspace = true, optional = true }
+tiktoken-rs = { workspace = true, optional = true }
+flate2 = { workspace = true, optional = true }
+
 [dependencies]
+anyhow = { workspace = true, optional = true }
+flate2 = { workspace = true, optional = true }
 blockcell-core = { path = "../core" }
 blockcell-runtime-api = { path = "../runtime-api" }
 blockcell-model-api = { path = "../model-api" }

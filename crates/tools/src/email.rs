@@ -381,8 +381,7 @@ async fn connect_imap(
     >,
 > {
     use std::sync::Arc;
-    use tokio_rustls::rustls::ServerName;
-    use tokio_rustls::rustls::{Certificate, ClientConfig, RootCertStore};
+    use tokio_rustls::rustls::{pki_types::ServerName, ClientConfig, RootCertStore};
     use tokio_rustls::TlsConnector;
     use tokio_util::compat::TokioAsyncReadCompatExt;
 
@@ -404,20 +403,23 @@ async fn connect_imap(
         .ok_or_else(|| Error::Validation("IMAP requires 'password'".to_string()))?;
 
     let mut root_store = RootCertStore::empty();
-    let native_certs = rustls_native_certs::load_native_certs()
-        .map_err(|e| Error::Tool(format!("Failed to load native certs: {}", e)))?;
-    for cert in native_certs {
-        let _ = root_store.add(&Certificate(cert.as_ref().to_vec()));
+    let native_certs = rustls_native_certs::load_native_certs();
+    let (added, _) = root_store.add_parsable_certificates(native_certs.certs);
+    if added == 0 {
+        return Err(Error::Tool(format!(
+            "No usable system CA certificates for IMAP: {:?}",
+            native_certs.errors
+        )));
     }
 
     let config = ClientConfig::builder()
-        .with_safe_defaults()
         .with_root_certificates(root_store)
         .with_no_client_auth();
     let connector = TlsConnector::from(Arc::new(config));
 
     let server_name = ServerName::try_from(host)
-        .map_err(|e| Error::Tool(format!("Invalid IMAP hostname '{}': {}", host, e)))?;
+        .map_err(|e| Error::Tool(format!("Invalid IMAP hostname '{}': {}", host, e)))?
+        .to_owned();
 
     let tcp = tokio::net::TcpStream::connect((host, port))
         .await

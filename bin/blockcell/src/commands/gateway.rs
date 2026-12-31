@@ -193,6 +193,7 @@ type ChatPools =
 struct GatewayState {
     web_projects: Arc<web_projects::Catalog>,
     chat_pools: Arc<ChatPools>,
+    needs_model_setup: bool,
     inbound_tx: mpsc::Sender<InboundMessage>,
     task_manager: TaskManager,
     config: Config,
@@ -578,10 +579,34 @@ async fn wait_for_gateway_shutdown(
 // Main gateway entry point
 // ---------------------------------------------------------------------------
 
+fn gateway_provider_pool(
+    config: &Config,
+    desktop: bool,
+) -> anyhow::Result<Option<Arc<blockcell_providers::ProviderPool>>> {
+    let defaults = &config.agents.defaults;
+    let first_run = desktop
+        && config.runtime_agent.as_deref() == Some("default")
+        && defaults.model_pool.is_empty()
+        && defaults
+            .provider
+            .as_deref()
+            .is_none_or(|name| name.trim().is_empty())
+        && config.get_api_key().is_none();
+    match blockcell_providers::create_provider_pool(config) {
+        Ok(pool) => Ok(Some(pool)),
+        Err(_) if first_run => {
+            info!("Desktop is waiting for initial model setup");
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 pub async fn run(
     cli_host: Option<String>,
     cli_port: Option<u16>,
     no_webui: bool,
+    distribution: crate::Distribution,
 ) -> anyhow::Result<()> {
     run_with_plan(
         cli_host,
@@ -589,6 +614,7 @@ pub async fn run(
         HostPluginPlan::all_compiled()?,
         Selection::default(),
         no_webui,
+        distribution,
     )
     .await
 }
@@ -599,6 +625,7 @@ pub(super) async fn run_with_plan(
     host_plan: HostPluginPlan,
     default_agent_selection: Selection<'_>,
     no_webui: bool,
+    distribution: crate::Distribution,
 ) -> anyhow::Result<()> {
     let no_webui = no_webui || !cfg!(any(feature = "webui-v2", feature = "webui-legacy"));
     let mut paths = Paths::new();
@@ -841,13 +868,18 @@ pub(super) async fn run_with_plan(
     let mut cron_services_map = HashMap::new();
     let mut residents = Vec::with_capacity(resolved_agents.len());
     let mut chat_pools = ChatPools::new();
+    let mut needs_model_setup = false;
     for (agent, plan) in &resolved_agents {
         let id = &agent.id;
         let setup = async {
             let (agent_config, agent_paths) =
                 super::runtime_builder::resolve_agent(&config, &paths, id)?;
             agent_paths.ensure_dirs()?;
-            let pool = blockcell_providers::create_provider_pool(&agent_config)?;
+            let pool = gateway_provider_pool(&agent_config, mcp::is_desktop())?
+                .unwrap_or_else(|| {
+                    needs_model_setup = true;
+                    blockcell_providers::ProviderPool::from_entries(Vec::new())
+                });
             let mut prepared = RuntimeBuilder::Gateway
                 .prepare(id, plan, &agent_config, &agent_paths, &pool, &mcp_manager)
                 .await?;
@@ -1072,6 +1104,7 @@ pub(super) async fn run_with_plan(
     let gateway_state = GatewayState {
         web_projects,
         chat_pools: Arc::new(chat_pools),
+        needs_model_setup,
         inbound_tx: inbound_tx.clone(),
         task_manager,
         config: config.clone(),
@@ -1346,12 +1379,14 @@ pub(super) async fn run_with_plan(
         }
     };
 
-    if let Some(handle) = super::upgrade::spawn_auto_upgrade_if_enabled(
-        config.clone(),
-        paths.clone(),
-        shutdown_tx.subscribe(),
-    ) {
-        startup.track(WorkerRole::Plain, "auto_upgrade", handle);
+    if distribution == crate::Distribution::Standalone {
+        if let Some(handle) = super::upgrade::spawn_auto_upgrade_if_enabled(
+            config.clone(),
+            paths.clone(),
+            shutdown_tx.subscribe(),
+        ) {
+            startup.track(WorkerRole::Plain, "auto_upgrade", handle);
+        }
     }
 
     // Both listeners are bound before either server starts, so a failed bind
@@ -1485,6 +1520,21 @@ pub(super) async fn run_with_plan(
 mod tests {
     use super::*;
     use blockcell_agent::task_manager::TaskStatus;
+
+    #[test]
+    fn desktop_first_run_serves_settings_until_a_model_is_configured() {
+        let mut config = Config::default().config_for_agent("default").unwrap();
+        assert!(gateway_provider_pool(&config, false).is_err());
+        assert!(gateway_provider_pool(&config, true).unwrap().is_none());
+
+        config.agents.defaults.provider = Some("missing".into());
+        assert!(gateway_provider_pool(&config, true).is_err());
+
+        config.agents.defaults.provider = Some("ollama".into());
+        config.agents.defaults.model = "local-model".into();
+        let pool = gateway_provider_pool(&config, true).unwrap().unwrap();
+        assert!(pool.acquire().is_some());
+    }
 
     #[test]
     fn test_progress_throttle_cleanup_removes_terminal_or_missing_tasks() {

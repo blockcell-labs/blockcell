@@ -207,6 +207,20 @@ fn webui_env_js(api_port: u16, public_base: &str) -> String {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "webui-v2")]
+    #[test]
+    fn embedded_v2_files_match_frontend_build() {
+        let dist = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../webui-v2/dist");
+        assert!(WebUiV2Assets::get("index.html").is_some());
+        for path in WebUiV2Assets::iter() {
+            let data = WebUiV2Assets::get(&path).unwrap().data;
+            assert!(
+                data.as_ref() == std::fs::read(dist.join(path.as_ref())).unwrap(),
+                "{path}"
+            );
+        }
+    }
+
     #[test]
     fn blank_public_base_uses_the_browser_host_and_configured_api_port() {
         let script = webui_env_js(4281, "   ");

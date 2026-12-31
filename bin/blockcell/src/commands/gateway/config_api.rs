@@ -135,6 +135,15 @@ pub(super) async fn handle_config_get(State(state): State<GatewayState>) -> impl
         value["agents"]["defaults"]["maxToolIterations"] =
             json!(Config::default().agents.defaults.max_tool_iterations);
     }
+    if state.needs_model_setup {
+        if let Some(providers) = value.get_mut("providers").and_then(Value::as_object_mut) {
+            for entry in providers.values_mut().filter_map(Value::as_object_mut) {
+                if entry.get("apiKey").and_then(Value::as_str) == Some("") {
+                    entry.remove("apiKey");
+                }
+            }
+        }
+    }
     blockcell_core::config::mask_config_secret_values(&mut value);
     value["_revision"] = json!(raw.as_deref().map(|text| revision(text.as_bytes())));
     Json(value)
@@ -844,6 +853,7 @@ mod r4_config_tests {
             let state = GatewayState {
                 web_projects: Default::default(),
                 chat_pools: Default::default(),
+                needs_model_setup: false,
                 inbound_tx,
                 task_manager: TaskManager::new(),
                 config,
@@ -1167,6 +1177,19 @@ mod r4_config_tests {
         std::fs::remove_file(&path).unwrap();
         assert_eq!(preview(), 731);
         assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn desktop_first_run_only_marks_existing_provider_keys_as_saved() {
+        let mut fixture = ConfigFixture::new();
+        fixture.state.needs_model_setup = true;
+        write_config(
+            &fixture,
+            &json!({"providers": {"blank": {"apiKey": ""}, "saved": {"apiKey": "private"}}}),
+        );
+        let (_, visible) = json(handle_config_get(State(fixture.state.clone())).await).await;
+        assert!(visible["providers"]["blank"].get("apiKey").is_none());
+        assert_eq!(visible["providers"]["saved"]["apiKey"], SECRET_MASK);
     }
 
     #[tokio::test]

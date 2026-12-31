@@ -528,6 +528,7 @@ mod tests {
             let state = GatewayState {
                 web_projects: Default::default(),
                 chat_pools: Default::default(),
+                needs_model_setup: false,
                 inbound_tx,
                 task_manager: TaskManager::new(),
                 config,

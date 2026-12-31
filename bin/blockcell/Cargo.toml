@@ -6,6 +6,10 @@ authors.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[lib]
+test = false
+doctest = false
+
 [[bin]]
 name = "blockcell"
 path = "src/main.rs"
@@ -72,6 +76,7 @@ sha2 = { workspace = true }
 tempfile = { workspace = true }
 
 [features]
+compact-assets = ["blockcell-memory/compact-tokenizer", "rust-embed/compression"]
 webui-v2 = ["rust-embed/debug-embed"]
 webui-legacy = []
 default = ["webui-v2", "telegram", "whatsapp", "feishu", "slack", "discord", "dingtalk", "wecom", "lark", "qq", "weixin", "napcat"]

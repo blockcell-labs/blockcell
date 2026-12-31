@@ -13,6 +13,49 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::Mutex;
+#[cfg(not(feature = "compact-tokenizer"))]
+use tiktoken_rs::cl100k_base;
+
+#[cfg(feature = "compact-tokenizer")]
+fn cl100k_base() -> anyhow::Result<tiktoken_rs::CoreBPE> {
+    use anyhow::Context;
+    use flate2::read::ZlibDecoder;
+    use std::io::Read;
+    use tiktoken_rs::{ENDOFPROMPT, ENDOFTEXT, FIM_MIDDLE, FIM_PREFIX, FIM_SUFFIX};
+
+    let compressed = include_bytes!(concat!(env!("OUT_DIR"), "/cl100k.zlib"));
+    let mut bytes = Vec::new();
+    ZlibDecoder::new(&compressed[..]).read_to_end(&mut bytes)?;
+    let mut remaining = bytes.as_slice();
+    let mut encoder = HashMap::with_capacity_and_hasher(100_256, Default::default());
+    for rank in 0..100_256 {
+        let (&length, data) = remaining.split_first().context("Truncated cl100k rank")?;
+        let (token, rest) = data
+            .split_at_checked(length as usize)
+            .context("Truncated cl100k token")?;
+        encoder.insert(token.to_vec(), rank);
+        remaining = rest;
+    }
+    anyhow::ensure!(
+        remaining.is_empty() && encoder.len() == 100_256,
+        "Invalid cl100k vocabulary"
+    );
+    let special = [
+        (ENDOFTEXT, 100257),
+        (FIM_PREFIX, 100258),
+        (FIM_MIDDLE, 100259),
+        (FIM_SUFFIX, 100260),
+        (ENDOFPROMPT, 100276),
+    ];
+    tiktoken_rs::CoreBPE::new(
+        encoder,
+        special
+            .into_iter()
+            .map(|(name, rank)| (name.to_owned(), rank))
+            .collect(),
+        r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+    )
+}
 
 /// Global tiktoken encoder using cl100k_base (GPT-3.5-turbo, GPT-4).
 ///
@@ -20,7 +63,7 @@ use std::sync::Mutex;
 /// If initialization fails (e.g., network issues downloading vocabulary),
 /// we fall back to conservative estimation.
 static TIKTOKEN_ENCODER: LazyLock<Option<Arc<tiktoken_rs::CoreBPE>>> = LazyLock::new(|| {
-    match tiktoken_rs::cl100k_base() {
+    match cl100k_base() {
         Ok(encoder) => {
             tracing::debug!("[token] tiktoken encoder initialized successfully");
             Some(Arc::new(encoder))
@@ -250,6 +293,30 @@ pub fn is_tiktoken_available() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "compact-tokenizer")]
+    #[test]
+    fn compact_tokenizer_matches_cl100k() {
+        let expected = tiktoken_rs::cl100k_base().unwrap();
+        let actual = TIKTOKEN_ENCODER.as_ref().unwrap();
+        let ranks: Vec<_> = (0..100_256)
+            .chain([100257, 100258, 100259, 100260, 100276])
+            .collect();
+        assert!(actual
+            ._decode_native_and_split(ranks.clone())
+            .eq(expected._decode_native_and_split(ranks)));
+        for text in [
+            "你好，BlockCell!\r\n\t🧑‍💻 2026年12月31日",
+            "  fn parse(s: &str) -> bool { s == \"it's 1234567\" }  \n\n",
+            "I'M we'll they'd you're DON'T she's I've  \t",
+            "<|endoftext|><|fim_prefix|>a<|fim_middle|>b<|fim_suffix|><|endofprompt|>",
+        ] {
+            assert_eq!(
+                actual.encode_with_special_tokens(text),
+                expected.encode_with_special_tokens(text)
+            );
+        }
+    }
 
     #[test]
     fn test_estimate_tokens_ascii() {
