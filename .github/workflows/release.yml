@@ -206,20 +206,16 @@ jobs:
         run: |
           sudo apt-get update -qq
           if [ "${{ matrix.target }}" = "x86_64-unknown-linux-musl" ]; then
-            sudo apt-get install -y ca-certificates musl-tools musl-dev pkg-config perl make gcc g++ protobuf-compiler
+            sudo apt-get install -y ca-certificates musl-tools musl-dev pkg-config perl make gcc g++
           else
-            sudo apt-get install -y ca-certificates pkg-config libssl-dev protobuf-compiler
+            sudo apt-get install -y ca-certificates pkg-config libssl-dev
           fi
-
-      - name: Install protoc (macOS)
-        if: runner.os == 'macOS'
-        run: brew install protobuf
 
       - name: Install OpenSSL (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          choco install openssl protoc --no-progress -y
+          choco install openssl --no-progress -y
           echo "OPENSSL_DIR=C:\Program Files\OpenSSL-Win64" >> $env:GITHUB_ENV
           echo "OPENSSL_STATIC=1" >> $env:GITHUB_ENV
 
@@ -227,6 +223,7 @@ jobs:
       - name: Build release binary
         shell: bash
         env:
+          CARGO_NET_RETRY: "10"
           RUSTC_WRAPPER: sccache
           SCCACHE_GHA_ENABLED: "true"
           # thin LTO is much faster than fat LTO with negligible quality loss
