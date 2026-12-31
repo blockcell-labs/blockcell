@@ -1,5 +1,5 @@
 import { api, connect, logout, prefix, upload } from './api'
-import {planSteps} from '../../desktop/src/lib/tool-events.ts'
+import {planSteps} from '../../desktop/src/lib/tool-display.ts'
 import {decodeCodingTeam, observedTurn, runLabel, terminalReceipt, toolStage, type CodingTeam, type ConversationEvent, type RemoteTurn} from '../../desktop/src/lib/web-run-state.ts'
 import {cardRequest} from './cards'
 import type {ChartFocus} from '../../desktop/src/lib/chat-ui'

@@ -8,6 +8,9 @@
  *     / tool_call_start / tool_call_result
  */
 
+import type { PlanStep } from './tool-display';
+export type { PlanStep };
+
 export type ViewId =
   | 'plugins'
   | 'chat'
@@ -75,13 +78,6 @@ export interface WorkActivity {
   filename?: string;
   lines: string[];
   count: number;
-}
-
-export interface PlanStep {
-  status?: 'pending' | 'in_progress' | 'completed';
-  n: string;
-  title: string;
-  desc: string;
 }
 
 export interface ArtifactRef {
