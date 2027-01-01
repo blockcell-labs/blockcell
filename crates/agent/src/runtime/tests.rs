@@ -10202,6 +10202,57 @@ async fn coding_verification_gate_fires_once_after_edit_before_final() {
 }
 
 #[tokio::test]
+async fn ws_verification_resets_only_the_unaccepted_answer() {
+    let (mut runtime, provider, _) = verification_gate_runtime(false);
+    let (event_tx, mut event_rx) = broadcast::channel(128);
+    runtime.set_event_tx(event_tx);
+    let mut msg = test_main_session_inbound("ws", "verification-stream");
+    msg.content = "Please edit this code file and make a code change.".to_string();
+    runtime.process_message(msg).await.expect("process message");
+
+    assert_eq!(provider.hint_calls.load(Ordering::SeqCst), 1);
+    let events = drain_ws_events(&mut event_rx);
+    let mut types = collect_event_types(&events);
+    types.retain(|kind| matches!(kind.as_str(), "token" | "stream_reset" | "message_done"));
+    assert_eq!(
+        types,
+        [
+            "token",
+            "token",
+            "token",
+            "stream_reset",
+            "token",
+            "message_done"
+        ]
+    );
+    let reset = events
+        .iter()
+        .find(|event| event["type"] == "stream_reset")
+        .unwrap();
+    assert_eq!(reset["chat_id"], "verification-stream");
+    assert_eq!(reset["agent_id"], "default");
+}
+
+#[test]
+fn ws_verification_drops_checkpointed_draft_before_recovery() {
+    let mut runtime = test_runtime();
+    let msg = test_main_session_inbound("ws", "verification-recovery");
+    let key = msg.session_key();
+    let mut user = ChatMessage::user(&msg.content);
+    user.id = Some("turn".into());
+    runtime.turn.id = user.id.clone();
+    let metadata = serde_json::json!({"pending_reply":{"turn_id":"turn","after_id":"turn"}});
+    let store = &runtime.session_store;
+    store.save_with_metadata(&key, &[user], &metadata).unwrap();
+    store.update_reply_draft(&key, "turn", "draft").unwrap();
+    let pending = || store.load_snapshot(&key).unwrap().1["pending_reply"].clone();
+    assert_eq!(pending()["text"], "draft");
+    runtime.discard_unaccepted_reply(&msg, "draft");
+    assert_eq!(pending()["text"], "");
+    assert_eq!(pending()["turn_id"], "turn");
+}
+
+#[tokio::test]
 async fn verification_policy_controls_continuation_in_interactive_and_headless_modes() {
     use blockcell_core::config::VerificationMode;
     for (mode, headless, required, expected) in [

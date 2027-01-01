@@ -1182,7 +1182,7 @@ pre.code .n {
 .turn-receipt { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 12px; margin: 3px 0 7px; }
 .msg-head:has(+ .turn-activity .run-summary) .local-timing { display: none; }
 .turn-error { color: var(--red); overflow-wrap: anywhere; margin: 8px 0; font-size: var(--text-control); }
-.turn-phase { font-size: var(--chat-size); line-height: 1.65; color: var(--fg-2); white-space: pre-wrap; overflow-wrap: anywhere; margin: 6px 0; }
+.turn-phase { --fg: var(--fg-2); font-size: var(--chat-size); line-height: 1.65; color: var(--fg); overflow-wrap: anywhere; margin: 6px 0; }
 .work-group { margin: 6px 0; font-size: 12px; color: var(--fg-2); }
 .work-group-title, .turn-disclosure { display: inline-flex; gap: 5px; align-items: center; max-width: 100%; color: var(--fg-2); font-size: 12px; text-align: left; line-height: 1.65; }
 .work-group-title:hover, .turn-disclosure:hover { color: var(--fg); }

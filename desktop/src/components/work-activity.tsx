@@ -10,6 +10,7 @@ import { collectArtifacts } from '../lib/artifacts';
 import { codingActivity, latestPlan } from '../lib/tool-events';
 import { redact } from '../lib/approval';
 import { Icon } from './icons';
+import { Markdown } from './markdown';
 
 const steps = new Map([
   ['apply_patch', '修改文件'], ['grep', '搜索内容'], ['glob', '查找文件'], ['exec', '运行命令'],
@@ -123,7 +124,9 @@ export function ConversationTurn({msg}: {msg:ChatMessage}) {
       {turn && <RunSummary turn={turn} msg={msg} />}
     </div>}
     {blocks.map((block,index) => {
-      if (block.kind === 'phase') return <div key={index} className="turn-phase">{block.text}</div>;
+      if (block.kind === 'phase') return <div key={index} className="turn-phase">
+        <Markdown text={block.text} passive foldCode />
+      </div>;
       if (!open) return null;
       const current = !closed && index === blocks.length - 1 && !msg.text.trim();
       return <WorkGroup key={block.tools[0].id} tools={block.tools} root={msg.projectTurn} limit={limit}

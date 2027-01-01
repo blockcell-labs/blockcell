@@ -170,6 +170,31 @@ fn merge_stream_tool_calls(
 }
 
 impl AgentRuntime {
+    fn emit_stream_reset(&self, msg: &InboundMessage) {
+        if let Some(event_tx) = &self.event_tx {
+            let event = serde_json::json!({
+                "type": "stream_reset",
+                "channel": msg.channel,
+                "agent_id": self.agent_id.as_deref().unwrap_or("default"),
+                "chat_id": msg.chat_id,
+            });
+            let _ = event_tx.send(event.to_string());
+        }
+    }
+
+    pub(super) fn discard_unaccepted_reply(&self, msg: &InboundMessage, content: &str) {
+        if msg.channel != "ws" || content.is_empty() {
+            return;
+        }
+        self.emit_stream_reset(msg);
+        if let Some(turn) = &self.turn.id {
+            let key = persist_session_key_for(msg);
+            if let Err(error) = self.session_store.update_reply_draft(&key, turn, "") {
+                warn!(%error, "Could not clear unaccepted reply draft");
+            }
+        }
+    }
+
     /// Extracted sub-function (#15): Call LLM with streaming and retry on transient errors.
     /// Returns the LLM response on success, or the last error on exhaustion.
     #[allow(clippy::too_many_arguments)]
@@ -746,15 +771,7 @@ impl AgentRuntime {
                         let accumulated_content = std::mem::take(&mut draft.text);
                         draft.flush();
                         if emitted_text_delta {
-                            if let Some(ref event_tx) = self.event_tx {
-                                let event = serde_json::json!({
-                                    "type": "stream_reset",
-                                    "channel": msg.channel,
-                                    "agent_id": agent_id.as_str(),
-                                    "chat_id": msg.chat_id.clone(),
-                                });
-                                let _ = event_tx.send(event.to_string());
-                            }
+                            self.emit_stream_reset(msg);
                         }
 
                         let err = stream_error.unwrap_or_else(|| {

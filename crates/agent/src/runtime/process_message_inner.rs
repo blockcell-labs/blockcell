@@ -3118,6 +3118,7 @@ impl AgentRuntime {
 
                 // 空回复兜底：追问一次而不是把空串当最终答案交付。
                 if response_content.trim().is_empty() && empty_response_nudges < 1 {
+                    self.discard_unaccepted_reply(&msg, &response_content);
                     empty_response_nudges += 1;
                     warn!(
                         nudges = empty_response_nudges,
@@ -3142,6 +3143,7 @@ impl AgentRuntime {
                             history.push(ChatMessage::assistant_with_reasoning(&final_response, None));
                             break;
                         }
+                        self.discard_unaccepted_reply(&msg, &response_content);
                         answer_before_verification = None;
                         current_messages.push(ChatMessage::assistant_with_reasoning(&response_content, response.reasoning_content.clone()));
                         continue;
@@ -3205,6 +3207,7 @@ impl AgentRuntime {
                     None
                 };
                 if let Some((reason, hint)) = continuation {
+                    self.discard_unaccepted_reply(&msg, &response_content);
                     self.dispatch_event(
                         &msg,
                         &persist_session_key,
@@ -3243,6 +3246,7 @@ impl AgentRuntime {
                         Some(issues) => {
                             let issue = issues.join("；");
                             if !deliverable_nudge_sent && remaining_calls > 0 && !wrap_up_hint_sent && !plugin_repair_blocked {
+                                self.discard_unaccepted_reply(&msg, &response_content);
                                 deliverable_nudge_sent = true;
                                 answer_before_verification = None;
                                 current_messages.push(ChatMessage::assistant_with_reasoning(&response_content, response.reasoning_content.clone()));
@@ -3259,6 +3263,7 @@ impl AgentRuntime {
                     if let Some(missing) = task_progress
                         .first_incomplete_output(&crate::desktop_project::workspace(&self.paths))
                     {
+                        self.discard_unaccepted_reply(&msg, &response_content);
                         deliverable_nudge_sent = true;
                         warn!(
                             missing = %missing,
