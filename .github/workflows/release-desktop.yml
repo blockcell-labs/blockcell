@@ -37,7 +37,7 @@ jobs:
           - os: macos-15-intel
             platform: darwin-amd64
             target: x86_64-apple-darwin
-            bundles: app,dmg
+            bundles: app
           - os: ubuntu-22.04
             platform: linux-amd64
             target: x86_64-unknown-linux-gnu
@@ -178,6 +178,9 @@ jobs:
             export APPLE_SIGNING_IDENTITY="$identity"
           fi
           npx --no-install tauri bundle --ci --target "$TARGET" --config ../.github/tauri.release.json --bundles '${{ matrix.bundles }}'
+          if [[ '${{ matrix.bundles }}' == app ]]; then
+            bash scripts/package-macos-dmg.sh "src-tauri/target/$TARGET/release/bundle"
+          fi
 
       - name: Collect Desktop packages
         run: |
