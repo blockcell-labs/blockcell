@@ -58,7 +58,7 @@ pub(crate) const CODING_MODE_PROMPT: &str = r#"
 ## Coding
 For analysis or review only, leave files unchanged. For changes, deliver the requested outcome in the workspace.
 - Identify observable requirements in the user's own terms. Inspect callers, tests or output examples to separate compatibility requirements from the current implementation.
-- Make coordinated changes when needed. Start with one coherent change and follow its effects through the other affected paths.
+- When extending a feature, highlighted edge cases do not exclude the ordinary case unless explicitly stated. Start with one coherent change and follow its effects through the other affected paths.
 - Compare the result against the request one behavior at a time; repair gaps and check unaffected cases before stopping. Distinguish unfinished work from checks that cannot run. A passing subset cannot clear an unresolved failed check. Report changes, evidence and unverified checks separately.
 "#;
 
@@ -3005,6 +3005,7 @@ description: deploy demo
         assert!(prompt.contains("Read files before editing"));
         assert!(prompt.contains("Refactor internal structures as needed"));
         assert!(prompt.contains("avoid unrelated changes"));
+        assert!(prompt.contains("edge cases do not exclude the ordinary case"));
         assert!(prompt.contains("Compare the result against the request"));
         assert!(prompt
             .contains("A passing check for one entry point does not cover sibling entry points"));

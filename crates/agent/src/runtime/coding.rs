@@ -18,8 +18,14 @@ pub(super) fn source_write(call: &ToolCallRequest) -> bool {
     if !matches!(call.name.as_str(), "write_file" | "edit_file" | "apply_patch") {
         return false;
     }
-    std::iter::once(&call.arguments)
-        .chain(call.arguments["files"].as_array().into_iter().flatten())
+    let decoded = if call.name == "apply_patch" {
+        blockcell_tool_api::patch::decode(&call.arguments).ok().flatten()
+    } else {
+        None
+    };
+    let args = decoded.as_ref().unwrap_or(&call.arguments);
+    let writes_source = std::iter::once(args)
+        .chain(args["files"].as_array().into_iter().flatten())
         .flat_map(|file| ["path", "file_path", "move_to"].map(|key| file[key].as_str()))
         .flatten()
         .any(|path| {
@@ -32,7 +38,8 @@ pub(super) fn source_write(call: &ToolCallRequest) -> bool {
                     | "svelte" | "html" | "css" | "scss" | "java" | "kt" | "c" | "cpp" | "h" | "hpp"
                     | "cs" | "swift" | "rb" | "php" | "sh" | "lua" | "dart" | "zig"
                 ))
-        })
+        });
+    writes_source
 }
 
 #[derive(Default)]
@@ -417,6 +424,12 @@ impl View {
 
     pub(super) fn resolve(&self, call: &mut ToolCallRequest) {
         let args = &mut call.arguments;
+        if call.name == "apply_patch" {
+            if let Ok(Some(files)) = blockcell_tool_api::patch::decode(args) {
+                *args = files;
+            }
+            return;
+        }
         let numeric: &[&str] = match call.name.as_str() {
             "read_file" => &["offset", "limit"],
             "grep" => &["context", "max_results"],

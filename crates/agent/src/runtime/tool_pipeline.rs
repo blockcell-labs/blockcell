@@ -730,7 +730,12 @@ impl AgentRuntime {
         Ok(targets)
     }
 
-    fn guard_execution_contract(&self, inv: &ToolInvocation<'_>) -> GuardResult {
+    fn guard_execution_contract(&self, inv: &mut ToolInvocation<'_>) -> GuardResult {
+        if inv.call.name == "apply_patch" {
+            if let Some(files) = blockcell_tool_api::patch::decode(&inv.args).map_err(|error| error.to_string())? {
+                inv.args = files;
+            }
+        }
         if (self.turn.agent_team.is_some() || self.turn.workspace.is_some()) && matches!(inv.call.name.as_str(), "agent"|"spawn") {
             return Err(
                 "Direct delegation is disabled. Use only the available tools.".into(),

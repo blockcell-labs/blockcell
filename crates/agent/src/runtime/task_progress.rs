@@ -9,9 +9,48 @@ use std::collections::{HashMap, HashSet};
 #[derive(Default)]
 pub(crate) struct TurnGuidance {
     notified_failures: HashSet<String>,
+    coding_stage: u8,
 }
 
 impl TurnGuidance {
+    pub(super) fn coding_checkpoint(
+        &mut self,
+        guard: &super::ToolLoopGuard,
+        has_progress: bool,
+        can_delegate: bool,
+    ) -> Option<String> {
+        let remaining = guard.global_limit.saturating_sub(guard.total_calls);
+        if guard.global_limit < 32 || remaining == 0 || self.coding_stage == 3 {
+            return None;
+        }
+        let inspections: u32 = [
+            "read_file", "grep", "glob", "list_dir", "find_references", "code_intelligence",
+        ]
+        .iter()
+        .filter_map(|name| guard.call_counts().get(*name))
+        .sum();
+        let (stage, action) = if remaining <= guard.global_limit / 4 {
+            (3, "Check requested behavior against existing tests or callers. Trace the simplest valid input to its observable result before special cases. Verify where valid inputs skipped by a guard are handled. For stateful changes, check empty results and sequences within and across boundaries. Fix gaps within scope and report unverified behavior.")
+        } else if has_progress {
+            return None;
+        } else if inspections >= (guard.global_limit / 2).min(56) {
+            (2, "Avoid repeating the survey. If changes were requested, implement the first coherent part or look up only the specific fact blocking it.")
+        } else if inspections >= (guard.global_limit / 5).min(24) {
+            (1, if can_delegate {
+                "If changes were requested, start a focused edit once the contract is clear. Consider spawn_agent only for an independent part that can proceed alongside your work."
+            } else {
+                "For requested changes, start a focused edit as soon as the relevant contract is clear. Use targeted lookups rather than a broader survey."
+            })
+        } else {
+            return None;
+        };
+        if self.coding_stage >= stage {
+            return None;
+        }
+        self.coding_stage = stage;
+        Some(format!("Runtime checkpoint: {remaining} tool calls remaining (ceiling, not a goal). {action} Keep analysis-only tasks read-only and respect verification constraints."))
+    }
+
     pub fn new_failures(&mut self, failures: &HashMap<String, u32>) -> Vec<String> {
         self.notified_failures
             .retain(|name| failures.get(name).is_some_and(|count| *count >= 2));

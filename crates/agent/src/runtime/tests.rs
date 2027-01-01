@@ -8903,6 +8903,107 @@ fn prefetch_test_scope() -> Vec<String> {
     vec!["read_file".to_string(), "web_fetch".to_string()]
 }
 
+#[test]
+fn coding_checkpoints_bound_exploration_and_reserve_without_raising_limits() {
+    let mut guard = ToolLoopGuard::new(160);
+    let mut guidance = task_progress::TurnGuidance::default();
+    let mut notices = Vec::new();
+    for index in 1..=160 {
+        let tool = if index % 2 == 0 { "read_file" } else { "grep" };
+        guard.admit(tool).unwrap();
+        if let Some(hint) = guidance.coding_checkpoint(&guard, false, true) {
+            notices.push((index, hint));
+        }
+    }
+    assert_eq!(notices.len(), 3);
+    assert!(notices[0].0 <= 32 && notices[0].1.contains("spawn_agent"));
+    assert!(notices[1].0 <= 80 && !notices[1].1.contains("spawn_agent"));
+    assert_eq!(notices[2].0, 120);
+    assert!(notices[2].1.contains("40 tool calls remaining"));
+    assert!(guard.admit("edit_file").is_err());
+    assert!(guidance.coding_checkpoint(&guard, false, true).is_none());
+}
+
+#[test]
+fn coding_checkpoints_do_not_redirect_active_writes_or_unavailable_workers() {
+    let mut guard = ToolLoopGuard::new(160);
+    let mut guidance = task_progress::TurnGuidance::default();
+    for _ in 0..48 {
+        guard.admit("read_file").unwrap();
+    }
+    assert!(guidance.coding_checkpoint(&guard, true, true).is_none());
+    let first = guidance.coding_checkpoint(&guard, false, false).unwrap();
+    assert!(!first.contains("spawn_agent"));
+    guard.total_calls = 125;
+    let last = guidance.coding_checkpoint(&guard, true, false).unwrap();
+    assert!(last.contains("35 tool calls remaining"));
+    assert!(last.contains("existing tests") && last.contains("callers"));
+    assert!(last.contains("simplest valid input") && last.contains("observable result"));
+    assert!(last.contains("skipped by a guard"));
+    assert!(last.contains("empty results") && last.contains("across boundaries"));
+    assert!(last.contains("read-only") && last.contains("verification constraints"));
+    assert!(guidance.coding_checkpoint(&guard, true, false).is_none());
+}
+
+#[test]
+fn coding_checkpoints_skip_short_turns_and_obsolete_stages() {
+    let mut guidance = task_progress::TurnGuidance::default();
+    let mut short = ToolLoopGuard::new(30);
+    for _ in 0..30 {
+        short.admit("read_file").unwrap();
+        assert!(guidance.coding_checkpoint(&short, false, true).is_none());
+    }
+    let mut guard = ToolLoopGuard::new(160);
+    for _ in 0..60 {
+        guard.admit("grep").unwrap();
+    }
+    let second = guidance.coding_checkpoint(&guard, false, true).unwrap();
+    assert!(!second.contains("spawn_agent"));
+    assert!(guidance.coding_checkpoint(&guard, false, true).is_none());
+}
+
+#[test]
+fn coding_text_patch_exposes_targets_without_repairing_broken_payloads() {
+    let view = coding::View::default();
+    let mut state = coding::CodingState::default();
+    state.enabled = true;
+    let normalized = |args| {
+        let mut call = tool_call("apply_patch", args);
+        view.resolve_workflow(&mut call, &state);
+        call.arguments
+    };
+    let edits = serde_json::json!([{"old_text":"before","new_text":"after"}]);
+    let canonical = serde_json::json!([{"path":"src/main.rs","edits":edits}]);
+    let encoded = serde_json::json!({"files":canonical.to_string()});
+    let split = serde_json::json!({"path":"src/main.rs","files":[{"edits":edits}]});
+    let text = serde_json::json!({"patch":"*** Begin Patch\n*** Update File: src/main.rs\n@@\n-before\n+after\n*** Add File: b\n+new\n*** End Patch"});
+    assert!(coding::source_write(&tool_call("apply_patch", text.clone())));
+    let files = normalized(text);
+    assert_eq!(files["files"][0]["path"], "src/main.rs");
+    assert_eq!(files["files"][0]["edits"][0]["new_text"], "after\n");
+    assert_eq!(files["files"][1]["content"], "new\n");
+    for original in [
+        split,
+        encoded.clone(),
+        serde_json::json!({"patch":"*** Begin Patch\n*** Delete File: src/main.rs"}),
+        serde_json::json!({"patch":"*** Begin Patch\n*** Delete File: src/main.rs\n*** End Patch","files":canonical}),
+        serde_json::json!({"files":"[{\"path\":\"a\",\"edits\":[]}"}),
+        serde_json::json!({"files":r#"[{"path":"a","delete":true}]"#}),
+        serde_json::json!({"files":r#"[{"path":"a","move_to":"b"}]"#}),
+        serde_json::json!({"path":"b","files":canonical}),
+        serde_json::json!({"path":"src/main.rs","files":[{"delete":true}]}),
+        serde_json::json!({"path":"a","files":[{"edits":edits},{"edits":edits}]}),
+        serde_json::json!({"files":[{"path":"a"},{"edits":edits}]}),
+        serde_json::json!({"files":canonical.to_string(),"delete":true}),
+    ] {
+        assert_eq!(normalized(original.clone()), original);
+    }
+    state.review = true;
+    let mut call = tool_call("apply_patch", encoded.clone());
+    view.resolve_workflow(&mut call, &state);
+    assert_eq!(call.arguments, encoded);
+}
+
 fn prefetch_test_guard() -> ToolLoopGuard {
     ToolLoopGuard::new(200)
 }
@@ -10631,12 +10732,9 @@ async fn coding_patch_observes_every_source_and_tracks_successful_writes() {
     std::fs::write(workspace.join("src/a"), "first").unwrap();
     std::fs::write(workspace.join("src/AGENTS.md"), "nested guidance").unwrap();
     let msg = test_main_session_inbound("cli", "patch-observations");
-    let patch = tool_call(
+    let mut patch = tool_call(
         "apply_patch",
-        serde_json::json!({"files":[
-            {"path":"new","content":"second"},
-            {"path":"src/a","edits":[{"old_text":"first","new_text":"changed"}]}
-        ]}),
+        serde_json::json!({"patch":"*** Begin Patch\n*** Add File: new\n+second\n*** Update File: src/a\n@@\n-first\n+changed\n*** End Patch"}),
     );
     let rules = runtime.execute_tool_call(&patch, &msg, None).await;
     assert!(rules.text.contains("nested guidance"), "{}", rules.text);
@@ -10650,6 +10748,7 @@ async fn coding_patch_observes_every_source_and_tracks_successful_writes() {
     file_observation_error(&stale, "FS_STALE_VERSION");
     assert!(!workspace.join("new").exists());
     runtime.execute_tool_call(&read, &msg, None).await;
+    patch.arguments["patch"] = serde_json::json!("*** Begin Patch\n*** Add File: new\n+second\n*** Update File: src/a\n@@\n-first plus user changes\n+changed plus user changes\n*** End Patch");
     let result = runtime.execute_tool_call(&patch, &msg, None).await;
     assert_eq!(result.outcome, ToolOutcome::Succeeded, "{}", result.text);
     assert_eq!(

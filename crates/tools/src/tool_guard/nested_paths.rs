@@ -53,6 +53,12 @@ pub fn extract_file_tool_paths(tool_name: &str, args: &Value) -> Option<Vec<Tool
             op: PathOp::Read,
         }),
         "write_file" | "apply_patch" => {
+            let decoded = if tool_name == "apply_patch" {
+                blockcell_tool_api::patch::decode(args).ok()?
+            } else {
+                None
+            };
+            let args = decoded.as_ref().unwrap_or(args);
             push_path(&mut accesses, args, "path", PathOp::Write);
             if let Some(files) = args.get("files").and_then(Value::as_array) {
                 for file in files {

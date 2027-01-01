@@ -1,8 +1,9 @@
-use crate::fs::{edit_item_schema, parse_edits, replace_edits};
+use crate::fs::{parse_edits, replace_edits};
 use crate::fs_backend::{FilesystemBackend, LocalFilesystem};
 use crate::{ExecutionEnvironment, Tool, ToolContext, ToolSchema};
 use async_trait::async_trait;
 use blockcell_core::{Error, Idempotency, Result};
+use blockcell_tool_api::patch::decode;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs::{self, Permissions};
@@ -17,16 +18,9 @@ impl Tool for ApplyPatch {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "apply_patch".into(),
-            description: concat!(
-                "Preflight 1–10 related files as JSON, not a unified diff. One entry per project-relative path and exactly one operation: content creates a NEW file, edits modify existing text, move_to needs an absent destination, delete=true removes a file. ",
-                "Read existing files first. Group ordered edits per path: each old_text must match once after prior edits. Keep distinguishing surrounding lines in both strings; replace_all=true only for all occurrences. ",
-                "If preflight fails, no files are changed. Reread stale or ambiguous regions and correct the batch; do not replay successful calls."
-            ).into(),
-            parameters: json!({"type":"object","required":["files"],"properties":{"files":{
-                "type":"array","minItems":1,"maxItems":10,"items":{"type":"object","required":["path"],"additionalProperties":false,
-                "properties":{"path":{"type":"string","minLength":1},"content":{"type":"string"},"delete":{"type":"boolean","enum":[true]},"move_to":{"type":"string","minLength":1},
-                "edits":{"type":"array","minItems":1,"items":edit_item_schema()}},
-                "oneOf":[{"required":["content"]},{"required":["delete"]},{"required":["move_to"]},{"required":["edits"]}]}}}}),
+            description: format!("{} For deletion use *** Delete File: path; for a rename use *** Update File: path followed only by *** Move to: new_path.", blockcell_tool_api::patch::USAGE),
+            parameters: json!({"type":"object","required":["patch"],"additionalProperties":false,
+                "properties":{"patch":{"type":"string","minLength":1}}}),
         }
     }
     fn coding_exposure(&self) -> crate::base_packs::CodingExposure {
@@ -39,6 +33,10 @@ impl Tool for ApplyPatch {
         Idempotency::Required
     }
     fn requires_confirmation(&self, args: &Value) -> bool {
+        let Ok(parsed) = decode(args) else {
+            return true;
+        };
+        let args = parsed.as_ref().unwrap_or(args);
         args["files"].as_array().is_some_and(|files| {
             files
                 .iter()
@@ -46,10 +44,14 @@ impl Tool for ApplyPatch {
         })
     }
     fn validate(&self, params: &Value) -> Result<()> {
+        let parsed = decode(params)?;
+        let params = parsed.as_ref().unwrap_or(params);
         let files = params["files"]
             .as_array()
             .filter(|files| (1..=10).contains(&files.len()))
-            .ok_or_else(|| Error::Validation("Expected files with 1–10 changes".into()))?;
+            .ok_or_else(|| Error::Validation(
+                "Invalid patch: supply a single patch string from *** Begin Patch through *** End Patch. Nothing changed. For one file use edit_file.".into(),
+            ))?;
         for file in files {
             if file.as_object().map(|object| object.len()) != Some(2) || !file["path"].is_string() {
                 return Err(Error::Validation(
@@ -84,6 +86,7 @@ impl Tool for ApplyPatch {
         Ok(())
     }
     async fn execute(&self, ctx: ToolContext, params: Value) -> Result<Value> {
+        let params = decode(&params)?.unwrap_or(params);
         self.validate(&params)?;
         apply(&ctx.workspace, params["files"].as_array().unwrap(), false).await
     }
@@ -160,6 +163,67 @@ fn validate_text(text: &str) -> Result<()> {
     Ok(())
 }
 
+fn apply_hunks(path: &Path, original: &str, hunks: &[Value]) -> Result<String> {
+    let crlf = original.contains("\r\n");
+    let mut text = original.to_owned();
+    let final_newline = text.ends_with('\n');
+    if !final_newline && !text.is_empty() {
+        text.push_str(if crlf { "\r\n" } else { "\n" });
+    }
+    let mut search_from = 0;
+    for (index, hunk) in hunks.iter().enumerate() {
+        let convert = |field: &str| -> Result<String> {
+            let value = hunk[field]
+                .as_str()
+                .ok_or_else(|| Error::Validation("Invalid patch hunk".into()))?;
+            Ok(if crlf {
+                value.replace('\n', "\r\n")
+            } else {
+                value.to_owned()
+            })
+        };
+        let before = convert("old_text")?;
+        let after = convert("new_text")?;
+        if before.is_empty()
+            || !before.ends_with('\n')
+            || (!after.is_empty() && !after.ends_with('\n'))
+        {
+            return Err(Error::Validation(
+                "Invalid patch hunk: expected whole lines".into(),
+            ));
+        }
+        let line_starts = text[search_from..]
+            .match_indices('\n')
+            .map(|(offset, _)| search_from + offset + 1);
+        let mut offsets = std::iter::once(search_from)
+            .chain(line_starts)
+            .filter(|&offset| text[offset..].starts_with(&before));
+        let mismatch = |reason: &str| {
+            Error::Tool(format!(
+                "FS_EDIT_PRECONDITION: hunk {} {reason} in {}. No changes applied. Reread and include unique space-prefixed context lines.",
+                index + 1, path.display()
+            ))
+        };
+        let start = offsets.next().ok_or_else(|| mismatch("not found"))?;
+        if before == after {
+            search_from = start + before.len();
+            continue;
+        }
+        if offsets.next().is_some() {
+            return Err(mismatch("ambiguous"));
+        }
+        text.replace_range(start..start + before.len(), &after);
+        search_from = 0;
+    }
+    if !final_newline && text.ends_with('\n') {
+        text.pop();
+        if text.ends_with('\r') {
+            text.pop();
+        }
+    }
+    Ok(text)
+}
+
 fn prepare(root: &Path, files: &[Value], batch: bool) -> Result<Vec<Change>> {
     let mut changes = Vec::new();
     for file in files {
@@ -168,7 +232,7 @@ fn prepare(root: &Path, files: &[Value], batch: bool) -> Result<Vec<Change>> {
         let after = if let Some(text) = file["content"].as_str() {
             if !batch && before.is_some() {
                 return Err(Error::Validation(format!(
-                    "Already exists: {}. Use edits.",
+                    "Already exists: {}. Use *** Update File instead.",
                     path.display()
                 )));
             }
@@ -195,7 +259,11 @@ fn prepare(root: &Path, files: &[Value], batch: bool) -> Result<Vec<Change>> {
             } else if file["delete"] == true {
                 None
             } else {
-                let text = replace_edits(&path, original.clone(), &parse_edits(file)?)?;
+                let text = if file["edits"][0]["whole_lines"] == true {
+                    apply_hunks(&path, original, file["edits"].as_array().unwrap())?
+                } else {
+                    replace_edits(&path, original.clone(), &parse_edits(file)?)?
+                };
                 validate_text(&text)?;
                 Some(text)
             }
@@ -350,6 +418,97 @@ pub(crate) async fn apply(root: &Path, files: &[Value], batch: bool) -> Result<V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_patch_context_hunks_constrain_only_the_next_edit() {
+        let args = json!({"patch": concat!(
+            "*** Begin Patch\n*** Update File: a\n",
+            "@@\n section\n@@\n-same\n+changed\n",
+            "@@\n-top\n+first\n",
+            "@@\n-tag\n+tag\n@@\n-end\n+last\n*** End Patch"
+        )});
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a");
+        fs::write(&path, "top\nsame\nsection\nline\nsame\ntag\nline\ntag\nend").unwrap();
+        let decoded = decode(&args).unwrap().unwrap();
+        let changes = prepare(dir.path(), decoded["files"].as_array().unwrap(), false).unwrap();
+        assert_eq!(
+            changes[0].after.as_deref(),
+            Some("first\nsame\nsection\nline\nchanged\ntag\nline\ntag\nlast")
+        );
+    }
+
+    #[test]
+    fn text_patch_context_hunks_never_guess_or_apply_on_their_own() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a"), "top\nsection\nsame\nsame\nend\n").unwrap();
+        for body in [
+            "@@\n section",
+            "@@\n-end\n+end",
+            "@@\n-top\n+new\n@@\n section",
+        ] {
+            let args = json!({"patch":format!("*** Begin Patch\n*** Update File: a\n{body}\n*** End Patch")});
+            assert!(ApplyPatch.validate(&args).is_err(), "{body}");
+        }
+        for (anchor, target, reason) in [
+            ("missing", "end", "not found"),
+            ("section", "top", "not found"),
+            ("section", "same", "ambiguous"),
+        ] {
+            let args = json!({"patch":format!("*** Begin Patch\n*** Update File: a\n@@\n {anchor}\n@@\n-{target}\n+new\n*** End Patch")});
+            let decoded = decode(&args).unwrap().unwrap();
+            let error = prepare(dir.path(), decoded["files"].as_array().unwrap(), false)
+                .err()
+                .unwrap();
+            assert!(error.to_string().contains(reason), "{error}");
+        }
+    }
+
+    #[test]
+    fn text_patch_accepts_input_only_as_a_single_text_payload() {
+        let text = "*** Begin Patch\n*** Delete File: a\n*** End Patch";
+        let input = json!({"input":text});
+        ApplyPatch.validate(&input).unwrap();
+        assert!(ApplyPatch.requires_confirmation(&input));
+        assert_eq!(
+            decode(&input).unwrap(),
+            decode(&json!({"patch":text})).unwrap()
+        );
+        for invalid in [
+            json!({"patch":text,"input":text}),
+            json!({"files":[{"path":"a","delete":true}],"input":text}),
+            json!({"input":"*** Begin Patch\n*** Delete File: a"}),
+            json!({"input":{"patch":text}}),
+        ] {
+            assert!(ApplyPatch.validate(&invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn text_patch_schema_and_validation_fail_closed() {
+        let schema = ApplyPatch.schema().parameters;
+        assert_eq!(schema["required"], json!(["patch"]));
+        assert_eq!(schema["properties"]["patch"]["type"], "string");
+        assert_eq!(schema["properties"].as_object().unwrap().len(), 1);
+        for invalid in [
+            json!({}),
+            json!({"patch":42}),
+            json!({"patch":"*** Begin Patch\n*** Add File: a\n+code"}),
+            json!({"patch":"*** Begin Patch\n*** End Patch"}),
+            json!({"patch":"*** Begin Patch\n*** Delete File: a\n*** End Patch", "files":[]}),
+        ] {
+            let reason = ApplyPatch.validate(&invalid).unwrap_err().to_string();
+            assert!(reason.contains("Invalid patch"), "{reason}");
+        }
+        let unsafe_path =
+            json!({"patch":"*** Begin Patch\n*** Add File: ../escape\n+wrong\n*** End Patch"});
+        assert!(ApplyPatch.validate(&unsafe_path).is_err());
+        for operation in ["*** Delete File: a", "*** Update File: a\n*** Move to: b"] {
+            let args = json!({"patch":format!("*** Begin Patch\n{operation}\n*** End Patch")});
+            ApplyPatch.validate(&args).unwrap();
+            assert!(ApplyPatch.requires_confirmation(&args));
+        }
+    }
 
     #[test]
     #[cfg(unix)]

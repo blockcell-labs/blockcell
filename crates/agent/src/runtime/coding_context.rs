@@ -422,13 +422,7 @@ impl CodingContext {
             let mut schema = schema.clone();
             if name == "apply_patch" {
                 if !shared("write_file") || !shared("edit_file") { return None; }
-                let function = &mut schema["function"];
-                function["description"] = json!("Preflight scoped changes. Read existing files first. Use content for a new file, edits for exact replacements. No moves or deletions.");
-                let item = &mut function["parameters"]["properties"]["files"]["items"];
-                let properties = item["properties"].as_object_mut()?;
-                properties.remove("delete");
-                properties.remove("move_to");
-                item["oneOf"] = json!([{"required":["content"]},{"required":["edits"]}]);
+                schema["function"]["description"] = json!(format!("{} Add or update files in your scope only. No moves or deletions.", blockcell_tool_api::patch::USAGE));
             }
             Some(schema)
         }).collect()

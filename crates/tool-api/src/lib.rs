@@ -9,6 +9,7 @@ pub mod base_packs;
 pub mod evidence;
 pub mod file_observation;
 pub mod mcp;
+pub mod patch;
 pub mod plan;
 pub mod registry;
 pub mod runtime;

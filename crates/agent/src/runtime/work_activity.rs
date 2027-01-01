@@ -277,7 +277,7 @@ impl Preview {
                     self.hidden = true;
                 }
             }
-            "content" | "old_text" | "old_string" | "new_text" | "new_string" => {
+            "content" | "old_text" | "old_string" | "new_text" | "new_string" | "patch" => {
                 if self.key == "content" {
                     if let Some(draft) = self.drafts.last_mut().filter(|draft| !draft.complete) {
                         draft.push(ch);
@@ -309,6 +309,16 @@ impl Preview {
     }
 
     fn finish_line(&mut self) {
+        if self.key == "patch" && self.current.starts_with("*** ") {
+            if let Some(path) = self.current.strip_prefix("*** Update File: ")
+                .or_else(|| self.current.strip_prefix("*** Add File: "))
+            {
+                self.path = path.trim().to_owned();
+                self.completed.clear();
+            }
+            self.current.clear();
+            return;
+        }
         if self.key == "content"
             && self
                 .current
@@ -575,6 +585,18 @@ impl Drop for Activities<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_patch_preview_tracks_visible_files_and_hides_secrets() {
+        let mut preview = Preview::default();
+        preview.push(r#"{"patch":"*** Begin Patch\n*** Update File: src/a.rs\n@@\n-old\n+new\n"#);
+        assert_eq!(preview.path, "src/a.rs");
+        assert_eq!(preview.lines(), ["@@", "-old", "+new"]);
+        preview.push(r#"*** Add File: .env\n+hidden\n"#);
+        assert!(preview.lines().is_empty());
+        preview.push(r#"*** Add File: b.rs\n+password=never-show\n*** End Patch"}"#);
+        assert_eq!(preview.lines(), ["[已隐藏敏感内容]"]);
+    }
 
     #[test]
     fn public_summary_is_scoped_bounded_and_cleared() {

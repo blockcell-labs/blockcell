@@ -389,6 +389,7 @@ enum HandoffCase {
     SingleRead,
     SearchOnly,
     AnalysisOnly,
+    LongSearch,
     Delegated,
     InvalidRegex,
     MissingRead,
@@ -413,6 +414,14 @@ impl Provider for HandoffProvider {
         } else {
             self.messages.lock().unwrap().push(messages.to_vec());
             match self.turns.fetch_add(1, Ordering::SeqCst) {
+                0 if self.case == HandoffCase::LongSearch => (0..6).map(|index| {
+                    let id = format!("lookup-{index}");
+                    tool_call_with_id(&id, "grep", json!({"pattern":id}))
+                }).collect(),
+                _ if self.case == HandoffCase::LongSearch => {
+                    content = Some("No changes.".into());
+                    vec![]
+                }
                 0 if matches!(self.case, HandoffCase::SearchOnly | HandoffCase::AnalysisOnly) => {
                     vec![tool_call_with_id("search", "grep", json!({"pattern":"before"}))]
                 }
@@ -506,6 +515,34 @@ async fn delivery_handoff_after_invalid_regex() {
 #[tokio::test]
 async fn delivery_handoff_after_unobserved_patch_does_not_replay_it() {
     check_delivery_handoff(HandoffCase::MissingRead, 5, "No file edits").await;
+}
+
+#[tokio::test]
+async fn coding_checkpoints_follow_batched_results_only_on_editable_turns() {
+    for (request, expected) in [("Change core.rs", true), ("Explain core.rs. Do not edit", false)] {
+        let paths = test_runtime_paths("coding-checkpoint");
+        std::fs::create_dir_all(paths.workspace().join(".git")).unwrap();
+        std::fs::write(paths.workspace().join("core.rs"), "before").unwrap();
+        let provider = Arc::new(HandoffProvider {
+            case: HandoffCase::LongSearch,
+            turns: AtomicUsize::new(0),
+            messages: Mutex::new(Vec::new()),
+        });
+        let mut parent = delegation_data_parent(provider.clone(), paths, false);
+        parent.config.agents.defaults.max_tool_iterations = 32;
+        parent.set_background_tasks_enabled(false);
+        parent.set_forced_interaction_mode(Some(InteractionMode::Coding));
+        parent.set_one_shot_cli_auto_coding(true);
+        parent.init_runtime_handle();
+        let mut msg = test_main_session_inbound("cli", "checkpoint");
+        msg.content = request.into();
+        timeout(Duration::from_secs(15), parent.process_message(msg)).await.unwrap().unwrap();
+        let messages = provider.messages.lock().unwrap();
+        let next = &messages[1];
+        assert_eq!(next.iter().filter(|message| message.role == "tool").count(), 6);
+        let last = chat_message_text(next.last().unwrap());
+        assert_eq!(last.contains("Runtime checkpoint: 26 tool calls remaining"), expected);
+    }
 }
 
 async fn check_delivery_handoff(case: HandoffCase, turns: usize, expected: &str) {

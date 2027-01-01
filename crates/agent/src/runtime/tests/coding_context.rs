@@ -38,7 +38,7 @@ impl Provider for TeamProbe {
                 )),
                 2 => Some((
                     "apply_patch",
-                    json!({"files":[{"path":"other.rs","edits":[{"old_text":"guard","new_text":"updated"}]}]}),
+                    json!({"patch":"*** Begin Patch\n*** Update File: other.rs\n@@\n-guard\n+updated\n*** End Patch"}),
                 )),
                 3 => Some((
                     "write_file",
@@ -46,7 +46,7 @@ impl Provider for TeamProbe {
                 )),
                 4 => Some((
                     "apply_patch",
-                    json!({"files":[{"path":"lib.rs","edits":[{"old_text":"New New","new_text":"New New!"}]}]}),
+                    json!({"patch":"*** Begin Patch\n*** Update File: lib.rs\n@@\n-New New\n+New New!\n*** End Patch"}),
                 )),
                 _ => None,
             }

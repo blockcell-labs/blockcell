@@ -1460,6 +1460,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn text_patch_updates_whole_lines_and_preserves_line_endings() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("a"), "prefix old\r\nold\r\nend").unwrap();
+        let args = json!({"patch": "*** Begin Patch\n*** Update File: a\n@@\n-old\n+new\n@@\n end\n+last\n\n*** Add File: b\n+你好\n+\n+end\n*** End Patch\n"});
+        let result = crate::patch::ApplyPatch.execute(tool_context(root), args).await.unwrap();
+        assert_eq!(result["files"].as_array().unwrap().len(), 2);
+        assert_eq!(std::fs::read_to_string(root.join("a")).unwrap(), "prefix old\r\nnew\r\nend\r\nlast");
+        assert_eq!(std::fs::read_to_string(root.join("b")).unwrap(), "你好\n\nend\n");
+    }
+
+    #[tokio::test]
+    async fn text_patch_rejects_bad_batches_before_writing() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("a"), "first\nsame\nsame\nend\n").unwrap();
+        let tool = crate::patch::ApplyPatch;
+        for bad in ["@@\n-same\n+x", "@@\n-missing\n+x", "@@\n+unanchored", "@@\n first", "@@\n-first\npartial"] {
+            let args = json!({"patch":format!("*** Begin Patch\n*** Add File: b\n+new\n*** Update File: a\n{bad}\n*** End Patch")});
+            assert!(tool.execute(tool_context(root), args).await.is_err(), "{bad}");
+            assert!(!root.join("b").exists());
+            assert_eq!(std::fs::read_to_string(root.join("a")).unwrap(), "first\nsame\nsame\nend\n");
+        }
+        let args = json!({"patch":"*** Begin Patch\n*** Update File: a\n@@\n first\n-same\n+changed\n@@\n-end\n*** End Patch"});
+        tool.execute(tool_context(root), args).await.unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("a")).unwrap(), "first\nchanged\nsame\n");
+    }
+
+    #[tokio::test]
     async fn patch_preflights_every_path_and_preserves_originals() {
         let dir = tempdir().unwrap();
         let root = dir.path();

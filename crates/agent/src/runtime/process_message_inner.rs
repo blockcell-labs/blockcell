@@ -76,6 +76,7 @@ fn is_correctable_rejection(name: &str, outcome: ToolOutcome, result: &str) -> b
             || reason.starts_with("Validation error: plan item ")
             || reason == "Validation error: Missing required array parameter: plan",
         "apply_patch" if reason.starts_with("Validation error: Overlapping patch paths: ")
+            || reason.starts_with("Validation error: Invalid patch:")
             || reason == "Validation error: Supply path and exactly one of content, edits, move_to, delete"
             || reason == "Validation error: Invalid patch operation" => true,
         "edit_file" | "write_file" | "apply_patch" => {
@@ -1657,6 +1658,10 @@ impl AgentRuntime {
         let mut cron_correction_offered = false;
         let mut plugin_correction_offered = false;
         let mut turn_guidance = super::task_progress::TurnGuidance::default();
+        let lead_checkpoints = (coding_enabled || adaptive) && !review && !plan_only && !plugin_project
+            && self.turn.assignment.is_none() && self.turn.child_scope.is_none();
+        let allow_exploration_hint = lead_checkpoints
+            && coding_workflow::implementation_requested(&msg.content, true);
         let mut resource_missing_hints_sent: HashSet<String> = HashSet::new();
         // finish_reason=stop 却给出空内容且没有工具调用：模型"说完就停"（实测发生在
         // 长上下文任务里）。追问一次让它给结论；第二次仍为空则按原样结束。
@@ -1742,6 +1747,22 @@ impl AgentRuntime {
             if let Some(team) = &self.turn.agent_team {
                 if let Some(updates) = team.receive(self.turn.assignment.as_ref(), &mut self.turn.coding, &mut task_progress) {
                     current_messages.push(updates);
+                }
+            }
+
+            if lead_checkpoints && coding_enabled && loop_guard.total_calls > 0
+                && !wrap_up_hint_sent && !verification_gate_fired && !delivery_review_sent
+                && tools.iter().any(|tool| matches!(
+                    tool["function"]["name"].as_str(), Some("edit_file" | "write_file" | "apply_patch")
+                ))
+            {
+                let changed = task_progress.revision() > 0 || !self.turn.coding.written.is_empty();
+                if changed || allow_exploration_hint {
+                    let delegated = self.turn.agent_team.as_ref().is_some_and(|team| !team.solo());
+                    let can_delegate = tools.iter().any(|tool| tool["function"]["name"] == "spawn_agent");
+                    if let Some(hint) = turn_guidance.coding_checkpoint(&loop_guard, changed || delegated, can_delegate) {
+                        current_messages.push(ChatMessage::user(&hint));
+                    }
                 }
             }
 
@@ -2779,7 +2800,7 @@ impl AgentRuntime {
                             "update_plan" => {
                                 result.push_str("\nThe previous plan is unchanged.");
                             }
-                            "apply_patch" if !awaiting_read && !result.starts_with('{') => result.push_str("\nUse one entry per file, grouping its replacements in edits. Correct the rejected batch only."),
+                            "apply_patch" if !awaiting_read && !result.starts_with('{') => result.push_str("\nCorrect only the rejected patch. For a single existing file prefer edit_file."),
                             _ => {}
                         }
                     } else if edit_precondition {
@@ -3647,6 +3668,7 @@ mod tests {
             ("read_file", Failed, "Error: Not found: File not found: /repo/guess.rs"),
             ("update_plan", Rejected, "Error: Validation error: plan may contain at most one in_progress step"),
             ("apply_patch", Rejected, "Error: Validation error: Overlapping patch paths: /repo/src.rs"),
+            ("apply_patch", Rejected, "Error: Validation error: Invalid patch: expected @@"),
         ] {
             assert!(is_correctable_rejection(tool, outcome, text), "{text}");
             for other in [Unknown, Cancelled, TimedOut, Succeeded] {

@@ -453,7 +453,10 @@ pub(crate) fn coding_tools(names: &[String], rules: &[String]) -> String {
         );
     }
     if has("apply_patch") {
-        prompt.push_str("- Use `apply_patch(files)` for related changes within scope. Put `replace_all` on an individual edit only if every match should change.\n");
+        if has("edit_file") && has("write_file") {
+            prompt.push_str("- Prefer `edit_file` for one existing file and `write_file` for a new file.\n");
+        }
+        prompt.push_str("- Use `apply_patch(patch)` for coordinated changes across files. Send one text patch with exact whole lines and unique context.\n");
     }
     prompt.push_str("- A rejected path affects that invocation only; never infer that all project files are inaccessible. Respect denials and continue permitted work.");
     if has("tool_search") {
