@@ -1,7 +1,7 @@
 {
   "name": "blockcell-desktop",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.2.1",
   "type": "module",
   "description": "BlockCell 桌面端前端（独立于 webui，只共享网关协议）",
   "scripts": {

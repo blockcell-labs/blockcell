@@ -7,6 +7,15 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.2.1] - 2027-01-01
+
+[Release notes and downloads](RELEASE_NOTES_v0.2.1.en.md) · [Quick start](QUICKSTART.md) · [简体中文](CHANGELOG.md)
+
+- **Single-file Windows edition:** Desktop, CLI and gateway now share one executable. Double-click to launch Desktop or pass CLI arguments in a terminal. The MSI installer remains available.
+- **Model setup:** On first launch, enter an OpenAI-compatible endpoint, API key and model ID. A successful connection test saves the settings and restarts the gateway.
+- **Windows plugins:** Develop and preview plugins in chat, or import a local ZIP through the Plugin Center, including by drag and drop.
+- **Background commands:** Reduced console pop-ups when running tools on Windows and fixed a shell completion marker leaking into non-UTF-8 output.
+
 ## [0.2.0] - 2026-12-31
 
 [Release notes and downloads](RELEASE_NOTES_v0.2.0.en.md) · [Quick start](QUICKSTART.md) · [简体中文](CHANGELOG.md)

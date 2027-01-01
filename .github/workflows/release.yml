@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Version matching Cargo and Desktop (e.g. v0.2.0)"
+        description: "Version matching Cargo, Desktop and WebUI V2 (e.g. v0.2.1)"
         type: string
         required: true
       publish:

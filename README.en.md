@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <a href="RELEASE_NOTES_v0.2.0.en.md">v0.2.0 release notes and upgrade guide</a> · Rust · <a href="LICENSE">MIT</a>
+  <a href="RELEASE_NOTES_v0.2.1.en.md">v0.2.1 release notes and upgrade guide</a> · Rust · <a href="LICENSE">MIT</a>
 </p>
 
 BlockCell can edit code and run tests in projects you authorize. It can also analyze spreadsheets, operate a browser, and send scheduled reports to a team chat. You choose the model, the working directory, and which actions need approval.
@@ -39,7 +39,7 @@ Download a package from [GitHub Releases](https://github.com/blockcell-labs/bloc
 | Linux · x86_64 | `.deb` / `.AppImage` | `.tar.gz` |
 | Windows · x86_64 | Portable `.exe` / `.msi` installer | `.zip` |
 
-**Single-file Windows edition** (releases after v0.2.0): download `blockcell-desktop-…-windows-amd64.exe` and optionally rename it to `BlockCell.exe`. Double-click to open Desktop or run `.\BlockCell.exe status` or `.\BlockCell.exe agent` in PowerShell. No separate `blockcell.exe` is needed. The GUI requires WebView2; use the MSI if the runtime is missing. Settings and sessions stay in `%USERPROFILE%\.blockcell`, not in the EXE. To update, quit the app and replace the Desktop EXE or install the new MSI instead of using the CLI's `upgrade` command.
+**Single-file Windows edition** (since v0.2.1): download `blockcell-desktop-…-windows-amd64.exe` and optionally rename it to `BlockCell.exe`. Double-click to open Desktop or run `.\BlockCell.exe status` or `.\BlockCell.exe agent` in PowerShell. No separate `blockcell.exe` is needed. The GUI requires WebView2; use the MSI if the runtime is missing. Settings and sessions stay in `%USERPROFILE%\.blockcell`, not in the EXE. To update, quit the app and replace the Desktop EXE or install the new MSI instead of using the CLI's `upgrade` command.
 
 **Desktop:** If no model is configured, the setup wizard opens on first launch. Enter the API base URL, API key and model ID for an OpenAI-compatible endpoint, or choose a provider preset or local model. **Test connection and start** sends a short, potentially billable request. On success, Desktop saves the settings and restarts its local gateway. If you skip setup, choose **Configure model** on the new chat screen to reopen it. Desktop supports plugin development on macOS and Windows. Opening arbitrary project folders still requires macOS.
 

@@ -7,6 +7,15 @@
 
 ## [Unreleased]
 
+## [0.2.1] - 2027-01-01
+
+[发布说明与下载选择](RELEASE_NOTES_v0.2.1.md) · [快速开始](QUICKSTART.zh-CN.md) · [English](CHANGELOG.en.md)
+
+- **Windows 单文件版**：Desktop 将 CLI 和网关整合进同一个 EXE，可双击启动，也可在终端传入 CLI 参数。保留 MSI 安装包。
+- **模型配置**：首次启动可直接填写 OpenAI 兼容接口地址、密钥和模型 ID，测试通过后保存并重启网关。
+- **Windows 插件**：支持在对话中开发和预览插件，也可在插件中心导入或拖入本地 ZIP。
+- **后台命令**：减少 Windows 工具执行时弹出的命令行窗口，修复非 UTF-8 输出可能混入 Shell 结束标记的问题。
+
 ## [0.2.0] - 2026-12-31
 
 [发布说明与下载选择](RELEASE_NOTES_v0.2.0.md) · [快速开始](QUICKSTART.zh-CN.md) · [English](CHANGELOG.en.md)

@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <a href="RELEASE_NOTES_v0.2.0.md">v0.2.0 发布说明与升级指南</a> · Rust · <a href="LICENSE">MIT</a>
+  <a href="RELEASE_NOTES_v0.2.1.md">v0.2.1 发布说明与升级指南</a> · Rust · <a href="LICENSE">MIT</a>
 </p>
 
 BlockCell 能在你授权的项目中读写代码、运行测试，也能分析表格、操作浏览器，或按计划把报告发到邮箱。你选择模型和工作目录，决定哪些操作需要先确认。
@@ -39,7 +39,7 @@ BlockCell 能在你授权的项目中读写代码、运行测试，也能分析�
 | Linux · x86_64 | `.deb` / `.AppImage` | `.tar.gz` |
 | Windows · x86_64 | `.exe` 免安装版 / `.msi` 安装版 | `.zip` |
 
-**Windows 单文件版**（v0.2.0 之后的版本）：下载 `blockcell-desktop-…-windows-amd64.exe`，可改名为 `BlockCell.exe`。双击打开桌面，或在 PowerShell 运行 `.\BlockCell.exe status`、`.\BlockCell.exe agent`。无需另外下载或解压 `blockcell.exe`。桌面界面依赖 WebView2；缺少运行时可选 MSI。配置与会话保存在 `%USERPROFILE%\.blockcell`，不会随 EXE 一起复制。升级请退出应用后更换 Desktop EXE 或安装新版 MSI，不要使用 CLI 的 `upgrade`。
+**Windows 单文件版**（自 v0.2.1 起）：下载 `blockcell-desktop-…-windows-amd64.exe`，可改名为 `BlockCell.exe`。双击打开桌面，或在 PowerShell 运行 `.\BlockCell.exe status`、`.\BlockCell.exe agent`。无需另外下载或解压 `blockcell.exe`。桌面界面依赖 WebView2；缺少运行时可选 MSI。配置与会话保存在 `%USERPROFILE%\.blockcell`，不会随 EXE 一起复制。升级请退出应用后更换 Desktop EXE 或安装新版 MSI，不要使用 CLI 的 `upgrade`。
 
 **Desktop**：未配置模型时，首次启动会打开配置向导。默认可直接填写 OpenAI 兼容接口的 API 地址、API Key 和模型 ID，也可选择官方供应商或本地模型。点击「测试连接并开始使用」会发出一条可能计费的短请求，成功后自动保存并重启本地网关。跳过后可从会话首页「配置模型」重新打开。macOS 和 Windows 支持对话开发插件。普通项目文件夹授权仍仅支持 macOS。
 

@@ -130,7 +130,7 @@ curl http://localhost:18790/v1/health
   "status": "ok",
   "model": "deepseek-v4-pro",
   "uptime_secs": 3600,
-  "version": "0.2.0"
+  "version": "0.2.1"
 }
 ```
 

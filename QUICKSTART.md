@@ -1,6 +1,6 @@
 # Quick Start
 
-**BlockCell v0.2.0** runs on the desktop, in a terminal or in a browser. Pick one way to start. Existing users should read the [upgrade notes](RELEASE_NOTES_v0.2.0.en.md).
+**BlockCell v0.2.1** runs on the desktop, in a terminal or in a browser. Pick one way to start. Existing users should read the [upgrade notes](RELEASE_NOTES_v0.2.1.en.md).
 
 ## Start with Desktop
 
@@ -8,7 +8,7 @@
 2. Open Desktop, choose **Configure model**, test the connection, save and restart the gateway. Start a conversation and ask “What is the percentage increase from 930 to 1,185?” Expect about **27.4%**.
 3. Inspect requests and tools in **Run** and token usage in **Context**. For phone access on a trusted network, enable **Settings → Web Remote Access**.
 
-Desktop bundles its own gateway, so do not start a second `blockcell gateway`. Native project authorization and plugins are currently macOS-only. See the [Desktop guide](desktop/README.md).
+Desktop bundles its own gateway, so do not start a second `blockcell gateway`. Plugin development and local ZIP installation work on macOS and Windows. Opening arbitrary project folders still requires macOS. See the [Desktop guide](desktop/README.md).
 
 ## 1) Install the CLI
 
@@ -24,7 +24,7 @@ export PATH="$HOME/.local/bin:$PATH"
 blockcell --version
 ```
 
-The script installs the latest release to `~/.local/bin` by default. To pin v0.2.0 once published, replace the final `sh` in the pipeline with `BLOCKCELL_VERSION=v0.2.0 sh`.
+The script installs the latest release to `~/.local/bin` by default. To pin v0.2.1 once published, replace the final `sh` in the pipeline with `BLOCKCELL_VERSION=v0.2.1 sh`.
 
 ### Option B: Build from source
 

@@ -1,6 +1,6 @@
 # 快速开始
 
-**BlockCell v0.2.0** 可以从桌面、终端或浏览器使用。先选一个入口，不必同时安装所有客户端。已有用户请先看[升级说明](RELEASE_NOTES_v0.2.0.md)。
+**BlockCell v0.2.1** 可以从桌面、终端或浏览器使用。先选一个入口，不必同时安装所有客户端。已有用户请先看[升级说明](RELEASE_NOTES_v0.2.1.md)。
 
 ## 直接使用 Desktop
 
@@ -8,7 +8,7 @@
 2. 打开 Desktop，选择「配置模型」，测试连接、保存并重启网关。新建会话，发送「把 930 增长到 1185 的增长率算出来」，预期约为 **27.4%**。
 3. 右侧「运行」查看请求和工具记录，「上下文」查看用量。需要手机访问时，在「设置 → Web 远程访问」开启，限可信网络使用。
 
-Desktop 已内置网关，无需再运行 `blockcell gateway`。原生项目授权和插件目前仅支持 macOS。详见 [Desktop 指南](desktop/README.md)。
+Desktop 已内置网关，无需再运行 `blockcell gateway`。macOS 和 Windows 支持插件开发与本地 ZIP 安装，普通项目文件夹授权仍仅支持 macOS。详见 [Desktop 指南](desktop/README.md)。
 
 ## 1）安装 CLI
 
@@ -24,7 +24,7 @@ export PATH="$HOME/.local/bin:$PATH"
 blockcell --version
 ```
 
-脚本默认安装最新发布版到 `~/.local/bin`。v0.2.0 发布后，如需固定版本，将管道末尾的 `sh` 改为 `BLOCKCELL_VERSION=v0.2.0 sh`。
+脚本默认安装最新发布版到 `~/.local/bin`。v0.2.1 发布后，如需固定版本，将管道末尾的 `sh` 改为 `BLOCKCELL_VERSION=v0.2.1 sh`。
 
 ### 方式 B：源码编译
 
