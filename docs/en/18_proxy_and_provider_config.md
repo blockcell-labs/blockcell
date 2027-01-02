@@ -101,6 +101,7 @@ The default config currently pre-populates common providers such as:
 - `qwen`
 - `glm`
 - `siliconflow`
+- `aiapi-network`
 - `ollama`
 
 `GET /v1/config/provider-presets` lists the defaults used by the CLI and administrative clients.

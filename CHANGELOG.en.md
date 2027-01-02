@@ -7,6 +7,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+- **Model setup:** Added `aiapi-network` (AI API, aiapi.network) to the built-in providers.
+
 ## [0.2.1] - 2027-01-01
 
 [Release notes and downloads](RELEASE_NOTES_v0.2.1.en.md) · [Quick start](QUICKSTART.md) · [简体中文](CHANGELOG.md)

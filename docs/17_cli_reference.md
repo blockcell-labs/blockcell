@@ -59,7 +59,7 @@ blockcell setup [OPTIONS]
 | 选项 | 说明 |
 |------|------|
 | `--force` | 重置现有配置为默认值后再开始设置 |
-| `--provider <NAME>` | 指定 LLM provider（deepseek/openai/kimi/anthropic/gemini/zhipu/qwen/xai/mistral/minimax/groq/siliconflow/openrouter/ollama） |
+| `--provider <NAME>` | 指定 LLM provider（deepseek/openai/kimi/anthropic/gemini/zhipu/qwen/xai/mistral/minimax/groq/siliconflow/openrouter/aiapi-network/ollama） |
 | `--api-key <KEY>` | 指定 provider 的 API key |
 | `--model <MODEL>` | 指定模型名（如 deepseek-v4-pro、kimi-k3.1-pro、claude-opus-5-5） |
 | `--channel <NAME>` | 可选渠道配置（telegram/feishu/wecom/dingtalk/lark/qq/napcat/none；`skip` 也兼容） |
@@ -79,6 +79,7 @@ blockcell setup [OPTIONS]
 - `groq` - Groq OpenAI-compatible
 - `siliconflow` - 硅基流动
 - `openrouter` - OpenRouter 聚合路由
+- `aiapi-network` - AI API (aiapi.network) 聚合
 - `ollama` - 本地模型，免费
 
 **支持的渠道:**

@@ -619,6 +619,7 @@ mod tests {
         assert_eq!(normalize_provider("groq"), Some("groq"));
         assert_eq!(normalize_provider("siliconflow"), Some("siliconflow"));
         assert_eq!(normalize_provider("openrouter"), Some("openrouter"));
+        assert_eq!(normalize_provider("aiapi-network"), Some("aiapi-network"));
         assert_eq!(normalize_provider("none"), Some("skip"));
         assert_eq!(normalize_provider("unknown"), None);
     }
@@ -657,6 +658,7 @@ mod tests {
             default_model_for_provider("openrouter"),
             "openai/gpt-6.1-sol"
         );
+        assert_eq!(default_model_for_provider("aiapi-network"), "glm-5.3-flash");
         assert_eq!(default_model_for_provider("ollama"), "qwen3.8");
         // 未知 provider 回落到 OpenAI 当前默认
         assert_eq!(default_model_for_provider("unknown"), "gpt-6.1-sol");

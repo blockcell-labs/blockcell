@@ -201,6 +201,13 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
         reasoning_style: ReasoningStyle::Disabled,
     },
     ProviderPreset {
+        name: "aiapi-network",
+        api_type: ApiType::OpenAI,
+        api_base: "https://api.aiapi.network/v1",
+        model_prefixes: &[],
+        reasoning_style: ReasoningStyle::Disabled,
+    },
+    ProviderPreset {
         name: "vllm",
         api_type: ApiType::OpenAI,
         api_base: "http://localhost:8000/v1",
