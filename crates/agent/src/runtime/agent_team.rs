@@ -95,6 +95,8 @@ struct Member {
     tokens: u64,
     tools: usize,
     files: BTreeSet<String>,
+    active_files: BTreeSet<String>,
+    active_session: Option<String>,
     last_status: &'static str,
 }
 
@@ -209,8 +211,42 @@ impl AgentTeam {
         let _ = sender.send(event.to_string());
     }
 
-    pub(super) fn incomplete(&self) {
-        self.publish(&self.state.lock().unwrap(), "incomplete");
+    pub(super) fn record_change(&self, name: &str, path: &str, restored: bool) {
+        if let Some(member) = self.state.lock().unwrap().members.get_mut(name) {
+            if restored {
+                member.active_files.remove(path);
+            } else {
+                member.active_files.insert(path.to_owned());
+            }
+        }
+    }
+
+    pub(super) fn incomplete(&self) -> (Vec<Value>, Vec<String>) {
+        let mut state = self.state.lock().unwrap();
+        let mut cancelled = Vec::new();
+        let mut members = Vec::new();
+        for (name, member) in &mut state.members {
+            if member.running {
+                member.running = false;
+                member.last_status = "cancelled";
+                member.files.append(&mut member.active_files);
+                if let Some(session) = member.active_session.take() {
+                    cancelled.push(session);
+                }
+            }
+            let files: Vec<_> = member
+                .files
+                .iter()
+                .filter(|path| path.len() <= 256)
+                .take(12)
+                .collect();
+            members.push(json!({
+                "name": name, "round": member.round, "status": member.last_status,
+                "files": files, "files_omitted": member.files.len() - files.len(),
+            }));
+        }
+        self.publish(&state, "incomplete");
+        (members, cancelled)
     }
 
     pub(super) fn observe(&self, name: &str, tokens: u64, tools: usize) {
@@ -360,6 +396,8 @@ impl AgentTeam {
         let member = state.members.get_mut(name).unwrap();
         member.running = !member.inbox.is_empty();
         member.failed = delivery.failed;
+        member.active_session = None;
+        member.active_files.clear();
         member.files.extend(delivery.files.iter().cloned());
         member.last_status = delivery.status();
         if member.running {
@@ -514,6 +552,13 @@ impl AgentTeam {
             };
         }
         loop {
+            self.state
+                .lock()
+                .unwrap()
+                .members
+                .get_mut(&name)
+                .unwrap()
+                .active_session = Some(session_id.clone());
             let Some(delivery) = session
                 .run_task(
                     &name,
@@ -718,6 +763,35 @@ impl AgentRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_team_distinguishes_reports_failures_and_cancelled_writes() {
+        let team = AgentTeam::default();
+        for name in ["api", "checks", "parser"] {
+            team.register(name, 3).unwrap();
+        }
+        let mut delivery = Delivery::default();
+        delivery.files.insert("api.rs".into());
+        team.finish("api", json!({"summary":"private"}), delivery);
+        team.finish(
+            "checks",
+            json!({}),
+            Delivery {
+                failed: true,
+                ..Default::default()
+            },
+        );
+        team.record_change("parser", "temp.rs", false);
+        team.record_change("parser", "temp.rs", true);
+        team.record_change("parser", "parser.rs", false);
+        let (members, _) = team.incomplete();
+        assert_eq!(members[0]["status"], "reported");
+        assert_eq!(members[0]["files"], json!(["api.rs"]));
+        assert_eq!(members[1]["status"], "failed");
+        assert_eq!(members[2]["status"], "cancelled");
+        assert_eq!(members[2]["files"], json!(["parser.rs"]));
+        assert!(!json!(members).to_string().contains("private"));
+    }
 
     #[test]
     fn scoped_owners_keep_disjoint_paths_across_followups() {

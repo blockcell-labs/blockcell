@@ -1652,7 +1652,7 @@ impl AgentRuntime {
         // Layer 4 压缩阈值检查在每步的 agent/pre-step 中进行（含第一次 LLM 调用前）。
 
         let mut final_response = String::new();
-        let mut llm_failed_after_retries = false;
+        let mut llm_failure = None;
         let mut message_tool_sent_media = false;
         let mut tool_fail_counts: HashMap<String, u32> = HashMap::new();
         let mut cron_correction_offered = false;
@@ -1872,11 +1872,12 @@ impl AgentRuntime {
                         }
                     }
                     self.end_step(&msg, &persist_session_key, step, 0).await;
-                    llm_failed_after_retries = true;
+                    let kind = e.provider_failure_kind();
+                    llm_failure = Some(kind);
                     let max_retries = self.config.agents.defaults.llm_max_retries;
                     let retry_count = requests_sent.saturating_sub(1);
                     self.turn.llm_failure = Some(e.to_string());
-                    warn!(error = %e, iteration = ?loop_guard.call_counts(), retries = retry_count, max_retries, "LLM call failed after all retries");
+                    warn!(error = %e, failure = kind.as_str(), iteration = ?loop_guard.call_counts(), retries = retry_count, max_retries, "LLM request stopped");
                     final_response = llm_exhausted_error(retry_count, &e);
                     if plugin_project
                         && msg.metadata.get("model_selection").is_some()
@@ -1884,7 +1885,7 @@ impl AgentRuntime {
                     {
                         final_response.push_str("\n当前会话指定了模型，未自动切换。可切回自动路由后继续当前插件项目。");
                     }
-                    if e.provider_failure_kind() != FailureKind::ModelTimeout {
+                    if !matches!(kind, FailureKind::ModelTimeout | FailureKind::RequestBlocked) {
                         self.report_provider_failure(&e.to_string()).await;
                     }
                     // Preserve reasoning_content: None here since this is a synthetic error
@@ -3324,7 +3325,8 @@ impl AgentRuntime {
             }
         }
 
-        if let Some((original, revision)) = answer_before_verification.take() {
+        let request_blocked = llm_failure == Some(FailureKind::RequestBlocked);
+        if let Some((original, revision)) = answer_before_verification.take().filter(|_| !request_blocked) {
             final_response = merge_verification_answer(
                 &original,
                 &final_response,
@@ -3337,11 +3339,21 @@ impl AgentRuntime {
         if let Some(assignment) = &mut self.turn.assignment {
             assignment.delivery.failed |= !member_reported;
         }
-        let team_incomplete = self.turn.assignment.is_none() && self.turn.agent_team.as_ref().is_some_and(|team| team.pending());
         team_workers.shutdown().await;
-        if team_incomplete {
-            if let Some(team) = &self.turn.agent_team { team.incomplete(); }
-            final_response.push_str("\n\nTeam incomplete: running tasks or unreviewed results remain.");
+        let mut interrupted_members = Vec::new();
+        let incomplete_team = self.turn.agent_team.as_ref().filter(|team| {
+            self.turn.assignment.is_none() && (team.pending() || (llm_failure.is_some() && !team.solo()))
+        });
+        let team_incomplete = incomplete_team.is_some();
+        if let Some(team) = incomplete_team {
+            let (members, cancelled) = team.incomplete();
+            interrupted_members = members;
+            for task_id in cancelled {
+                self.dispatch_event(&msg, &persist_session_key, &mut AgentEvent::SubagentCompleted {
+                    task_id, success: false, summary: "Cancelled: lead turn interrupted before delivery".into(),
+                }).await;
+            }
+            final_response.push_str("\n\nTeam incomplete: remaining work stopped; results require review.");
             if let Some(answer) = history.last_mut().filter(|row| row.role == "assistant") {
                 answer.content = serde_json::json!(final_response);
             }
@@ -3398,7 +3410,7 @@ impl AgentRuntime {
                     for task in &uninject_completed {
                         self.task_manager.mark_result_injected(&task.id).await;
                     }
-                } else if !llm_failed_after_retries && plugin_delivery.is_none() && !uninject_completed.is_empty() {
+                } else if llm_failure.is_none() && plugin_delivery.is_none() && !uninject_completed.is_empty() {
                     info!(
                         completed_count = uninject_completed.len(),
                         "Making summary LLM call with sub-agent results"
@@ -3540,7 +3552,7 @@ impl AgentRuntime {
                 }
             }
         }
-        if !final_response.is_empty() {
+        if !request_blocked && !final_response.is_empty() {
             self.dispatch_deferred_review(
                 deferred_review,
                 &msg,
@@ -3586,15 +3598,17 @@ impl AgentRuntime {
             &history,
             &final_response,
             loop_guard.call_counts(),
-            !llm_failed_after_retries && plugin_issue.is_none(),
+            llm_failure.is_none() && plugin_issue.is_none(),
         ) {
             warn!(%error, session_key = %session_key, "Ghost learning turn-end capture failed");
         }
 
-        self.run_post_sampling(&msg, &persist_session_key, &mut history, &mut metrics)
-            .await;
+        if !request_blocked {
+            self.run_post_sampling(&msg, &persist_session_key, &mut history, &mut metrics)
+                .await;
+        }
 
-        if llm_failed_after_retries || team_incomplete || missing_review || plugin_issue.is_some() {
+        if llm_failure.is_some() || team_incomplete || missing_review || plugin_issue.is_some() {
             if let Some(id) = history
                 .last()
                 .filter(|row| row.role == "assistant")
@@ -3635,6 +3649,9 @@ impl AgentRuntime {
             &project_root,
             task_progress.verification_reason(),
         );
+        if let Some(reason) = llm_failure.filter(|_| self.turn.coding.enabled && self.turn.assignment.is_none()) {
+            coding_workflow::save_interruption(&mut session_metadata, reason, interrupted_members);
+        }
         let delivered_response = self
             .persist_and_deliver_final_response(FinalResponseContext {
                 msg: &msg,
@@ -3647,13 +3664,15 @@ impl AgentRuntime {
             })
             .await?;
 
-        if !llm_failed_after_retries {
+        if llm_failure.is_none() {
             for task_id in &prompt_injected_completed_task_ids {
                 self.task_manager.mark_result_injected(task_id).await;
             }
         }
 
-        self.learning_after_delivery(&msg, &delivered_response, &persist_session_key);
+        if !request_blocked {
+            self.learning_after_delivery(&msg, &delivered_response, &persist_session_key);
+        }
 
         Ok(delivered_response)
     }

@@ -942,3 +942,110 @@ async fn agent_team_cancellation_stops_the_member_and_marks_incomplete() {
     assert!(result.unwrap().contains("Team incomplete"));
     assert_eq!(probe.live.available_permits(), 1);
 }
+
+#[tokio::test]
+async fn agent_team_blocked_lead_checkpoints_unreported_edits_until_explicit_resume() {
+    #[derive(Default)]
+    struct Probe {
+        lead: AtomicUsize,
+        member: AtomicUsize,
+        written: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for Probe {
+        async fn chat(&self, messages: &[ChatMessage], _: &[Value]) -> Result<LLMResponse> {
+            let texts = messages.iter().map(chat_message_text).collect::<Vec<_>>();
+            let call = if texts.iter().any(|text| text.starts_with("<team-task>")) {
+                if self.member.fetch_add(1, Ordering::SeqCst) != 0 {
+                    self.written.notify_one();
+                    return std::future::pending().await;
+                }
+                tool_call_with_id(
+                    "edit",
+                    "write_file",
+                    json!({"path":"partial.rs","content":"partial"}),
+                )
+            } else {
+                match self.lead.fetch_add(1, Ordering::SeqCst) {
+                    0 => tool_call_with_id(
+                        "start",
+                        "spawn_agent",
+                        json!({"name":"parser","task":"Implement the parser in partial.rs"}),
+                    ),
+                    1 => {
+                        self.written.notified().await;
+                        return Err(blockcell_core::Error::Provider(
+                            "HTTP_STATUS=400 invalid_request_error: Request blocked.".into(),
+                        ));
+                    }
+                    _ => {
+                        assert!(texts
+                            .iter()
+                            .any(|text| text.contains("<previous-coding-progress>")
+                                && text.contains("partial.rs")
+                                && text.contains("cancelled")));
+                        return Ok(LLMResponse {
+                            content: Some("review pending".into()),
+                            finish_reason: "stop".into(),
+                            ..Default::default()
+                        });
+                    }
+                }
+            };
+            Ok(LLMResponse {
+                tool_calls: vec![call],
+                finish_reason: "tool_calls".into(),
+                ..Default::default()
+            })
+        }
+    }
+
+    let probe = Arc::new(Probe::default());
+    let mut runtime = coding_runtime(probe.clone());
+    let mut msg = test_main_session_inbound("cli", "team-blocked");
+    msg.content = "Implement the parser in partial.rs".into();
+    msg.metadata = json!({"task_contract":{"verification":"deferred"}});
+    let key = persist_session_key_for(&msg);
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        runtime.process_message(msg.clone()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(probe.lead.load(Ordering::SeqCst), 2);
+    assert!(result.contains("上游拒绝"), "{result}");
+    let root = runtime.paths.workspace();
+    assert_eq!(
+        std::fs::read_to_string(root.join("partial.rs")).unwrap(),
+        "partial"
+    );
+    let (_, metadata) = runtime.session_store.load_turn(&key).unwrap();
+    let saved = coding_workflow::resume(&metadata, &root).unwrap();
+    assert_eq!(saved["interruption"]["reason"], "request_blocked");
+    assert_eq!(saved["interruption"]["members"][0]["status"], "cancelled");
+    assert_eq!(
+        saved["interruption"]["members"][0]["files"],
+        json!(["partial.rs"])
+    );
+    assert!(coding_workflow::resume(&metadata, &root.join("another")).is_none());
+    use blockcell_runtime_api::session_event::SessionEventKind;
+    let rows = runtime.session_event_log.read(&key).unwrap();
+    let spawned = rows
+        .iter()
+        .find(|row| row.kind == SessionEventKind::SubagentSpawn)
+        .unwrap();
+    let completed = rows
+        .iter()
+        .filter(|row| row.kind == SessionEventKind::SubagentCompleted)
+        .collect::<Vec<_>>();
+    assert_eq!(completed.len(), 1);
+    assert_eq!(completed[0].payload["task_id"], spawned.payload["task_id"]);
+    assert_eq!(completed[0].payload["success"], false);
+    msg.content = "继续".into();
+    runtime.process_message(msg).await.unwrap();
+    assert!(probe.lead.load(Ordering::SeqCst) > 2);
+    let (_, metadata) = runtime.session_store.load_turn(&key).unwrap();
+    assert!(metadata["coding_progress_v1"].get("interruption").is_none());
+}

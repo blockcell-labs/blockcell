@@ -282,12 +282,18 @@ pub(crate) async fn read_response_limited(response: Response, max_bytes: usize) 
     Ok(data)
 }
 
-pub(crate) async fn consume_error_body(response: Response) -> usize {
+pub(crate) async fn read_error_body(response: Response) -> std::result::Result<Vec<u8>, usize> {
     let declared = response.content_length().map(|length| length as usize);
-    match read_response_limited(response, MAX_PROVIDER_ERROR_BYTES).await {
-        Ok(body) => body.len(),
-        Err(_) => declared.unwrap_or(MAX_PROVIDER_ERROR_BYTES.saturating_add(1)),
-    }
+    read_response_limited(response, MAX_PROVIDER_ERROR_BYTES)
+        .await
+        .map_err(|_| declared.unwrap_or(MAX_PROVIDER_ERROR_BYTES.saturating_add(1)))
+}
+
+pub(crate) async fn consume_error_body(response: Response) -> usize {
+    read_error_body(response)
+        .await
+        .map(|body| body.len())
+        .unwrap_or_else(|length| length)
 }
 
 pub(crate) fn read_blocking_response_limited(

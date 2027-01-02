@@ -22,6 +22,13 @@ pub(crate) async fn serve_capture(
 pub(crate) async fn serve_request(
     body: String,
 ) -> (String, tokio::task::JoinHandle<(String, serde_json::Value)>) {
+    serve_status("200 OK", body).await
+}
+
+pub(crate) async fn serve_status(
+    status: &'static str,
+    body: String,
+) -> (String, tokio::task::JoinHandle<(String, serde_json::Value)>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let task = tokio::spawn(async move {
@@ -47,7 +54,7 @@ pub(crate) async fn serve_request(
             let headers = String::from_utf8(request[..body_start].to_vec()).unwrap();
             let request: serde_json::Value = serde_json::from_slice(&request[body_start..]).unwrap();
             let content_type = if body.starts_with("data:") { "text/event-stream" } else { "application/json" };
-            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+            socket.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
             for byte in body.bytes() {
                 socket.write_all(&[b'1', b'\r', b'\n', byte, b'\r', b'\n']).await.unwrap();
             }

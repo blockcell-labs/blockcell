@@ -14,12 +14,11 @@ use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU8, Ordering};
 use tokio::sync::mpsc;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 
 use crate::client::{build_http_client, http_request_timeout};
 use crate::security::{
-    consume_error_body, http_status_error_with_retry_after, read_response_limited, redact_url,
-    request_error, StreamGuard, MAX_PROVIDER_RESPONSE_BYTES,
+    read_response_limited, redact_url, request_error, StreamGuard, MAX_PROVIDER_RESPONSE_BYTES,
 };
 use crate::Provider;
 
@@ -373,15 +372,7 @@ impl OpenAIProvider {
 
         let status = response.status();
         if !status.is_success() {
-            let retry_after = crate::security::retry_after_from_headers(response.headers());
-            let body_len = consume_error_body(response).await;
-            error!(status = %status, body_len, "LLM API error");
-            return Err(http_status_error_with_retry_after(
-                "LLM",
-                status,
-                body_len,
-                retry_after.as_deref(),
-            ));
+            return Err(super::http_error("LLM", response).await);
         }
         let raw_bytes = read_response_limited(response, MAX_PROVIDER_RESPONSE_BYTES).await?;
         let raw_body = String::from_utf8_lossy(&raw_bytes).into_owned();
@@ -809,14 +800,7 @@ impl Provider for OpenAIProvider {
 
         let status = response.status();
         if !status.is_success() {
-            let retry_after = crate::security::retry_after_from_headers(response.headers());
-            let body_len = consume_error_body(response).await;
-            return Err(http_status_error_with_retry_after(
-                "LLM stream",
-                status,
-                body_len,
-                retry_after.as_deref(),
-            ));
+            return Err(super::http_error("LLM stream", response).await);
         }
 
         let (tx, rx) = mpsc::channel(64);

@@ -8,12 +8,12 @@ use reqwest::Client;
 use serde::{Serialize, Serializer};
 use serde_json::{json, Value};
 use std::collections::HashSet;
-use tracing::{debug, error, info};
+use tracing::{debug, info};
 
 use crate::client::{build_http_client, http_request_timeout};
 use crate::security::{
-    consume_error_body, http_status_error_with_retry_after, read_response_limited, redact_url,
-    request_error, StreamGuard, MAX_PROVIDER_RESPONSE_BYTES, MAX_STREAM_BUFFER_BYTES,
+    read_response_limited, redact_url, request_error, StreamGuard, MAX_PROVIDER_RESPONSE_BYTES,
+    MAX_STREAM_BUFFER_BYTES,
 };
 use crate::Provider;
 
@@ -66,28 +66,7 @@ fn responses_failure(kind: FailureKind, code: &'static str, message: &'static st
 }
 
 fn upstream_failure(error: &Value) -> Error {
-    let classification = ["code", "type"].into_iter().find_map(|key| {
-        Some(match error[key].as_str()? {
-            code @ ("context_length_exceeded" | "context_window_exceeded") => {
-                (code, FailureKind::ContextOverflow)
-            }
-            code @ ("rate_limit_exceeded" | "rate_limit_error" | "insufficient_quota") => {
-                (code, FailureKind::RateLimited)
-            }
-            code @ ("server_error"
-            | "internal_server_error"
-            | "service_unavailable"
-            | "overloaded") => (code, FailureKind::ProviderUnavailable),
-            code @ ("invalid_api_key" | "authentication_error") => {
-                (code, FailureKind::AuthenticationFailed)
-            }
-            code @ ("invalid_request_error" | "invalid_prompt" | "invalid_request") => {
-                (code, FailureKind::InvalidRequest)
-            }
-            code @ ("cancelled" | "canceled") => (code, FailureKind::Cancelled),
-            _ => return None,
-        })
-    });
+    let classification = super::classify_error(error);
     Error::ProviderFailure(ProviderFailure {
         kind: classification.map_or(FailureKind::Unknown, |(_, kind)| kind),
         status: Some(200),
@@ -425,15 +404,7 @@ impl OpenAIResponsesProvider {
             trace.headers(status.as_u16(), content_type);
         }
         if !status.is_success() {
-            let retry_after = crate::security::retry_after_from_headers(response.headers());
-            let body_len = consume_error_body(response).await;
-            error!(status = %status, body_len, "OpenAI Responses API error");
-            return Err(http_status_error_with_retry_after(
-                "OpenAI Responses",
-                status,
-                body_len,
-                retry_after.as_deref(),
-            ));
+            return Err(super::http_error("OpenAI Responses", response).await);
         }
         Ok(response)
     }

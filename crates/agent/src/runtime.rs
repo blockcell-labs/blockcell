@@ -487,10 +487,11 @@ fn build_activate_skill_tool_schema(skill_cards: &[SkillCard]) -> Option<serde_j
         return None;
     }
 
-    let skill_names = skill_cards
+    let mut skill_names = skill_cards
         .iter()
-        .map(|card| serde_json::Value::String(card.name.clone()))
+        .map(|card| card.name.as_str())
         .collect::<Vec<_>>();
+    skill_names.sort_unstable();
 
     Some(serde_json::json!({
         "type": "function",

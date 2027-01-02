@@ -19,6 +19,7 @@ pub enum FailureKind {
     AuthenticationFailed,
     /// 请求本身不合法（参数、格式），原样重试不会成功。
     InvalidRequest,
+    RequestBlocked,
     /// 调用在执行前被拒绝（策略、校验、权限、未注册），确定没有产生副作用。
     ToolRejected,
     /// 工具已执行并明确返回失败。
@@ -139,6 +140,7 @@ impl FailureKind {
             Self::AuthenticationFailed => (true, RequestRetry::Never),
             Self::Unknown => (false, RequestRetry::Once),
             Self::InvalidRequest
+            | Self::RequestBlocked
             | Self::Cancelled
             | Self::ToolRejected
             | Self::ToolFailed
@@ -158,6 +160,7 @@ impl FailureKind {
             Self::ModelTimeout => "model_timeout",
             Self::AuthenticationFailed => "authentication_failed",
             Self::InvalidRequest => "invalid_request",
+            Self::RequestBlocked => "request_blocked",
             Self::ToolRejected => "tool_rejected",
             Self::ToolFailed => "tool_failed",
             Self::ToolTimedOut => "tool_timed_out",
@@ -175,6 +178,7 @@ impl FailureKind {
             Self::ContextOverflow
             | Self::AuthenticationFailed
             | Self::InvalidRequest
+            | Self::RequestBlocked
             | Self::ToolRejected => false,
             Self::Cancelled => false,
             Self::RateLimited | Self::ProviderUnavailable => true,
@@ -188,7 +192,12 @@ impl FailureKind {
     pub fn classify_provider_message(message: &str) -> Self {
         let lower = message.to_lowercase();
         let has = |needles: &[&str]| needles.iter().any(|needle| lower.contains(needle));
-        if has(&["cancelled", "canceled", "aborted"]) {
+        if has(&["http_status=400", "http 400"])
+            && (lower.trim_end().ends_with(": request blocked.")
+                || lower.contains("kind=request_blocked"))
+        {
+            Self::RequestBlocked
+        } else if has(&["cancelled", "canceled", "aborted"]) {
             Self::Cancelled
         } else if has(&[
             "context_length_exceeded",

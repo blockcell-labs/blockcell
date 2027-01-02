@@ -373,6 +373,12 @@ pub(crate) fn visible_file_reads(messages: &[ChatMessage]) -> std::borrow::Cow<'
             if !exact.insert((name, body)) {
                 if let Some(compact) = repeated_read(name, body) {
                     projected.to_mut()[index].content = compact;
+                    continue;
+                }
+            }
+            if name == "grep" {
+                if let Some(compact) = compact_grep(body) {
+                    projected.to_mut()[index].content = compact;
                 }
             }
             continue;
@@ -415,6 +421,37 @@ pub(crate) fn visible_file_reads(messages: &[ChatMessage]) -> std::borrow::Cow<'
     projected
 }
 
+fn compact_grep(body: &str) -> Option<Value> {
+    let mut data: Value = serde_json::from_str(body).ok()?;
+    if !data["search_path"].is_string() || data.get("format").is_some() {
+        return None;
+    }
+    let mut groups: Vec<(&str, Vec<Value>)> = Vec::new();
+    for hit in data["matches"].as_array()? {
+        if hit.as_object()?.len() != 5 {
+            return None;
+        }
+        let path = hit["path"].as_str()?;
+        let number = hit["line_number"].as_u64()?;
+        let line = hit["line"].as_str()?;
+        let before = hit["before"].as_array()?;
+        let after = hit["after"].as_array()?;
+        if groups.last().is_none_or(|(previous, _)| *previous != path) {
+            groups.push((path, Vec::new()));
+        }
+        let row = if before.is_empty() && after.is_empty() {
+            json!([number, line])
+        } else {
+            json!([number, line, before, after])
+        };
+        groups.last_mut()?.1.push(row);
+    }
+    data["matches"] = json!(groups);
+    data["format"] = json!("[path, [[line_number, line, before?, after?], ...]]");
+    let compact = data.to_string();
+    (compact.len() < body.len()).then_some(Value::String(compact))
+}
+
 fn repeated_read(name: &str, body: &str) -> Option<Value> {
     if body.len() < 768 {
         return None;
@@ -438,6 +475,7 @@ fn repeated_read(name: &str, body: &str) -> Option<Value> {
 }
 
 const KEY: &str = "coding_progress_v1";
+const MAX_SAVED_PROGRESS: usize = 32768;
 
 pub(super) fn project_changed(metadata: &Value, root: &Path) -> bool {
     metadata
@@ -447,10 +485,30 @@ pub(super) fn project_changed(metadata: &Value, root: &Path) -> bool {
 
 pub(super) fn resume(metadata: &Value, root: &Path) -> Option<Value> {
     let saved = metadata.get(KEY)?;
-    if saved["root"] != json!(root) || saved.to_string().len() > 32768 {
+    if saved["root"] != json!(root) || saved.to_string().len() > MAX_SAVED_PROGRESS {
         return None;
     }
     Some(saved.clone())
+}
+
+pub(super) fn save_interruption(
+    metadata: &mut Value,
+    reason: blockcell_core::FailureKind,
+    members: Vec<Value>,
+) {
+    let Some(progress) = metadata.get_mut(KEY).filter(|value| value.is_object()) else {
+        return;
+    };
+    let limit = MAX_SAVED_PROGRESS.saturating_sub(progress.to_string().len());
+    let mut interruption = json!({"reason":reason, "review":"pending", "members":members});
+    let fits = |value: &Value| value.to_string().len() + r#","interruption":"#.len() <= limit;
+    if !fits(&interruption) {
+        interruption =
+            json!({"reason":reason, "review":"pending", "members_omitted":members.len()});
+    }
+    if fits(&interruption) {
+        progress["interruption"] = interruption;
+    }
 }
 
 #[derive(Default)]
@@ -1201,6 +1259,48 @@ mod tests {
         let hint = queue.delivery_hint(&state, root, true, 1).unwrap();
         assert!(hint.contains("another correct implementation"));
         assert!(queue.delivery_hint(&state, root, true, 1).is_none());
+    }
+
+    #[test]
+    fn grep_projection_groups_adjacent_paths_without_losing_context_or_metadata() {
+        let body = json!({
+            "search_path":"src", "count":4, "truncated":true, "note":"more matches",
+            "matches":[
+                {"path":"a.rs","line_number":2,"line":"中文","before":[],"after":[]},
+                {"path":"a.rs","line_number":7,"line":"a\"b","before":["prev"],"after":["next"]},
+                {"path":"b.rs","line_number":4,"line":"third","before":[],"after":["last"]},
+                {"path":"a.rs","line_number":9,"line":"fourth","before":[],"after":[]}
+            ]
+        });
+        let mut message = ChatMessage::tool_result("first", &body.to_string());
+        message.name = Some("grep".into());
+        let history = [message];
+        let view = visible_file_reads(&history);
+        let projected = view[0].content.as_str().unwrap();
+        assert!(projected.len() < body.to_string().len());
+        let result: Value = serde_json::from_str(projected).unwrap();
+        assert_eq!(
+            result["matches"],
+            json!([
+                ["a.rs", [[2, "中文"], [7, "a\"b", ["prev"], ["next"]]]],
+                ["b.rs", [[4, "third", [], ["last"]]]],
+                ["a.rs", [[9, "fourth"]]]
+            ])
+        );
+        for key in ["search_path", "count", "truncated", "note"] {
+            assert_eq!(result[key], body[key]);
+        }
+        assert!(result["format"].as_str().unwrap().contains("line_number"));
+        assert_eq!(history[0].content, body.to_string());
+    }
+
+    #[test]
+    fn grep_projection_preserves_unknown_match_fields() {
+        let hit = json!({"path":"a.rs","line_number":2,"line":"match","before":[],"after":[],"symbol":"name"});
+        let body = json!({"search_path":"src","matches":vec![hit; 5]}).to_string();
+        let mut message = ChatMessage::tool_result("first", &body);
+        message.name = Some("grep".into());
+        assert_eq!(visible_file_reads(&[message])[0].content, body);
     }
 
     #[test]

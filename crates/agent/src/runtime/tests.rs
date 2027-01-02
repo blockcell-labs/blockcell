@@ -3835,6 +3835,21 @@ fn test_build_script_skill_summary_prompt_includes_skill_md_brief() {
 }
 
 #[test]
+fn activate_skill_schema_is_independent_of_card_order() {
+    let mut cards = ["weather", "calendar", "notes"].map(|name| SkillCard {
+        name: name.into(),
+        ..Default::default()
+    });
+    let schema = build_activate_skill_tool_schema(&cards).unwrap();
+    cards.reverse();
+    assert_eq!(build_activate_skill_tool_schema(&cards).unwrap(), schema);
+    assert_eq!(
+        schema["function"]["parameters"]["properties"]["skill_name"]["enum"],
+        serde_json::json!(["calendar", "notes", "weather"])
+    );
+}
+
+#[test]
 fn test_skill_prompt_injection_keeps_activate_skill_mainline() {
     let mut messages = vec![
         ChatMessage::system("You are BlockCell."),

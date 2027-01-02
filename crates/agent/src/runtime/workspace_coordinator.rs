@@ -128,6 +128,9 @@ impl WorkspaceCoordinator {
                 continue;
             }
             if let Some(assignment) = runtime.turn.assignment.as_mut() {
+                if let Some(team) = &runtime.turn.agent_team {
+                    team.record_change(&assignment.name, &relative, restored);
+                }
                 if restored {
                     assignment.delivery.files.remove(&relative);
                     assignment.delivery.removed.remove(&relative);

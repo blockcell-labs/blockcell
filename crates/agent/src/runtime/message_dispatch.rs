@@ -819,7 +819,7 @@ impl AgentRuntime {
                         if matches!(&call_result, CallResult::RateLimit) {
                             *saw_rate_limit_this_turn = true;
                         }
-                        if err.provider_failure_kind() != FailureKind::ModelTimeout {
+                        if !matches!(err.provider_failure_kind(), FailureKind::ModelTimeout | FailureKind::RequestBlocked) {
                             self.provider_pool.report(pool_idx, call_result);
                         }
                         if let Some(Err(exhausted)) = budget_result {
@@ -850,8 +850,10 @@ impl AgentRuntime {
                         if matches!(&call_result, CallResult::RateLimit) {
                             *saw_rate_limit_this_turn = true;
                         }
-                        self.provider_pool.report(pool_idx, call_result);
                         let failure = e.provider_failure_kind();
+                        if failure != FailureKind::RequestBlocked {
+                            self.provider_pool.report(pool_idx, call_result);
+                        }
                         last_failure = Some(failure);
                         last_error = Some(e);
                         // 限流、服务不可用、凭据失效都只针对当前 provider：本轮先换下一个 provider。

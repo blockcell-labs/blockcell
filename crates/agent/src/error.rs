@@ -115,6 +115,9 @@ pub(crate) fn path_access_denied(tool_name: &str, path: &str) -> String {
 
 /// Format the user-friendly LLM error message after all retries are exhausted.
 pub(crate) fn llm_exhausted_error(retry_count: u32, error: &blockcell_core::Error) -> String {
+    if error.provider_failure_kind() == blockcell_core::FailureKind::RequestBlocked {
+        return "模型服务上游拒绝了本次请求（Request blocked）。已停止，未自动重试或切换模型。任务尚未完成。".into();
+    }
     if let blockcell_core::Error::ProviderFailure(failure) = error {
         if failure.kind == blockcell_core::FailureKind::ModelTimeout {
             let stage = match failure.code.as_deref() {
