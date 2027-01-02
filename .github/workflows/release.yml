@@ -76,11 +76,10 @@ jobs:
           npm run build
 
       - name: Upload WebUI build
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        uses: ./.github/actions/upload-release-artifact
         with:
           name: webui-dist
           path: webui-v2/dist
-          if-no-files-found: error
 
   build:
     name: CLI / ${{ matrix.platform }}-${{ matrix.arch }}
@@ -254,14 +253,13 @@ jobs:
           UPDATER="blockcell-${{ needs.prepare.outputs.release_tag }}-${{ matrix.platform }}-${{ matrix.arch }}${{ matrix.updater_ext }}"
           cp "$BIN" "dist/$UPDATER"
 
-      - name: Upload artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - name: Upload CLI packages
+        uses: ./.github/actions/upload-release-artifact
         with:
           name: blockcell-cli-${{ matrix.platform }}-${{ matrix.arch }}
           path: |
             dist/blockcell-*.${{ matrix.archive_ext }}
             dist/blockcell-*${{ matrix.updater_ext }}
-          if-no-files-found: error
 
   desktop:
     needs: [prepare, build]

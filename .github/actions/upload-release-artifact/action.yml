@@ -1,0 +1,51 @@
+name: Upload release artifact
+description: Retry a failed upload on the same runner without rebuilding the package.
+inputs:
+  name:
+    description: Unique artifact name within this workflow run
+    required: true
+  path:
+    description: File, directory or newline-separated glob patterns
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Upload artifact (1/3)
+      id: first
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      continue-on-error: true
+      with:
+        name: ${{ inputs.name }}
+        path: ${{ inputs.path }}
+        if-no-files-found: error
+
+    - name: Wait 30 seconds before retrying
+      if: steps.first.outcome == 'failure'
+      shell: bash
+      run: sleep 30
+
+    - name: Upload artifact (2/3)
+      id: second
+      if: steps.first.outcome == 'failure'
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      continue-on-error: true
+      with:
+        name: ${{ inputs.name }}
+        path: ${{ inputs.path }}
+        if-no-files-found: error
+        overwrite: true
+
+    - name: Wait 90 seconds before the final attempt
+      if: steps.second.outcome == 'failure'
+      shell: bash
+      run: sleep 90
+
+    - name: Upload artifact (3/3)
+      if: steps.second.outcome == 'failure'
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: ${{ inputs.name }}
+        path: ${{ inputs.path }}
+        if-no-files-found: error
+        overwrite: true

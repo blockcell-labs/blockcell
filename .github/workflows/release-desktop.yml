@@ -208,8 +208,8 @@ jobs:
               cp "src-tauri/target/$TARGET/release/blockcell-desktop.exe" "packages/blockcell-desktop-${TAG}-${PLATFORM}.exe" ;;
           esac
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - name: Upload Desktop packages
+        uses: ./.github/actions/upload-release-artifact
         with:
           name: blockcell-desktop-${{ matrix.platform }}
           path: desktop/packages/blockcell-desktop-*
-          if-no-files-found: error
