@@ -1,4 +1,4 @@
-.PHONY: release reload test test-rust test-python test-infra test-webui webui-dist hooks
+.PHONY: release version check-version reload test test-rust test-python test-infra test-webui webui-dist hooks
 
 release:
 	cd webui-v2 && npm ci && npm test && npm run build
@@ -14,6 +14,11 @@ release:
 	trap - EXIT; \
 	"$$install_dir/blockcell" --version
 
+version:
+	@python3 scripts/release_version.py "$$VERSION"
+
+check-version:
+	@python3 scripts/release_version.py --check
 
 reload:
 	cp -r skills/* ~/.blockcell/workspace/skills/ || true

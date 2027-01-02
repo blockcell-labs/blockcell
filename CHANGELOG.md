@@ -7,6 +7,15 @@
 
 ## [Unreleased]
 
+## [0.2.2] - 2027-01-02
+
+[发布说明与下载选择](RELEASE_NOTES_v0.2.2.md) · [快速开始](QUICKSTART.zh-CN.md) · [English](CHANGELOG.en.md)
+
+- **编程任务**：区分上游明确拒绝、参数错误和上下文超限。明确拒绝后不再自动重试或切换模型；中断后保留团队交付状态和待验收文件。
+- **补丁与上下文**：`apply_patch` 支持直接提交文本补丁，兼容原有结构化调用。自动压缩后优先保留新建文件记录。
+- **Desktop**：修复阶段消息丢失 Markdown 格式的问题，清理未通过验收的回复草稿。
+- **构建与发布**：改进 Intel Mac 的 DMG 打包与签名校验。以根目录 `Cargo.toml` 为版本来源，支持一键同步和发布前校验。
+
 ## [0.2.1] - 2027-01-01
 
 [发布说明与下载选择](RELEASE_NOTES_v0.2.1.md) · [快速开始](QUICKSTART.zh-CN.md) · [English](CHANGELOG.en.md)

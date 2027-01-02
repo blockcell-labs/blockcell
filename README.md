@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <a href="RELEASE_NOTES_v0.2.1.md">v0.2.1 发布说明与升级指南</a> · Rust · <a href="LICENSE">MIT</a>
+  <a href="CHANGELOG.md">发布说明与升级指南</a> · Rust · <a href="LICENSE">MIT</a>
 </p>
 
 BlockCell 能在你授权的项目中读写代码、运行测试，也能分析表格、操作浏览器，或按计划把报告发到邮箱。你选择模型和工作目录，决定哪些操作需要先确认。

@@ -1,6 +1,6 @@
 # 快速开始
 
-**BlockCell v0.2.1** 可以从桌面、终端或浏览器使用。先选一个入口，不必同时安装所有客户端。已有用户请先看[升级说明](RELEASE_NOTES_v0.2.1.md)。
+**BlockCell** 可以从桌面、终端或浏览器使用。先选一个入口，不必同时安装所有客户端。已有用户请先看[各版本的升级说明](CHANGELOG.md)。
 
 ## 直接使用 Desktop
 
@@ -24,7 +24,7 @@ export PATH="$HOME/.local/bin:$PATH"
 blockcell --version
 ```
 
-脚本默认安装最新发布版到 `~/.local/bin`。v0.2.1 发布后，如需固定版本，将管道末尾的 `sh` 改为 `BLOCKCELL_VERSION=v0.2.1 sh`。
+脚本默认安装最新发布版到 `~/.local/bin`。如需固定版本，将管道末尾的 `sh` 改为 `BLOCKCELL_VERSION=vX.Y.Z sh`，把 `vX.Y.Z` 换成实际的发布标签。
 
 ### 方式 B：源码编译
 

@@ -120,13 +120,26 @@ For documentation changes, also verify that relative links resolve and command e
 
 ## GitHub 打包与发布 / Packaging and releases
 
-在 **Actions → Build & Release CLI + Desktop → Run workflow** 选择 `main`，输入与 Cargo、Desktop 和 WebUI V2 一致的版本号（例如 `v0.2.1`）。默认仅生成可从本次运行的 **Artifacts** 下载的包，不创建标签。勾选 `publish` 或推送匹配的 `v*` 标签，才会将两个版本发布到同一份 GitHub Release，并附上 `checksums.txt` 和仅供 CLI 使用的 `manifest.json`。
+版本号以根目录 `Cargo.toml` 的 `[workspace.package].version` 为准。在仓库根目录执行以下命令（Python 3.11+，将 `X.Y.Z` 换成目标版本号）：
 
-Under **Actions → Build & Release CLI + Desktop → Run workflow**, select `main` and enter the version shared by Cargo, Desktop and WebUI V2 (e.g. `v0.2.1`). By default, download the packages from the run's **Artifacts** without creating a tag. Enable `publish` or push a matching `v*` tag to publish both products in one GitHub Release with `checksums.txt` and the CLI-only `manifest.json`.
+The root `Cargo.toml` field `[workspace.package].version` is the source of truth. Run these commands from the repository root with Python 3.11+, replacing `X.Y.Z` with the target version:
 
-**发布正文 / Release body**：工作流使用 GitHub 自动生成的变更列表，不会自动读取仓库里的发布说明。发布 v0.2.1 时，在 GitHub 的 **Edit release** 中将[中文说明](RELEASE_NOTES_v0.2.1.md)或[英文说明](RELEASE_NOTES_v0.2.1.en.md)放在变更列表前，核对下载附件及版本链接。
+```sh
+make version VERSION=X.Y.Z
+make check-version
+```
 
-The workflow generates a GitHub change list; it does not import the release notes from the repository. For v0.2.1, use **Edit release** to place the [Chinese](RELEASE_NOTES_v0.2.1.md) or [English](RELEASE_NOTES_v0.2.1.en.md) notes above that list, then verify the attached packages and versioned links.
+如果已手改根版本号，直接执行 `make version` 同步即可。没有 Make 时运行 `python3 scripts/release_version.py X.Y.Z` 和 `python3 scripts/release_version.py --check`。脚本同步 Desktop、Tauri、两版 WebUI、锁文件、更新清单和本地 `website/`（若存在），不提交、不打标签。检查差异后提交；独立官网仓库需要单独同步。
+
+If you edited the root version directly, run `make version` without arguments. Without Make, use `python3 scripts/release_version.py X.Y.Z` and `python3 scripts/release_version.py --check`. This syncs Desktop, Tauri, both WebUIs, lockfiles, the updater manifest and the local `website/` if present. Review and commit the changes yourself. The script does not tag or update a separate website repository.
+
+在 **Actions → Build & Release CLI + Desktop → Run workflow** 选择 `main`，版本号留空即可。手填版本或推送 `v*` 标签时必须与根版本一致。默认只生成 **Artifacts**，不创建标签；勾选 `publish` 或推送匹配标签才会发布 CLI、Desktop、`checksums.txt` 和 CLI 的 `manifest.json`。
+
+In **Actions → Build & Release CLI + Desktop → Run workflow**, select `main` and leave the version blank. Explicit versions and pushed `v*` tags must match the workspace. By default the workflow creates **Artifacts** without a tag. Enable `publish` or push a matching tag to publish CLI, Desktop, `checksums.txt` and the CLI-only `manifest.json`.
+
+**发布正文 / Release body**：为本次发布编写 `RELEASE_NOTES_vX.Y.Z.md` 和 `RELEASE_NOTES_vX.Y.Z.en.md`，在中英文 `CHANGELOG` 新条目中链接它们。工作流仅自动生成变更列表；在 **Edit release** 中补充发布说明并核对附件。
+
+Write `RELEASE_NOTES_vX.Y.Z.md` and `RELEASE_NOTES_vX.Y.Z.en.md` for the release and link them from the new entries in both changelogs. The workflow only generates a change list. Add the release notes via **Edit release** and verify the assets.
 
 | 平台 / Platform | CLI | Desktop |
 | --- | --- | --- |

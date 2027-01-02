@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <a href="RELEASE_NOTES_v0.2.1.en.md">v0.2.1 release notes and upgrade guide</a> · Rust · <a href="LICENSE">MIT</a>
+  <a href="CHANGELOG.en.md">Release notes and upgrade guides</a> · Rust · <a href="LICENSE">MIT</a>
 </p>
 
 BlockCell can edit code and run tests in projects you authorize. It can also analyze spreadsheets, operate a browser, and send scheduled reports to a team chat. You choose the model, the working directory, and which actions need approval.

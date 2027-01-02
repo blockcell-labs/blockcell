@@ -1,6 +1,6 @@
 # Quick Start
 
-**BlockCell v0.2.1** runs on the desktop, in a terminal or in a browser. Pick one way to start. Existing users should read the [upgrade notes](RELEASE_NOTES_v0.2.1.en.md).
+**BlockCell** runs on the desktop, in a terminal or in a browser. Pick one way to start. Existing users should read the [upgrade notes for their release](CHANGELOG.en.md).
 
 ## Start with Desktop
 
@@ -24,7 +24,7 @@ export PATH="$HOME/.local/bin:$PATH"
 blockcell --version
 ```
 
-The script installs the latest release to `~/.local/bin` by default. To pin v0.2.1 once published, replace the final `sh` in the pipeline with `BLOCKCELL_VERSION=v0.2.1 sh`.
+The script installs the latest release to `~/.local/bin` by default. To pin a release, replace the final `sh` in the pipeline with `BLOCKCELL_VERSION=vX.Y.Z sh`, substituting the actual release tag for `vX.Y.Z`.
 
 ### Option B: Build from source
 

@@ -130,11 +130,11 @@ curl http://localhost:18790/v1/health
   "status": "ok",
   "model": "deepseek-v4-pro",
   "uptime_secs": 3600,
-  "version": "0.2.1"
+  "version": "X.Y.Z"
 }
 ```
 
-This endpoint does not require auth and is meant for Kubernetes/load balancer health probes.
+`version` is the running gateway's version without the `v` prefix. This endpoint does not require auth and is meant for Kubernetes/load balancer health probes.
 
 ### `GET /v1/tasks` — list tasks
 

@@ -58,6 +58,7 @@ invalid_uses=$(sed -n 's/^[[:space:]]*-[[:space:]]*uses:[[:space:]]*//p' "$WORKF
 test -z "$invalid_uses" \
   || fail "release workflow contains mutable or invalid Action references: $invalid_uses"
 
-python3 -B "$ROOT/tests/test_release_entrypoints.py" ManifestEntrypointTests
+python3 -B "$ROOT/scripts/release_version.py" --check
+python3 -B "$ROOT/tests/test_release_entrypoints.py" ReleaseVersionTests ManifestEntrypointTests
 
 echo "release workflow infrastructure tests: ok"

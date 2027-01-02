@@ -129,11 +129,11 @@ curl http://localhost:18790/v1/health
   "status": "ok",
   "model": "deepseek-v4-pro",
   "uptime_secs": 3600,
-  "version": "0.2.1"
+  "version": "X.Y.Z"
 }
 ```
 
-这个接口不需要认证，专门给 Kubernetes/负载均衡器的健康探针用。
+`version` 返回当前网关的实际版本号，不带 `v` 前缀。这个接口不需要认证，专门给 Kubernetes/负载均衡器的健康探针用。
 
 ### `GET /v1/tasks` — 查看任务列表
 

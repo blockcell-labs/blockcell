@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Version matching Cargo, Desktop and WebUI V2 (e.g. v0.2.1)"
+        description: "Optional version check (defaults to the Cargo workspace version)"
         type: string
-        required: true
+        required: false
       publish:
         description: "Create the tag and publish both packages to GitHub Releases"
         type: boolean
@@ -40,59 +40,18 @@ jobs:
         id: version
         shell: bash
         env:
-          REQUESTED_VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}
+          REQUESTED_VERSION: ${{ github.event_name == 'push' && github.ref_name || inputs.version }}
         run: |
-          release_tag="$REQUESTED_VERSION"
-          [[ "$release_tag" == v* ]] || release_tag="v$release_tag"
-
-          if [[ ! "$release_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
-            echo "Invalid release version: $release_tag" >&2
-            exit 1
-          fi
-
-          workspace_version=$(awk '
-            /^\[workspace.package\]$/ { section = 1; next }
-            /^\[/ { section = 0 }
-            section && /^version[[:space:]]*=/ {
-              value = $0
-              sub(/^[^"]*"/, "", value)
-              sub(/".*$/, "", value)
-              print value
-              exit
-            }
-          ' Cargo.toml)
-
-          if [[ -z "$workspace_version" ]]; then
-            echo "Unable to read [workspace.package] version from Cargo.toml" >&2
-            exit 1
-          fi
-          release_version="${release_tag#v}"
+          workspace_version=$(python3 scripts/release_version.py --check)
+          release_version="${REQUESTED_VERSION:-$workspace_version}"
+          release_version="${release_version#v}"
           if [[ "$release_version" != "$workspace_version" ]]; then
             echo "Release version $release_version does not match Cargo workspace version $workspace_version" >&2
             exit 1
           fi
 
-          echo "release_tag=$release_tag" >> "$GITHUB_OUTPUT"
+          echo "release_tag=v$workspace_version" >> "$GITHUB_OUTPUT"
           echo "workspace_version=$workspace_version" >> "$GITHUB_OUTPUT"
-
-      - name: Check Desktop and WebUI versions
-        env:
-          VERSION: ${{ steps.version.outputs.workspace_version }}
-        run: |
-          python3 - <<'PY'
-          import json, os, tomllib
-          from pathlib import Path
-
-          expected = os.environ['VERSION']
-          versions = {
-              'desktop/src-tauri/Cargo.toml': tomllib.loads(Path('desktop/src-tauri/Cargo.toml').read_text())['package']['version'],
-          }
-          for filename in ['desktop/src-tauri/tauri.conf.json', 'desktop/package.json', 'webui-v2/package.json']:
-              versions[filename] = json.loads(Path(filename).read_text())['version']
-          for filename, version in versions.items():
-              if version != expected:
-                  raise SystemExit(f'::error file={filename}::Expected {expected}, found {version}')
-          PY
 
   webui:
     needs: prepare

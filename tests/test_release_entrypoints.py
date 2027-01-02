@@ -230,6 +230,119 @@ class InstallerEntrypointTests(unittest.TestCase):
             self.assertEqual(fixture.binary.read_bytes(), PREVIOUS)
 
 
+class ReleaseVersionTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.script = 'scripts/release_version.py'
+        files = [self.script, 'Makefile', 'Cargo.toml', 'Cargo.lock', 'manifest.json',
+                 'desktop/src-tauri/Cargo.toml', 'desktop/src-tauri/Cargo.lock',
+                 'desktop/src-tauri/tauri.conf.json', 'webui/dist/source-hashes.txt']
+        for frontend in ('webui', 'webui-v2', 'desktop'):
+            files.extend([f'{frontend}/package.json', f'{frontend}/package-lock.json'])
+        for name in files:
+            target = self.root / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / name, target)
+
+    def version(self, *args, success=True):
+        result = subprocess.run([sys.executable, self.script, *args], cwd=self.root,
+                                text=True, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
+        return result.stdout.strip() if success else result.stderr
+
+    def snapshot(self):
+        return {path: path.read_bytes() for path in self.root.rglob('*') if path.is_file()}
+
+    def test_bump_preserves_dependencies_and_is_idempotent(self):
+        import tomllib
+
+        self.version('--check')
+        before = self.snapshot()
+        self.version(VERSION)
+        expected = VERSION.removeprefix('v')
+        self.assertEqual(self.version('--check'), expected)
+        self.assertEqual(json.loads((self.root / 'manifest.json').read_text())['version'], VERSION)
+        for prefix, section in [('', 'workspace.package'), ('desktop/src-tauri/', 'package')]:
+            package = tomllib.loads((self.root / f'{prefix}Cargo.toml').read_text())
+            for key in section.split('.'):
+                package = package[key]
+            self.assertEqual(package['version'], expected)
+            lock = self.root / f'{prefix}Cargo.lock'
+            original = tomllib.loads(before[lock].decode())
+            for entry in original['package']:
+                if 'source' not in entry and entry['name'].startswith('blockcell'):
+                    entry['version'] = expected
+            self.assertEqual(tomllib.loads(lock.read_text()), original)
+        for path, content in before.items():
+            if path.name in ('tauri.conf.json', 'package.json', 'package-lock.json'):
+                data = json.loads(content)
+                data['version'] = expected
+                if path.name == 'package-lock.json':
+                    data['packages']['']['version'] = expected
+                self.assertEqual(json.loads(path.read_text()), data)
+        hashes = (self.root / 'webui/dist/source-hashes.txt').read_text()
+        for name in ('package.json', 'package-lock.json'):
+            digest = hashlib.sha256((self.root / 'webui' / name).read_bytes()).hexdigest()
+            self.assertIn(f'{digest}  {name}\n', hashes)
+        after = self.snapshot()
+        self.version()
+        self.assertEqual(self.snapshot(), after)
+
+    def test_make_syncs_an_edited_workspace_version_and_optional_site(self):
+        workspace = self.root / 'Cargo.toml'
+        current = self.version('--check')
+        workspace.write_text(workspace.read_text().replace(
+            f'version = "{current}"', 'version = "9.8.7"', 1))
+        self.version('--check', success=False)
+        site = self.root / 'website'
+        site.mkdir()
+        for name in ('package.json', 'package-lock.json'):
+            source = (self.root / 'desktop' / name).read_text()
+            (site / name).write_text(source.replace('blockcell-desktop', 'blockcell-website'))
+        env = os.environ.copy()
+        env.pop('VERSION', None)
+        result = subprocess.run(['make', 'version'], cwd=self.root, env=env,
+                                text=True, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.version('--check'), '9.8.7')
+        self.assertEqual(json.loads((site / 'package.json').read_text())['version'], '9.8.7')
+        lock = json.loads((site / 'package-lock.json').read_text())
+        self.assertEqual(lock['packages']['']['version'], '9.8.7')
+
+    def test_check_is_read_only_and_sync_repairs_drift(self):
+        lock = self.root / 'desktop/package-lock.json'
+        data = json.loads(lock.read_text())
+        data['packages']['']['version'] = '8.7.6'
+        lock.write_text(json.dumps(data, indent=2) + '\n')
+        before = self.snapshot()
+        self.assertIn('desktop/package-lock.json', self.version('--check', success=False))
+        for invalid in ('v1.2', '01.2.3', '1.2.3-01', '1.2.3\nother=bad'):
+            self.version(invalid, success=False)
+        self.assertEqual(self.snapshot(), before)
+        self.version()
+        self.version('--check')
+
+    def test_workflow_defaults_to_cargo_and_rejects_mismatched_tags(self):
+        self.version('9.8.7-rc.1')
+        source = (ROOT / '.github/workflows/release.yml').read_text()
+        step = source.split('      - name: Validate release version\n', 1)[1]
+        script = textwrap.dedent(step.split('        run: |\n', 1)[1].split('\n\n  webui:', 1)[0])
+        output = self.root / 'outputs'
+        for requested in ('', 'v9.8.7-rc.1', '9.8.7-rc.1', 'v9.8.6'):
+            output.write_text('')
+            env = os.environ | {'REQUESTED_VERSION': requested, 'GITHUB_OUTPUT': str(output)}
+            result = subprocess.run(['/bin/bash', '-e', '-c', script], cwd=self.root,
+                                    env=env, text=True, capture_output=True, timeout=10)
+            if requested == 'v9.8.6':
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(output.read_text(), '')
+            else:
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('release_tag=v9.8.7-rc.1\n', output.read_text())
+
+
 class ManifestEntrypointTests(unittest.TestCase):
     files = {
         "macos/aarch64": f"blockcell-{VERSION}-darwin-arm64.updater",

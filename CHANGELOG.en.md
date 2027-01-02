@@ -7,6 +7,15 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.2.2] - 2027-01-02
+
+[Release notes and downloads](RELEASE_NOTES_v0.2.2.en.md) · [Quick start](QUICKSTART.md) · [简体中文](CHANGELOG.md)
+
+- **Coding tasks:** Distinguish explicit provider refusals from invalid parameters and context limits. Refusals no longer trigger automatic retries or model switches. Interrupted tasks retain team progress and files awaiting review.
+- **Patches and context:** `apply_patch` accepts text patches alongside structured calls. Automatic compaction prioritizes records of newly created files.
+- **Desktop:** Preserve Markdown formatting in progress messages and discard reply drafts that failed review.
+- **Packaging and releases:** Improve Intel Mac DMG packaging and signature checks. Sync release versions from the root `Cargo.toml` and check them before packaging.
+
 ## [0.2.1] - 2027-01-01
 
 [Release notes and downloads](RELEASE_NOTES_v0.2.1.en.md) · [Quick start](QUICKSTART.md) · [简体中文](CHANGELOG.md)
