@@ -66,6 +66,7 @@ CLI 和管理客户端使用 Core 的同一份预设，可通过 `GET /v1/config
 | `qwen` | `https://dashscope.aliyuncs.com/compatible-mode/v1` | Qwen 系列 |
 | `glm` | `https://api.z.ai/api/paas/v4` | GLM 系列 |
 | `siliconflow` | `https://api.siliconflow.cn/v1` | SiliconFlow 聚合 |
+| `aiapi-network` | `https://api.aiapi.network/v1` | AI API (aiapi.network) 聚合 |
 | `ollama` | `http://localhost:11434` | 本地 Ollama 服务（不需要 apiKey） |
 
 ### 常用配置示例

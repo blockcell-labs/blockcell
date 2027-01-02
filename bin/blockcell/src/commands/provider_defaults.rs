@@ -32,6 +32,7 @@ pub(crate) fn default_model_for_provider(provider: &str) -> &'static str {
         "groq" => "openai/gpt-oss-120b",
         "siliconflow" => "deepseek-ai/DeepSeek-V4.1-Flash",
         "openrouter" => "openai/gpt-6.1-sol",
+        "aiapi-network" => "glm-5.3-flash",
         "ollama" => "qwen3.8",
         _ => "gpt-6.1-sol",
     }

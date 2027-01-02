@@ -7,6 +7,8 @@
 
 ## [Unreleased]
 
+- **模型配置**：内置 Provider 新增 `aiapi-network`（AI API，aiapi.network）。
+
 ## [0.2.1] - 2027-01-01
 
 [发布说明与下载选择](RELEASE_NOTES_v0.2.1.md) · [快速开始](QUICKSTART.zh-CN.md) · [English](CHANGELOG.en.md)

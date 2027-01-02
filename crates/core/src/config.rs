@@ -1265,6 +1265,7 @@ mod tests {
                 "minimax",
                 "groq",
                 "siliconflow",
+                "aiapi-network",
                 "vllm",
                 "ollama"
             ]

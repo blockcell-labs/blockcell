@@ -35,7 +35,7 @@ Recommended for first-time users. `setup` walks you through provider setup and o
 | Option | Description |
 |------|------|
 | `--force` | Reset existing config to defaults before starting |
-| `--provider <NAME>` | Provider name (`deepseek` / `openai` / `kimi` / `anthropic` / `gemini` / `zhipu` / `qwen` / `xai` / `mistral` / `minimax` / `groq` / `siliconflow` / `openrouter` / `ollama`) |
+| `--provider <NAME>` | Provider name (`deepseek` / `openai` / `kimi` / `anthropic` / `gemini` / `zhipu` / `qwen` / `xai` / `mistral` / `minimax` / `groq` / `siliconflow` / `openrouter` / `aiapi-network` / `ollama`) |
 | `--api-key <KEY>` | API key for the selected provider |
 | `--model <MODEL>` | Model override |
 | `--channel <NAME>` | Optional channel to configure (`telegram` / `feishu` / `wecom` / `dingtalk` / `lark` / `qq` / `napcat` / `none`; `skip` is also accepted) |
